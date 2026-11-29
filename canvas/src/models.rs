@@ -1,5 +1,6 @@
-//! The canvas's models, each in its role (API.md §6.1, §8.1), and `models`: those models and
-//! whether Claude answers here, by the check of [`crate::claude::Source::check`].
+//! The canvas's models, each in its role (API.md §6.1, §8.1), and `models`: the one model a
+//! canvas session is, and whether Claude answers here, by the check of
+//! [`crate::claude::Source::check`].
 
 use steery_sdk::wire::harness::{Model, Models};
 
@@ -32,31 +33,21 @@ pub const PLOTTER: Role = Role {
     variable: "CANVAS_PLOTTER_MODEL",
     default: "claude-sonnet-5-5",
 };
-/// The navigator runs in Steery, in the person's own harness; its model is listed here.
-pub const NAVIGATOR: Role = Role {
-    role: "navigator",
-    variable: "CANVAS_NAVIGATOR_MODEL",
-    default: "claude-opus-5-5",
-};
 
-/// `models`: the plotter's first, since it writes the reply. Each runs in its own role, so
-/// no other model runs.
+/// `models`: the plotter's model alone. A canvas session is its plotter, which writes the
+/// reply; the sketcher runs beside it in every turn. Steery names a listed model in each
+/// start, so the one listed is the one a start may name ([`crate::drive::start`]).
 pub async fn models() -> Models {
     let signed_in = Source::read().check().await.is_none();
+    let model = PLOTTER.model();
     Models {
-        models: [&PLOTTER, &SKETCHER, &NAVIGATOR]
-            .into_iter()
-            .map(|role| {
-                let model = role.model();
-                Model {
-                    provider: Some(PROVIDER.into()),
-                    label: Some(format!("{model} ({})", role.role)),
-                    model,
-                    thinking: Vec::new(),
-                    cost: None,
-                }
-            })
-            .collect(),
+        models: vec![Model {
+            provider: Some(PROVIDER.into()),
+            label: Some(format!("{model} (refines; {} sketches)", SKETCHER.model())),
+            model,
+            thinking: Vec::new(),
+            cost: None,
+        }],
         unlisted: None,
         watch: Vec::new(),
         signed_in: Some(signed_in),

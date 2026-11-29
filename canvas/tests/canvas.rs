@@ -246,15 +246,16 @@ async fn canvas_lists_reads_and_holds_its_sessions() {
 }
 
 /// `models` and `setup/plan` against a mock of the Messages API, as a gateway
-/// (`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`): signed in, the plotter's model first, the
-/// driver itself found, and the door written to `steery.json`. A new turn runs this driver's
-/// own turn mode on the words: it names the session, sends the sketcher the words alone and
-/// the plotter the sketch's lines, prints each line of both voices in order (comments and
-/// blank lines left out) and each call's tokens, and ends `finished`; its transcript holds
-/// the same records, and `turn/read` gives the events `sessions/read` gives. A continue names
-/// the session, and the receipt finds the delivery marker only after the mark. A key the
-/// gateway refuses ends a turn `failed`, kind `sign_in`, and plans the sign-in need with the
-/// gateway's words.
+/// (`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`): signed in, the plotter's model alone, the
+/// driver itself found, and the door written to `steery.json`. A start that names the listed
+/// model runs as Steery sends it; one that names another model is refused. A new turn runs
+/// this driver's own turn mode on the words: it names the session, sends the sketcher the
+/// words alone and the plotter the sketch's lines, prints each line of both voices in order
+/// (comments and blank lines left out) and each call's tokens, and ends `finished`; its
+/// transcript holds the same records, and `turn/read` gives the events `sessions/read`
+/// gives. A continue names the session, and the receipt finds the delivery marker only after
+/// the mark. A key the gateway refuses ends a turn `failed`, kind `sign_in`, and plans the
+/// sign-in need with the gateway's words.
 #[tokio::test]
 async fn canvas_draws_a_turn_on_claude_and_continues_it() {
     let home = home("drive");
@@ -265,7 +266,13 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
     std::fs::create_dir_all(&cwd).unwrap();
 
     let models = call(&driver, method::MODELS, json!({})).await.unwrap();
-    assert_eq!(models["models"][0]["model"], "claude-sonnet-5-5");
+    let listed: Vec<&str> = models["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|model| model["model"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, ["claude-sonnet-5-5"], "{models}");
     assert_eq!(models["signed_in"], true, "{models}");
     let setup = json!({"mcp_url": "http://127.0.0.1:7777/mcp", "skill": "",
         "hook": "steery hook canvas", "door": "ws://127.0.0.1:7777/door", "release": "7.0.0",
@@ -288,7 +295,9 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
         matches!(&refused, Err(CallError::Refused { word, .. }) if word == "selection-unsupported"),
         "{refused:?}"
     );
-    let launch = call(&driver, method::START, new).await.unwrap();
+    let mut listed = new.clone();
+    listed["model"] = json!("claude-sonnet-5-5");
+    let launch = call(&driver, method::START, listed).await.unwrap();
     let argv: Vec<String> = serde_json::from_value(launch["argv"].clone()).unwrap();
     assert_eq!(
         argv,
