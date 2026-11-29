@@ -36,7 +36,7 @@ fn me() -> Result<PathBuf, Error> {
 }
 
 /// `start`: the plan of this driver's turn mode in `cwd`. The canvas picks each model by its
-/// role and takes no model or thinking level.
+/// role: a start may name the one model `models` lists, and no other model or thinking level.
 pub fn start(root: &Path, start: Start) -> Result<Launch, Error> {
     if !start.cwd.is_absolute() {
         return Err(Error::invalid("the folder is not an absolute path"));
@@ -47,10 +47,12 @@ pub fn start(root: &Path, start: Start) -> Result<Launch, Error> {
             "Steery does not start the canvas in a worktree of its own",
         ));
     }
-    if let Some(picked) = start.model.as_deref().or(start.thinking.as_deref()) {
+    let listed = crate::models::PLOTTER.model();
+    let unlisted = start.model.as_deref().filter(|model| *model != listed);
+    if let Some(picked) = unlisted.or(start.thinking.as_deref()) {
         return Err(Error::refused(
             refusal::SELECTION_UNSUPPORTED,
-            format!("the canvas picks its own models by role and takes no {picked}"),
+            format!("the canvas runs {listed} by its role and takes no {picked}"),
         ));
     }
     if !start.cwd.is_dir() {
