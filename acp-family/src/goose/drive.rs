@@ -4,34 +4,23 @@
 //! pid, so who holds a conversation is for the runtime to look for, and what stands of it is
 //! true only while nobody does.
 use std::collections::BTreeMap;
-use std::path::Path;
-use std::process::Stdio;
-use std::time::Duration;
 
-use serde_json::{Value, json};
 use steery_sdk::wire::harness::{
     Act, Beyond, Event, Execution, Held, HeldBy, Holder, Launch, Look, Looked, Marked, Model,
     Models, Receipt, ReceiptFind, ReceiptMark, Sample, Sampled, Start, Terminal, TerminalCommand,
     TurnState,
 };
 use steery_sdk::{Error, refusal};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{ChildStdin, ChildStdout};
 
 use super::events::{Fold, State};
 use super::place::Place;
 use super::store::Store;
+use crate::listing;
 use crate::turn::drive::{self as shared, now};
-
-/// How long `goose acp` has to open a session that lists Goose's models.
-const LISTED_WITHIN: Duration = Duration::from_secs(30);
 
 /// Goose's words where a session has no provider to run it, which is how it is signed out
 /// (`acp/server/new_session.rs:149-152`).
 const NO_PROVIDER: &str = "Failed to resolve provider and model";
-
-/// The config option of a session that picks its model.
-const MODEL: &str = "model";
 
 /// The config option of a session that picks its thinking level.
 pub(crate) const THINKING: &str = "thinking_effort";
@@ -158,26 +147,23 @@ fn sample(messages: &[super::events::Message], updated: u64, now: u64) -> Sample
 }
 
 /// `models`: the models of the session that `goose acp` opens, its default first, each with
-/// the thinking levels Goose offers it. The session is deleted again, so Goose keeps no row
-/// of it.
+/// the thinking levels Goose offers it ([`listing`]). Goose ends the session with
+/// `session/delete`, so it keeps no row of it.
 /// Where Goose has no provider to open a session with, it lists nothing and says so.
 pub async fn models(place: &Place) -> Result<Models, Error> {
     let goose = place
         .binary()
         .ok_or_else(|| Error::refused(refusal::NO_BINARY, "Goose is not installed"))?;
     let watch = vec![place.config_yaml()];
-    let (opened, levels) = tokio::time::timeout(LISTED_WITHIN, open(&goose))
-        .await
-        .map_err(|_| {
-            Error::refused(
-                refusal::REFUSED,
-                format!(
-                    "`goose acp` opened no session within {} s",
-                    LISTED_WITHIN.as_secs()
-                ),
-            )
-        })??;
-    if let Some(error) = opened.get("error") {
+    let opened = listing::open(&listing::Server {
+        named: "`goose acp`",
+        binary: &goose,
+        env: &[],
+        thinking: THINKING,
+        end: "session/delete",
+    })
+    .await?;
+    if let Some(error) = opened.answer.get("error") {
         if error["data"]
             .as_str()
             .is_some_and(|data| data.starts_with(NO_PROVIDER))
@@ -200,186 +186,12 @@ pub async fn models(place: &Place) -> Result<Models, Error> {
         ));
     }
     Ok(Models {
-        models: listed(&opened["result"], &levels),
+        models: opened.models(THINKING),
         unlisted: None,
         watch,
         signed_in: Some(true),
         signed_in_at: None,
     })
-}
-
-/// Start `goose acp` in a folder of its own, initialize it, ask for a new session, pick
-/// each of its other models in turn to read that model's thinking levels (Goose offers each
-/// model its own: `claude-haiku-4.5` has only `off`), and delete that session again; Goose's
-/// answer to the new session, with the thinking levels of each model it picked.
-async fn open(goose: &Path) -> Result<(Value, BTreeMap<String, Vec<String>>), Error> {
-    let cwd = std::env::temp_dir().join(format!("steery-goose-models-{}", std::process::id()));
-    std::fs::create_dir_all(&cwd).map_err(failed)?;
-    let mut child = tokio::process::Command::new(goose)
-        .arg("acp")
-        .current_dir(&cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(failed)?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| failed(std::io::ErrorKind::BrokenPipe.into()))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| failed(std::io::ErrorKind::BrokenPipe.into()))?;
-    let mut lines = BufReader::new(stdout).lines();
-    let initialized = ask(
-        &mut stdin,
-        &mut lines,
-        1,
-        "initialize",
-        json!({"protocolVersion": 1, "clientCapabilities": {}}),
-    )
-    .await?;
-    let mut answer = initialized;
-    if answer.get("error").is_none() {
-        answer = ask(
-            &mut stdin,
-            &mut lines,
-            2,
-            "session/new",
-            json!({"cwd": cwd.to_string_lossy(), "mcpServers": []}),
-        )
-        .await?;
-    }
-    let mut levels = BTreeMap::new();
-    if let Some(session) = answer.pointer("/result/sessionId").cloned() {
-        let picked = answer["result"]["configOptions"].clone();
-        let current = option(&picked, MODEL).and_then(|model| model["currentValue"].as_str());
-        let others: Vec<String> = values(option(&picked, MODEL))
-            .into_iter()
-            .map(|(model, _)| model)
-            .filter(|model| Some(model.as_str()) != current)
-            .collect();
-        for (id, model) in (3..).zip(others) {
-            let set = ask(
-                &mut stdin,
-                &mut lines,
-                id,
-                "session/set_config_option",
-                json!({"sessionId": session, "configId": MODEL, "value": model}),
-            )
-            .await?;
-            let thinking = values(option(&set["result"]["configOptions"], THINKING));
-            levels.insert(
-                model,
-                thinking.into_iter().map(|(level, _)| level).collect(),
-            );
-        }
-        let deleted = ask(
-            &mut stdin,
-            &mut lines,
-            0,
-            "session/delete",
-            json!({"sessionId": session}),
-        )
-        .await?;
-        if let Some(error) = deleted.get("error") {
-            return Err(Error::refused(
-                refusal::REFUSED,
-                format!("`goose acp` kept the session it listed models in: {error}"),
-            ));
-        }
-    }
-    drop(stdin);
-    let _ = child.kill().await;
-    let _ = std::fs::remove_dir_all(&cwd);
-    Ok((answer, levels))
-}
-
-/// Send one request and read lines until its answer.
-async fn ask(
-    stdin: &mut ChildStdin,
-    lines: &mut Lines<BufReader<ChildStdout>>,
-    id: u64,
-    method: &str,
-    params: Value,
-) -> Result<Value, Error> {
-    let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-    stdin
-        .write_all(format!("{request}\n").as_bytes())
-        .await
-        .map_err(failed)?;
-    loop {
-        let Some(line) = lines.next_line().await.map_err(failed)? else {
-            return Err(Error::refused(
-                refusal::REFUSED,
-                "`goose acp` closed before it answered",
-            ));
-        };
-        let Ok(message) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        if message.get("method").is_none() && message["id"] == id {
-            return Ok(message);
-        }
-    }
-}
-
-fn failed(e: std::io::Error) -> Error {
-    Error::refused(refusal::REFUSED, format!("`goose acp` did not run: {e}"))
-}
-
-/// The models of a session's answer: the options of its `model` config option, its
-/// `currentValue` first with the session's own `thinking_effort` options, each other model
-/// with the levels Goose offered once it was picked (`levels`).
-fn listed(session: &Value, levels: &BTreeMap<String, Vec<String>>) -> Vec<Model> {
-    let options = &session["configOptions"];
-    let thinking: Vec<String> = values(option(options, THINKING))
-        .into_iter()
-        .map(|(value, _)| value)
-        .collect();
-    let model = option(options, MODEL);
-    let current = model.and_then(|model| model["currentValue"].as_str());
-    let mut models: Vec<Model> = values(model)
-        .into_iter()
-        .map(|(model, label)| Model {
-            thinking: levels.get(&model).unwrap_or(&thinking).clone(),
-            model,
-            provider: None,
-            label,
-            cost: None,
-        })
-        .collect();
-    if let Some(at) = current.and_then(|current| models.iter().position(|m| m.model == current)) {
-        let first = models.remove(at);
-        models.insert(0, first);
-    }
-    models
-}
-
-/// The config option `id` of a session's options.
-fn option<'a>(options: &'a Value, id: &str) -> Option<&'a Value> {
-    options
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|option| option["id"] == id)
-}
-
-/// The values of a select config option, each with its name.
-fn values(option: Option<&Value>) -> Vec<(String, Option<String>)> {
-    option
-        .and_then(|option| option["options"].as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|value| {
-            Some((
-                value["value"].as_str()?.to_owned(),
-                value["name"].as_str().map(str::to_owned),
-            ))
-        })
-        .collect()
 }
 
 /// `start`: the launch plan of a turn ([`shared::launch`]). Goose's ACP server loads a

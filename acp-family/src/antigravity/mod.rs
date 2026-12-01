@@ -35,7 +35,7 @@ pub(crate) const SESSION_VARIABLE: &str = "ANTIGRAVITY_CONVERSATION_ID";
 pub struct Driver {
     place: OnceLock<Place>,
     changes: steery_sdk::listing::Changes,
-    listed: Mutex<Vec<harness::Model>>,
+    listed: Arc<Mutex<Vec<harness::Model>>>,
     signed_out: AtomicBool,
     live: Arc<live::Live>,
 }
@@ -67,12 +67,13 @@ pub(crate) fn binary(home: &Path) -> Option<PathBuf> {
 
 impl Driver {
     pub fn new(notifier: steery_sdk::Notifier) -> Self {
+        let listed = Arc::default();
         Self {
             place: OnceLock::new(),
             changes: steery_sdk::listing::Changes::default(),
-            listed: Mutex::default(),
+            live: Arc::new(live::Live::new(notifier, Arc::clone(&listed))),
+            listed,
             signed_out: AtomicBool::new(false),
-            live: Arc::new(live::Live::new(notifier)),
         }
     }
 

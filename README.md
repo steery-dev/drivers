@@ -1334,6 +1334,11 @@ turns through its own ACP server (`agy acp --dangerously-skip-permissions`). Eve
 starts, `terminal`'s too, approves each call itself and asks no permission. Steery's
 `PreToolUse` hook and its policies are the only gate.
 
+- **`models`**: each model of an `agy acp` session's `model` option, once, with the levels
+  its `thought_level` option offers once it is picked (`src/listing.rs`, as Goose lists).
+  `agy models`, which prints a model once per level, only says whether it is signed in. A
+  turn sets `model` and `thought_level`; a window's `gemini-4-neon-high` reads back as model
+  `gemini-4-neon`, level `high`.
 - **Live** (`held`, `say`, `stop`, `session/changed`), door `keeps`. Antigravity's door is
   the language server inside each `agy` window. It speaks Connect (HTTP/1.1, JSON) on a
   loopback port of the window's process. It takes a request only with the CSRF token that the
