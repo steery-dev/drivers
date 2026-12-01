@@ -213,6 +213,13 @@ fn antigravity_hears_words_told_mid_turn_while_its_first_prompt_runs() {
         ["the first words", "and also this"],
         "the words went in as a second prompt, whole"
     );
+    // Told words never cancel what runs: a second prompt folds into the run (measured against
+    // `agy acp` 1.5.21 with a 40 s shell loop: the loop ran to its end). The tool that
+    // ended "terminated" on 2026-12-01 was cut by the `session/cancel` of a forced stop.
+    assert!(
+        !turn.asked().iter().any(|asked| asked.get("cancel").is_some()),
+        "the turn cancelled nothing"
+    );
     let (status, lines) = turn.ended();
     assert!(status.success(), "the turn ended well: {status}");
     let answers: Vec<_> = lines
