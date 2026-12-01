@@ -8,7 +8,9 @@
 //! standard output as a JSON line, and to Steery's plugin door ([`crate::door`]) where
 //! `steery.json` names one.
 //!
-//! SIGINT, SIGTERM or the door's `stop` end the turn as `interrupted`.
+//! Words the door holds while the turn draws ([`crate::door`]) are drawn next in the same
+//! turn, one say at a time. SIGINT, SIGTERM or the door's `stop` end the turn as
+//! `interrupted`.
 
 use std::cell::RefCell;
 use std::io::Write as _;
@@ -235,8 +237,8 @@ impl Turn {
         self.end(state, failure)
     }
 
-    /// The turn's work: its records, then the sketch, then the refine. `Err(None)`: it was
-    /// interrupted.
+    /// The turn's work: its records, then a drawing of the message on standard input, then
+    /// one of each say the door held meanwhile, in order. `Err(None)`: it was interrupted.
     async fn work(&self) -> Result<(), Option<Failure>> {
         let mut message = String::new();
         if let Err(e) = tokio::io::stdin().read_to_string(&mut message).await {
@@ -263,38 +265,79 @@ impl Turn {
                 "no message on stdin".into(),
             )));
         }
+        // The first drawing's model calls are keyed by the turn's id, each later one's by
+        // its own.
+        let mut pass = self.turn.clone();
+        loop {
+            self.pass(&pass, &message).await.map_err(Some)?;
+            let Some(next) = self.door.as_ref().and_then(Door::next) else {
+                return Ok(());
+            };
+            message = next;
+            pass = fresh();
+            self.record("words", json!({"text": message}));
+        }
+    }
+
+    /// One drawing of `message`. A `force` of held words cuts it, and the turn draws those
+    /// next.
+    async fn pass(&self, pass: &str, message: &str) -> Result<(), Failure> {
+        let forced = async {
+            match &self.door {
+                Some(door) => door.forced().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            drawn = self.drawing(pass, message) => drawn,
+            () = forced => {
+                if let Some(open) = self.open.take() {
+                    self.live(&open, Some(LiveStop::Aborted));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The sketch of `message`, then the refine.
+    async fn drawing(&self, pass: &str, message: &str) -> Result<(), Failure> {
         let (sketcher, plotter) = (SKETCHER.model(), PLOTTER.model());
         // Both lines open at once: on a plan, the plotter's `claude` starts while the
         // sketcher draws.
-        let mut sketching =
-            Line::open(&self.source, sketcher.clone(), SKETCHER_PROMPT, &self.cwd).map_err(Some)?;
-        let mut refining =
-            Line::open(&self.source, plotter.clone(), PLOTTER_PROMPT, &self.cwd).map_err(Some)?;
+        let mut sketching = Line::open(&self.source, sketcher.clone(), SKETCHER_PROMPT, &self.cwd)?;
+        let mut refining = Line::open(&self.source, plotter.clone(), PLOTTER_PROMPT, &self.cwd)?;
         let sketch = self
-            .draw(&mut sketching, SKETCHER.role, &sketcher, &sketch_message(&message))
-            .await
-            .map_err(Some)?;
+            .draw(
+                &mut sketching,
+                pass,
+                SKETCHER.role,
+                &sketcher,
+                &sketch_message(message),
+            )
+            .await?;
         drop(sketching);
         self.draw(
             &mut refining,
+            pass,
             PLOTTER.role,
             &plotter,
-            &refine_message(&message, &sketch),
+            &refine_message(message, &sketch),
         )
-        .await
-        .map_err(Some)?;
+        .await?;
         Ok(())
     }
 
-    /// One model call of `voice`: each of its lines out as it ends; the lines it drew.
+    /// One model call of `voice`, keyed `<pass>/<voice>`: each of its lines out as it ends;
+    /// the lines it drew.
     async fn draw(
         &self,
         line: &mut Line,
+        pass: &str,
         voice: &str,
         model: &str,
         message: &str,
     ) -> Result<Vec<String>, Failure> {
-        let key = format!("{}/{voice}", self.turn);
+        let key = format!("{pass}/{voice}");
         *self.open.borrow_mut() = Some(Open {
             key: key.clone(),
             text: String::new(),
@@ -368,6 +411,7 @@ impl Turn {
         let record = self.record("turn_ended", fields.clone());
         say(&Self::said("ended", &record, fields));
         if let Some(door) = self.door.take() {
+            let says = door.let_go();
             let error = failure.as_ref().map(|failure| {
                 failure["line"]
                     .as_str()
@@ -381,7 +425,7 @@ impl Turn {
                 settled: vec![LiveSettled {
                     began_at: self.began_at,
                     at: transcript::now(),
-                    says: Vec::new(),
+                    says,
                     failed: state == TurnState::Failed,
                     error,
                 }],

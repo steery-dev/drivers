@@ -6,10 +6,11 @@
 //!
 //! - `session` (`cwd`, `title`) once, first: the listing's folder and title.
 //! - `turn_began` (`turn`): a `turn_began` event under the turn's id.
-//! - `words`: the person's words, verbatim.
+//! - `words`: the person's words, verbatim: the turn's message, then each say the turn took
+//!   while it ran.
 //! - `line` (`message`, `voice` sketcher or plotter, `text`): one line a drawer wrote, the
-//!   agent's words. `message` (`<turn id>/<voice>`) is the key the door's `live` frames
-//!   give the model call that wrote it.
+//!   agent's words. `message` (`<pass>/<voice>`; a turn's first drawing's pass is the turn's
+//!   id) is the key the door's `live` frames give the model call that wrote it.
 //! - `tokens` (`voice`, `model`, `in`, `cached`, `out`): one model call's count, under the
 //!   record's id as its response. The plotter writes the reply, so its model is the
 //!   session's `model`.
