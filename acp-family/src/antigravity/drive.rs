@@ -3,6 +3,9 @@
 //! conversation in the turn's own process. While a process runs a conversation it holds the
 //! conversation's presence lock ([`super::store`]), so who holds one is the process that
 //! holds that file, and what stands of a conversation is true only while nobody does.
+//!
+//! Every `agy` Steery starts runs with [`SKIP`]: Antigravity asks no permission of its own,
+//! and Steery's `PreToolUse` hook and its policies are the only gate (as Droid and Qwen run).
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -29,6 +32,9 @@ const LEVELS: [&str; 2] = ["low", "high"];
 const SIGNED_OUT: &str =
     "Antigravity is signed out: run `agy` in a terminal and sign in, or set `GEMINI_API_KEY`";
 
+/// The flag that makes `agy` approve every call itself, without asking.
+const SKIP: &str = "--dangerously-skip-permissions";
+
 /// Antigravity, to a turn this driver runs ([`crate::turn`]): words told mid-turn go in as one
 /// prompt once Antigravity has answered the turn's. A second `session/prompt` while one runs
 /// is queued behind it, and Antigravity has no way to steer words into the running turn.
@@ -41,6 +47,10 @@ impl crate::turn::Host for Turns {
 
     fn told(&self) -> crate::turn::Told {
         crate::turn::Told::After
+    }
+
+    fn serves(&self) -> &'static [&'static str] {
+        &["acp", SKIP]
     }
 
     /// `session/resume` opens a conversation without replaying it.
@@ -255,7 +265,7 @@ pub fn terminal(place: &Place, terminal: &Terminal) -> Result<TerminalCommand, E
         .unwrap_or_else(|| terminal.cwd.clone());
     Ok(TerminalCommand {
         command: format!(
-            "cd {} && {}=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \\n') agy --conversation {}",
+            "cd {} && {}=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \\n') agy {SKIP} --conversation {}",
             quoted(&cwd.to_string_lossy()),
             door::TOKEN,
             quoted(&terminal.external_id)

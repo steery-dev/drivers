@@ -1330,7 +1330,9 @@ cargo test --test qwen
 ## Antigravity: `acp-family/src/antigravity/`
 
 One binary, `steery-driver-antigravity`, from release 1.5.5. The driver starts Antigravity's
-turns through its own ACP server (`agy acp`).
+turns through its own ACP server (`agy acp --dangerously-skip-permissions`). Every `agy` it
+starts, `terminal`'s too, approves each call itself and asks no permission. Steery's
+`PreToolUse` hook and its policies are the only gate.
 
 - **Live** (`held`, `say`, `stop`, `session/changed`), door `keeps`. Antigravity's door is
   the language server inside each `agy` window. It speaks Connect (HTTP/1.1, JSON) on a
