@@ -35,9 +35,12 @@ const SIGNED_OUT: &str =
 /// The flag that makes `agy` approve every call itself, without asking.
 const SKIP: &str = "--dangerously-skip-permissions";
 
-/// Antigravity, to a turn this driver runs ([`crate::turn`]): words told mid-turn go in as one
-/// prompt once Antigravity has answered the turn's. A second `session/prompt` while one runs
-/// is queued behind it, and Antigravity has no way to steer words into the running turn.
+/// Antigravity, to a turn this driver runs ([`crate::turn`]): words told mid-turn go in as a
+/// second `session/prompt` at once. Antigravity 1.5.21 takes it while the turn runs, folds it
+/// into the turn at its next step, answers the first prompt at once (`end_turn`, no usage)
+/// and the second when the turn ends (measured against `agy acp` on 2026-12-01). It never
+/// refuses it, and it has no steering request of its own. Words held until the turn ends
+/// would leave their caller unanswered, and the runtime would stop the turn to put them in.
 pub struct Turns;
 
 impl crate::turn::Host for Turns {
@@ -46,7 +49,7 @@ impl crate::turn::Host for Turns {
     }
 
     fn told(&self) -> crate::turn::Told {
-        crate::turn::Told::After
+        crate::turn::Told::Prompt
     }
 
     fn serves(&self) -> &'static [&'static str] {

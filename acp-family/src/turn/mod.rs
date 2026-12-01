@@ -64,13 +64,20 @@ const STEERING: &str = "_session/steering";
 /// How words told on the inbox go into the harness mid-turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Told {
-    /// As one more `session/prompt`, which the harness queues behind the one running.
+    /// As one more `session/prompt` while one runs, which the harness takes without refusing
+    /// it. Kilo and OpenCode queue it behind the running one and answer it at once. Antigravity
+    /// (1.5.21, measured 2026-12-01) folds it into the running turn at its next step: it
+    /// answers the older prompt at once, `end_turn` with no usage, and the newer one when the
+    /// turn ends. Either way the caller hears `heard` at once, and the turn runs on.
     Prompt,
     /// Into the running turn, through [`STEERING`]; where no turn runs any more, as one
     /// more `session/prompt`. The harness refuses a second prompt while one runs.
     Steer,
     /// As one prompt once the harness has answered every prompt: it refuses a second prompt
-    /// while one runs, and has no stable way to steer words into the running turn.
+    /// while one runs, and has no stable way to steer words into the running turn. The
+    /// caller hears nothing until they went in, so the runtime reads them as handed over and
+    /// not yet in, and force-steers them once their grace passed. A turn cancelled before
+    /// then puts nothing more in.
     After,
 }
 
@@ -379,13 +386,19 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
             if prompts.is_empty() && !later.is_empty() {
                 let told = std::mem::take(&mut later);
                 let words = told.iter().map(|(words, _)| words.as_str()).collect::<Vec<_>>().join("\n\n");
-                let said = match (cancelled, acp.prompt(&session, &words).await) {
-                    (Some(_), _) => "the turn is ending".to_owned(),
-                    (None, Ok(id)) => {
-                        prompts.insert(id, words);
-                        HEARD.to_owned()
+                // A cancelled turn puts nothing more into the session: the harness ended its
+                // message as aborted, and words sent now would start a run nobody stopped
+                // (2026-12-01: the words of an answer went in as a prompt straight after the cancel).
+                let said = if cancelled.is_some() {
+                    "the turn is ending".to_owned()
+                } else {
+                    match acp.prompt(&session, &words).await {
+                        Ok(id) => {
+                            prompts.insert(id, words);
+                            HEARD.to_owned()
+                        }
+                        Err(line) => line,
                     }
-                    (None, Err(line)) => line,
                 };
                 for (_, stream) in told {
                     reply(stream, &said).await;
