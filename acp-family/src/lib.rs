@@ -17,6 +17,7 @@ mod hermes;
 mod jsonc;
 mod kilo;
 mod kiro;
+mod listing;
 mod openclaw;
 mod opencode;
 mod openhands;

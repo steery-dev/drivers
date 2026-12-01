@@ -13,13 +13,13 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use steery_sdk::wire::harness::{
-    self, Holder, HolderStop, LiveCall, LiveEnded, LiveSettled, LiveState, LiveTurn, Said, Say,
-    SayMode, SessionChanged, Stop, Stopped,
+    self, Holder, HolderStop, LiveCall, LiveEnded, LiveSettled, LiveState, LiveTurn, Model, Said,
+    Say, SayMode, SessionChanged, Stop, Stopped,
 };
 use steery_sdk::{Error, Notifier, method, refusal};
 
 use super::door::{self, Window};
-use super::{drive, events, store::Store};
+use super::{events, models, store::Store};
 use crate::turn::drive::now;
 
 /// What a door keeps of the turns and calls it saw: as many as a state carries.
@@ -38,6 +38,8 @@ const NEXT_INVOCATION: &str = "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION";
 pub struct Live {
     notifier: Notifier,
     doors: Mutex<HashMap<String, Arc<Followed>>>,
+    /// Antigravity's models as `models` last listed them, which a window's model is read by.
+    listed: Arc<Mutex<Vec<Model>>>,
 }
 
 /// One window that shows a conversation, and what its state stream said.
@@ -50,10 +52,11 @@ struct Followed {
 }
 
 impl Live {
-    pub fn new(notifier: Notifier) -> Self {
+    pub fn new(notifier: Notifier, listed: Arc<Mutex<Vec<Model>>>) -> Self {
         Self {
             notifier,
             doors: Mutex::default(),
+            listed,
         }
     }
 
@@ -202,7 +205,7 @@ impl Live {
     async fn follow(self: Arc<Self>, door: Arc<Followed>, mut stream: door::Stream) {
         let mut last = None;
         loop {
-            let state = lock(&door.fold).state();
+            let state = lock(&door.fold).state(&lock(&self.listed));
             if last.as_ref() != Some(&state) {
                 self.changed(&door.id, state.clone());
                 last = Some(state);
@@ -288,8 +291,8 @@ struct Fold {
     calls: Vec<LiveCall>,
     ended: VecDeque<LiveEnded>,
     settled: VecDeque<LiveSettled>,
+    /// The model the window runs, as Antigravity names it at its level (`gemini-4-neon-high`).
     model: Option<String>,
-    thinking: Option<String>,
     context_left: Option<f64>,
 }
 
@@ -327,9 +330,7 @@ impl Fold {
                 .pointer("/cascadeConfig/plannerConfig/modelName")
                 .and_then(Value::as_str)
             {
-                let (model, thinking) = drive::picked(model);
-                self.model = Some(model);
-                self.thinking = thinking;
+                self.model = Some(model.to_owned());
             }
             if text(metadata, "terminationReason") == Some("EXECUTOR_TERMINATION_REASON_ERROR") {
                 self.error = Some("Antigravity ended the turn on an error".to_owned());
@@ -460,7 +461,13 @@ impl Fold {
         }
     }
 
-    fn state(&self) -> LiveState {
+    /// What the stream said, the window's model read as a listed model and level (`listed`).
+    fn state(&self, listed: &[Model]) -> LiveState {
+        let (model, thinking) = self
+            .model
+            .as_deref()
+            .map(|named| models::run_of(listed, named))
+            .unzip();
         LiveState {
             turn: self.began.map(|began_at| LiveTurn {
                 began_at,
@@ -474,8 +481,8 @@ impl Fold {
             retrying: false,
             retry: None,
             jobs: 0,
-            model: self.model.clone(),
-            thinking: self.thinking.clone(),
+            model,
+            thinking: thinking.flatten(),
             context_left: self.context_left,
             calls: self.calls.clone(),
             ended: self.ended.iter().cloned().collect(),

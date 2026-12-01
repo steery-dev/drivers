@@ -23,10 +23,7 @@ use crate::turn::drive::{self as shared, now};
 pub(crate) const LABEL: &str = "Antigravity";
 
 /// The config option of a session that picks its thinking level.
-const THINKING: &str = "thought_level";
-
-/// The thinking levels that `agy models` puts at the end of a model's id.
-const LEVELS: [&str; 2] = ["low", "high"];
+pub(super) const THINKING: &str = "thought_level";
 
 /// Why `start` refuses where Antigravity is signed out.
 const SIGNED_OUT: &str =
@@ -188,15 +185,14 @@ fn said(store: &Store, id: &str) -> Result<Vec<String>, Error> {
 
 /// `start`: the launch plan of a turn ([`shared::launch`]). Antigravity's ACP server resumes
 /// a conversation or starts one; it has no fork and no hand-over. A model or thinking level
-/// its last list (`listed`) does not have is refused before anything runs. `agy models`
-/// lists a model at each thinking level as one id (`gemini-3.1-pro-high`), which the turn
-/// picks as the session's `model` and `thought_level` (`gemini-3.1-pro`, `high`). The turn
+/// its last list (`listed`) does not have is refused before anything runs; the turn sets
+/// them as the session's `model` and `thought_level` (`gemini-4-neon`, `high`). The turn
 /// runs in the person's home that `initialize` named, where Antigravity keeps its root.
 pub fn start(
     place: &Place,
     listed: &[Model],
     signed_out: bool,
-    mut start: Start,
+    start: Start,
 ) -> Result<Launch, Error> {
     if matches!(start.act, Act::Fork | Act::Hand) {
         return Err(Error::refused(
@@ -213,11 +209,6 @@ pub fn start(
         start.model.as_deref(),
         start.thinking.as_deref(),
     )?;
-    if let Some(listed) = start.model.take() {
-        let (model, level) = picked(&listed);
-        start.model = Some(model);
-        start.thinking = start.thinking.or(level);
-    }
     let hook = shared::hook(&super::setup::hook_file(&place.root));
     shared::launch(
         LABEL,
@@ -228,16 +219,6 @@ pub fn start(
         None,
         BTreeMap::from([("HOME".to_owned(), place.home.to_string_lossy().into_owned())]),
     )
-}
-
-/// The session's model and thinking level of a model id that `agy models` lists.
-pub(super) fn picked(listed: &str) -> (String, Option<String>) {
-    match listed.rsplit_once('-') {
-        Some((model, level)) if LEVELS.contains(&level) => {
-            (model.to_owned(), Some(level.to_owned()))
-        }
-        _ => (listed.to_owned(), None),
-    }
 }
 
 /// `receipt/mark`: how many times the person has spoken in the conversation.
