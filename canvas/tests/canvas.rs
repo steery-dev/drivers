@@ -460,6 +460,124 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
     assert_eq!(ways, ["api-key", "gateway"], "no Claude Code here, so no plan sign-in");
 }
 
+/// Words the runtime says through the door while a turn draws are held, answered
+/// `{queued_at}`, and drawn next in the same turn; the say asked again is answered once the
+/// turn took them, a say of the same throw is that say, and a chase that wants the session
+/// idle is refused `harness-busy`. The settled state names the say the turn took.
+#[test]
+fn canvas_takes_words_said_while_it_draws() {
+    use steery_sdk::wire::door::{Ask, DoorSayMode, PluginFrame, RuntimeFrame, Spoken};
+
+    let home = home("door");
+    let mock = Mock::start();
+    let cwd = home.join("project");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let door = format!("ws://{}/door", listener.local_addr().unwrap());
+    std::fs::write(canvas_home(&home).join("steery.json"), json!({"door": door}).to_string())
+        .unwrap();
+    let runtime = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut socket = tungstenite::accept(stream).unwrap();
+        let mut send = |frame: RuntimeFrame| {
+            let text = serde_json::to_string(&frame).unwrap();
+            socket.send(tungstenite::Message::text(text)).unwrap();
+        };
+        // A throw's words; a chase's, which want the session idle, carry no throw.
+        let say = |id: &str, words: &str, idle: bool| {
+            RuntimeFrame::Ask(Ask::Say {
+                id: id.into(),
+                words: words.into(),
+                mode: DoorSayMode::Steer,
+                idle,
+                throw: (!idle).then(|| "t1".into()),
+            })
+        };
+        send(RuntimeFrame::Welcome { door: 1, entries: None, live: false });
+        send(say("s1", "Add a logout", false));
+        send(say("s0", "A chase", true));
+        send(say("s1", "", false));
+        send(say("s2", "Add a logout", false));
+        drop(send);
+        let mut frames = Vec::new();
+        loop {
+            let text = match socket.read() {
+                Ok(tungstenite::Message::Text(text)) => text,
+                Ok(tungstenite::Message::Close(_)) | Err(_) => return frames,
+                Ok(_) => continue,
+            };
+            let frame: PluginFrame = serde_json::from_str(text.as_str()).unwrap();
+            if let PluginFrame::Settle { id, .. } = &frame {
+                let answer = RuntimeFrame::Answer { id: id.clone(), ok: Spoken::default() };
+                let text = serde_json::to_string(&answer).unwrap();
+                socket.send(tungstenite::Message::text(text)).unwrap();
+            }
+            frames.push(frame);
+        }
+    });
+    let launch = json!({"argv": [env!("CARGO_BIN_EXE_steery-driver-canvas"), "turn", "--cwd", cwd],
+        "cwd": cwd});
+    let (said, ok) = run(&home, &launch, &mock.environment("good"), "Sketch slowly");
+    assert!(ok, "{said:?}");
+    assert_eq!(said.last().unwrap()["ended"]["state"], "finished", "{said:?}");
+    let frames = runtime.join().unwrap();
+
+    let answers: Vec<(&str, Option<&Value>, Option<&str>)> = frames
+        .iter()
+        .filter_map(|frame| match frame {
+            PluginFrame::Answer { id, ok, refused, .. } => {
+                Some((id.as_str(), ok.as_ref(), refused.as_deref()))
+            }
+            _ => None,
+        })
+        .collect();
+    let ids: Vec<&str> = answers.iter().map(|(id, ..)| *id).collect();
+    assert_eq!(ids, ["s1", "s0", "s1", "s2"], "{answers:?}");
+    let held = answers[0].1.unwrap();
+    assert!(held["queued_at"].is_u64() && held.get("taken_at").is_none(), "{held}");
+    assert_eq!(answers[1].2, Some("harness-busy"));
+    let taken = answers[2].1.unwrap();
+    assert_eq!(taken["queued_at"], held["queued_at"]);
+    assert!(taken["taken_at"].as_u64() >= held["queued_at"].as_u64(), "{taken}");
+    assert_eq!(answers[3].1, Some(taken), "the same throw is the same say");
+    let settled = frames
+        .iter()
+        .rev()
+        .find_map(|frame| match frame {
+            PluginFrame::State { state } if !state.settled.is_empty() => Some(state),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(settled.settled[0].says, ["s1"]);
+
+    let asked = mock.asked();
+    assert_eq!(asked.len(), 4, "two drawings, of two calls each: {asked:?}");
+    assert_eq!(
+        asked[2]["messages"][0]["content"],
+        "Canvas outline:\n(empty)\n\nNew words:\ntype \"Add a logout\""
+    );
+    let id = said[0]["named"].as_str().unwrap();
+    let path = canvas_home(&home).join(format!("sessions/{id}.jsonl"));
+    let records: Vec<Value> = std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let words: Vec<&str> = records
+        .iter()
+        .filter(|record| record["kind"] == "words")
+        .map(|record| record["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(words, ["Sketch slowly", "Add a logout"]);
+    let keys: Vec<&str> = records
+        .iter()
+        .filter_map(|record| record["message"].as_str())
+        .collect();
+    let turn = records[1]["turn"].as_str().unwrap();
+    assert!(keys[..5].iter().all(|key| key.starts_with(turn)), "{keys:?}");
+    assert!(keys[5..].iter().all(|key| !key.starts_with(turn)), "a drawing's own key: {keys:?}");
+}
+
 /// Run a launch as the runtime does, in an environment of `HOME`, `PATH`, `CANVAS_HOME` and
 /// `claude`, its words on standard input: its JSON lines, and whether it exited 0.
 fn run(home: &Path, launch: &Value, claude: &[(String, String)], words: &str) -> (Vec<Value>, bool) {
@@ -568,6 +686,10 @@ fn answer(mut stream: TcpStream, asked: &Mutex<Vec<Value>>) {
     } else {
         let request: Value = serde_json::from_slice(&body).unwrap();
         let sketch = request["model"] == "claude-haiku-5-5";
+        // Words said through the door while this drawing runs arrive before it ends.
+        if request.to_string().contains("slowly") {
+            std::thread::sleep(Duration::from_millis(400));
+        }
         asked.lock().unwrap().push(request);
         let events = match sketch {
             true => sse(

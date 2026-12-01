@@ -5,8 +5,10 @@
 //!
 //! The turn hands the door notes in its own order ([`Door::append`], [`Door::live`],
 //! [`Door::state`]); one thread dials, sends them in that order, answers the runtime's asks,
-//! and redials after a drop. A one-shot turn takes no words, picks or compactions: `stop`
-//! ends it as `interrupted`, and every other ask is refused.
+//! and redials after a drop. Words said while the turn draws, `steer` or `queue`, are held
+//! (`{queued_at}`), and the turn draws them next, one say at a time ([`Door::next`]): a
+//! drawing in hand ends first, unless a `force` cuts it. `stop` ends the turn as
+//! `interrupted`. Picks and compactions are refused.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
@@ -18,9 +20,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use steery_sdk::refusal;
+use steery_sdk::wire::door::refusal::{ENDING, NOT_TAKEN};
 use steery_sdk::wire::door::{
-    Ask, DOOR, DoorMode, LIVE_EVERY_MS, Live, LiveEnd, LivePart, LiveStop, PluginFrame,
-    RECORDS_MAX, RuntimeFrame, close,
+    Ask, DOOR, DoorMode, DoorSaid, DoorStopped, LIVE_EVERY_MS, Live, LiveEnd, LivePart, LiveStop,
+    PluginFrame, RECORDS_MAX, RuntimeFrame, close,
 };
 use steery_sdk::wire::harness::{LiveState, Record, TurnState, Voice};
 use tokio::sync::Notify;
@@ -74,8 +77,70 @@ struct Inner {
     records: Vec<Value>,
     notes: VecDeque<Note>,
     state: LiveState,
+    /// Every say of the turn, in the order the runtime said them.
+    said: Vec<Said>,
+    /// The turn takes no more words: a say from here on is answered `ending`.
+    closing: bool,
     /// The turn ended so: settle and close.
     settle: Option<TurnState>,
+}
+
+impl Inner {
+    /// The ids of the says the turn took.
+    fn says(&self) -> Vec<String> {
+        self.said
+            .iter()
+            .filter(|said| said.taken_at.is_some())
+            .map(|said| said.id.clone())
+            .collect()
+    }
+
+    /// The state, with the says the turn took and whether words wait, sent next.
+    fn restate(&mut self) {
+        let says = self.says();
+        if let Some(turn) = self.state.turn.as_mut() {
+            turn.says = says;
+        }
+        self.state.pending = self.said.iter().any(Said::held).then_some(true);
+        self.notes.push_back(Note::State);
+    }
+}
+
+/// Words the runtime said into the turn.
+struct Said {
+    id: String,
+    throw: Option<String>,
+    words: String,
+    queued_at: u64,
+    taken_at: Option<u64>,
+    /// A `force` asked for them: the drawing in hand stops.
+    forced: bool,
+    /// The turn ended without them.
+    let_go: bool,
+}
+
+impl Said {
+    fn held(&self) -> bool {
+        self.taken_at.is_none() && !self.let_go
+    }
+
+    /// The answer under `ask` to a say of these words: `None` while they are held.
+    fn answer(&self, ask: &str) -> Option<String> {
+        if let Some(taken_at) = self.taken_at {
+            let said = DoorSaid {
+                queued_at: Some(self.queued_at),
+                taken_at: Some(taken_at),
+            };
+            return Some(ok(ask, json!(said)));
+        }
+        self.let_go.then(|| {
+            refused(
+                ask,
+                NOT_TAKEN,
+                "the canvas turn ended before it took the words",
+            )
+        })
+    }
 }
 
 struct Shared {
@@ -85,6 +150,8 @@ struct Shared {
     cwd: PathBuf,
     /// The runtime's `stop`.
     stop: Arc<Notify>,
+    /// A `force` of held words.
+    forced: Notify,
 }
 
 fn locked(shared: &Shared) -> MutexGuard<'_, Inner> {
@@ -113,12 +180,15 @@ impl Door {
                 records,
                 notes: VecDeque::new(),
                 state,
+                said: Vec::new(),
+                closing: false,
                 settle: None,
             }),
             url,
             session,
             cwd,
             stop,
+            forced: Notify::new(),
         });
         let io = std::thread::spawn({
             let shared = Arc::clone(&shared);
@@ -151,7 +221,47 @@ impl Door {
     pub fn state(&self, state: LiveState) {
         let mut inner = locked(&self.shared);
         inner.state = state;
-        inner.notes.push_back(Note::State);
+        inner.restate();
+    }
+
+    /// The first words held for the turn, taken into it now. `None` where none wait: the
+    /// turn then takes no more, and a say from here on is answered `ending`.
+    pub fn next(&self) -> Option<String> {
+        let mut inner = locked(&self.shared);
+        let Some(said) = inner.said.iter_mut().find(|said| said.held()) else {
+            inner.closing = true;
+            return None;
+        };
+        said.taken_at = Some(crate::transcript::now());
+        let words = said.words.clone();
+        inner.restate();
+        Some(words)
+    }
+
+    /// Resolves once a `force` asks for held words: the drawing in hand stops for them.
+    pub async fn forced(&self) {
+        loop {
+            let forced = self.shared.forced.notified();
+            if locked(&self.shared)
+                .said
+                .iter()
+                .any(|said| said.forced && said.held())
+            {
+                return;
+            }
+            forced.await;
+        }
+    }
+
+    /// The turn ends: it takes no more words, and held words are let go, so a say of them
+    /// asked again is answered `not-taken`. The ids of the says it took.
+    pub fn let_go(&self) -> Vec<String> {
+        let mut inner = locked(&self.shared);
+        inner.closing = true;
+        for said in inner.said.iter_mut().filter(|said| said.held()) {
+            said.let_go = true;
+        }
+        inner.says()
     }
 
     /// The turn's end, after its last record: `settle`, up to 1 s for its answer, then the
@@ -181,6 +291,9 @@ struct Io {
     texts: Vec<Text>,
     answers: HashMap<String, String>,
     order: VecDeque<String>,
+    /// Says asked again while their words are held, by the ask's id and the say's: each is
+    /// answered once the turn takes the words or lets them go.
+    owed: Vec<(String, String)>,
     /// The runtime spoke another door version: nothing more goes out.
     mute: bool,
 }
@@ -231,6 +344,7 @@ fn run(shared: &Shared) {
         texts: Vec::new(),
         answers: HashMap::new(),
         order: VecDeque::new(),
+        owed: Vec::new(),
         mute: false,
     };
     let mut wait = REDIAL_MIN;
@@ -491,7 +605,11 @@ impl Conn {
                 let mut inner = locked(shared);
                 (std::mem::take(&mut inner.notes), inner.settle)
             };
-            if self.notes(shared, io, notes).is_err() {
+            if self
+                .notes(shared, io, notes)
+                .and_then(|()| self.owed(shared, io))
+                .is_err()
+            {
                 return Served::Dropped;
             }
             if let Some(outcome) = settle {
@@ -522,13 +640,40 @@ impl Conn {
         self.lives(io, false)
     }
 
+    /// The says asked again while their words were held, answered once the turn took the
+    /// words or let them go.
+    fn owed(&mut self, shared: &Shared, io: &mut Io) -> Result<(), String> {
+        if io.owed.is_empty() {
+            return Ok(());
+        }
+        let mut answers = Vec::new();
+        {
+            let inner = locked(shared);
+            io.owed.retain(|(ask, say)| {
+                let answer = inner
+                    .said
+                    .iter()
+                    .find(|said| said.id == *say)
+                    .and_then(|said| said.answer(ask));
+                answers.extend(answer.clone());
+                answer.is_none()
+            });
+        }
+        for answer in answers {
+            self.socket
+                .send(Message::text(answer))
+                .map_err(|e| format!("door: {e}"))?;
+        }
+        Ok(())
+    }
+
     /// One frame of the runtime's, or none within [`POLL`]; how the connection ended, where
     /// it did. `settle` names the settle whose answer is awaited: whether it came.
     fn read(&mut self, shared: &Shared, io: &mut Io, settle: Option<&str>) -> Option<Served> {
         match self.socket.read() {
             Ok(Message::Text(text)) => match serde_json::from_str::<RuntimeFrame>(text.as_str()) {
                 Ok(RuntimeFrame::Ask(ask)) => {
-                    let answer = asked(shared, io, ask);
+                    let answer = asked(shared, io, ask)?;
                     if self.socket.send(Message::text(answer)).is_err() {
                         return Some(Served::Dropped);
                     }
@@ -556,16 +701,19 @@ impl Conn {
     /// `settle`, up to [`SETTLE_WAIT`] for its answer, then the close with 1000.
     fn settle(&mut self, shared: &Shared, io: &mut Io, outcome: TurnState) -> Served {
         let id = uuid::Uuid::now_v7().to_string();
-        let said = self.lives(io, true).and_then(|()| {
-            self.send(&PluginFrame::Settle {
-                id: id.clone(),
-                outcome: Some(outcome),
-                continued: false,
-                asked: false,
-                parked: false,
-                waiting: false,
-            })
-        });
+        let said = self
+            .lives(io, true)
+            .and_then(|()| self.owed(shared, io))
+            .and_then(|()| {
+                self.send(&PluginFrame::Settle {
+                    id: id.clone(),
+                    outcome: Some(outcome),
+                    continued: false,
+                    asked: false,
+                    parked: false,
+                    waiting: false,
+                })
+            });
         if said.is_ok() {
             let until = Instant::now() + SETTLE_WAIT;
             while Instant::now() < until {
@@ -591,42 +739,147 @@ impl Conn {
     }
 }
 
-/// The answer to an ask: `stop` ends the turn; an id asked again gets its first answer.
-fn asked(shared: &Shared, io: &mut Io, ask: Ask) -> String {
-    let (id, op) = match ask {
-        Ask::Say { id, .. } => (id, "say"),
-        Ask::Pick { id, .. } => (id, "pick"),
-        Ask::Stop { id, .. } => (id, "stop"),
-        Ask::Force { id, .. } => (id, "force"),
-        Ask::Compact { id, .. } => (id, "compact"),
+/// The answer to an ask, `None` for one owed until later ([`say`]): `stop` ends the turn,
+/// `force` cuts the drawing for held words, picks and compactions are refused. An id asked
+/// again gets its first answer.
+fn asked(shared: &Shared, io: &mut Io, ask: Ask) -> Option<String> {
+    let (id, op) = match &ask {
+        Ask::Say {
+            id,
+            words,
+            idle,
+            throw,
+            ..
+        } => return say(shared, io, id, words, *idle, throw.as_deref()),
+        Ask::Pick { id, .. } => (id.clone(), "pick"),
+        Ask::Stop { id, .. } => (id.clone(), "stop"),
+        Ask::Force { id, .. } => (id.clone(), "force"),
+        Ask::Compact { id, .. } => (id.clone(), "compact"),
     };
     if let Some(answer) = io.answers.get(&id) {
-        return answer.clone();
+        return Some(answer.clone());
     }
-    let answer = match op {
-        "stop" => {
+    let answer = match ask {
+        Ask::Stop { .. } => {
             shared.stop.notify_one();
-            PluginFrame::Answer {
-                id: id.clone(),
-                ok: Some(json!({"stopped": true, "running": []})),
-                refused: None,
-                error: None,
-            }
+            ok(&id, json!({"stopped": true, "running": []}))
         }
-        _ => PluginFrame::Answer {
-            id: id.clone(),
-            ok: None,
-            refused: Some(refusal::REFUSED.into()),
-            error: Some(format!("a one-shot canvas turn takes no {op} ask")),
-        },
+        Ask::Force { say, .. } => force(shared, &id, &say),
+        _ => refused(
+            &id,
+            refusal::REFUSED,
+            &format!("a canvas turn takes no {op} ask"),
+        ),
     };
-    let answer = frame(&answer);
     io.answers.insert(id.clone(), answer.clone());
-    io.order.push_back(id.clone());
+    io.order.push_back(id);
     if io.order.len() > ANSWERS_KEPT
         && let Some(old) = io.order.pop_front()
     {
         io.answers.remove(&old);
     }
-    answer
+    Some(answer)
+}
+
+/// The answer to a say. New words are held for the turn's next drawing and answered
+/// `{queued_at}` at once; a say of a throw already said is that say. A say asked again while
+/// its words are held is owed until the turn takes them or lets them go ([`Conn::owed`]).
+fn say(
+    shared: &Shared,
+    io: &mut Io,
+    id: &str,
+    words: &str,
+    idle: bool,
+    throw: Option<&str>,
+) -> Option<String> {
+    let mut inner = locked(shared);
+    if let Some(said) = inner
+        .said
+        .iter()
+        .find(|said| said.id == id || throw.is_some() && said.throw.as_deref() == throw)
+    {
+        let answer = said.answer(id);
+        if answer.is_none() {
+            io.owed.push((id.to_owned(), said.id.clone()));
+        }
+        return answer;
+    }
+    if words.is_empty() {
+        return Some(refused(
+            id,
+            refusal::REFUSED,
+            "the turn remembers no say of this id",
+        ));
+    }
+    if inner.closing || inner.settle.is_some() {
+        return Some(refused(
+            id,
+            ENDING,
+            "the canvas turn ends and takes no more words",
+        ));
+    }
+    if idle {
+        return Some(refused(
+            id,
+            refusal::HARNESS_BUSY,
+            "a canvas turn draws in this session",
+        ));
+    }
+    let queued_at = crate::transcript::now();
+    inner.said.push(Said {
+        id: id.to_owned(),
+        throw: throw.map(str::to_owned),
+        words: words.to_owned(),
+        queued_at,
+        taken_at: None,
+        forced: false,
+        let_go: false,
+    });
+    inner.restate();
+    let held = DoorSaid {
+        queued_at: Some(queued_at),
+        taken_at: None,
+    };
+    Some(ok(id, json!(held)))
+}
+
+/// `force` of the say `say`: its held words cut the drawing in hand and go in next.
+fn force(shared: &Shared, id: &str, say: &str) -> String {
+    let held = {
+        let mut inner = locked(shared);
+        match inner.said.iter_mut().find(|said| said.id == say) {
+            Some(said) if said.held() => {
+                said.forced = true;
+                true
+            }
+            Some(_) => false,
+            None => return refused(id, refusal::REFUSED, "no words of that say wait here"),
+        }
+    };
+    if held {
+        shared.forced.notify_one();
+    }
+    let stopped = DoorStopped {
+        stopped: held,
+        running: Vec::new(),
+    };
+    ok(id, json!(stopped))
+}
+
+fn ok(id: &str, ok: Value) -> String {
+    frame(&PluginFrame::Answer {
+        id: id.to_owned(),
+        ok: Some(ok),
+        refused: None,
+        error: None,
+    })
+}
+
+fn refused(id: &str, word: &str, line: &str) -> String {
+    frame(&PluginFrame::Answer {
+        id: id.to_owned(),
+        ok: None,
+        refused: Some(word.to_owned()),
+        error: Some(line.to_owned()),
+    })
 }
