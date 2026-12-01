@@ -463,7 +463,8 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
 /// Words the runtime says through the door while a turn draws are held, answered
 /// `{queued_at}`, and drawn next in the same turn; the say asked again is answered once the
 /// turn took them, a say of the same throw is that say, and a chase that wants the session
-/// idle is refused `harness-busy`. The settled state names the say the turn took.
+/// idle is refused `harness-busy`. The settled state names the say the turn took. Every state
+/// names the plotter's model, the session's, while the sketcher draws too.
 #[test]
 fn canvas_takes_words_said_while_it_draws() {
     use steery_sdk::wire::door::{Ask, DoorSayMode, PluginFrame, RuntimeFrame, Spoken};
@@ -549,6 +550,17 @@ fn canvas_takes_words_said_while_it_draws() {
         })
         .unwrap();
     assert_eq!(settled.settled[0].says, ["s1"]);
+    let models: Vec<&str> = frames
+        .iter()
+        .filter_map(|frame| match frame {
+            PluginFrame::State { state } => state.model.as_deref(),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !models.is_empty() && models.iter().all(|model| *model == "claude-sonnet-5-5"),
+        "{models:?}"
+    );
 
     let asked = mock.asked();
     assert_eq!(asked.len(), 4, "two drawings, of two calls each: {asked:?}");

@@ -149,7 +149,7 @@ impl Turn {
                 id,
                 cwd.clone(),
                 records,
-                running(began_at, SKETCHER.model()),
+                running(began_at),
                 Arc::clone(&stop),
             )
         });
@@ -343,7 +343,7 @@ impl Turn {
             text: String::new(),
         });
         if let Some(door) = &self.door {
-            door.state(running(self.began_at, model.to_owned()));
+            door.state(running(self.began_at));
         }
         let mut drawn = Vec::new();
         let mut each = |text: &str| {
@@ -437,14 +437,15 @@ impl Turn {
     }
 }
 
-/// The door's state while a model call of `model` runs.
-fn running(began_at: u64, model: String) -> LiveState {
+/// The door's state while the turn draws. The session runs on the plotter's model, whichever
+/// role's call is in hand: the sketcher's model is no model the session can be continued on.
+fn running(began_at: u64) -> LiveState {
     LiveState {
         turn: Some(LiveTurn {
             began_at,
             says: Vec::new(),
         }),
-        model: Some(model),
+        model: Some(PLOTTER.model()),
         ..LiveState::default()
     }
 }
