@@ -193,15 +193,18 @@ fn said(store: &Store, id: &str) -> Result<Vec<String>, Error> {
 }
 
 /// `start`: the launch plan of a turn ([`shared::launch`]). Antigravity's ACP server resumes
-/// a conversation or starts one; it has no fork and no hand-over. A model or thinking level
-/// its last list (`listed`) does not have is refused before anything runs; the turn sets
-/// them as the session's `model` and `thought_level` (`gemini-4-neon`, `high`). The turn
-/// runs in the person's home that `initialize` named, where Antigravity keeps its root.
+/// a conversation or starts one; it has no fork and no hand-over. A model that Antigravity
+/// names with its level written on (`gemini-4-carbon-low`, as a conversation started before
+/// models were listed with their levels still runs on) is that listed model at that level
+/// ([`super::models::run_of`]). A model or thinking level its last list (`listed`) does not
+/// have is refused before anything runs; the turn sets them as the session's `model` and
+/// `thought_level` (`gemini-4-neon`, `high`). The turn runs in the person's home that
+/// `initialize` named, where Antigravity keeps its root.
 pub fn start(
     place: &Place,
     listed: &[Model],
     signed_out: bool,
-    start: Start,
+    mut start: Start,
 ) -> Result<Launch, Error> {
     if matches!(start.act, Act::Fork | Act::Hand) {
         return Err(Error::refused(
@@ -211,6 +214,11 @@ pub fn start(
     }
     if signed_out {
         return Err(Error::refused(refusal::REFUSED, SIGNED_OUT));
+    }
+    if let Some(named) = start.model.take() {
+        let (model, level) = super::models::run_of(listed, &named);
+        start.model = Some(model);
+        start.thinking = start.thinking.take().or(level);
     }
     shared::offered(
         LABEL,
@@ -271,4 +279,70 @@ pub fn terminal(place: &Place, terminal: &Terminal) -> Result<TerminalCommand, E
 /// One literal POSIX shell word.
 fn quoted(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    /// A conversation started while Antigravity listed a model once for each level runs on
+    /// `gemini-4-carbon-low`. Its next turn runs on the listed model at that level, never
+    /// refused as a model Antigravity does not list (2026-12-02, drivers v3.66.4: words into
+    /// such a session came back "Antigravity lists no model gemini-4-carbon-low").
+    #[test]
+    fn a_model_named_with_its_level_runs_as_that_model_at_that_level() {
+        let home = std::env::temp_dir().join(format!("agy-joined-{}", std::process::id()));
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let agy = bin.join("agy");
+        std::fs::write(&agy, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let root = super::super::root(&home);
+        std::fs::create_dir_all(&root).unwrap();
+        let place = Place {
+            home: home.clone(),
+            root: root.clone(),
+            store: Store::new(&root),
+        };
+        let listed = [Model {
+            provider: None,
+            model: "gemini-4-carbon".into(),
+            label: None,
+            thinking: vec!["low".into(), "high".into()],
+            ..serde_json::from_value(serde_json::json!({"model": "gemini-4-carbon"})).unwrap()
+        }];
+        let run = |model: &str, thinking: Option<&str>| {
+            let launch = start(
+                &place,
+                &listed,
+                false,
+                Start {
+                    act: Act::New,
+                    external_id: None,
+                    cwd: home.clone(),
+                    folder: home.join("turn"),
+                    worktree: false,
+                    model: Some(model.into()),
+                    thinking: thinking.map(str::to_owned),
+                    reads: Vec::new(),
+                    bare: None,
+                },
+            )
+            .expect("it runs");
+            launch.argv.join(" ")
+        };
+        let joined = run("gemini-4-carbon-low", None);
+        assert!(
+            joined.contains("--model gemini-4-carbon --thinking low"),
+            "a joined name runs as its model at its level: {joined}"
+        );
+        let picked = run("gemini-4-carbon-low", Some("high"));
+        assert!(
+            picked.contains("--model gemini-4-carbon --thinking high"),
+            "a level picked beside it stands: {picked}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }
