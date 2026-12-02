@@ -317,7 +317,9 @@ const ALWAYS: &str = "nothing: Antigravity offers no lasting allow to its ACP cl
 
 /// The moment of a hook in a turn this driver runs ([`crate::turn::hooks`]), or none where
 /// it is no moment Steery carries. Antigravity's request names its own tool (`name`) and
-/// its arguments; the ACP `kind` stands in where it names none.
+/// its arguments; the ACP `kind` stands in where it names none. A turn that ended on an
+/// error it said only in words fails as its step database keeps the error: the newest one
+/// that shows the same line, else the line alone.
 pub fn turn(store: &Store, read: HookRead) -> Result<HookMoment, Error> {
     let document = turn_hooks::parse(&read.document)?;
     let Some(external_id) = turn_hooks::text(&document, "/sessionId") else {
@@ -325,7 +327,22 @@ pub fn turn(store: &Store, read: HookRead) -> Result<HookMoment, Error> {
     };
     let cwd = store.folder(external_id).ok().flatten();
     if read.event != turn_hooks::PERMISSION {
-        return Ok(turn_hooks::ended(&document, cwd));
+        let mut ended = turn_hooks::ended(&document, cwd);
+        if let (Some(moment), Some(line)) =
+            (ended.moment.as_mut(), turn_hooks::text(&document, "/error"))
+        {
+            moment.failure = Some(
+                super::steps::errors(&store.steps(external_id), None, None)
+                    .into_iter()
+                    .rev()
+                    .find(|errored| errored.shown.as_deref() == Some(line))
+                    .map_or_else(
+                        || super::events::failure(line.to_owned()),
+                        |errored| errored.failure,
+                    ),
+            );
+        }
+        return Ok(ended);
     }
     let (id, kind, input) = turn_hooks::requested(&document);
     let tool = turn_hooks::text(&document, "/toolCall/name").map_or(kind, str::to_owned);

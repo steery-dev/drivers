@@ -83,6 +83,14 @@ impl crate::turn::Host for Turns {
         }
         Ok(())
     }
+
+    /// Antigravity 1.5.22 answers a prompt whose model call the service refused `end_turn`,
+    /// its only message the line it shows its person after a `⚠` (2026-12-02: `⚠ Individual
+    /// quota reached. … Resets in 3h10m24s.`). The step database keeps the whole error.
+    fn failed(&self, text: &str) -> Option<String> {
+        let line = text.trim_start().strip_prefix('⚠')?.lines().next()?.trim();
+        (!line.is_empty()).then(|| line.to_owned())
+    }
 }
 
 /// `held`: with no such conversation, or with its presence lock free, nobody runs a turn of
@@ -156,10 +164,11 @@ fn sample(events: &[Event], now: u64) -> Option<Sample> {
 /// Every event of the conversation's transcript, read as one nobody runs.
 fn events(store: &Store, id: &str) -> Result<Vec<Event>, Error> {
     let path = store.transcript(id);
+    let steps = store.steps(id);
     let mut cursor = None;
     let mut all = Vec::new();
     loop {
-        let read = super::events::read(&path, cursor.as_deref(), None, false)?;
+        let read = super::events::read(&path, Some(&steps), cursor.as_deref(), None, false)?;
         all.extend(read.events);
         if !read.more {
             return Ok(all);

@@ -27,6 +27,8 @@ const WAIT: Duration = Duration::from_secs(20);
 /// - `refuses`: Goose's. A prompt runs until the turn is cancelled, which it answers
 ///   `cancelled`; a prompt that comes while one runs is refused. One that comes after is
 ///   answered.
+/// - `quota`: Antigravity's at a quota (1.5.22, 2026-12-02). Every prompt is answered
+///   `end_turn` at once, its only message the line the person reads after a `⚠`.
 const FAKE: &str = r#"#!/usr/bin/env python3
 import json, os, sys, time
 
@@ -55,7 +57,12 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": id, "result": {"sessionId": "sess-1"}})
     elif method == "session/prompt":
         note({"prompt": message["params"]["prompt"][0]["text"], "cancelled": cancelled})
-        if mode == "folds":
+        if mode == "quota":
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "sess-1",
+                  "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text",
+                  "text": "\n\u26a0 Individual quota reached. Resets in 3h10m24s.\n"}}}})
+            send({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}})
+        elif mode == "folds":
             open_prompts.append(id)
             if len(open_prompts) == 2:
                 send({"jsonrpc": "2.0", "id": open_prompts[0], "result": {"stopReason": "end_turn"}})
@@ -87,6 +94,14 @@ struct Turn {
 
 impl Turn {
     fn start(driver: &str, mode: &str, name: &str) -> Self {
+        let turn = Self::spawn(driver, mode, name, &[]);
+        // Its inbox is bound once the session is named and the first words are in.
+        until(|| turn.inbox.exists() && turn.asked().len() == 1);
+        turn
+    }
+
+    /// The turn, its first words written; `args` go after the rest.
+    fn spawn(driver: &str, mode: &str, name: &str, args: &[&str]) -> Self {
         let root = std::env::temp_dir().join(format!("steery-turn-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
@@ -101,6 +116,7 @@ impl Turn {
             .arg("new")
             .arg("--inbox")
             .arg(&inbox)
+            .args(args)
             .current_dir(&root)
             .env("HOME", &root)
             .env("FAKE_MODE", mode)
@@ -117,15 +133,12 @@ impl Turn {
             .unwrap()
             .write_all(b"the first words")
             .unwrap();
-        let turn = Self {
+        Self {
             child,
             inbox,
             log,
             root,
-        };
-        // Its inbox is bound once the session is named and the first words are in.
-        until(|| turn.inbox.exists() && turn.asked().len() == 1);
-        turn
+        }
     }
 
     /// What the harness was asked, in order.
@@ -164,7 +177,12 @@ impl Turn {
             std::thread::sleep(Duration::from_millis(50));
         };
         let mut out = String::new();
-        self.child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+        self.child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
         let lines = out
             .lines()
             .filter_map(|line| serde_json::from_str(line).ok())
@@ -217,7 +235,10 @@ fn antigravity_hears_words_told_mid_turn_while_its_first_prompt_runs() {
     // `agy acp` 1.5.21 with a 40 s shell loop: the loop ran to its end). The tool that
     // ended "terminated" on 2026-12-01 was cut by the `session/cancel` of a forced stop.
     assert!(
-        !turn.asked().iter().any(|asked| asked.get("cancel").is_some()),
+        !turn
+            .asked()
+            .iter()
+            .any(|asked| asked.get("cancel").is_some()),
         "the turn cancelled nothing"
     );
     let (status, lines) = turn.ended();
@@ -227,7 +248,11 @@ fn antigravity_hears_words_told_mid_turn_while_its_first_prompt_runs() {
         .filter(|line| line.get("method").is_none())
         .filter_map(|line| line.pointer("/result/stopReason"))
         .collect();
-    assert_eq!(answers, ["end_turn", "end_turn"], "both prompts were answered");
+    assert_eq!(
+        answers,
+        ["end_turn", "end_turn"],
+        "both prompts were answered"
+    );
 }
 
 #[test]
@@ -237,7 +262,11 @@ fn a_cancelled_turn_puts_no_told_words_into_its_session() {
     // caller is told once they went in, or why not.
     let caller = turn.tell("an answer that waits");
     std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(turn.prompts(), ["the first words"], "nothing goes in beside a run");
+    assert_eq!(
+        turn.prompts(),
+        ["the first words"],
+        "nothing goes in beside a run"
+    );
     let pid = turn.child.id().to_string();
     let signalled = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
     assert!(signalled.success());
@@ -245,7 +274,11 @@ fn a_cancelled_turn_puts_no_told_words_into_its_session() {
     // have nothing to go into.
     let said = heard(caller, Duration::from_secs(10));
     assert_eq!(said, "the turn is ending");
-    until(|| turn.asked().iter().any(|asked| asked.get("cancel").is_some()));
+    until(|| {
+        turn.asked()
+            .iter()
+            .any(|asked| asked.get("cancel").is_some())
+    });
     // Given the turn a moment to do what it must not.
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(
@@ -261,4 +294,34 @@ fn a_cancelled_turn_puts_no_told_words_into_its_session() {
             .any(|line| line.pointer("/result/stopReason") == Some(&"cancelled".into())),
         "the run ended as cancelled"
     );
+}
+
+#[test]
+fn antigravity_ends_a_turn_failed_on_a_quota_it_says_only_in_words() {
+    // The hook keeps the document of the turn's end beside the turn, and gives no words.
+    let name = "quota";
+    let ended =
+        std::env::temp_dir().join(format!("steery-turn-{name}-{}.json", std::process::id()));
+    let hook = format!("sh -c 'cat > {}' --", ended.display());
+    let turn = Turn::spawn("antigravity", "quota", name, &["--hook", &hook]);
+    let (status, lines) = turn.ended();
+    assert!(status.success(), "the turn ended well: {status}");
+    // Right after the harness's `end_turn`, the turn's own line says the turn failed, with
+    // the harness's words: the runtime reads it as the turn's end.
+    let answered = lines
+        .iter()
+        .position(|line| line.pointer("/result/stopReason") == Some(&"end_turn".into()))
+        .expect("the harness answered the prompt");
+    assert_eq!(
+        lines.get(answered + 1),
+        Some(&serde_json::json!({"failed": "Individual quota reached. Resets in 3h10m24s."}))
+    );
+    // Steery's hook hears that the turn failed, so it asks the session for no report.
+    let document: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ended).unwrap()).unwrap();
+    assert_eq!(
+        document["error"],
+        "Individual quota reached. Resets in 3h10m24s."
+    );
+    let _ = std::fs::remove_file(&ended);
 }

@@ -7,7 +7,8 @@
 //!   `ask`, so this is the moment it puts a call to its person (`permission`), never every
 //!   call.
 //! - `session/prompt`: the harness answered the turn's last prompt, and runs nothing more of
-//!   the session (`turn_end`). The document is `{sessionId, stopReason, continued}`, and the
+//!   the session (`turn_end`). The document is `{sessionId, stopReason, continued}`, with
+//!   `error` where the answer ended the turn on a failure said only in words, and the
 //!   hook's standard output is words that the turn prompts the session with, to go on.
 //!
 //! Each harness reads the moment's call from its own store; the rest is here.
@@ -65,14 +66,16 @@ pub fn table(protocol: u32) -> Vec<Hook> {
 }
 
 /// The end of a turn: how the harness's answer to its last prompt says it ended; `cwd` is
-/// the conversation's folder, as the harness keeps it.
+/// the conversation's folder, as the harness keeps it. An `error` fails the turn whatever
+/// its `stopReason`; the harness's own hooks read what the failure was.
 pub fn ended(document: &Value, cwd: Option<PathBuf>) -> HookMoment {
     let Some(external_id) = text(document, "/sessionId") else {
         return HookMoment { moment: None };
     };
-    let outcome = match text(document, "/stopReason") {
-        Some("end_turn") => TurnState::Finished,
-        Some("cancelled") => TurnState::Interrupted,
+    let outcome = match (text(document, "/error"), text(document, "/stopReason")) {
+        (Some(_), _) => TurnState::Failed,
+        (None, Some("end_turn")) => TurnState::Finished,
+        (None, Some("cancelled")) => TurnState::Interrupted,
         _ => TurnState::Failed,
     };
     HookMoment {

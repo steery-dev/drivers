@@ -20,7 +20,9 @@
 //! aborted instead of leaving it unfinished, and every permission still asked is answered
 //! cancelled; a second signal ends the turn at once. A request the harness refuses before
 //! the words go in is the one line `<refusal word>: <the harness's line>` on standard error,
-//! and the turn fails.
+//! and the turn fails. A harness that answers a prompt `end_turn` on a failure it says only
+//! in its message's words ([`Host::failed`]) has the turn write one line of its own after
+//! that answer, `{"failed": "<the harness's line>"}`, and tell the hook at the end.
 
 pub mod door;
 pub mod drive;
@@ -176,6 +178,54 @@ pub trait Host {
     /// say, and the copy names when it opened the session.
     fn began(&self, _session: &str) -> Option<u64> {
         None
+    }
+
+    /// The line of a failure that the harness says only as words of its message, where
+    /// `text`, one chunk of that message, is one: it answers the prompt `end_turn` all the
+    /// same. None where `text` is the agent's own words.
+    fn failed(&self, _text: &str) -> Option<String> {
+        None
+    }
+}
+
+/// The key of the line the turn writes after an answer that ended the turn on a failure
+/// ([`Host::failed`]).
+pub const FAILED: &str = "failed";
+
+/// What the session said since the turn's newest prompt: the line of a failure said in
+/// words ([`Host::failed`]), and whether it said anything else, which makes it no failure.
+#[derive(Default)]
+struct Answering {
+    failed: Option<String>,
+    more: bool,
+}
+
+impl Answering {
+    /// One `session/update` of the session.
+    fn hear(&mut self, host: &impl Host, update: &Value) {
+        match update.get("sessionUpdate").and_then(Value::as_str) {
+            Some("agent_message_chunk") => {
+                let text = update
+                    .pointer("/content/text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                match host.failed(text) {
+                    Some(line) => {
+                        self.failed.get_or_insert(line);
+                    }
+                    None => self.more |= !text.trim().is_empty(),
+                }
+            }
+            Some("agent_thought_chunk" | "tool_call" | "tool_call_update" | "plan") => {
+                self.more = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// The failure an `end_turn` answer ended the turn on.
+    fn failure(&self) -> Option<&str> {
+        self.failed.as_deref().filter(|_| !self.more)
     }
 }
 
@@ -373,9 +423,11 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
         // Words whose prompt the harness answered while an older prompt still ran: it queued
         // them, to run once that turn ends.
         let mut queued: Vec<String> = Vec::new();
-        // How the harness's answer to the newest prompt says the turn ended, and whether
-        // Steery's hook already made the turn go on.
+        // How the harness's answer to the newest prompt says the turn ended, the failure it
+        // said only in words, and whether Steery's hook already made the turn go on.
         let mut stopped: Option<String> = None;
+        let mut failure: Option<String> = None;
+        let mut answering = Answering::default();
         let mut continued = false;
         loop {
         while !prompts.is_empty()
@@ -395,6 +447,7 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
                     match acp.prompt(&session, &words).await {
                         Ok(id) => {
                             prompts.insert(id, words);
+                            answering = Answering::default();
                             HEARD.to_owned()
                         }
                         Err(line) => line,
@@ -430,6 +483,15 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
             tokio::select! {
                 message = acp.next() => {
                     let answered = message?;
+                    if let Some(update) = answered
+                        .as_ref()
+                        .filter(|message| message.get("method").and_then(Value::as_str) == Some("session/update"))
+                        .and_then(|message| message.get("params"))
+                        .filter(|params| params.get("sessionId").and_then(Value::as_str) == Some(session.as_str()))
+                        .and_then(|params| params.get("update"))
+                    {
+                        answering.hear(host, update);
+                    }
                     let id = answered.as_ref().and_then(|message| message.get("id")?.as_u64());
                     if let (Some(message), Some(id)) = (answered, id) {
                         if let Some(words) = prompts.remove(&id) {
@@ -437,6 +499,13 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
                                 queued.push(words);
                             } else {
                                 let reason = message.pointer("/result/stopReason").and_then(Value::as_str);
+                                failure = (reason == Some("end_turn"))
+                                    .then(|| answering.failure())
+                                    .flatten()
+                                    .map(str::to_owned);
+                                if let Some(line) = &failure {
+                                    out(&format!("{}\n", json!({ (FAILED): line }))).await?;
+                                }
                                 stopped = Some(reason.unwrap_or("error").to_owned());
                             }
                         } else if let Some((words, stream)) = steering.remove(&id) {
@@ -456,6 +525,7 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
                     match hear(&mut acp, host.told(), &session, stream).await {
                         Heard::Prompted(id, words) => {
                             prompts.insert(id, words);
+                            answering = Answering::default();
                         }
                         Heard::Steering(id, words, stream) => {
                             steering.insert(id, (words, stream));
@@ -489,12 +559,13 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
         else {
             break;
         };
-        let Some(words) = go_on(hook, &session, &reason, continued).await else {
+        let Some(words) = go_on(hook, &session, &reason, failure.take().as_deref(), continued).await else {
             break;
         };
         continued = true;
         unmarked = None;
         prompts.insert(acp.prompt(&session, &words).await?, words);
+        answering = Answering::default();
         }
         // The inbox closes before the harness does: words told from here on are told to a
         // turn that is ending.
@@ -576,8 +647,18 @@ async fn ask(hook: String, id: Value, params: Value) -> (Value, Value) {
 }
 
 /// Run Steery's hook at the end of the turn; the words it gives the session to go on with.
-async fn go_on(hook: &str, session: &str, reason: &str, continued: bool) -> Option<String> {
-    let document = json!({"sessionId": session, "stopReason": reason, "continued": continued});
+/// `failed`: the line of the failure the answer ended the turn on ([`Host::failed`]).
+async fn go_on(
+    hook: &str,
+    session: &str,
+    reason: &str,
+    failed: Option<&str>,
+    continued: bool,
+) -> Option<String> {
+    let mut document = json!({"sessionId": session, "stopReason": reason, "continued": continued});
+    if let Some(line) = failed {
+        document["error"] = line.into();
+    }
     let stdout = hooked(hook, ENDED, &document, ENDED_WAITS).await?;
     let words = String::from_utf8(stdout).ok()?;
     let words = words.trim();
