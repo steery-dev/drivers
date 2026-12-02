@@ -220,8 +220,9 @@ pub fn terminal(command: &str, cwd: &Path, external_id: &str) -> TerminalCommand
 
 /// `turn/read`: a line of a turn's output. Standard output is ACP: the session is named
 /// by the harness's answer that opens it or by the prompt sent into it, and taken once the
-/// harness answers the prompt; its answer to a prompt ends the turn. Standard error is the
-/// turn mode's one line, `<refusal word>: <why>`.
+/// harness answers the prompt; its answer to a prompt ends the turn, unless the turn's own
+/// line after it says the answer ended it on a failure ([`super::FAILED`]). Standard error
+/// is the turn mode's one line, `<refusal word>: <why>`.
 pub fn turn_line(label: &str, read: TurnRead) -> TurnLine {
     match read.stream {
         Stream::Stderr => TurnLine {
@@ -255,7 +256,17 @@ pub fn turn_line(label: &str, read: TurnRead) -> TurnLine {
             let kind = update
                 .and_then(|update| update.get("sessionUpdate"))
                 .and_then(Value::as_str);
-            let ended = answer.then(|| ended(label, &line)).flatten();
+            let ended = if answer {
+                ended(label, &line)
+            } else {
+                line.get(super::FAILED)
+                    .and_then(Value::as_str)
+                    .filter(|_| method.is_none())
+                    .map(|error| Ended {
+                        state: TurnState::Failed,
+                        error: Some(error.to_owned()),
+                    })
+            };
             let took = read.delivery.as_ref().and_then(|_| {
                 if kind.is_some_and(|kind| ANSWERING.contains(&kind))
                     || ended

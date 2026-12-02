@@ -10,7 +10,10 @@
 //!   `cache_read_tokens` and `output_tokens`.
 //! - `GENERIC`: a call's result, one step per call in the order the response named them;
 //!   `status` `ERROR` with its `error` where the call failed.
-//! - `ERROR_MESSAGE`: the model service's `error`, once per attempt.
+//! - `ERROR_MESSAGE`: the model service's `error`, once per attempt the harness went on
+//!   from. The error that ended a turn is a step only in the step database
+//!   ([`super::steps`]): a step the transcript skips is read there, as is an error after
+//!   its newest step.
 //! - `SYSTEM_MESSAGE`: what a hook, a sub-agent or Antigravity itself put in the context.
 //!
 //! The file appends in place as a conversation goes on, a resume too. The transcript gives
@@ -21,7 +24,8 @@
 //! hook's `continue` and another response, and the terminal holds the conversation open
 //! between a person's prompts. A turn ends where the next prompt begins; where
 //! Antigravity no longer runs the conversation ([`super::store`]), with its newest step;
-//! and where its newest step is an answer and the file stood still for [`SETTLE`] since.
+//! and where its newest step is an answer or an error and the file stood still for
+//! [`SETTLE`] since.
 
 use std::fs::File;
 use std::io::{BufReader, Read as _, Seek as _, SeekFrom};
@@ -87,6 +91,9 @@ struct State {
     /// When the newest step was written.
     #[serde(default)]
     at: u64,
+    /// The index of the newest step read, from the transcript or the step database.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    step: Option<u64>,
 }
 
 /// A call waiting for its result.
@@ -101,17 +108,21 @@ struct Pending {
 enum Last {
     /// A response with no calls: the turn finished with it.
     Answer,
-    /// The model service's error.
+    /// The model service's error, the transcript's first line of it.
     Error(String),
+    /// The model service's error, as the step database keeps it.
+    Failed(Box<Failure>),
     #[default]
     Other,
 }
 
 /// The events of `path` after `cursor`, or of its newest `tail` bytes. `running` says
 /// whether Antigravity still runs the conversation: where it does not, a turn left open
-/// at the end of the file ended.
+/// at the end of the file ended. `steps` is the conversation's step database, which holds
+/// the errors the transcript leaves out ([`super::steps`]).
 pub fn read(
     path: &Path,
+    steps: Option<&Path>,
     cursor: Option<&str>,
     tail: Option<u64>,
     running: bool,
@@ -149,6 +160,7 @@ pub fn read(
     let mut fold = Fold {
         state,
         events: Vec::new(),
+        steps,
     };
     let mut at = start;
     let mut more = false;
@@ -174,12 +186,20 @@ pub fn read(
         }
         at = end;
     }
+    let ended = !more && at == length;
+    if ended && fold.state.open.is_some() && matches!(fold.state.last, Last::Other) {
+        fold.errors_after();
+    }
     let still = meta
         .modified()
         .ok()
         .and_then(|at| SystemTime::now().duration_since(at).ok())
         .is_some_and(|still| still >= SETTLE);
-    if !more && at == length && (!running || still && matches!(fold.state.last, Last::Answer)) {
+    let settled = matches!(
+        fold.state.last,
+        Last::Answer | Last::Error(_) | Last::Failed(_)
+    );
+    if ended && (!running || still && settled) {
         fold.settle();
     }
     Ok(Events {
@@ -211,16 +231,25 @@ fn identity(_: &std::fs::Metadata) -> (u64, u64) {
 }
 
 /// The steps of one read, folded into events.
-struct Fold {
+struct Fold<'a> {
     state: State,
     events: Vec<Event>,
+    steps: Option<&'a Path>,
 }
 
-impl Fold {
+impl Fold<'_> {
     fn step(&mut self, step: &Value) {
         let Some(index) = step["step_index"].as_u64() else {
             return;
         };
+        if let (Some(steps), Some(newest)) = (self.steps, self.state.step)
+            && index > newest + 1
+        {
+            for errored in super::steps::errors(steps, Some(newest), Some(index)) {
+                self.errored(errored);
+            }
+        }
+        self.state.step = Some(index);
         let id = index.to_string();
         let at = step["created_at"].as_str().and_then(millis).unwrap_or(0);
         self.state.at = at;
@@ -236,6 +265,33 @@ impl Fold {
             // What a hook or Antigravity put in the context, and a sub-agent's task.
             _ => {}
         }
+    }
+
+    /// The errors right after the newest step, each the step after the one before: one
+    /// past a step the transcript has yet to write waits for that step.
+    fn errors_after(&mut self) {
+        let (Some(steps), Some(newest)) = (self.steps, self.state.step) else {
+            return;
+        };
+        let mut next = newest + 1;
+        for errored in super::steps::errors(steps, Some(newest), None) {
+            if errored.index != next {
+                break;
+            }
+            next += 1;
+            self.errored(errored);
+        }
+    }
+
+    /// A model service's error from the step database.
+    fn errored(&mut self, errored: super::steps::Errored) {
+        let id = errored.index.to_string();
+        if errored.at > 0 {
+            self.state.at = errored.at;
+        }
+        self.begin(&id, self.state.at);
+        self.state.step = Some(errored.index);
+        self.state.last = Last::Failed(Box::new(errored.failure));
     }
 
     /// A person's prompt: it ends the turn before it, which no `Stop` closed, and begins one.
@@ -392,6 +448,7 @@ impl Fold {
         let (state, failure) = match std::mem::take(&mut self.state.last) {
             Last::Answer => (TurnState::Finished, None),
             Last::Error(line) => (TurnState::Failed, Some(failure(line))),
+            Last::Failed(failure) => (TurnState::Failed, Some(*failure)),
             Last::Other => (TurnState::Interrupted, None),
         };
         self.state.calls.clear();
@@ -463,15 +520,8 @@ pub(super) fn failure(line: String) -> Failure {
         .and_then(|(_, rest)| rest.split([',', ' ']).next())
         .filter(|code| !code.is_empty())
         .map(str::to_owned);
-    let kind = match (http_status, code.as_deref()) {
-        (Some(429), _) | (_, Some("RESOURCE_EXHAUSTED")) => FailureKind::RateLimit,
-        (Some(401 | 403), _) | (_, Some("UNAUTHENTICATED" | "PERMISSION_DENIED")) => {
-            FailureKind::SignIn
-        }
-        _ => FailureKind::Other,
-    };
     Failure {
-        kind,
+        kind: kind(http_status, code.as_deref()),
         service: http_status.is_some(),
         http_status,
         code,
@@ -480,6 +530,17 @@ pub(super) fn failure(line: String) -> Failure {
         model: None,
         thinking: None,
         line,
+    }
+}
+
+/// The kind of a service's error, by its HTTP status and its gRPC status.
+pub(super) fn kind(http_status: Option<u16>, code: Option<&str>) -> FailureKind {
+    match (http_status, code) {
+        (Some(429), _) | (_, Some("RESOURCE_EXHAUSTED")) => FailureKind::RateLimit,
+        (Some(401 | 403), _) | (_, Some("UNAUTHENTICATED" | "PERMISSION_DENIED")) => {
+            FailureKind::SignIn
+        }
+        _ => FailureKind::Other,
     }
 }
 

@@ -11,6 +11,7 @@ mod live;
 mod mcp;
 mod models;
 mod setup;
+mod steps;
 mod store;
 
 use std::path::{Path, PathBuf};

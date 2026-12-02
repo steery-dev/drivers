@@ -1,6 +1,7 @@
 //! Antigravity's conversations: a row each in `<root>/conversation_summaries.db` (its id,
 //! title, workspaces, when it last changed, and, for a sub-agent's run, the conversation
-//! that started it), and a folder each in `<root>/brain/<id>/` that holds its transcript.
+//! that started it), a folder each in `<root>/brain/<id>/` that holds its transcript, and a
+//! step database each, `<root>/conversations/<id>.db` ([`super::steps`]).
 //! Antigravity holds the database open in WAL mode as it runs; the driver opens it read
 //! only.
 //!
@@ -39,6 +40,8 @@ const HISTORY: &str = "history.jsonl";
 const PRESENCE: &str = "presence";
 pub(super) const BRAIN: &str = "brain";
 pub(super) const TRANSCRIPT: &str = ".system_generated/logs/transcript_full.jsonl";
+/// The folder of the conversations' step databases.
+const STEPS: &str = "conversations";
 
 /// The folder of the conversations that a turn this driver ran opened.
 const DRIVEN: &str = "steery/driven";
@@ -151,8 +154,10 @@ impl Store {
                 .map(|row| &row.id)
                 .ok_or_else(|| not_found(child))?,
         };
+        let steps = self.steps(id);
         events::read(
             &self.transcript(id),
+            Some(&steps),
             read.cursor.as_deref(),
             read.tail,
             self.running(&lead.id),
@@ -161,6 +166,11 @@ impl Store {
 
     pub(super) fn transcript(&self, id: &str) -> PathBuf {
         self.root.join(BRAIN).join(id).join(TRANSCRIPT)
+    }
+
+    /// The step database of the conversation `id`.
+    pub(super) fn steps(&self, id: &str) -> PathBuf {
+        self.root.join(STEPS).join(format!("{id}.db"))
     }
 
     /// The presence lock of the conversation `id`, which the process that runs it holds.
@@ -254,7 +264,7 @@ impl Store {
 
     /// The sub-agents that a conversation's calls started: when, and by which call.
     fn started(&self, id: &str) -> BTreeMap<String, (u64, String)> {
-        let Ok(events) = events::read(&self.transcript(id), None, None, true) else {
+        let Ok(events) = events::read(&self.transcript(id), None, None, None, true) else {
             return BTreeMap::new();
         };
         events
@@ -616,6 +626,7 @@ mod tests {
             &root("e429")
                 .join("brain/e2677a08-c577-4df5-a216-d009b5e6fd55")
                 .join(TRANSCRIPT),
+            None,
             None,
             None,
             false,
