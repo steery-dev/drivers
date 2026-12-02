@@ -88,6 +88,36 @@ impl Driver {
         Ok(&self.place()?.store)
     }
 
+    /// Antigravity's models as `models` last listed them, listed now where this driver has
+    /// not listed them since it started: the runtime asks again only every few minutes, and
+    /// a model Antigravity names with its level written on (`gemini-4-neon-high`) is read as
+    /// a listed model and level by this list alone ([`models::run_of`]). A list that fails
+    /// leaves none, and `start` takes the pick as it is spelled.
+    async fn listed(&self) -> Vec<harness::Model> {
+        let kept = self
+            .listed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if !kept.is_empty() {
+            return kept;
+        }
+        self.list()
+            .await
+            .map(|models| models.models)
+            .unwrap_or_default()
+    }
+
+    /// `models` now, kept for `start` and the windows' state.
+    async fn list(&self) -> Result<harness::Models, Error> {
+        let place = self.place()?;
+        let models = models::list(&place.home, &place.root).await?;
+        *self.listed.lock().unwrap_or_else(|e| e.into_inner()) = models.models.clone();
+        self.signed_out
+            .store(models.signed_in == Some(false), Ordering::Relaxed);
+        Ok(models)
+    }
+
     fn info(protocol: u32) -> wire::HarnessInfo {
         wire::HarnessInfo {
             levels: vec![wire::Level::Observe, wire::Level::Drive, wire::Level::Live],
@@ -215,12 +245,7 @@ impl Program for Driver {
             }
             method::MODELS => {
                 let _: wire::Empty = steery_sdk::params(params)?;
-                let place = self.place()?;
-                let models = models::list(&place.home, &place.root).await?;
-                *self.listed.lock().unwrap_or_else(|e| e.into_inner()) = models.models.clone();
-                self.signed_out
-                    .store(models.signed_in == Some(false), Ordering::Relaxed);
-                result(models)
+                result(self.list().await?)
             }
             method::HELD => {
                 let held: harness::Held = steery_sdk::params(params)?;
@@ -244,11 +269,7 @@ impl Program for Driver {
             }
             method::IDLE => result(drive::idle(self.place()?, &steery_sdk::params(params)?)),
             method::START => {
-                let listed = self
-                    .listed
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
+                let listed = self.listed().await;
                 result(drive::start(
                     self.place()?,
                     &listed,
