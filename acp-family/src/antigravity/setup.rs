@@ -174,7 +174,8 @@ fn install() -> Result<Install, String> {
 mod tests {
     use super::*;
 
-    /// Antigravity CLI 1.5.5 as its installer put it, on the machine that recorded the corpus.
+    /// Antigravity CLI as its installer put it here: 1.5.5 on the machine that recorded the
+    /// corpus, newer wherever it updated since.
     fn agy() -> Option<PathBuf> {
         let home = PathBuf::from(std::env::var_os("HOME")?);
         steery_driver_common::program::executable(home.join(".local/bin/agy"))
@@ -200,7 +201,12 @@ mod tests {
             ask: Vec::new(),
         };
         let planned = found(agy, &home, &root, setup).await;
-        assert_eq!(planned.found.unwrap().release, "1.5.5");
+        let release = planned.found.unwrap().release;
+        let minimum = steery_driver_common::program::release_within(super::super::MINIMUM);
+        assert!(
+            steery_driver_common::program::release_within(&release) >= minimum,
+            "the installed agy names its release, at least the oldest this driver reads: {release}"
+        );
         assert_eq!((planned.refused, planned.install), (None, None));
         let mut entries = planned.entries.into_iter();
         let mcp = entries.next().unwrap();

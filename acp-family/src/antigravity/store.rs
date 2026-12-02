@@ -29,7 +29,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use serde_json::Value;
 use steery_sdk::wire::harness::{
-    Event, Events, List, Listed, Locate, Located, Read, Session, SubAgent,
+    Event, Events, Failure, List, Listed, Locate, Located, Read, Session, SubAgent, TurnState,
 };
 use steery_sdk::{Error, refusal};
 
@@ -58,6 +58,7 @@ const COLUMNS: &str = "conversation_id, title, last_modified_time, workspace_uri
      parent_conversation_id, agent_name";
 
 /// Antigravity's conversations under its root.
+#[derive(Clone)]
 pub struct Store {
     root: PathBuf,
 }
@@ -171,6 +172,32 @@ impl Store {
     /// The step database of the conversation `id`.
     pub(super) fn steps(&self, id: &str) -> PathBuf {
         self.root.join(STEPS).join(format!("{id}.db"))
+    }
+
+    /// Why the newest turn of the conversation `id` failed, as its transcript's newest steps
+    /// and its step database say; none where it did not fail. The turn is read as ended.
+    pub(super) fn failure(&self, id: &str) -> Option<Failure> {
+        let read = events::read(
+            &self.transcript(id),
+            Some(&self.steps(id)),
+            None,
+            Some(u64::MAX),
+            false,
+        )
+        .ok()?;
+        match read
+            .events
+            .into_iter()
+            .rev()
+            .find(|event| matches!(event, Event::TurnEnded { .. }))?
+        {
+            Event::TurnEnded {
+                state: TurnState::Failed,
+                failure,
+                ..
+            } => failure,
+            _ => None,
+        }
     }
 
     /// The presence lock of the conversation `id`, which the process that runs it holds.
