@@ -25,6 +25,8 @@ use crate::turn::drive::now;
 /// What a door keeps of the turns and calls it saw: as many as a state carries.
 const ENDED: usize = 64;
 const SETTLED: usize = 16;
+/// What a turn that ended on an error says where the conversation names no error.
+const GENERAL: &str = "Antigravity ended the turn on an error";
 /// How many say ids a door keeps as Steery's.
 const SENT: usize = 64;
 /// How long the driver waits before it follows a window again whose stream ended.
@@ -76,7 +78,10 @@ impl Live {
             .await
             .map_err(|_| "the Antigravity window sent no state".to_owned())??
             .ok_or("the Antigravity window sent no state")?;
-        let mut fold = Fold::default();
+        let mut fold = Fold {
+            failures: Some((store.clone(), id.to_owned())),
+            ..Fold::default()
+        };
         fold.apply(&first, now());
         let found = Arc::new(Followed {
             id: id.to_owned(),
@@ -287,6 +292,8 @@ struct Fold {
     closed_at: u64,
     /// The turn ended on an error.
     error: Option<String>,
+    /// Where the conversation's newest turn says why it failed ([`Store::failure`]).
+    failures: Option<(Store, String)>,
     pending: bool,
     calls: Vec<LiveCall>,
     ended: VecDeque<LiveEnded>,
@@ -333,7 +340,7 @@ impl Fold {
                 self.model = Some(model.to_owned());
             }
             if text(metadata, "terminationReason") == Some("EXECUTOR_TERMINATION_REASON_ERROR") {
-                self.error = Some("Antigravity ended the turn on an error".to_owned());
+                self.error = Some(GENERAL.to_owned());
             }
         }
         if let Some(usage) = update.get("contextWindowUsage") {
@@ -442,7 +449,13 @@ impl Fold {
         for call in std::mem::take(&mut self.calls) {
             self.end(call.id, at);
         }
-        let error = self.error.take();
+        // The stream says only that an error ended the turn; the conversation says which.
+        let error = self.error.take().map(|general| {
+            self.failures
+                .as_ref()
+                .and_then(|(store, id)| store.failure(id))
+                .map_or(general, |failure| failure.line)
+        });
         let says = std::mem::take(&mut self.says);
         self.closed_at = at;
         if let Some(began_at) = self.began.take()

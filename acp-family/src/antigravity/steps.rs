@@ -25,8 +25,6 @@ pub(super) struct Errored {
     pub index: u64,
     /// When it came, in milliseconds since 1970; 0 where the step says no time.
     pub at: u64,
-    /// The line Antigravity shows its person, which `agy acp` sends as its answer's words.
-    pub shown: Option<String>,
     pub failure: Failure,
 }
 
@@ -65,10 +63,9 @@ pub(super) fn errors(db: &Path, after: Option<u64>, before: Option<u64>) -> Vec<
 fn errored(index: u64, payload: &[u8]) -> Option<Errored> {
     let step = fields(payload);
     let error = fields(bytes(&fields(bytes(&step, 24)?), 3)?);
-    let shown = text(&error, 1).map(|text| first_line(&text));
     let line = text(&error, 2)
-        .map(|text| first_line(&text))
-        .or_else(|| shown.clone())?;
+        .or_else(|| text(&error, 1))
+        .map(|text| first_line(&text))?;
     let at = bytes(&step, 5)
         .map(fields)
         .and_then(|metadata| bytes(&metadata, 1).map(fields))
@@ -106,7 +103,6 @@ fn errored(index: u64, payload: &[u8]) -> Option<Errored> {
     Some(Errored {
         index,
         at,
-        shown,
         failure: Failure {
             kind: super::events::kind(http_status, code.as_deref()),
             service: http_status.is_some(),
@@ -307,13 +303,6 @@ mod tests {
     fn a_quota_step_reads_as_a_rate_limit_with_its_reset() {
         let errored = errored(3, &quota(1_796_199_401)).unwrap();
         assert_eq!(errored.at, 1_796_199_401_930);
-        assert_eq!(
-            errored.shown.as_deref(),
-            Some(
-                "Individual quota reached. Please upgrade your subscription to increase your \
-                 limits. Resets in 3h10m24s."
-            )
-        );
         let failure = errored.failure;
         assert_eq!(failure.kind, FailureKind::RateLimit);
         assert_eq!(failure.http_status, Some(429));
@@ -330,14 +319,16 @@ mod tests {
 
     #[test]
     fn errors_the_transcript_leaves_out_end_their_turns_failed() {
-        use steery_sdk::wire::harness::{Event, TurnState};
+        use steery_sdk::wire::harness::{Event, HookRead, TurnState};
         // As `agy acp` 1.5.22 left a turn on 2026-12-02: the prompt, two hooks' messages,
         // the quota error (step 3) only in the database; Steery's next prompt (step 4) and
         // its error (step 5), the conversation's newest step, likewise.
-        let folder = std::env::temp_dir().join(format!("steery-agy-steps-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
-        std::fs::create_dir_all(&folder).unwrap();
-        let transcript = folder.join("transcript_full.jsonl");
+        let root = std::env::temp_dir().join(format!("steery-agy-steps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let id = "7e1e968f-58b7-4b89-8870-feefdf24a541";
+        let store = super::super::store::Store::new(&root);
+        let transcript = store.transcript(id);
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
         let step = |index: u64, kind: &str| {
             format!(
                 r#"{{"step_index":{index},"source":"USER_EXPLICIT","type":"{kind}","status":"DONE","created_at":"2026-12-02T08:16:4{index}Z","content":"<USER_REQUEST>words {index}</USER_REQUEST>"}}"#
@@ -350,7 +341,7 @@ mod tests {
             step(4, "USER_INPUT"),
         ];
         std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
-        let db = folder.join("conversation.db");
+        let db = store.steps(id);
         database(
             &db,
             &[
@@ -391,6 +382,25 @@ mod tests {
         );
         assert_eq!(first_failure.kind, FailureKind::RateLimit);
         assert_eq!(first_failure.retry_at, Some(1_796_199_401_930 + 11_424_214));
-        let _ = std::fs::remove_dir_all(&folder);
+
+        // A window's `Stop` hook names only that an error ended the turn: the conversation
+        // says which, and when the quota resets.
+        let document =
+            format!(r#"{{"conversationId":"{id}","terminationReason":"ERROR","error":"quota"}}"#);
+        let moment = super::super::hooks::read(
+            &root,
+            HookRead {
+                event: "Stop".into(),
+                document,
+                env: Default::default(),
+            },
+        )
+        .unwrap()
+        .moment
+        .unwrap();
+        let failure = moment.failure.unwrap();
+        assert_eq!(failure.kind, FailureKind::RateLimit);
+        assert_eq!(failure.retry_at, Some(1_796_199_402_930 + 11_424_214));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

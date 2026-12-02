@@ -160,8 +160,14 @@ fn moment(root: &Path, name: &str, document: &Value) -> Option<Moment> {
         transcript: None,
         call,
         ok: (event.kind == HookKind::AfterCall).then_some(error.is_none()),
+        // The step database keeps what the document's line leaves out: the kind, the status
+        // and when the service takes requests again.
         failure: (outcome == Some(TurnState::Failed))
-            .then(|| error.map(|error| super::events::failure(error.to_owned())))
+            .then(|| {
+                Store::new(root)
+                    .failure(id)
+                    .or_else(|| error.map(|error| super::events::failure(error.to_owned())))
+            })
             .flatten(),
         outcome,
         continued: event.kind == HookKind::TurnEnd
@@ -318,8 +324,8 @@ const ALWAYS: &str = "nothing: Antigravity offers no lasting allow to its ACP cl
 /// The moment of a hook in a turn this driver runs ([`crate::turn::hooks`]), or none where
 /// it is no moment Steery carries. Antigravity's request names its own tool (`name`) and
 /// its arguments; the ACP `kind` stands in where it names none. A turn that ended on an
-/// error it said only in words fails as its step database keeps the error: the newest one
-/// that shows the same line, else the line alone.
+/// error it said only in words fails as its newest turn reads with the step database
+/// ([`Store::failure`]), else with the line alone.
 pub fn turn(store: &Store, read: HookRead) -> Result<HookMoment, Error> {
     let document = turn_hooks::parse(&read.document)?;
     let Some(external_id) = turn_hooks::text(&document, "/sessionId") else {
@@ -332,14 +338,9 @@ pub fn turn(store: &Store, read: HookRead) -> Result<HookMoment, Error> {
             (ended.moment.as_mut(), turn_hooks::text(&document, "/error"))
         {
             moment.failure = Some(
-                super::steps::errors(&store.steps(external_id), None, None)
-                    .into_iter()
-                    .rev()
-                    .find(|errored| errored.shown.as_deref() == Some(line))
-                    .map_or_else(
-                        || super::events::failure(line.to_owned()),
-                        |errored| errored.failure,
-                    ),
+                store
+                    .failure(external_id)
+                    .unwrap_or_else(|| super::events::failure(line.to_owned())),
             );
         }
         return Ok(ended);
