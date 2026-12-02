@@ -389,6 +389,7 @@ mod tests {
             format!(r#"{{"conversationId":"{id}","terminationReason":"ERROR","error":"quota"}}"#);
         let moment = super::super::hooks::read(
             &root,
+            &[],
             HookRead {
                 event: "Stop".into(),
                 document,

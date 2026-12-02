@@ -96,6 +96,21 @@ pub(super) fn run_of(listed: &[Model], named: &str) -> (String, Option<String>) 
         .unwrap_or_else(|| (named.to_owned(), None))
 }
 
+/// The model and level Antigravity says a conversation runs on (`named`), as Steery reports
+/// it: the listed model and level ([`run_of`]), and nothing before the driver has a list.
+/// Antigravity's own name of a model at a level (`gemini-4-neon-high`) is no model Steery
+/// lists, and a session kept on it was refused it on its next turn (2026-12-02: 8 cards on two
+/// Macs). A window's state and a hook's moment both say it so.
+pub(super) fn said(listed: &[Model], named: Option<&str>) -> (Option<String>, Option<String>) {
+    match named.filter(|_| !listed.is_empty()) {
+        Some(named) => {
+            let (model, level) = run_of(listed, named);
+            (Some(model), level)
+        }
+        None => (None, None),
+    }
+}
+
 /// Whether `agy models` in `home` lists anything, within [`PROBE`]: not where it says it is
 /// signed out; refused with its last line where it says nothing of that.
 async fn signed_in(binary: &Path, home: &Path) -> Result<bool, String> {

@@ -474,17 +474,9 @@ impl Fold {
         }
     }
 
-    /// What the stream said, the window's model read as a listed model and level (`listed`).
-    /// Before the driver's first list it says no model: Antigravity's own name of a model at
-    /// a level (`gemini-4-neon-high`) is no model Steery lists, and a session reported on it
-    /// is refused it on its next turn (2026-12-02: 8 cards on two Macs).
+    /// What the stream said, the window's model said as listed ([`models::said`]).
     fn state(&self, listed: &[Model]) -> LiveState {
-        let (model, thinking) = self
-            .model
-            .as_deref()
-            .filter(|_| !listed.is_empty())
-            .map(|named| models::run_of(listed, named))
-            .unzip();
+        let (model, thinking) = models::said(listed, self.model.as_deref());
         LiveState {
             turn: self.began.map(|began_at| LiveTurn {
                 began_at,
@@ -499,7 +491,7 @@ impl Fold {
             retry: None,
             jobs: 0,
             model,
-            thinking: thinking.flatten(),
+            thinking,
             context_left: self.context_left,
             calls: self.calls.clone(),
             ended: self.ended.iter().cloned().collect(),
