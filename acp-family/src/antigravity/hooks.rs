@@ -23,8 +23,8 @@ use crate::turn::hooks as turn_hooks;
 use serde_json::{Value, json};
 use steery_sdk::Error;
 use steery_sdk::wire::harness::{
-    Answer, Decision, Hook, HookAnswer, HookAnswered, HookKind, HookMoment, HookRead, Moment, Says,
-    TurnState, Via,
+    Answer, Decision, Hook, HookAnswer, HookAnswered, HookKind, HookMoment, HookRead, Model,
+    Moment, Says, TurnState, Via,
 };
 
 /// How long Antigravity gives a hook that only says a moment happened: its own default.
@@ -110,15 +110,16 @@ pub fn table() -> Vec<Hook> {
 
 /// The moment a hook's document says, or none for an event Steery is not hooked on, a
 /// document that names no conversation, a model call within a turn, or a lead that paused
-/// for its sub-agents.
-pub fn read(root: &Path, read: HookRead) -> Result<HookMoment, Error> {
+/// for its sub-agents. Its model is said as Antigravity's models last listed it (`listed`,
+/// [`super::models::said`]).
+pub fn read(root: &Path, listed: &[Model], read: HookRead) -> Result<HookMoment, Error> {
     let document = parse(&read.document)?;
     Ok(HookMoment {
-        moment: moment(root, &read.event, &document),
+        moment: moment(root, listed, &read.event, &document),
     })
 }
 
-fn moment(root: &Path, name: &str, document: &Value) -> Option<Moment> {
+fn moment(root: &Path, listed: &[Model], name: &str, document: &Value) -> Option<Moment> {
     let event = event(name)?;
     let id = text(document, "conversationId")?;
     match event.kind {
@@ -148,6 +149,7 @@ fn moment(root: &Path, name: &str, document: &Value) -> Option<Moment> {
         Some(lead) => (lead, Some(id.to_owned())),
         None => (id.to_owned(), None),
     };
+    let (model, thinking) = super::models::said(listed, text(document, "modelName"));
     Some(Moment {
         event: name.to_owned(),
         external_id,
@@ -179,8 +181,8 @@ fn moment(root: &Path, name: &str, document: &Value) -> Option<Moment> {
             .flatten()
             .map(str::to_owned),
         context_left: None,
-        model: text(document, "modelName").map(str::to_owned),
-        thinking: None,
+        model,
+        thinking,
         suggestions: Vec::new(),
     })
 }
@@ -378,9 +380,18 @@ mod tests {
             .collect()
     }
 
+    /// The model the fixtures' hooks name, `gemini-3.1-pro-low`, as Antigravity lists it.
+    fn listed() -> Vec<Model> {
+        vec![
+            serde_json::from_value(json!({"model": "gemini-3.1-pro", "thinking": ["low", "high"]}))
+                .unwrap(),
+        ]
+    }
+
     fn read(root: &Path, event: &str, document: &str) -> Option<Moment> {
         super::read(
             root,
+            &listed(),
             HookRead {
                 event: event.into(),
                 document: document.into(),
@@ -480,7 +491,11 @@ mod tests {
                     .as_deref()
                     .is_some_and(|cwd| cwd.ends_with("work"))
             );
-            assert_eq!(moment.model.as_deref(), Some("gemini-3.1-pro-low"));
+            assert_eq!(
+                (moment.model.as_deref(), moment.thinking.as_deref()),
+                (Some("gemini-3.1-pro"), Some("low")),
+                "the hook's joined name is the listed model at its level"
+            );
         }
         let failure = said.last().unwrap().failure.as_ref().unwrap();
         assert_eq!(
