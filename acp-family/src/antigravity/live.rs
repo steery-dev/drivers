@@ -475,10 +475,14 @@ impl Fold {
     }
 
     /// What the stream said, the window's model read as a listed model and level (`listed`).
+    /// Before the driver's first list it says no model: Antigravity's own name of a model at
+    /// a level (`gemini-4-neon-high`) is no model Steery lists, and a session reported on it
+    /// is refused it on its next turn (2026-12-02: 8 cards on two Macs).
     fn state(&self, listed: &[Model]) -> LiveState {
         let (model, thinking) = self
             .model
             .as_deref()
+            .filter(|_| !listed.is_empty())
             .map(|named| models::run_of(listed, named))
             .unzip();
         LiveState {
@@ -524,4 +528,29 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A window runs `gemini-4-neon-high`: Steery reads it as `gemini-4-neon` at `high`, and
+    /// before the driver has a list it reads no model at all, never the joined name.
+    #[test]
+    fn a_window_says_its_model_as_listed_or_not_at_all() {
+        let fold = Fold {
+            model: Some("gemini-4-neon-high".into()),
+            ..Fold::default()
+        };
+        let neon: Model = serde_json::from_value(json!({
+            "model": "gemini-4-neon",
+            "thinking": ["low", "medium", "high", "xhigh"],
+        }))
+        .unwrap();
+        let listed = fold.state(&[neon]);
+        assert_eq!(listed.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(listed.thinking.as_deref(), Some("high"));
+        let unlisted = fold.state(&[]);
+        assert_eq!((unlisted.model, unlisted.thinking), (None, None));
+    }
 }
