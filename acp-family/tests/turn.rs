@@ -222,6 +222,16 @@ fn heard(stream: UnixStream, within: Duration) -> String {
 #[test]
 fn antigravity_hears_words_told_mid_turn_while_its_first_prompt_runs() {
     let turn = Turn::start("antigravity", "folds", "folds");
+    // While the driven ACP turn runs, it holds a shared flock on steery/running/<id>.lock so
+    // sessions/read knows the conversation and its sub-agents are live without a presence lock.
+    let lock_path = turn
+        .root
+        .join(".gemini/antigravity-cli/steery/running/sess-1.lock");
+    let probe = std::fs::File::open(&lock_path).expect("the driven turn created its liveness lock");
+    assert!(
+        lock_held_shared(&probe),
+        "the driven turn holds its liveness lock while its prompt runs"
+    );
     // The first prompt runs until another comes, so a turn that held these words until it
     // ended would never answer, and the runtime would stop it to put them in.
     let said = heard(turn.tell("and also this"), Duration::from_secs(5));
@@ -243,6 +253,10 @@ fn antigravity_hears_words_told_mid_turn_while_its_first_prompt_runs() {
     );
     let (status, lines) = turn.ended();
     assert!(status.success(), "the turn ended well: {status}");
+    assert!(
+        !lock_held_shared(&probe),
+        "the driven turn released its liveness lock once it closed"
+    );
     let answers: Vec<_> = lines
         .iter()
         .filter(|line| line.get("method").is_none())
@@ -324,4 +338,18 @@ fn antigravity_ends_a_turn_failed_on_a_quota_it_says_only_in_words() {
         "Individual quota reached. Resets in 3h10m24s."
     );
     let _ = std::fs::remove_file(&ended);
+}
+
+#[cfg(unix)]
+fn lock_held_shared(file: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd as _;
+    let fd = file.as_raw_fd();
+    unsafe {
+        if libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) == 0 {
+            libc::flock(fd, libc::LOCK_UN);
+            false
+        } else {
+            std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)
+        }
+    }
 }

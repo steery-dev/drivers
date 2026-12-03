@@ -350,7 +350,14 @@ mod tests {
             ],
         );
 
-        let read = super::super::events::read(&transcript, Some(&db), None, None, false).unwrap();
+        let read = super::super::events::read(
+            &transcript,
+            Some(&db),
+            None,
+            None,
+            super::super::events::Settle::Ended,
+        )
+        .unwrap();
         let ended: Vec<_> = read
             .events
             .iter()

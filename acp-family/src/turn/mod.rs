@@ -137,9 +137,10 @@ pub trait Host {
     }
 
     /// The harness opened `session` for the turn, before any words go in: a harness whose
-    /// store does not tell a driven conversation from a headless one marks it here.
-    fn opened(&self, _session: &str) -> std::io::Result<()> {
-        Ok(())
+    /// store does not tell a driven conversation from a headless one marks it here, and may
+    /// return an open lock file kept alive until the turn closes.
+    fn opened(&self, _session: &str) -> std::io::Result<Option<std::fs::File>> {
+        Ok(None)
     }
 
     /// Whether the turn asks Steery's hook for words to go on once the harness runs
@@ -323,13 +324,14 @@ pub async fn main(host: impl Host, args: impl Iterator<Item = String>) -> std::i
 }
 
 /// Open the conversation the turn acts on in the harness's ACP server, its model and
-/// thinking set: the session's id, and the harness's answer that opened it.
+/// thinking set: the session's id, the harness's answer that opened it, and any liveness lock
+/// file the host holds until the turn closes.
 async fn open(
     host: &impl Host,
     asked: &Asked,
     acp: &mut Acp,
     cwd: &Path,
-) -> Result<(String, Value), String> {
+) -> Result<(String, Value, Option<std::fs::File>), String> {
     let failed = |e: std::io::Error| format!("{}: {e}", refusal::START_FAILED);
     let label = host.harness().label();
     acp.call(
@@ -370,7 +372,7 @@ async fn open(
             (session, opened)
         }
     };
-    host.opened(&session).map_err(failed)?;
+    let lock = host.opened(&session).map_err(failed)?;
     for (option, value) in [("model", &asked.model), (host.thinking(), &asked.thinking)] {
         if let Some(value) = value {
             if option == "model"
@@ -383,7 +385,7 @@ async fn open(
             acp.call(method, params).await?;
         }
     }
-    Ok((session, opened))
+    Ok((session, opened, lock))
 }
 
 /// Run one turn; the error is the line for standard error.
@@ -398,8 +400,10 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
     let mut terms = signal(SignalKind::terminate()).map_err(failed)?;
     let mut interrupts = signal(SignalKind::interrupt()).map_err(failed)?;
     let mut acp = Acp::open(host, &asked.binary).await.map_err(failed)?;
+    let mut held = None;
     let outcome = async {
-        let (session, _) = open(host, &asked, &mut acp, &cwd).await?;
+        let (session, _, lock) = open(host, &asked, &mut acp, &cwd).await?;
+        held = lock;
         // The prompts that wait for the harness's answer, with their words, by their ids.
         let mut prompts = HashMap::from([(acp.prompt(&session, &words).await?, words)]);
         // Bound once the session is named: words heard before that would have no turn to
@@ -577,6 +581,7 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
         let _ = std::fs::remove_file(inbox);
     }
     acp.close().await;
+    drop(held);
     outcome
 }
 
