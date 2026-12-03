@@ -254,9 +254,13 @@ Every build goes through [Kache](https://github.com/kunobi-ninja/kache), the com
    result is one archive per driver and target, and the manifest, `steery-programs.json`
    (PROTOCOL.md §7.1).
 3. With `--publish`, it makes the GitHub release `<tag>` of those files (`gh release create`).
-   It records the release on Steery's `drivers-releases` train: `build` as it starts, then
-   `shipped`, or `failed` with the step that stopped it. Steery's `release-of-commit` reads that
-   train to say which release first carries a commit.
+   It records the release on Steery's `drivers-releases` with
+   `steery weaves call --address resource/drivers-releases --action <action> --arguments <json>`:
+   `build` as it starts, with `{"release": "<tag>", "source": "<commit's GitHub URL>"}`; then
+   `shipped` with `{"version": "<tag>", "commit": "<commit's GitHub URL>"}`, or `failed` with
+   `{"release": "<tag>", "reason": "<the step that stopped it>"}`. Steery's `release-of-commit`
+   reads the history of `version` and `commit`, which only `shipped` writes, to say which
+   release first carries a commit.
 
 With `--no-pack`, it stops after the build, and `--publish` needs the pack step. It needs these:
 
