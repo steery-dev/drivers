@@ -116,16 +116,33 @@ enum Last {
     Other,
 }
 
-/// The events of `path` after `cursor`, or of its newest `tail` bytes. `running` says
-/// whether Antigravity still runs the conversation: where it does not, a turn left open
-/// at the end of the file ended. `steps` is the conversation's step database, which holds
-/// the errors the transcript leaves out ([`super::steps`]).
+/// How a turn left open at the end of a transcript settles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settle {
+    /// No process runs the conversation: any open turn ended with its newest step.
+    Ended,
+    /// A driven ACP turn is still inside its open prompt: only a new `USER_INPUT` settles an
+    /// earlier turn, never a quiet pause while waiting on sub-agents or background tasks.
+    Hold,
+    /// An interactive window holds the conversation open between prompts: settle an answer or
+    /// error once `activity` (the newest write of the conversation or its sub-agents) has
+    /// stood still for [`SETTLE`], and never settle mid-step.
+    WhenStill { activity: Option<SystemTime> },
+    /// A sub-agent under a running lead: never settle mid-step, and settle an answer or error
+    /// at once (sub-agents take no `Stop` continue hook, and Steery does not re-read unchanged
+    /// files after [`SETTLE`]).
+    SubAgent,
+}
+
+/// The events of `path` after `cursor`, or of its newest `tail` bytes. `settle` says how a
+/// turn left open at the end of the file settles ([`Settle`]). `steps` is the conversation's
+/// step database, which holds the errors the transcript leaves out ([`super::steps`]).
 pub fn read(
     path: &Path,
     steps: Option<&Path>,
     cursor: Option<&str>,
     tail: Option<u64>,
-    running: bool,
+    settle: Settle,
 ) -> Result<Events, Error> {
     let unreadable = |e: std::io::Error| {
         Error::refused(
@@ -190,17 +207,26 @@ pub fn read(
     if ended && fold.state.open.is_some() && matches!(fold.state.last, Last::Other) {
         fold.errors_after();
     }
-    let still = meta
-        .modified()
-        .ok()
-        .and_then(|at| SystemTime::now().duration_since(at).ok())
-        .is_some_and(|still| still >= SETTLE);
-    let settled = matches!(
-        fold.state.last,
-        Last::Answer | Last::Error(_) | Last::Failed(_)
-    );
-    if ended && (!running || still && settled) {
-        fold.settle();
+    if ended {
+        let settled = matches!(
+            fold.state.last,
+            Last::Answer | Last::Error(_) | Last::Failed(_)
+        );
+        let should_settle = match settle {
+            Settle::Ended => true,
+            Settle::Hold => false,
+            Settle::SubAgent => settled,
+            Settle::WhenStill { activity } => {
+                settled
+                    && activity
+                        .or_else(|| meta.modified().ok())
+                        .and_then(|at| SystemTime::now().duration_since(at).ok())
+                        .is_some_and(|still| still >= SETTLE)
+            }
+        };
+        if should_settle {
+            fold.settle();
+        }
     }
     Ok(Events {
         cursor: Cursor {

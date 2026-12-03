@@ -83,7 +83,7 @@ impl crate::turn::Host for Turns {
     }
 
     /// The conversation's mark, which lists it ([`super::store`]).
-    fn opened(&self, session: &str) -> std::io::Result<()> {
+    fn opened(&self, session: &str) -> std::io::Result<Option<std::fs::File>> {
         let Some(root) = &self.root else {
             return Err(std::io::Error::other("no HOME names Gemini's root"));
         };
@@ -94,7 +94,8 @@ impl crate::turn::Host for Turns {
         }
         let started = super::store::started(root);
         std::fs::create_dir_all(&started)?;
-        File::create(started.join(session)).map(drop)
+        File::create(started.join(session))?;
+        Ok(None)
     }
 
     fn goes_on(&self) -> bool {

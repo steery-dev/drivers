@@ -74,14 +74,16 @@ impl crate::turn::Host for Turns {
         false
     }
 
-    /// An ACP session writes no history, so the turn marks its conversation as driven, in
-    /// the root of the home `start` gave it ([`store::drove`]). A mark it cannot write leaves
-    /// the conversation unlisted; standard error is the turn's refusal, so it says nothing.
-    fn opened(&self, session: &str) -> std::io::Result<()> {
-        if let Some(home) = std::env::var_os("HOME") {
-            let _ = store::drove(&super::root(Path::new(&home)), session);
-        }
-        Ok(())
+    /// An ACP session writes no history and takes no presence lock, so the turn marks its
+    /// conversation as driven ([`store::drove`]) and holds a kernel liveness lock
+    /// ([`store::hold`]) until the turn closes, in the root of the home `start` gave it.
+    fn opened(&self, session: &str) -> std::io::Result<Option<std::fs::File>> {
+        let Some(home) = std::env::var_os("HOME") else {
+            return Ok(None);
+        };
+        let root = super::root(Path::new(&home));
+        let _ = store::drove(&root, session);
+        Ok(store::hold(&root, session).ok())
     }
 
     /// Antigravity 1.5.22 answers a prompt whose model call the service refused `end_turn`,
@@ -93,8 +95,9 @@ impl crate::turn::Host for Turns {
     }
 }
 
-/// `held`: with no such conversation, or with its presence lock free, nobody runs a turn of
-/// it. Else the runtime looks for the process that holds the lock open.
+/// `held`: with no such conversation, or with neither its presence lock nor a driven turn's
+/// lock held, nobody runs a turn of it. Else the runtime looks for the process that holds the
+/// active lock open.
 pub fn held(place: &Place, held: &Held) -> Result<HeldBy, Error> {
     let store = &place.store;
     let id = &held.external_id;
@@ -103,14 +106,18 @@ pub fn held(place: &Place, held: &Held) -> Result<HeldBy, Error> {
             proof: "Antigravity has no such conversation".into(),
         }));
     }
-    if !store.running(id) {
+    let lock = if store.presence_running(id) {
+        store.lock(id)
+    } else if store.driven_running(id) {
+        store.driven_lock(id)
+    } else {
         return Ok(HeldBy::Holder(Holder::Nobody {
-            proof: "no process holds the conversation's presence lock".into(),
+            proof: "no process holds the conversation's presence or turn lock".into(),
         }));
-    }
+    };
     Ok(HeldBy::Look(Looked {
         look: Look {
-            transcripts: vec![store.lock(id)],
+            transcripts: vec![lock],
             strays: false,
             beyond: Vec::new(),
         },
@@ -168,7 +175,13 @@ fn events(store: &Store, id: &str) -> Result<Vec<Event>, Error> {
     let mut cursor = None;
     let mut all = Vec::new();
     loop {
-        let read = super::events::read(&path, Some(&steps), cursor.as_deref(), None, false)?;
+        let read = super::events::read(
+            &path,
+            Some(&steps),
+            cursor.as_deref(),
+            None,
+            super::events::Settle::Ended,
+        )?;
         all.extend(read.events);
         if !read.more {
             return Ok(all);

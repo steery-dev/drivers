@@ -15,15 +15,17 @@
 //! conversation a person typed into or drove is listed, any other is excluded, and a
 //! sub-agent's run is listed under its lead, never on its own.
 //!
-//! While Antigravity runs a conversation, it holds an exclusive `flock` on
-//! `<root>/presence/<id>.lock`, and releases it when it ends; the file stays. A sub-agent's
-//! run has no lock of its own: it runs while its lead does.
+//! While interactive Antigravity runs a conversation, it holds an exclusive `flock` on
+//! `<root>/presence/<id>.lock`, and releases it when it ends; the file stays. Headless
+//! `agy acp` creates no presence lock, so a turn this driver runs holds a shared `flock` on
+//! `<root>/steery/running/<id>.lock` ([`hold`]) until the turn closes. A sub-agent's run has
+//! no lock of its own: it runs while its lead does and until its metadata marks it killed.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
@@ -40,11 +42,17 @@ const HISTORY: &str = "history.jsonl";
 const PRESENCE: &str = "presence";
 pub(super) const BRAIN: &str = "brain";
 pub(super) const TRANSCRIPT: &str = ".system_generated/logs/transcript_full.jsonl";
+const SUBAGENTS: &str = ".system_generated/subagents";
 /// The folder of the conversations' step databases.
 const STEPS: &str = "conversations";
 
 /// The folder of the conversations that a turn this driver ran opened.
 const DRIVEN: &str = "steery/driven";
+/// The folder of the liveness locks held by turns this driver is running.
+const RUNNING: &str = "steery/running";
+/// How many opening transcript lines [`head`] scans past injected hook steps to find the
+/// first prompt or sub-agent task.
+const HEAD_LINES: usize = 32;
 
 /// How far after a typed prompt its new conversation's first step may come. The terminal
 /// writes the prompt to its history before it opens the conversation: 0.7 s before, as
@@ -99,6 +107,14 @@ struct Head {
     task: Option<String>,
 }
 
+/// What `brain/<lead>/.system_generated/subagents/<child>.json` says of a sub-agent.
+#[derive(Default)]
+struct SubAgentMeta {
+    role: Option<String>,
+    type_name: Option<String>,
+    killed: bool,
+}
+
 impl Store {
     pub fn new(root: &Path) -> Self {
         Self {
@@ -146,14 +162,37 @@ impl Store {
     pub fn read(&self, read: Read) -> Result<Events, Error> {
         let index = self.index();
         let lead = index.listed(&read.external_id)?;
-        let id = match &read.sub_agent {
-            None => &lead.id,
-            Some(child) => index
-                .descendants(&lead.id)
-                .into_iter()
-                .find(|row| &row.id == child)
-                .map(|row| &row.id)
-                .ok_or_else(|| not_found(child))?,
+        let (id, settle) = match &read.sub_agent {
+            None => {
+                let settle = if self.driven_running(&lead.id) {
+                    events::Settle::Hold
+                } else if self.presence_running(&lead.id) {
+                    events::Settle::WhenStill {
+                        activity: self.activity(&index, &lead.id),
+                    }
+                } else {
+                    events::Settle::Ended
+                };
+                (&lead.id, settle)
+            }
+            Some(child) => {
+                let row = index
+                    .descendants(&lead.id)
+                    .into_iter()
+                    .find(|row| &row.id == child)
+                    .ok_or_else(|| not_found(child))?;
+                let meta = self.subagent_meta(&row.parent, &row.id);
+                let settle = if !self.running(&lead.id) || meta.killed {
+                    events::Settle::Ended
+                } else if self.has_active_descendant(&index, &row.id) {
+                    events::Settle::WhenStill {
+                        activity: self.activity(&index, &row.id),
+                    }
+                } else {
+                    events::Settle::SubAgent
+                };
+                (&row.id, settle)
+            }
         };
         let steps = self.steps(id);
         events::read(
@@ -161,7 +200,7 @@ impl Store {
             Some(&steps),
             read.cursor.as_deref(),
             read.tail,
-            self.running(&lead.id),
+            settle,
         )
     }
 
@@ -182,7 +221,7 @@ impl Store {
             Some(&self.steps(id)),
             None,
             Some(u64::MAX),
-            false,
+            events::Settle::Ended,
         )
         .ok()?;
         match read
@@ -200,18 +239,88 @@ impl Store {
         }
     }
 
-    /// The presence lock of the conversation `id`, which the process that runs it holds.
+    /// The presence lock of the conversation `id`, which an interactive Antigravity window holds.
     pub(super) fn lock(&self, id: &str) -> PathBuf {
         self.root.join(PRESENCE).join(format!("{id}.lock"))
     }
 
-    /// Whether Antigravity runs the conversation `id`: whether a process holds its
-    /// presence lock. The probe takes a shared lock and drops it at once.
-    pub(super) fn running(&self, id: &str) -> bool {
+    /// The liveness lock of the conversation `id`, which a turn this driver runs holds.
+    pub(super) fn driven_lock(&self, id: &str) -> PathBuf {
+        self.root.join(RUNNING).join(format!("{id}.lock"))
+    }
+
+    /// Whether an interactive Antigravity window holds `presence/<id>.lock`.
+    pub(super) fn presence_running(&self, id: &str) -> bool {
         let Ok(file) = File::open(self.lock(id)) else {
             return false;
         };
         held(&file)
+    }
+
+    /// Whether a turn this driver runs holds `steery/running/<id>.lock`.
+    pub(super) fn driven_running(&self, id: &str) -> bool {
+        let Ok(file) = File::open(self.driven_lock(id)) else {
+            return false;
+        };
+        held_shared(&file)
+    }
+
+    /// Whether Antigravity runs the conversation `id`, interactively or through a driven turn.
+    pub(super) fn running(&self, id: &str) -> bool {
+        self.presence_running(id) || self.driven_running(id)
+    }
+
+    /// Newest transcript modification time across `id` and all of its descendants.
+    fn activity(&self, index: &Index, id: &str) -> Option<SystemTime> {
+        std::iter::once(self.transcript(id))
+            .chain(
+                index
+                    .descendants(id)
+                    .into_iter()
+                    .map(|row| self.transcript(&row.id)),
+            )
+            .filter_map(|path| std::fs::metadata(path).ok()?.modified().ok())
+            .max()
+    }
+
+    /// Whether any descendant of `id` wrote to its transcript within [`events::SETTLE`].
+    fn has_active_descendant(&self, index: &Index, id: &str) -> bool {
+        let now = SystemTime::now();
+        index.descendants(id).into_iter().any(|row| {
+            std::fs::metadata(self.transcript(&row.id))
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|at| now.duration_since(at).ok())
+                .is_some_and(|age| age < events::SETTLE)
+        })
+    }
+
+    /// Role, type name, and state recorded in `brain/<lead>/.system_generated/subagents/<child>.json`.
+    fn subagent_meta(&self, lead_id: &str, child_id: &str) -> SubAgentMeta {
+        let path = self
+            .root
+            .join(BRAIN)
+            .join(lead_id)
+            .join(SUBAGENTS)
+            .join(format!("{child_id}.json"));
+        let Ok(bytes) = std::fs::read(path) else {
+            return SubAgentMeta::default();
+        };
+        let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
+            return SubAgentMeta::default();
+        };
+        let field = |pointer: &str| {
+            doc.pointer(pointer)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        SubAgentMeta {
+            role: field("/subagentDescriptor/role"),
+            type_name: field("/subagentDescriptor/typeName"),
+            killed: doc["state"].as_str() == Some("SUBAGENT_STATE_KILLED"),
+        }
     }
 
     /// The folder the conversation `id` ran in, where the database names one.
@@ -272,10 +381,15 @@ impl Store {
                     let transcript = self.transcript(&child.id);
                     let head = head(&transcript);
                     let call = started.get(&child.id);
+                    let meta = self.subagent_meta(&lead_row.id, &child.id);
+                    let name = meta
+                        .role
+                        .or(meta.type_name)
+                        .or_else(|| Some(child.agent.clone()).filter(|name| !name.is_empty()));
                     found.push(SubAgent {
                         external_id: child.id.clone(),
                         lead: lead.clone(),
-                        name: Some(child.agent.clone()).filter(|name| !name.is_empty()),
+                        name,
                         task: head.task,
                         started_at: call.map(|(at, _)| *at).or(head.started),
                         started_by: call.map(|(_, id)| id.clone()),
@@ -291,7 +405,8 @@ impl Store {
 
     /// The sub-agents that a conversation's calls started: when, and by which call.
     fn started(&self, id: &str) -> BTreeMap<String, (u64, String)> {
-        let Ok(events) = events::read(&self.transcript(id), None, None, None, true) else {
+        let Ok(events) = events::read(&self.transcript(id), None, None, None, events::Settle::Hold)
+        else {
             return BTreeMap::new();
         };
         events
@@ -430,40 +545,55 @@ impl Index {
     }
 }
 
-/// What the first step of a transcript says: when it came, the person's prompt, or the
-/// message a lead sent its sub-agent (`... content=<task>` inside `<SYSTEM_MESSAGE>`).
+/// What the opening steps of a transcript say: when it began, the person's first prompt, or
+/// the message a lead sent its sub-agent (`... content=<task>` inside `<SYSTEM_MESSAGE>`).
+/// Scans past any `SessionStart` (`SYSTEM_SDK`) steps that hooks inject at line 0.
 fn head(transcript: &Path) -> Head {
-    let Some(line) = File::open(transcript)
-        .ok()
-        .and_then(|file| BufReader::new(file).lines().next())
-        .and_then(Result::ok)
-    else {
+    let Ok(file) = File::open(transcript) else {
         return Head::default();
     };
-    let Ok(step) = serde_json::from_str::<Value>(&line) else {
-        return Head::default();
-    };
-    let content = step["content"].as_str().unwrap_or_default();
-    let (prompt, task) = match step["type"].as_str() {
-        Some("USER_INPUT") => (events::title(content), None),
-        Some("SYSTEM_MESSAGE") => (
-            None,
-            content
-                .split_once(" content=")
-                .map(|(_, task)| task.split("\n</SYSTEM_MESSAGE>").next().unwrap_or(task))
-                .map(|task| task.trim().to_owned())
-                .filter(|task| !task.is_empty()),
-        ),
-        _ => (None, None),
-    };
-    Head {
-        started: step["created_at"].as_str().and_then(events::millis),
-        prompt,
-        task,
+    let mut head = Head::default();
+    for line in BufReader::new(file)
+        .lines()
+        .take(HEAD_LINES)
+        .map_while(Result::ok)
+    {
+        let Ok(step) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if head.started.is_none() {
+            head.started = step["created_at"].as_str().and_then(events::millis);
+        }
+        let content = step["content"].as_str().unwrap_or_default();
+        match step["type"].as_str() {
+            Some("USER_INPUT") => {
+                head.prompt = events::title(content);
+                break;
+            }
+            Some("SYSTEM_MESSAGE") if step["source"].as_str() != Some("SYSTEM_SDK") => {
+                if let Some(task) = subagent_task(content) {
+                    head.task = Some(task);
+                    break;
+                }
+            }
+            Some("PLANNER_RESPONSE" | "GENERIC") => break,
+            _ => {}
+        }
     }
+    head
 }
 
-/// Whether a process holds a `flock` on `file`.
+/// First non-empty line of a lead's sub-agent message (`... content=<task>`).
+fn subagent_task(content: &str) -> Option<String> {
+    let (_, task) = content.split_once(" content=")?;
+    let task = task.split("\n</SYSTEM_MESSAGE>").next().unwrap_or(task);
+    task.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
+}
+
+/// Whether a process holds an exclusive `flock` on `file`.
 #[cfg(unix)]
 fn held(file: &File) -> bool {
     use std::os::fd::AsRawFd as _;
@@ -479,8 +609,29 @@ fn held(file: &File) -> bool {
     }
 }
 
+/// Whether any process holds a shared `flock` on `file` ([`hold`]).
+#[cfg(unix)]
+fn held_shared(file: &File) -> bool {
+    use std::os::fd::AsRawFd as _;
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is open for the call; a lock taken is released before it returns.
+    unsafe {
+        if libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) == 0 {
+            libc::flock(fd, libc::LOCK_UN);
+            false
+        } else {
+            std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)
+        }
+    }
+}
+
 #[cfg(not(unix))]
 fn held(_: &File) -> bool {
+    false
+}
+
+#[cfg(not(unix))]
+fn held_shared(_: &File) -> bool {
     false
 }
 
@@ -526,6 +677,36 @@ pub(super) fn drove(root: &Path, id: &str) -> std::io::Result<()> {
     let driven = root.join(DRIVEN);
     std::fs::create_dir_all(&driven)?;
     File::create(driven.join(id)).map(drop)
+}
+
+/// Hold a shared `flock` on `<root>/steery/running/<id>.lock` for the duration of a driven
+/// turn so `sessions/read` knows the conversation and its sub-agents are live even though
+/// `agy acp` creates no `<root>/presence/<id>.lock`. Dropping the returned `File` (or process
+/// exit) releases the lock in the kernel.
+pub(super) fn hold(root: &Path, id: &str) -> std::io::Result<File> {
+    if id.is_empty() || id.starts_with('.') || id.contains('/') || id.contains('\\') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid Antigravity conversation id `{id}`"),
+        ));
+    }
+    let dir = root.join(RUNNING);
+    std::fs::create_dir_all(&dir)?;
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join(format!("{id}.lock")))?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: `file` is open; `LOCK_SH` lets briefly overlapping turns share the lock
+        // while `held_shared`'s `LOCK_EX | LOCK_NB` probe detects any live holder.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -634,7 +815,7 @@ mod tests {
             panic!("one sub-agent: {:?}", lead.sub_agents);
         };
         assert_eq!(child.external_id, "f4c750f6-d77f-4716-a9c9-90f8d6af6d50");
-        assert_eq!(child.name.as_deref(), Some("research"));
+        assert_eq!(child.name.as_deref(), Some("Folder reader"));
         assert_eq!(
             child.task.as_deref(),
             Some("Read hello.txt in the current folder and report its text.")
@@ -656,7 +837,7 @@ mod tests {
             None,
             None,
             None,
-            false,
+            events::Settle::Ended,
         )
         .unwrap();
         assert_eq!(ends(&events.events), ["Failed RateLimit"]);
@@ -667,5 +848,292 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// Build a minimal on-disk Antigravity root for testing live ACP locks, sub-agent
+    /// metadata/tasks, and quiet-lead settlement without touching real user data.
+    struct TempRoot {
+        dir: PathBuf,
+    }
+
+    impl TempRoot {
+        fn new(tag: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("agy-store-{tag}-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = Connection::open(dir.join(DATABASE)).unwrap();
+            db.execute(
+                "create table conversation_summaries (
+                    conversation_id text primary key,
+                    title text,
+                    last_modified_time text,
+                    workspace_uris text,
+                    parent_conversation_id text,
+                    agent_name text
+                )",
+                [],
+            )
+            .unwrap();
+            Self { dir }
+        }
+
+        fn add_row(&self, id: &str, parent: &str, agent: &str) {
+            let db = Connection::open(self.dir.join(DATABASE)).unwrap();
+            db.execute(
+                "insert into conversation_summaries values (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    id,
+                    "Test session",
+                    "2026-12-03 10:15:00.000000+00:00",
+                    r#"["file:///tmp/work"]"#,
+                    parent,
+                    agent,
+                ],
+            )
+            .unwrap();
+        }
+
+        fn write_transcript(&self, id: &str, lines: &[&str]) -> PathBuf {
+            let path = self.dir.join(BRAIN).join(id).join(TRANSCRIPT);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut body = lines.join("\n");
+            body.push('\n');
+            std::fs::write(&path, body).unwrap();
+            path
+        }
+
+        fn append_transcript(&self, id: &str, line: &str) {
+            use std::io::Write as _;
+            let path = self.dir.join(BRAIN).join(id).join(TRANSCRIPT);
+            let mut file = OpenOptions::new().append(true).open(path).unwrap();
+            writeln!(file, "{line}").unwrap();
+        }
+
+        fn write_subagent_meta(&self, lead: &str, child: &str, json: &str) {
+            let path = self
+                .dir
+                .join(BRAIN)
+                .join(lead)
+                .join(SUBAGENTS)
+                .join(format!("{child}.json"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, json).unwrap();
+        }
+
+        fn backdate(path: &Path, ago: Duration) {
+            let at = SystemTime::now() - ago;
+            let file = OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(at).unwrap();
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn driven_acp_lock_prevents_subagent_interrupt_splits_and_holds_quiet_lead() {
+        let tmp = TempRoot::new("acp-live");
+        let lead = "lead-acp-1";
+        let child = "child-acp-1";
+        drove(&tmp.dir, lead).unwrap();
+        tmp.add_row(lead, "", "");
+        tmp.add_row(child, lead, "self");
+        tmp.write_subagent_meta(
+            lead,
+            child,
+            r#"{"conversationId":"child-acp-1","subagentDescriptor":{"typeName":"self","role":"Slice 1 WASM Migrator"},"state":"SUBAGENT_STATE_ALIVE"}"#,
+        );
+
+        let lead_path = tmp.write_transcript(
+            lead,
+            &[
+                r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-03T10:09:00Z","content":"<USER_REQUEST>\nMigrate crates\n</USER_REQUEST>"}"#,
+                r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-03T10:11:32Z","content":"Waiting for sub-agents."}"#,
+            ],
+        );
+        // Make lead transcript older than SETTLE (60s) to simulate a 10-minute quiet pause.
+        TempRoot::backdate(&lead_path, Duration::from_secs(600));
+
+        tmp.write_transcript(
+            child,
+            &[
+                r#"{"step_index":0,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-03T10:10:26Z","content":"<SYSTEM_MESSAGE>\nThe following system message was injected by a SessionStart hook:\nSteery instructions\n</SYSTEM_MESSAGE>"}"#,
+                r#"{"step_index":1,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-03T10:10:28Z","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-03T10:10:25Z sender=lead-acp-1 content=Migrate Slice 1 crates to typed errors.\nSecond detail line.\n</SYSTEM_MESSAGE>"}"#,
+                r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-03T10:10:30Z","tool_calls":[{"name":"read_file","args":{"Path":"/tmp/a.rs"}}]}"#,
+            ],
+        );
+
+        let store = Store::new(&tmp.dir);
+
+        // Verify metadata & task extraction past step-0 SessionStart hook.
+        let listed = store.list(List::default());
+        let [session] = listed.sessions.as_slice() else {
+            panic!("expected one driven session: {:?}", listed.sessions);
+        };
+        let [sub] = session.sub_agents.as_slice() else {
+            panic!("expected one sub-agent: {:?}", session.sub_agents);
+        };
+        assert_eq!(sub.name.as_deref(), Some("Slice 1 WASM Migrator"));
+        assert_eq!(
+            sub.task.as_deref(),
+            Some("Migrate Slice 1 crates to typed errors.")
+        );
+
+        // Acquire the driven ACP liveness lock (overlapping second lock also succeeds).
+        let lock1 = hold(&tmp.dir, lead).unwrap();
+        let lock2 = hold(&tmp.dir, lead).unwrap();
+        assert!(store.driven_running(lead));
+        assert!(store.running(lead));
+
+        // Lead quiet pause (>60s old Last::Answer) MUST NOT settle while ACP lock is held.
+        let lead_read = read(&store, lead, None);
+        assert!(
+            ends(&lead_read.events).is_empty(),
+            "quiet ACP lead must not settle while prompt is open: {:?}",
+            lead_read.events
+        );
+
+        // Sub-agent mid-turn (Last::Other) across incremental polls emits zero Interrupted ends
+        // and only one TurnBegan.
+        let poll1 = read(&store, lead, Some(child));
+        assert!(ends(&poll1.events).is_empty(), "poll1: {:?}", poll1.events);
+        let began1 = poll1
+            .events
+            .iter()
+            .filter(|e| matches!(e, Event::TurnBegan { .. }))
+            .count();
+        assert_eq!(began1, 1);
+
+        tmp.append_transcript(
+            child,
+            r#"{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-03T10:10:50Z","content":"ok"}"#,
+        );
+        let poll2 = store
+            .read(Read {
+                external_id: lead.into(),
+                sub_agent: Some(child.into()),
+                cursor: Some(poll1.cursor),
+                tail: None,
+            })
+            .unwrap();
+        assert!(ends(&poll2.events).is_empty(), "poll2: {:?}", poll2.events);
+        assert!(
+            !poll2
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::TurnBegan { .. })),
+            "poll2 must not fabricate a resume: {:?}",
+            poll2.events
+        );
+
+        // Sub-agent writes its final answer (no tool calls) -> settles cleanly as Finished.
+        tmp.append_transcript(
+            child,
+            r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-03T10:11:10Z","content":"Slice 1 done."}"#,
+        );
+        let poll3 = store
+            .read(Read {
+                external_id: lead.into(),
+                sub_agent: Some(child.into()),
+                cursor: Some(poll2.cursor),
+                tail: None,
+            })
+            .unwrap();
+        assert_eq!(ends(&poll3.events), ["Finished"]);
+
+        // Dropping only one overlapping lock keeps it running; dropping both ends it.
+        drop(lock1);
+        assert!(store.driven_running(lead));
+        drop(lock2);
+        assert!(!store.driven_running(lead));
+        assert!(!store.running(lead));
+
+        // Now that the driven turn closed, reading the lead settles its answer as Finished.
+        let lead_after = read(&store, lead, None);
+        assert_eq!(ends(&lead_after.events), ["Finished"]);
+    }
+
+    #[test]
+    fn tui_quiet_lead_stays_open_while_subagent_writes_and_role_falls_back() {
+        let tmp = TempRoot::new("tui-active-child");
+        let lead = "lead-tui-1";
+        let child = "child-tui-1";
+        drove(&tmp.dir, lead).unwrap();
+        tmp.add_row(lead, "", "");
+        tmp.add_row(child, lead, "research");
+        // Empty role in metadata -> falls back to typeName ("explorer"), then SQLite agent_name.
+        tmp.write_subagent_meta(
+            lead,
+            child,
+            r#"{"conversationId":"child-tui-1","subagentDescriptor":{"typeName":"explorer","role":"  "},"state":"SUBAGENT_STATE_ALIVE"}"#,
+        );
+
+        let lead_path = tmp.write_transcript(
+            lead,
+            &[
+                r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-03T10:00:00Z","content":"<USER_REQUEST>\nExplore\n</USER_REQUEST>"}"#,
+                r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-03T10:01:00Z","content":"Waiting."}"#,
+            ],
+        );
+        TempRoot::backdate(&lead_path, Duration::from_secs(120));
+
+        let child_path = tmp.write_transcript(
+            child,
+            &[
+                r#"{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-03T10:00:10Z","content":"<SYSTEM_MESSAGE>\n[Message] content=Inspect src\n</SYSTEM_MESSAGE>"}"#,
+                r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-03T10:02:00Z","tool_calls":[{"name":"read_file","args":{}}]}"#,
+            ],
+        );
+
+        // Hold an exclusive presence lock like an interactive TUI window.
+        let lock_path = tmp.dir.join(PRESENCE).join(format!("{lead}.lock"));
+        std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let presence = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd as _;
+            assert_eq!(
+                unsafe { libc::flock(presence.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0
+            );
+        }
+
+        let store = Store::new(&tmp.dir);
+        let listed = store.list(List::default());
+        assert_eq!(
+            listed.sessions[0].sub_agents[0].name.as_deref(),
+            Some("explorer")
+        );
+
+        // Lead is >60s quiet, but child just wrote -> TUI lead must not settle yet.
+        let lead_while_child_runs = read(&store, lead, None);
+        assert!(ends(&lead_while_child_runs.events).is_empty());
+
+        // Once child goes quiet past SETTLE too, TUI lead settles as Finished.
+        TempRoot::backdate(&child_path, Duration::from_secs(120));
+        let lead_when_all_still = read(&store, lead, None);
+        assert_eq!(ends(&lead_when_all_still.events), ["Finished"]);
+
+        // Killed sub-agent mid-step settles immediately even while TUI presence lock is held.
+        tmp.write_subagent_meta(
+            lead,
+            child,
+            r#"{"conversationId":"child-tui-1","subagentDescriptor":{"typeName":"explorer","role":""},"state":"SUBAGENT_STATE_KILLED"}"#,
+        );
+        let killed_child = read(&store, lead, Some(child));
+        assert_eq!(ends(&killed_child.events), ["Interrupted"]);
+
+        drop(presence);
     }
 }
