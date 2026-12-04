@@ -196,7 +196,7 @@ impl Turn {
 fn bin(driver: &str) -> &'static Path {
     Path::new(match driver {
         "antigravity" => env!("CARGO_BIN_EXE_steery-driver-antigravity"),
-        "goose" => env!("CARGO_BIN_EXE_steery-driver-goose"),
+        "gemini" => env!("CARGO_BIN_EXE_steery-driver-gemini"),
         other => panic!("no binary of {other}"),
     })
 }
@@ -271,8 +271,8 @@ fn antigravity_hears_words_told_mid_turn_while_its_first_prompt_runs() {
 
 #[test]
 fn a_cancelled_turn_puts_no_told_words_into_its_session() {
-    let turn = Turn::start("goose", "refuses", "cancelled");
-    // Goose refuses a second prompt while one runs: the words wait for its end, and their
+    let turn = Turn::start("gemini", "refuses", "cancelled");
+    // Gemini refuses a second prompt while one runs: the words wait for its end, and their
     // caller is told once they went in, or why not.
     let caller = turn.tell("an answer that waits");
     std::thread::sleep(Duration::from_millis(300));

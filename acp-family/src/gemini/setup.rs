@@ -14,26 +14,54 @@
 
 use std::path::{Path, PathBuf};
 
-use serde_json::json;
-use steery_driver_common::program::{ask, helper, on_path, release_within, version};
+use serde_json::{Map, Value, json};
+use steery_driver_common::program::{
+    ask, helper, on_path, release_within, should_track_external, version,
+};
 use steery_sdk::wire::harness::{Entry, Format, Found, Install, Part, Planned, Setup};
 
-/// Steery's hook command line, which a turn runs at a permission Gemini asks for.
+/// Steery's hook command line in Gemini's global root (used when `track_external` is true).
 pub(crate) fn hook_file(root: &Path) -> PathBuf {
     root.join("steery").join("hook")
 }
 
-/// The address of the runtime's plugin door, which a turn Steery runs dials.
+/// The address of the runtime's plugin door in Gemini's global root (used when
+/// `track_external` is true).
 pub(crate) fn door_file(root: &Path) -> PathBuf {
     root.join("steery").join("door")
+}
+
+/// Steery's staged Gemini system-defaults file under Steery's config folder (used when
+/// `track_external` is false, passed via `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` per launch).
+pub(crate) fn staged_settings_file(steery_config: &Path) -> PathBuf {
+    steery_config.join("gemini").join("settings.json")
+}
+
+/// Steery's staged hook command line under Steery's config folder (used when
+/// `track_external` is false).
+pub(crate) fn staged_hook_file(steery_config: &Path) -> PathBuf {
+    steery_config.join("gemini").join("hook")
+}
+
+/// Steery's staged plugin door address under Steery's config folder (used when
+/// `track_external` is false).
+pub(crate) fn staged_door_file(steery_config: &Path) -> PathBuf {
+    steery_config.join("gemini").join("door")
+}
+
+/// Steery's staged skill copy under Steery's config folder (used when `track_external` is
+/// false).
+pub(crate) fn staged_skill_file(steery_config: &Path) -> PathBuf {
+    steery_config.join("gemini").join("SKILL.md")
 }
 
 /// The oldest Node.js that Gemini CLI's package runs on (its `engines.node`).
 const NODE: (u64, u64, u64) = (20, 0, 0);
 
-/// The plan for this machine, with Gemini's root `root` (its `.gemini`). Gemini has no
-/// offline check of its sign-in, so the plan asks for none.
-pub async fn plan(root: &Path, setup: Setup) -> Planned {
+/// The plan for this machine, with Gemini's root `root` (its `.gemini`) and Steery's config
+/// folder `steery_config`. Gemini has no offline check of its sign-in, so the plan asks for
+/// none.
+pub async fn plan(root: &Path, steery_config: &Path, setup: Setup, protocol: u32) -> Planned {
     let Some(binary) = super::binary() else {
         let (install, refused) = match install().await {
             Ok(install) => (Some(install), None),
@@ -52,11 +80,17 @@ pub async fn plan(root: &Path, setup: Setup) -> Planned {
             needs: Vec::new(),
         };
     };
-    found(binary, root, setup).await
+    found(binary, root, steery_config, setup, protocol).await
 }
 
 /// The plan where `binary` is the `gemini` Steery runs.
-async fn found(binary: PathBuf, root: &Path, setup: Setup) -> Planned {
+async fn found(
+    binary: PathBuf,
+    root: &Path,
+    steery_config: &Path,
+    setup: Setup,
+    protocol: u32,
+) -> Planned {
     let release = version(&binary).await.as_deref().and_then(release_within);
     let mut notes = Vec::new();
     if release.is_none() {
@@ -64,7 +98,7 @@ async fn found(binary: PathBuf, root: &Path, setup: Setup) -> Planned {
             "`--version` named no release, so the driver says nothing about this build.".into(),
         );
     }
-    let entries = self::entries(root, &setup);
+    let entries = self::entries(root, steery_config, &setup, protocol);
     notes.push(
         "Gemini CLI runs Steery's hooks only in a folder that you trust. It asks the first \
          time it opens in a folder."
@@ -86,63 +120,120 @@ async fn found(binary: PathBuf, root: &Path, setup: Setup) -> Planned {
     }
 }
 
-fn entries(root: &Path, setup: &Setup) -> Vec<Entry> {
-    let settings = root.join("settings.json");
-    // `httpUrl` is the streamable HTTP transport, with no fall back to SSE. Gemini's MCP
-    // client serves every conversation, so the header names the harness alone. Its
-    // `timeout` is in milliseconds (`mcp-client.ts`).
-    let mut entries = vec![
-        Entry {
+fn entries(root: &Path, steery_config: &Path, setup: &Setup, protocol: u32) -> Vec<Entry> {
+    let external = should_track_external(protocol, setup.track_external);
+    let mcp_value = json!({
+        "httpUrl": setup.mcp_url,
+        "headers": {"Steery-Harness": "gemini"},
+        "timeout": u64::from(setup.timeout) * 1_000,
+    });
+    let mut entries = if external {
+        let settings = root.join("settings.json");
+        // `httpUrl` is the streamable HTTP transport, with no fall back to SSE. Gemini's MCP
+        // client serves every conversation, so the header names the harness alone. Its
+        // `timeout` is in milliseconds (`mcp-client.ts`).
+        let mut entries = vec![
+            Entry {
+                path: settings.clone(),
+                format: Format::Json,
+                at: Some("/mcpServers/steery".into()),
+                value: mcp_value,
+                carries: vec![Part::Mcp],
+            },
+            Entry {
+                path: root.join("skills/steery/SKILL.md"),
+                format: Format::Text,
+                at: None,
+                value: json!(setup.skill),
+                carries: vec![Part::Skill],
+            },
+            Entry {
+                path: hook_file(root),
+                format: Format::Text,
+                at: None,
+                value: json!(setup.hook),
+                carries: vec![Part::Hooks],
+            },
+            Entry {
+                path: door_file(root),
+                format: Format::Text,
+                at: None,
+                value: json!(setup.door),
+                carries: vec![Part::Plugin],
+            },
+        ];
+        // One group per event with no `matcher`, which matches every tool and source, beside
+        // whatever the person hooked there. Gemini hands the command to a shell and reads an
+        // exit of 2 or more as a block, so a hook whose command cannot run (a machine
+        // mid-upgrade, a filled disk) says nothing instead. Its `timeout` is in milliseconds.
+        entries.extend(super::hooks::EVENTS.iter().map(|event| Entry {
             path: settings.clone(),
             format: Format::Json,
-            at: Some("/mcpServers/steery".into()),
+            at: Some(format!("/hooks/{}/-", event.name)),
             value: json!({
-                "httpUrl": setup.mcp_url,
-                "headers": {"Steery-Harness": "gemini"},
-                "timeout": u64::from(setup.timeout) * 1_000,
+                "hooks": [{
+                    "type": "command",
+                    "name": "steery",
+                    "command": format!("{} {} || true", setup.hook, event.name),
+                    "timeout": u64::from(event.waits) * 1_000,
+                }],
             }),
-            carries: vec![Part::Mcp],
-        },
-        Entry {
-            path: root.join("skills/steery/SKILL.md"),
-            format: Format::Text,
-            at: None,
-            value: json!(setup.skill),
-            carries: vec![Part::Skill],
-        },
-        Entry {
-            path: hook_file(root),
-            format: Format::Text,
-            at: None,
-            value: json!(setup.hook),
             carries: vec![Part::Hooks],
-        },
-        Entry {
-            path: door_file(root),
-            format: Format::Text,
-            at: None,
-            value: json!(setup.door),
-            carries: vec![Part::Plugin],
-        },
-    ];
-    // One group per event with no `matcher`, which matches every tool and source, beside
-    // whatever the person hooked there. Gemini hands the command to a shell and reads an
-    // exit of 2 or more as a block, so a hook whose command cannot run (a machine
-    // mid-upgrade, a filled disk) says nothing instead. Its `timeout` is in milliseconds.
-    entries.extend(super::hooks::EVENTS.iter().map(|event| Entry {
-        path: settings.clone(),
-        format: Format::Json,
-        at: Some(format!("/hooks/{}/-", event.name)),
-        value: json!({
-            "hooks": [{
-                "type": "command",
-                "name": "steery",
-                "command": format!("{} {} || true", setup.hook, event.name),
-                "timeout": u64::from(event.waits) * 1_000,
-            }],
-        }),
-        carries: vec![Part::Hooks],
-    }));
+        }));
+        entries
+    } else {
+        // Isolated default: write zero Steery files into Gemini's global folder (`~/.gemini`).
+        // Stage Steery's MCP server and hooks under Steery's own config folder so `start` and
+        // `terminal` inject them per launch via `GEMINI_CLI_SYSTEM_DEFAULTS_PATH`.
+        let mut hooks_map = Map::new();
+        for event in super::hooks::EVENTS.iter() {
+            hooks_map.insert(
+                event.name.to_owned(),
+                json!([{
+                    "hooks": [{
+                        "type": "command",
+                        "name": "steery",
+                        "command": format!("{} {} || true", setup.hook, event.name),
+                        "timeout": u64::from(event.waits) * 1_000,
+                    }],
+                }]),
+            );
+        }
+        let staged_settings = Value::Object(Map::from_iter([
+            ("mcpServers".into(), json!({ "steery": mcp_value })),
+            ("hooks".into(), Value::Object(hooks_map)),
+        ]));
+        vec![
+            Entry {
+                path: staged_settings_file(steery_config),
+                format: Format::Json,
+                at: None,
+                value: staged_settings,
+                carries: vec![Part::Mcp, Part::Hooks],
+            },
+            Entry {
+                path: staged_skill_file(steery_config),
+                format: Format::Text,
+                at: None,
+                value: json!(setup.skill),
+                carries: vec![Part::Skill],
+            },
+            Entry {
+                path: staged_hook_file(steery_config),
+                format: Format::Text,
+                at: None,
+                value: json!(setup.hook),
+                carries: vec![Part::Hooks],
+            },
+            Entry {
+                path: staged_door_file(steery_config),
+                format: Format::Text,
+                at: None,
+                value: json!(setup.door),
+                carries: vec![Part::Plugin],
+            },
+        ]
+    };
     // Gemini runs the hooks of `settings.json` only in a folder its person trusted: on a
     // host made for its conversations nobody answers its trust prompt, so the folders the
     // runtime names are trusted as their person would (`trust.ts`, `TrustLevel`).
@@ -223,12 +314,14 @@ mod tests {
         // A stand-in that answers `--version` as Gemini CLI 0.67.0 does, so the plan reads
         // no Gemini of this machine's own.
         let place = std::env::temp_dir().join(format!("steery-gemini-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&place);
         let gemini = place.join("gemini");
         std::fs::create_dir_all(&place).unwrap();
         std::fs::write(&gemini, "#!/bin/sh\necho 0.67.0\n").unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&gemini, std::fs::Permissions::from_mode(0o755)).unwrap();
         let root = place.join(".gemini");
+        let steery_config = place.join(".config/steery");
         let setup = Setup {
             mcp_url: "http://127.0.0.1:7777/mcp".into(),
             skill: "# Steery".into(),
@@ -238,12 +331,12 @@ mod tests {
             timeout: 600,
             trusts: vec!["/home/daytona/work".into()],
             ask: Vec::new(),
-            track_external: false,
+            track_external: true,
         };
-        let planned = found(gemini, &root, setup).await;
-        let found = planned.found.unwrap();
+        let planned = found(gemini.clone(), &root, &steery_config, setup, steery_sdk::TRACK_EXTERNAL).await;
+        let found_info = planned.found.unwrap();
         assert_eq!(
-            (found.release.as_str(), found.root.as_path()),
+            (found_info.release.as_str(), found_info.root.as_path()),
             ("0.67.0", root.as_path())
         );
         assert_eq!((planned.refused, planned.install), (None, None));
@@ -305,6 +398,67 @@ mod tests {
         assert_eq!(trust.at.as_deref(), Some("/~1home~1daytona~1work"));
         assert_eq!(trust.value, json!("TRUST_FOLDER"));
         assert!(entries.next().is_none());
+
+        // Protocol 20 with track_external=false writes zero Steery files into ~/.gemini/.
+        let isolated = found(
+            gemini,
+            &root,
+            &steery_config,
+            Setup {
+                mcp_url: "http://127.0.0.1:7777/mcp".into(),
+                skill: "# Steery".into(),
+                hook: "/opt/steery/hook".into(),
+                door: "http://127.0.0.1:7777/door".into(),
+                release: "1.0.0".into(),
+                timeout: 600,
+                trusts: Vec::new(),
+                ask: Vec::new(),
+                track_external: false,
+            },
+            steery_sdk::TRACK_EXTERNAL,
+        )
+        .await;
+        assert!(
+            isolated
+                .entries
+                .iter()
+                .all(|entry| !entry.path.starts_with(&root)),
+            "no global ~/.gemini entries when track_external is false: {:?}",
+            isolated.entries
+        );
+        let staged_settings = isolated
+            .entries
+            .iter()
+            .find(|entry| entry.path == staged_settings_file(&steery_config))
+            .expect("staged settings.json");
+        assert_eq!(
+            staged_settings.value["mcpServers"]["steery"]["httpUrl"],
+            json!("http://127.0.0.1:7777/mcp")
+        );
+        for hook in super::super::hooks::table() {
+            assert_eq!(
+                staged_settings.value["hooks"][&hook.event][0]["hooks"][0]["command"],
+                json!(format!("/opt/steery/hook {} || true", hook.event))
+            );
+        }
+        assert!(
+            isolated
+                .entries
+                .iter()
+                .any(|entry| entry.path == staged_hook_file(&steery_config))
+        );
+        assert!(
+            isolated
+                .entries
+                .iter()
+                .any(|entry| entry.path == staged_door_file(&steery_config))
+        );
+        assert!(
+            isolated
+                .entries
+                .iter()
+                .any(|entry| entry.path == staged_skill_file(&steery_config))
+        );
         let _ = std::fs::remove_dir_all(&place);
     }
 }

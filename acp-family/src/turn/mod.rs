@@ -74,6 +74,7 @@ pub enum Told {
     Prompt,
     /// Into the running turn, through [`STEERING`]; where no turn runs any more, as one
     /// more `session/prompt`. The harness refuses a second prompt while one runs.
+    #[allow(dead_code)]
     Steer,
     /// As one prompt once the harness has answered every prompt: it refuses a second prompt
     /// while one runs, and has no stable way to steer words into the running turn. The

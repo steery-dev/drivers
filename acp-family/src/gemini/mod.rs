@@ -36,10 +36,13 @@ pub struct Driver {
     listed: Mutex<Vec<harness::Model>>,
 }
 
-/// The person's home, Gemini's root, and what was read of its chat files.
+/// The person's home, Gemini's root, Steery's config folder, negotiated protocol, and
+/// what was read of Gemini's chat files.
 pub(crate) struct Place {
     pub home: PathBuf,
     pub root: PathBuf,
+    pub config: PathBuf,
+    pub protocol: u32,
     store: store::Store,
 }
 
@@ -133,11 +136,16 @@ impl Driver {
 
 impl Program for Driver {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_driver_common::program::protocol(&params.protocol)
-            .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
+        let protocol = steery_driver_common::program::protocol_track_external(
+            &params.protocol,
+            steery_driver_common::program::protocol,
+        )
+        .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
         let root = root(&params.home);
         let _ = self.place.set(Place {
             home: params.home.clone(),
+            config: params.config.clone(),
+            protocol,
             store: store::Store::new(&root),
             root,
         });
@@ -173,7 +181,16 @@ impl Program for Driver {
                 ))
             }
             method::SETUP_PLAN => {
-                result(setup::plan(&self.place()?.root, steery_sdk::params(params)?).await)
+                let place = self.place()?;
+                result(
+                    setup::plan(
+                        &place.root,
+                        &place.config,
+                        steery_sdk::params(params)?,
+                        place.protocol,
+                    )
+                    .await,
+                )
             }
             method::MCP_LIST => {
                 let place = self.place()?;
@@ -216,6 +233,7 @@ impl Program for Driver {
                 let place = self.place()?;
                 result(drive::start(
                     &place.root,
+                    &place.config,
                     &place.store,
                     &listed,
                     steery_sdk::params(params)?,
@@ -235,10 +253,14 @@ impl Program for Driver {
             method::RECEIPT_FIND => {
                 result(drive::find(self.store()?, &steery_sdk::params(params)?)?)
             }
-            method::TERMINAL => result(drive::terminal(
-                self.store()?,
-                &steery_sdk::params(params)?,
-            )?),
+            method::TERMINAL => {
+                let place = self.place()?;
+                result(drive::terminal(
+                    &place.config,
+                    &place.store,
+                    &steery_sdk::params(params)?,
+                )?)
+            }
             _ => Err(Error::Unknown),
         }
     }

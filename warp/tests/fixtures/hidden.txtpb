@@ -1,3 +1,0 @@
-id: "task-hidden"
-description: "Summarize the diff"
-messages { id: "h1" request_id: "rh1" timestamp { seconds: 1794650050 nanos: 250000000 } system_query { } }

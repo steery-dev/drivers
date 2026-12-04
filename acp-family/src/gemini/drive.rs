@@ -165,8 +165,15 @@ pub fn idle(store: &Store, held: &Held) -> Sampled {
 /// `start`: the launch plan of a turn ([`shared::launch`]), kept past its words behind the
 /// door whose address setup wrote. Gemini has no fork, no hand-over and no thinking level an
 /// ACP client can pick; a model its last list (`listed`) does not have is refused before
-/// anything runs.
-pub fn start(root: &Path, store: &Store, listed: &[Model], start: Start) -> Result<Launch, Error> {
+/// anything runs. When `track_external` is false, Steery's staged `settings.json` is passed
+/// per launch through `GEMINI_CLI_SYSTEM_DEFAULTS_PATH`.
+pub fn start(
+    root: &Path,
+    config: &Path,
+    store: &Store,
+    listed: &[Model],
+    start: Start,
+) -> Result<Launch, Error> {
     if matches!(start.act, Act::Fork | Act::Hand) {
         return Err(Error::refused(
             refusal::SELECTION_UNSUPPORTED,
@@ -180,25 +187,112 @@ pub fn start(root: &Path, store: &Store, listed: &[Model], start: Start) -> Resu
         ));
     }
     shared::offered("Gemini CLI", listed, start.model.as_deref(), None)?;
-    let door_file = super::setup::door_file(root);
-    let door = shared::hook(&door_file).ok_or_else(|| {
-        Error::refused(
-            refusal::NO_DOOR,
-            format!(
-                "{} names no door: Steery's setup has not run for Gemini CLI",
-                door_file.display()
-            ),
-        )
-    })?;
+    let staged_door = super::setup::staged_door_file(config);
+    let global_door = super::setup::door_file(root);
+    let door = shared::hook(&staged_door)
+        .or_else(|| shared::hook(&global_door))
+        .ok_or_else(|| {
+            Error::refused(
+                refusal::NO_DOOR,
+                format!(
+                    "{} names no door: Steery's setup has not run for Gemini CLI",
+                    staged_door.display()
+                ),
+            )
+        })?;
+    let hook = shared::hook(&super::setup::staged_hook_file(config))
+        .or_else(|| shared::hook(&super::setup::hook_file(root)));
+    let env = launch_env(config, Some(&start.folder));
     shared::launch(
         "Gemini CLI",
         super::binary().as_deref(),
         start,
         |id| store.files(id).map(|(_, cwd)| cwd),
-        shared::hook(&super::setup::hook_file(root)),
+        hook,
         Some(door),
-        BTreeMap::new(),
+        env,
     )
+}
+
+/// Environment variables injected into a Steery-started Gemini CLI process when running in
+/// isolated mode (`track_external == false`): points `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` at
+/// Steery's staged settings (merging with any pre-existing system defaults file when present).
+fn launch_env(config: &Path, turn_folder: Option<&Path>) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    let staged = super::setup::staged_settings_file(config);
+    if !staged.is_file() {
+        return env;
+    }
+    let chosen = merged_system_defaults(&staged, turn_folder).unwrap_or(staged);
+    env.insert(
+        "GEMINI_CLI_SYSTEM_DEFAULTS_PATH".into(),
+        chosen.to_string_lossy().into_owned(),
+    );
+    env
+}
+
+/// If the host already has a Gemini system-defaults file (different from `staged`), merge
+/// Steery's `mcpServers` and `hooks` on top of it into `turn_folder/gemini-system-defaults.json`
+/// so pre-existing enterprise defaults are never clobbered.
+fn merged_system_defaults(staged: &Path, turn_folder: Option<&Path>) -> Option<PathBuf> {
+    let folder = turn_folder?;
+    let (_, existing_path) = super::mcp::system();
+    if existing_path == staged || !existing_path.is_file() {
+        return None;
+    }
+    let mut base = super::mcp::settings(&existing_path);
+    let overlay = super::mcp::settings(staged);
+    merge_settings(&mut base, &overlay);
+    let _ = std::fs::create_dir_all(folder);
+    let out = folder.join("gemini-system-defaults.json");
+    let bytes = serde_json::to_vec_pretty(&base).ok()?;
+    std::fs::write(&out, bytes).ok()?;
+    Some(out)
+}
+
+fn merge_settings(base: &mut Value, overlay: &Value) {
+    let Some(base_obj) = base.as_object_mut() else {
+        return;
+    };
+    let Some(overlay_obj) = overlay.as_object() else {
+        return;
+    };
+    if let Some(servers) = overlay_obj.get("mcpServers").and_then(Value::as_object) {
+        let entry = base_obj
+            .entry("mcpServers")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if !entry.is_object() {
+            *entry = Value::Object(serde_json::Map::new());
+        }
+        if let Some(target) = entry.as_object_mut() {
+            for (k, v) in servers {
+                target.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    if let Some(hooks) = overlay_obj.get("hooks").and_then(Value::as_object) {
+        let entry = base_obj
+            .entry("hooks")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if !entry.is_object() {
+            *entry = Value::Object(serde_json::Map::new());
+        }
+        if let Some(target) = entry.as_object_mut() {
+            for (event, list) in hooks {
+                let Some(items) = list.as_array() else {
+                    continue;
+                };
+                let existing = target
+                    .entry(event.clone())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if let Some(arr) = existing.as_array_mut() {
+                    arr.extend(items.iter().cloned());
+                } else {
+                    *existing = Value::Array(items.clone());
+                }
+            }
+        }
+    }
 }
 
 /// A point in a conversation's newest chat file: its identity and the end of its last
@@ -282,13 +376,24 @@ pub fn find(store: &Store, find: &ReceiptFind) -> Result<Receipt, Error> {
     })
 }
 
-/// `terminal`: Gemini's own window on the conversation, in the folder it ran in.
-pub fn terminal(store: &Store, terminal: &Terminal) -> Result<TerminalCommand, Error> {
+/// `terminal`: Gemini's own window on the conversation, in the folder it ran in. When
+/// Steery staged isolated settings under `config`, injects `GEMINI_CLI_SYSTEM_DEFAULTS_PATH`
+/// for that terminal window alone.
+pub fn terminal(config: &Path, store: &Store, terminal: &Terminal) -> Result<TerminalCommand, Error> {
     let (_, cwd) = store.files(&terminal.external_id)?;
     let cwd = cwd.unwrap_or_else(|| terminal.cwd.clone());
+    let staged = super::setup::staged_settings_file(config);
+    let prefix = if staged.is_file() {
+        format!(
+            "GEMINI_CLI_SYSTEM_DEFAULTS_PATH={} ",
+            quoted(&staged.to_string_lossy())
+        )
+    } else {
+        String::new()
+    };
     Ok(TerminalCommand {
         command: format!(
-            "cd {} && gemini --resume {}",
+            "cd {} && {prefix}gemini --resume {}",
             quoted(&cwd.to_string_lossy()),
             quoted(&terminal.external_id)
         ),
@@ -335,4 +440,47 @@ pub fn permission(store: &Store, read: &HookRead) -> Result<HookMoment, Error> {
 /// One literal POSIX shell word.
 fn quoted(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_env_injects_staged_defaults_when_present() {
+        let dir = std::env::temp_dir().join(format!("steery-gemini-drive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = dir.join("config");
+        assert!(launch_env(&config, None).is_empty());
+
+        let staged = super::super::setup::staged_settings_file(&config);
+        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        std::fs::write(
+            &staged,
+            r#"{"mcpServers":{"steery":{"httpUrl":"http://127.0.0.1:1/mcp"}}}"#,
+        )
+        .unwrap();
+
+        let env = launch_env(&config, None);
+        assert_eq!(
+            env.get("GEMINI_CLI_SYSTEM_DEFAULTS_PATH").map(String::as_str),
+            Some(staged.to_string_lossy().as_ref())
+        );
+
+        let mut base = json!({
+            "mcpServers": {"corp": {"httpUrl": "https://corp.example/mcp"}},
+            "hooks": {"BeforeTool": [{"hooks": [{"name": "corp"}]}]}
+        });
+        let overlay = json!({
+            "mcpServers": {"steery": {"httpUrl": "http://127.0.0.1:1/mcp"}},
+            "hooks": {"BeforeTool": [{"hooks": [{"name": "steery"}]}], "SessionStart": [{"hooks": [{"name": "steery"}]}]}
+        });
+        merge_settings(&mut base, &overlay);
+        assert!(base["mcpServers"]["corp"].is_object());
+        assert!(base["mcpServers"]["steery"].is_object());
+        assert_eq!(base["hooks"]["BeforeTool"].as_array().unwrap().len(), 2);
+        assert_eq!(base["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
