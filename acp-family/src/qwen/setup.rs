@@ -232,6 +232,7 @@ mod tests {
             timeout: 600,
             trusts: vec!["/home/daytona/work".into()],
             ask: Vec::new(),
+            track_external: false,
         };
         let planned = found(QWEN.into(), &root, setup).await;
         let found = planned.found.unwrap();

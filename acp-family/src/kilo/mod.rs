@@ -30,10 +30,11 @@ pub struct Driver {
     listed: Mutex<Vec<harness::Model>>,
 }
 
-/// The protocol the driver picked, the person's home, and Kilo's database.
+/// The protocol the driver picked, the person's home, Steery's config folder, and Kilo's database.
 struct Place {
     protocol: u32,
     home: PathBuf,
+    steery_config: PathBuf,
     store: store::Store,
 }
 
@@ -105,11 +106,15 @@ impl Driver {
 
 impl Program for Driver {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_driver_common::program::protocol(&params.protocol)
-            .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
+        let protocol = steery_driver_common::program::protocol_track_external(
+            &params.protocol,
+            steery_driver_common::program::protocol,
+        )
+        .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
         let _ = self.place.set(Place {
             protocol,
             home: params.home.clone(),
+            steery_config: params.config.clone(),
             store: store::Store::new(&params.home),
         });
         self.changes.picked(self.place()?.protocol);
@@ -131,7 +136,9 @@ impl Program for Driver {
                     &place.home,
                     store.data(),
                     store.config(),
+                    &place.steery_config,
                     steery_sdk::params(params)?,
+                    place.protocol,
                 )
                 .await?,
             ),
@@ -161,6 +168,7 @@ impl Program for Driver {
             method::START => result(drive::start(
                 setup::binary(&place.home).as_deref(),
                 store,
+                &place.steery_config,
                 &self.listed.lock().unwrap_or_else(|e| e.into_inner()),
                 steery_sdk::params(params)?,
             )?),

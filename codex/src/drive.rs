@@ -40,6 +40,7 @@ const WATCH_AFTER: [u64; 8] = [500, 1_000, 2_000, 4_000, 8_000, 15_000, 30_000, 
 /// What drive needs: Codex's home and conversations, its binary, and the followers.
 pub struct Drive {
     pub home: PathBuf,
+    pub config: PathBuf,
     pub store: Arc<Store>,
     pub followers: Arc<Followers>,
 }
@@ -294,6 +295,7 @@ impl Drive {
             thinking: start.thinking,
             inbox: Some(start.folder.join("inbox")),
             bare: start.bare.map(|bare| bare.system),
+            steery_config: Some(self.config.clone()),
         };
         let mut argv = vec![program.to_string_lossy().into_owned(), "turn".to_owned()];
         argv.extend(asked.args());

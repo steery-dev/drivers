@@ -4,17 +4,30 @@
 //! `settings.json`, each added beside the person's own hooks on that event. Where `needs`
 //! (protocol 5) and Claude Code is not signed in, its sign-in ([`crate::sign_in::need`]).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use steery_driver_common::program::{release_within, version};
 use steery_driver_common::signed::{Known, sure};
 use steery_sdk::Error;
 use steery_sdk::wire::harness::{Entry, Format, Found, Need, Part, Planned, Setup};
 
+/// Steery-owned folder holding per-launch Claude Code files (`mcp.json`, `SKILL.md`,
+/// `hooks.json`) so Steery-started turns work with zero files in `~/.claude` when
+/// `track_external` is false.
+pub(crate) fn launch_dir(config: &Path) -> PathBuf {
+    config.join("claude-code")
+}
+
 /// The plan for this machine; with its needs where the protocol picked has them, and the
 /// sign-in again where the person asked and the protocol picked is 15 or newer.
-pub async fn plan(home: &Path, root: &Path, setup: Setup, protocol: u32) -> Result<Planned, Error> {
+pub async fn plan(
+    home: &Path,
+    root: &Path,
+    config: &Path,
+    setup: Setup,
+    protocol: u32,
+) -> Result<Planned, Error> {
     let Some(binary) = crate::binary() else {
         let (install, refused) = match crate::install() {
             Ok(install) => (Some(install), None),
@@ -56,7 +69,7 @@ pub async fn plan(home: &Path, root: &Path, setup: Setup, protocol: u32) -> Resu
             root: root.to_owned(),
         }),
         refused: None,
-        entries: entries(home, root, &setup, protocol),
+        entries: entries(home, root, config, &setup, protocol),
         notes,
         install: None,
         needs,
@@ -64,50 +77,94 @@ pub async fn plan(home: &Path, root: &Path, setup: Setup, protocol: u32) -> Resu
 }
 
 /// Every entry, in the order Claude Code reads them, under the protocol `picked`.
-fn entries(home: &Path, root: &Path, setup: &Setup, picked: u32) -> Vec<Entry> {
+///
+/// Steery always writes per-launch files (`mcp.json`, `SKILL.md`, `hooks.json`) under
+/// Steery's own `config` folder. Global entries in `~/.claude.json`, `~/.claude/skills/`, and
+/// `~/.claude/settings.json` are written only when `should_track_external` is true.
+fn entries(home: &Path, root: &Path, config: &Path, setup: &Setup, picked: u32) -> Vec<Entry> {
     let state = crate::state_file(home, root);
-    let mut entries = vec![
-        // A per-server `timeout`, in milliseconds, is at once the bound on one call and the
-        // floor of Claude Code's idle watchdog on an `http` server. Claude Code reads no
-        // per-conversation headers from this file.
-        Entry {
-            path: state.clone(),
+    let external = steery_driver_common::program::should_track_external(picked, setup.track_external);
+    // A per-server `timeout`, in milliseconds, is at once the bound on one call and the
+    // floor of Claude Code's idle watchdog on an `http` server. Claude Code reads no
+    // per-conversation headers from this file.
+    let mcp_server = json!({
+        "type": "http",
+        "url": setup.mcp_url,
+        "timeout": u64::from(setup.timeout) * 1_000,
+    });
+    let hook_entry = |event_name: &str, waits: u32| {
+        json!({
+            "matcher": "",
+            "hooks": [{
+                "type": "command",
+                "command": format!("{} {} || true", setup.hook, event_name),
+                "timeout": waits,
+            }],
+        })
+    };
+    let launch = launch_dir(config);
+    let hooks_map: Map<String, Value> = crate::hooks::declared(picked)
+        .map(|(event, _)| {
+            (
+                event.name.to_owned(),
+                Value::Array(vec![hook_entry(event.name, event.waits)]),
+            )
+        })
+        .collect();
+    let mut entries = Vec::new();
+    if external {
+        entries.extend([
+            Entry {
+                path: state.clone(),
+                format: Format::Json,
+                at: Some(format!("/mcpServers/{}", crate::STEERY)),
+                value: mcp_server.clone(),
+                carries: vec![Part::Mcp],
+            },
+            Entry {
+                path: root.join("skills").join(crate::STEERY).join("SKILL.md"),
+                format: Format::Text,
+                at: None,
+                value: json!(setup.skill),
+                carries: vec![Part::Skill],
+            },
+        ]);
+        // One group per event, matching every tool, beside whatever the person hooked there.
+        // Claude Code hands the command to a shell, and reads a non-zero exit as a hook that
+        // failed — some events by refusing the call about to run — so a hook whose command
+        // cannot run (a machine mid-upgrade, a filled disk) says nothing instead.
+        let settings = root.join("settings.json");
+        entries.extend(crate::hooks::declared(picked).map(|(event, _)| Entry {
+            path: settings.clone(),
             format: Format::Json,
-            at: Some(format!("/mcpServers/{}", crate::STEERY)),
-            value: json!({
-                "type": "http",
-                "url": setup.mcp_url,
-                "timeout": u64::from(setup.timeout) * 1_000,
-            }),
+            at: Some(format!("/hooks/{}/-", event.name)),
+            value: hook_entry(event.name, event.waits),
+            carries: vec![Part::Hooks],
+        }));
+    }
+    entries.extend([
+        Entry {
+            path: launch.join("mcp.json"),
+            format: Format::Json,
+            at: None,
+            value: json!({ "mcpServers": { crate::STEERY: mcp_server } }),
             carries: vec![Part::Mcp],
         },
         Entry {
-            path: root.join("skills").join(crate::STEERY).join("SKILL.md"),
+            path: launch.join("SKILL.md"),
             format: Format::Text,
             at: None,
             value: json!(setup.skill),
             carries: vec![Part::Skill],
         },
-    ];
-    // One group per event, matching every tool, beside whatever the person hooked there.
-    // Claude Code hands the command to a shell, and reads a non-zero exit as a hook that
-    // failed — some events by refusing the call about to run — so a hook whose command
-    // cannot run (a machine mid-upgrade, a filled disk) says nothing instead.
-    let settings = root.join("settings.json");
-    entries.extend(crate::hooks::declared(picked).map(|(event, _)| Entry {
-        path: settings.clone(),
-        format: Format::Json,
-        at: Some(format!("/hooks/{}/-", event.name)),
-        value: json!({
-            "matcher": "",
-            "hooks": [{
-                "type": "command",
-                "command": format!("{} {} || true", setup.hook, event.name),
-                "timeout": event.waits,
-            }],
-        }),
-        carries: vec![Part::Hooks],
-    }));
+        Entry {
+            path: launch.join("hooks.json"),
+            format: Format::Json,
+            at: None,
+            value: Value::Object(hooks_map),
+            carries: vec![Part::Hooks],
+        },
+    ]);
     // Claude Code starts a background session only in a folder its person trusted, or one
     // under it: on a host made for its conversations nobody opens a terminal to answer
     // that, so the folders the runtime names are trusted as their person would.
@@ -163,6 +220,7 @@ mod tests {
             timeout: 120,
             trusts: Vec::new(),
             ask: Vec::new(),
+            track_external: false,
         }
     }
 
@@ -239,7 +297,8 @@ mod tests {
     #[test]
     fn claude_code_is_pointed_at_the_local_server_in_its_own_spelling() {
         let home = Path::new("/home/a");
-        let entries = entries(home, &home.join(".claude"), &setup(), steery_sdk::WORDS);
+        let cfg = Path::new("/home/a/.config/steery");
+        let entries = entries(home, &home.join(".claude"), cfg, &setup(), steery_sdk::WORDS);
         let mcp = &entries[0];
         assert_eq!(mcp.path, home.join(".claude.json"));
         assert_eq!(mcp.at.as_deref(), Some("/mcpServers/steery"));
@@ -247,11 +306,52 @@ mod tests {
             mcp.value,
             json!({"type": "http", "url": "http://127.0.0.1:7777/mcp", "timeout": 120_000})
         );
-        let moved = super::entries(home, Path::new("/srv/claude"), &setup(), steery_sdk::WORDS);
+        let moved = super::entries(
+            home,
+            Path::new("/srv/claude"),
+            cfg,
+            &setup(),
+            steery_sdk::WORDS,
+        );
         assert_eq!(moved[0].path, Path::new("/srv/claude/.claude.json"));
         assert_eq!(
             moved[1].path,
             Path::new("/srv/claude/skills/steery/SKILL.md")
+        );
+        // Protocol 20 with track_external=false writes only under Steery's own config folder.
+        let isolated = super::entries(
+            home,
+            &home.join(".claude"),
+            cfg,
+            &setup(),
+            steery_sdk::TRACK_EXTERNAL,
+        );
+        assert_eq!(isolated.len(), 3);
+        assert!(isolated.iter().all(|entry| entry.path.starts_with(cfg)));
+        assert!(isolated.iter().any(|entry| entry.path == cfg.join("claude-code/mcp.json")));
+        assert!(isolated.iter().any(|entry| entry.path == cfg.join("claude-code/SKILL.md")));
+        assert!(isolated.iter().any(|entry| entry.path == cfg.join("claude-code/hooks.json")));
+        // Protocol 20 with track_external=true writes global entries too.
+        let tracked = super::entries(
+            home,
+            &home.join(".claude"),
+            cfg,
+            &Setup {
+                track_external: true,
+                ..setup()
+            },
+            steery_sdk::TRACK_EXTERNAL,
+        );
+        assert!(tracked.iter().any(|entry| entry.path == home.join(".claude.json")));
+        assert!(
+            tracked
+                .iter()
+                .any(|entry| entry.path == home.join(".claude/skills/steery/SKILL.md"))
+        );
+        assert!(
+            tracked
+                .iter()
+                .any(|entry| entry.path == home.join(".claude/settings.json"))
         );
     }
 
@@ -262,11 +362,12 @@ mod tests {
     #[test]
     fn what_setup_writes_is_what_the_command_reads() {
         let root = Path::new("/home/a/.claude");
+        let cfg = Path::new("/home/a/.config/steery");
         for picked in [steery_sdk::BARE, steery_sdk::WORDS] {
-            let entries = entries(Path::new("/home/a"), root, &setup(), picked);
+            let entries = entries(Path::new("/home/a"), root, cfg, &setup(), picked);
             let hooked: Vec<&Entry> = entries
                 .iter()
-                .filter(|entry| entry.carries == [Part::Hooks])
+                .filter(|entry| entry.path == root.join("settings.json"))
                 .collect();
             let table = crate::hooks::table(picked);
             assert_eq!(hooked.len(), table.len());
@@ -297,8 +398,9 @@ mod tests {
     fn only_the_folders_the_runtime_names_are_trusted() {
         let home = Path::new("/home/daytona");
         let root = home.join(".claude");
+        let cfg = home.join(".config/steery");
         let trusted = |setup: &Setup| -> Vec<Entry> {
-            entries(home, &root, setup, steery_sdk::WORDS)
+            entries(home, &root, &cfg, setup, steery_sdk::WORDS)
                 .into_iter()
                 .filter(|entry| entry.carries.is_empty())
                 .collect()

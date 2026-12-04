@@ -30,6 +30,21 @@ const LOADER: &str = include_str!("../plugin/loader.ts");
 /// Steery's MCP server, as the entries name it.
 const SERVER: &str = "steery";
 
+/// The extension path `drive::start` passes to `-e` for a Steery-started turn:
+/// - for omp normal turns: `<config>/extension/omp-pkg` (a directory loaded as an OMP
+///   extension package, bringing both `index.ts` and unprefixed `.mcp.json`);
+/// - for omp bare turns: `<config>/extension/omp-pkg/index.ts` (the door extension alone,
+///   no MCP);
+/// - for pi turns: `<config>/extension/pi-loader.ts` (the door extension, which registers
+///   MCP unless `--steery-bare` is set).
+pub(crate) fn launch_extension(harness: Harness, config: &Path, bare: bool) -> PathBuf {
+    match (harness, bare) {
+        (Harness::Omp, false) => config.join("extension/omp-pkg"),
+        (Harness::Omp, true) => config.join("extension/omp-pkg/index.ts"),
+        (Harness::Pi, _) => config.join("extension/pi-loader.ts"),
+    }
+}
+
 /// The plan for this machine, under the protocol `picked`. Whether the release found is one
 /// Steery speaks to is the runtime's to say, from `initialize`'s minimum.
 pub async fn plan(
@@ -108,18 +123,10 @@ pub async fn plan(
     let copy = config
         .join("extension")
         .join(format!("{}-{}.ts", harness.id(), &digest[..16]));
+    let loader = LOADER.replace("__STEERY_CURRENT__", literal(&named)?);
+    let external = steery_driver_common::program::should_track_external(picked, setup.track_external);
+    let omp_mcp = json!({ "type": "http", "url": setup.mcp_url, "timeout": 0 });
     let mut entries = Vec::new();
-    if harness == Harness::Omp {
-        // omp documents `timeout: 0` as turning its client's MCP timeout off; a process-wide
-        // `OMP_MCP_TIMEOUT_MS` still takes precedence, and Steery sets that for nobody.
-        entries.push(Entry {
-            path: root.join("mcp.json"),
-            format: Format::Json,
-            at: Some(format!("/mcpServers/{SERVER}")),
-            value: json!({ "type": "http", "url": setup.mcp_url, "timeout": 0 }),
-            carries: vec![Part::Mcp],
-        });
-    }
     entries.extend([
         Entry {
             path: skill,
@@ -127,13 +134,6 @@ pub async fn plan(
             at: None,
             value: json!(setup.skill),
             carries: vec![Part::Skill],
-        },
-        Entry {
-            path: root.join("extensions/steery.ts"),
-            format: Format::Text,
-            at: None,
-            value: json!(LOADER.replace("__STEERY_CURRENT__", literal(&named)?)),
-            carries: vec![Part::Plugin],
         },
         Entry {
             path: named.clone(),
@@ -153,6 +153,53 @@ pub async fn plan(
             },
         },
     ]);
+    match harness {
+        Harness::Omp => {
+            entries.push(Entry {
+                path: config.join("extension/omp-pkg/index.ts"),
+                format: Format::Text,
+                at: None,
+                value: json!(loader),
+                carries: vec![Part::Plugin],
+            });
+            entries.push(Entry {
+                path: config.join("extension/omp-pkg/.mcp.json"),
+                format: Format::Json,
+                at: None,
+                value: json!({ "mcpServers": { SERVER: omp_mcp } }),
+                carries: vec![Part::Mcp],
+            });
+        }
+        Harness::Pi => {
+            entries.push(Entry {
+                path: config.join("extension/pi-loader.ts"),
+                format: Format::Text,
+                at: None,
+                value: json!(loader),
+                carries: vec![Part::Plugin],
+            });
+        }
+    }
+    if external {
+        if harness == Harness::Omp {
+            // omp documents `timeout: 0` as turning its client's MCP timeout off; a process-wide
+            // `OMP_MCP_TIMEOUT_MS` still takes precedence, and Steery sets that for nobody.
+            entries.push(Entry {
+                path: root.join("mcp.json"),
+                format: Format::Json,
+                at: Some(format!("/mcpServers/{SERVER}")),
+                value: omp_mcp,
+                carries: vec![Part::Mcp],
+            });
+        }
+        entries.push(Entry {
+            path: root.join("extensions/steery.ts"),
+            format: Format::Text,
+            at: None,
+            value: json!(loader),
+            carries: vec![Part::Plugin],
+        });
+    }
     notes.push(format!(
         "It gets {} {} itself decides when to ask and when to ask for the next instruction. \
          Nothing that Steery writes overrides that decision.",
@@ -292,6 +339,7 @@ pub(crate) mod tests {
             timeout: 120,
             trusts: Vec::new(),
             ask: Vec::new(),
+            track_external: false,
         }
     }
 
@@ -396,6 +444,11 @@ pub(crate) mod tests {
             .find(|entry| {
                 entry.path.extension().is_some_and(|ext| ext == "ts")
                     && entry.path.starts_with(dir.join("config"))
+                    && entry
+                        .path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("omp-"))
             })
             .expect("the plugin's copy");
         let source = copy.value.as_str().unwrap();
@@ -404,6 +457,60 @@ pub(crate) mod tests {
             skill.path.display()
         )));
         assert!(source.contains("const PICKED: string = \"yes\";"));
+        // Protocol 20 with track_external=false writes zero files under the harness root.
+        let isolated = runtime
+            .block_on(plan(
+                Harness::Omp,
+                &dir,
+                &dir.join("config"),
+                given(),
+                steery_sdk::TRACK_EXTERNAL,
+            ))
+            .unwrap();
+        assert!(
+            isolated
+                .entries
+                .iter()
+                .all(|entry| entry.path.starts_with(dir.join("config"))),
+            "no global harness entries when track_external is false"
+        );
+        assert!(
+            isolated
+                .entries
+                .iter()
+                .any(|entry| entry.path == dir.join("config/extension/omp-pkg/.mcp.json"))
+        );
+        assert!(
+            isolated
+                .entries
+                .iter()
+                .any(|entry| entry.path == dir.join("config/extension/omp-pkg/index.ts"))
+        );
+        // Protocol 20 with track_external=true writes global mcp.json and extensions/steery.ts.
+        let tracked = runtime
+            .block_on(plan(
+                Harness::Omp,
+                &dir,
+                &dir.join("config"),
+                Setup {
+                    track_external: true,
+                    ..given()
+                },
+                steery_sdk::TRACK_EXTERNAL,
+            ))
+            .unwrap();
+        assert!(
+            tracked
+                .entries
+                .iter()
+                .any(|entry| entry.path == shared.join("mcp.json"))
+        );
+        assert!(
+            tracked
+                .entries
+                .iter()
+                .any(|entry| entry.path == shared.join("extensions/steery.ts"))
+        );
         unsafe {
             std::env::set_var("PATH", path);
             std::env::remove_var("PI_CODING_AGENT_DIR");

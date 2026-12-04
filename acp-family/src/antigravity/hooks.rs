@@ -89,15 +89,21 @@ pub(crate) const EVENTS: [Event; 5] = [
     },
 ];
 
-/// The hooks `initialize` declares.
-pub fn table() -> Vec<Hook> {
+/// The hooks `initialize` declares, under the protocol `picked`.
+pub fn table(protocol: u32) -> Vec<Hook> {
+    let words = steery_driver_common::program::words(protocol);
     EVENTS
         .iter()
         .map(|event| Hook {
             event: event.name.to_owned(),
             kind: event.kind,
             via: Via::Command,
-            says: event.says.to_vec(),
+            says: event
+                .says
+                .iter()
+                .copied()
+                .filter(|say| !(words && *say == Says::Notice))
+                .collect(),
             waits: Some(event.waits),
             // Antigravity hands a hook no file to export a lead into.
             env: Vec::new(),

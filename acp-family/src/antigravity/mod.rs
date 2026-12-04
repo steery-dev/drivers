@@ -41,9 +41,12 @@ pub struct Driver {
     live: Arc<live::Live>,
 }
 
-/// The person's home, Antigravity's root, and what was read of its conversations.
+/// The protocol picked, the person's home, Steery's config folder, Antigravity's root, and
+/// what was read of its conversations.
 pub(crate) struct Place {
+    pub protocol: u32,
     pub home: PathBuf,
+    pub steery_config: PathBuf,
     pub root: PathBuf,
     store: store::Store,
 }
@@ -170,7 +173,7 @@ impl Driver {
                 touches: false,
             },
             // Antigravity's own hooks, and the moments of a turn this driver runs.
-            hooks: hooks::table()
+            hooks: hooks::table(protocol)
                 .into_iter()
                 .chain(crate::turn::hooks::table(protocol))
                 .collect(),
@@ -181,11 +184,16 @@ impl Driver {
 
 impl Program for Driver {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_driver_common::program::protocol(&params.protocol)
-            .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
+        let protocol = steery_driver_common::program::protocol_track_external(
+            &params.protocol,
+            steery_driver_common::program::protocol,
+        )
+        .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
         let root = root(&params.home);
         let _ = self.place.set(Place {
+            protocol,
             home: params.home.clone(),
+            steery_config: params.config.clone(),
             store: store::Store::new(&root),
             root,
         });
@@ -220,7 +228,16 @@ impl Program for Driver {
             }
             method::SETUP_PLAN => {
                 let place = self.place()?;
-                result(setup::plan(&place.home, &place.root, steery_sdk::params(params)?).await)
+                result(
+                    setup::plan(
+                        &place.home,
+                        &place.root,
+                        &place.steery_config,
+                        steery_sdk::params(params)?,
+                        place.protocol,
+                    )
+                    .await,
+                )
             }
             method::MCP_LIST => result(mcp::list(&self.place()?.home, steery_sdk::params(params)?)),
             method::HOOK_READ => {

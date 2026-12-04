@@ -274,6 +274,7 @@ fn listed(answer: &Value) -> Vec<Model> {
 pub fn start(
     opencode: Option<&Path>,
     place: &Place,
+    steery_config: &Path,
     listed: &[Model],
     start: Start,
 ) -> Result<Launch, Error> {
@@ -287,6 +288,16 @@ pub fn start(
         "OPENCODE_DB".to_owned(),
         place.db.to_string_lossy().into_owned(),
     )]);
+    let mut overlay: serde_json::Map<String, Value> =
+        if !place.config.join("plugin/steery.ts").exists() {
+            std::fs::read(super::setup::launch_config_file(steery_config))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .and_then(|value| value.as_object().cloned())
+                .unwrap_or_default()
+        } else {
+            serde_json::Map::new()
+        };
     if !start.reads.is_empty() {
         let allowed: Vec<Value> = start
             .reads
@@ -299,12 +310,16 @@ pub fn start(
                 })
             })
             .collect();
+        overlay.insert("permissions".into(), Value::Array(allowed));
+    }
+    if !overlay.is_empty() {
         env.insert(
             "OPENCODE_CONFIG_CONTENT".to_owned(),
-            json!({ "permissions": allowed }).to_string(),
+            Value::Object(overlay).to_string(),
         );
     }
-    let hook = shared::hook(&super::setup::hook_file(&place.config));
+    let hook = shared::hook(&super::setup::steery_hook_file(steery_config))
+        .or_else(|| shared::hook(&super::setup::hook_file(&place.config)));
     let store = Store::new(&place.db);
     shared::launch(
         "OpenCode",

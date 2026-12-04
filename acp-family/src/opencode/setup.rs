@@ -6,7 +6,7 @@
 //! tool unless a person denies one, so Steery's tools need no approval entry, and OpenCode
 //! runs no hook command itself.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use steery_sdk::Error;
@@ -20,10 +20,28 @@ const SERVER: &str = "steery";
 /// Steery's plugin for OpenCode, the door's address in a placeholder inside a string literal.
 const PLUGIN: &str = include_str!("../../plugin/opencode.ts");
 
-/// Steery's hook command line, which a turn runs at a permission OpenCode asks for.
-/// OpenCode reads nothing under its config folder's `steery`.
-pub(crate) fn hook_file(config: &Path) -> std::path::PathBuf {
+/// Steery's hook command line in OpenCode's global config folder (used when `track_external`
+/// is true or on older protocols).
+pub(crate) fn hook_file(config: &Path) -> PathBuf {
     config.join(SERVER).join("hook")
+}
+
+/// Steery-owned folder holding per-launch OpenCode files (`plugin`, `skills`, `hook`,
+/// `launch.json`) so Steery-started turns run with zero files in `~/.config/opencode` when
+/// `track_external` is false.
+pub(crate) fn launch_dir(steery_config: &Path) -> PathBuf {
+    steery_config.join("opencode")
+}
+
+/// Steery's hook command line stored under Steery's own config folder.
+pub(crate) fn steery_hook_file(steery_config: &Path) -> PathBuf {
+    launch_dir(steery_config).join("hook")
+}
+
+/// Per-launch OpenCode configuration overlay merged into `OPENCODE_CONFIG_CONTENT` when
+/// global OpenCode entries are absent.
+pub(crate) fn launch_config_file(steery_config: &Path) -> PathBuf {
+    launch_dir(steery_config).join("launch.json")
 }
 
 /// Steery's plugin with the door's address filled in.
@@ -38,7 +56,12 @@ fn plugin(door: &str) -> Result<String, Error> {
 
 /// The plan for this machine. Whether the release found is one Steery speaks to is the
 /// runtime's to say, from `initialize`'s minimum.
-pub(crate) async fn plan(place: &Place, setup: Setup) -> Result<Planned, Error> {
+pub(crate) async fn plan(
+    place: &Place,
+    steery_config: &Path,
+    setup: Setup,
+    protocol: u32,
+) -> Result<Planned, Error> {
     let (second, first) = place::binary(place).await;
     let Some(binary) = second else {
         let mut notes = vec![match &first {
@@ -88,46 +111,90 @@ pub(crate) async fn plan(place: &Place, setup: Setup) -> Result<Planned, Error> 
         ));
     }
     let plugin = plugin(&setup.door)?;
+    let external =
+        steery_driver_common::program::should_track_external(protocol, setup.track_external);
     let settings = place.config.join("opencode.json");
-    notes.extend(strict(&settings));
-    let entries = vec![
-        // One MCP client serves every conversation, so the entry names the harness alone and
-        // each call's `_meta` the conversation (`identity.call_meta`). OpenCode counts an MCP
-        // timeout in milliseconds.
+    if external {
+        notes.extend(strict(&settings));
+    }
+    // One MCP client serves every conversation, so the entry names the harness alone and
+    // each call's `_meta` the conversation (`identity.call_meta`). OpenCode counts an MCP
+    // timeout in milliseconds.
+    let mcp_server = json!({
+        "type": "remote",
+        "url": setup.mcp_url,
+        "headers": {"Steery-Harness": "opencode"},
+        "timeout": {"execution": u64::from(setup.timeout) * 1000},
+    });
+    let launch = launch_dir(steery_config);
+    let launch_plugin = launch.join("plugin/steery.ts");
+    let launch_skills = launch.join("skills");
+    let mut entries = vec![
         Entry {
-            path: settings,
-            format: Format::Json,
-            at: Some(format!("/mcp/servers/{SERVER}")),
-            value: json!({
-                "type": "remote",
-                "url": setup.mcp_url,
-                "headers": {"Steery-Harness": "opencode"},
-                "timeout": {"execution": u64::from(setup.timeout) * 1000},
-            }),
-            carries: vec![Part::Mcp],
-        },
-        Entry {
-            path: place.config.join("skills/steery/SKILL.md"),
+            path: launch_skills.join("steery/SKILL.md"),
             format: Format::Text,
             at: None,
             value: json!(setup.skill),
             carries: vec![Part::Skill],
         },
         Entry {
-            path: place.config.join("plugin/steery.ts"),
+            path: launch_plugin.clone(),
             format: Format::Text,
             at: None,
             value: json!(plugin),
             carries: vec![Part::Plugin],
         },
         Entry {
-            path: hook_file(&place.config),
+            path: steery_hook_file(steery_config),
             format: Format::Text,
             at: None,
             value: json!(setup.hook),
             carries: vec![Part::Hooks],
         },
+        Entry {
+            path: launch_config_file(steery_config),
+            format: Format::Json,
+            at: None,
+            value: json!({
+                "mcp": { "servers": { SERVER: mcp_server } },
+                "plugins": [format!("file://{}", launch_plugin.display())],
+                "skills": [launch_skills.to_string_lossy()],
+            }),
+            carries: vec![Part::Mcp, Part::Plugin, Part::Skill],
+        },
     ];
+    if external {
+        entries.extend([
+            Entry {
+                path: settings,
+                format: Format::Json,
+                at: Some(format!("/mcp/servers/{SERVER}")),
+                value: mcp_server,
+                carries: vec![Part::Mcp],
+            },
+            Entry {
+                path: place.config.join("skills/steery/SKILL.md"),
+                format: Format::Text,
+                at: None,
+                value: json!(setup.skill),
+                carries: vec![Part::Skill],
+            },
+            Entry {
+                path: place.config.join("plugin/steery.ts"),
+                format: Format::Text,
+                at: None,
+                value: json!(plugin),
+                carries: vec![Part::Plugin],
+            },
+            Entry {
+                path: hook_file(&place.config),
+                format: Format::Text,
+                at: None,
+                value: json!(setup.hook),
+                carries: vec![Part::Hooks],
+            },
+        ]);
+    }
     Ok(Planned {
         found: Some(Found {
             binary: binary.path,

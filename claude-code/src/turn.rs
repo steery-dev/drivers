@@ -113,6 +113,7 @@ pub struct Turn {
     pub thinking: Option<String>,
     pub reads: Vec<PathBuf>,
     pub bare: Option<String>,
+    pub steery_config: Option<PathBuf>,
 }
 
 impl Turn {
@@ -138,6 +139,9 @@ impl Turn {
         if let Some(system) = &self.bare {
             args.extend(["--bare".into(), system.clone()]);
         }
+        if let Some(config) = &self.steery_config {
+            args.extend(["--steery-config".into(), text(config)?.to_owned()]);
+        }
         Ok(args)
     }
 
@@ -162,6 +166,7 @@ impl Turn {
             thinking: None,
             reads: Vec::new(),
             bare: None,
+            steery_config: None,
         };
         while let Some(arg) = args.next() {
             let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -171,6 +176,7 @@ impl Turn {
                 "--thinking" => turn.thinking = Some(value()?),
                 "--reads" => turn.reads.push(PathBuf::from(value()?)),
                 "--bare" => turn.bare = Some(value()?),
+                "--steery-config" => turn.steery_config = Some(PathBuf::from(value()?)),
                 id if turn.id.is_none() && !id.starts_with('-') => turn.id = Some(id.to_owned()),
                 other => return Err(format!("a turn does not take the argument {other}")),
             }
@@ -318,7 +324,7 @@ pub fn run(args: impl Iterator<Item = String>) -> std::process::ExitCode {
                 let mut out = std::io::stdout();
                 let job = std::cell::OnceCell::new();
                 let signalled = tokio::select! {
-                    followed = follow(&turn, &root, bypass, &words, &job, &mut out) => {
+                    followed = follow(&turn, Path::new(&home), &root, bypass, &words, &job, &mut out) => {
                         return followed;
                     }
                     _ = term.recv() => "SIGTERM",
@@ -343,6 +349,7 @@ pub fn run(args: impl Iterator<Item = String>) -> std::process::ExitCode {
 /// the launch names it, for [`halt`].
 async fn follow(
     turn: &Turn,
+    home: &Path,
     root: &Path,
     bypass: bool,
     words: &str,
@@ -406,10 +413,34 @@ async fn follow(
         false => None,
     };
     let keyed = through_helper(key, gateway, marker, signed);
-    if kept.is_none()
-        && let Some(settings) = settings(heard.as_ref(), Some(&env), keyed)?
-    {
-        command.args(["--settings".to_owned(), settings]);
+    if kept.is_none() {
+        let isolated = turn
+            .steery_config
+            .as_deref()
+            .map(crate::setup::launch_dir);
+        let steery_hooks = isolated
+            .as_deref()
+            .and_then(|dir| load_steery_hooks(root, dir));
+        if turn.bare.is_none()
+            && let Some(dir) = isolated.as_deref()
+        {
+            let mcp = dir.join("mcp.json");
+            if !has_global_mcp(home, root) && mcp.is_file() {
+                command.args(["--mcp-config".to_owned(), text(&mcp)?.to_owned()]);
+            }
+            let skill = dir.join("SKILL.md");
+            if !root.join("skills").join(crate::STEERY).join("SKILL.md").is_file()
+                && let Ok(raw) = std::fs::read_to_string(&skill)
+                && let Some(block) = skill_block(&raw)
+            {
+                command.args(["--append-system-prompt".to_owned(), block]);
+            }
+        }
+        if let Some(settings) =
+            settings(heard.as_ref(), steery_hooks.as_ref(), Some(&env), keyed)?
+        {
+            command.args(["--settings".to_owned(), settings]);
+        }
     }
     let launch = command
         .arg("--")
@@ -831,18 +862,132 @@ fn through_helper(key: bool, gateway: bool, marker: bool, signed: Option<bool>) 
     key && (gateway || marker || signed == Some(false))
 }
 
+/// Whether global `~/.claude.json` (or `<root>/.claude.json`) already registers Steery's
+/// MCP server.
+fn has_global_mcp(home: &Path, root: &Path) -> bool {
+    std::fs::read(crate::state_file(home, root))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .is_some_and(|value| {
+            value
+                .pointer(&format!("/mcpServers/{}", crate::STEERY))
+                .is_some()
+        })
+}
+
+/// Load Steery's per-launch hooks from `<launch_dir>/hooks.json` when global
+/// `<root>/settings.json` does not already declare them, so hooks are never duplicated when
+/// `track_external` is enabled.
+fn load_steery_hooks(
+    root: &Path,
+    launch_dir: &Path,
+) -> Option<serde_json::Map<String, Value>> {
+    let hooks = std::fs::read(launch_dir.join("hooks.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|value| value.as_object().cloned())?;
+    let sample_command = hooks.values().find_map(|groups| {
+        groups
+            .as_array()?
+            .first()?
+            .pointer("/hooks/0/command")?
+            .as_str()
+    });
+    if let Some(needle) = sample_command
+        && has_global_hook_command(root, needle)
+    {
+        return None;
+    }
+    Some(hooks)
+}
+
+/// Whether `<root>/settings.json` already contains a hook running `command`.
+fn has_global_hook_command(root: &Path, command: &str) -> bool {
+    let Some(hooks) = std::fs::read(root.join("settings.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|value| value.get("hooks").and_then(Value::as_object).cloned())
+    else {
+        return false;
+    };
+    hooks.values().any(|groups| {
+        groups.as_array().is_some_and(|groups| {
+            groups.iter().any(|group| {
+                group
+                    .get("hooks")
+                    .and_then(Value::as_array)
+                    .is_some_and(|list| {
+                        list.iter()
+                            .any(|item| item.get("command").and_then(Value::as_str) == Some(command))
+                    })
+            })
+        })
+    })
+}
+
+/// Strip YAML frontmatter from `SKILL.md` and wrap the body in `<skill name="steery">…</skill>`.
+fn skill_block(text: &str) -> Option<String> {
+    let body = if let Some(rest) = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))
+    {
+        rest.find("\n---")
+            .map(|at| {
+                let after = &rest[at + 4..];
+                after
+                    .strip_prefix("\r\n")
+                    .or_else(|| after.strip_prefix('\n'))
+                    .unwrap_or(after)
+            })
+            .unwrap_or(text)
+    } else {
+        text
+    };
+    let body = body.trim();
+    (!body.is_empty()).then(|| format!("<skill name=\"steery\">\n{body}\n</skill>"))
+}
+
 /// The launch's `--settings`, none where it has nothing to say: the hooks that hand the
-/// turn's end back ([`Heard`]), Steery's variables the session's processes carry (`env`,
+/// turn's end back ([`Heard`]), merged with Steery's per-launch hooks (`steery_hooks`, when
+/// global hooks are absent), Steery's variables the session's processes carry (`env`,
 /// [`STEERY`], and [`BARE_ENV`] in a bare turn), and [`KEY_HELPER`] where the turn is
 /// `keyed`.
 fn settings(
     heard: Option<&Heard>,
+    steery_hooks: Option<&serde_json::Map<String, Value>>,
     env: Option<&serde_json::Map<String, Value>>,
     keyed: bool,
 ) -> Result<Option<String>, String> {
     let mut settings = serde_json::Map::new();
-    if let Some(heard) = heard {
-        settings.insert("hooks".into(), heard.hooks()?);
+    let mut hooks = serde_json::Map::new();
+    for source in [
+        steery_hooks.cloned(),
+        heard
+            .map(Heard::hooks)
+            .transpose()?
+            .and_then(|value| value.as_object().cloned()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for (event, entries) in source {
+            let Some(items) = entries.as_array() else {
+                continue;
+            };
+            match hooks.entry(event) {
+                serde_json::map::Entry::Vacant(slot) => {
+                    slot.insert(Value::Array(items.clone()));
+                }
+                serde_json::map::Entry::Occupied(mut slot) => {
+                    if let Some(existing) = slot.get_mut().as_array_mut() {
+                        existing.extend(items.iter().cloned());
+                    }
+                }
+            }
+        }
+    }
+    if !hooks.is_empty() {
+        settings.insert("hooks".into(), Value::Object(hooks));
     }
     if let Some(env) = env.filter(|env| !env.is_empty()) {
         settings.insert("env".into(), Value::Object(env.clone()));
@@ -1031,6 +1176,7 @@ mod tests {
             thinking: None,
             reads: Vec::new(),
             bare: None,
+            steery_config: None,
         }
     }
 
@@ -1147,20 +1293,40 @@ mod tests {
     fn a_turns_own_hooks_say_its_end_and_what_went_wrong() {
         let heard = Heard::new(now()).unwrap();
         let hooks = heard.hooks().unwrap();
-        let plain: Value =
-            serde_json::from_str(&settings(Some(&heard), None, false).unwrap().unwrap()).unwrap();
+        let plain: Value = serde_json::from_str(
+            &settings(Some(&heard), None, None, false).unwrap().unwrap(),
+        )
+        .unwrap();
         assert_eq!(plain, json!({ "hooks": hooks }));
+        // Steery's per-launch hooks merge beside Heard's Stop/StopFailure without overwriting.
+        let extra = json!({
+            "SessionStart": [{"matcher": "", "hooks": [{"type": "command", "command": "steery hook claude-code SessionStart || true", "timeout": 5}]}],
+            "Stop": [{"matcher": "", "hooks": [{"type": "command", "command": "steery hook claude-code Stop || true", "timeout": 5}]}]
+        });
+        let merged: Value = serde_json::from_str(
+            &settings(Some(&heard), extra.as_object(), None, false)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(merged["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
+        assert_eq!(merged["hooks"]["Stop"].as_array().unwrap().len(), 2);
+        assert_eq!(merged["hooks"]["StopFailure"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            skill_block("---\nname: steery\n---\nHello Steery\n").as_deref(),
+            Some("<skill name=\"steery\">\nHello Steery\n</skill>")
+        );
         // Steery's variables go to the one session the launch starts, in its own settings.
         let given = json!({"STEERY_STARTED": "7:turn@t-1"});
         let carried: Value = serde_json::from_str(
-            &settings(Some(&heard), given.as_object(), false)
+            &settings(Some(&heard), None, given.as_object(), false)
                 .unwrap()
                 .unwrap(),
         )
         .unwrap();
         assert_eq!(carried, json!({ "hooks": hooks, "env": given }));
         assert_eq!(
-            settings(None, Some(&serde_json::Map::new()), false).unwrap(),
+            settings(None, None, Some(&serde_json::Map::new()), false).unwrap(),
             None
         );
         for end in ENDS {
@@ -1321,6 +1487,7 @@ mod tests {
         let error = follow(
             &continued,
             dir.path(),
+            dir.path(),
             false,
             "go",
             &Default::default(),
@@ -1340,6 +1507,7 @@ mod tests {
         crate::tests::stand_in(&binary, &script("[]", &copy));
         let error = follow(
             &continued,
+            dir.path(),
             dir.path(),
             false,
             "go",
@@ -1384,6 +1552,7 @@ mod tests {
             let error = follow(
                 &other,
                 dir.path(),
+                dir.path(),
                 false,
                 "go",
                 &Default::default(),
@@ -1405,6 +1574,7 @@ mod tests {
         };
         follow(
             &same,
+            dir.path(),
             dir.path(),
             false,
             "go",
@@ -1460,7 +1630,15 @@ mod tests {
             ..turn(Act::New, None, false)
         };
         let mut out = Vec::new();
-        follow(&new, dir.path(), false, "go", &Default::default(), &mut out)
+        follow(
+            &new,
+            dir.path(),
+            dir.path(),
+            false,
+            "go",
+            &Default::default(),
+            &mut out,
+        )
             .await
             .expect("the turn is followed to its end");
         restore.await.unwrap();

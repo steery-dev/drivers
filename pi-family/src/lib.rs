@@ -98,9 +98,14 @@ impl Driver {
 
 impl Program for Driver {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_driver_common::program::protocol_call_error(
+        let protocol = steery_driver_common::program::protocol_track_external(
             &params.protocol,
-            steery_driver_common::program::protocol_words,
+            |offered| {
+                steery_driver_common::program::protocol_call_error(
+                    offered,
+                    steery_driver_common::program::protocol_words,
+                )
+            },
         )
         .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
         let harness = self.harness;
@@ -219,15 +224,19 @@ impl Program for Driver {
                         .await?,
                 )
             }
-            method::START => result(
-                drive::start(
-                    &self.place()?.home,
-                    self.store()?,
-                    &self.catalog,
-                    steery_sdk::params(params)?,
+            method::START => {
+                let place = self.place()?;
+                result(
+                    drive::start(
+                        &place.home,
+                        &place.config,
+                        self.store()?,
+                        &self.catalog,
+                        steery_sdk::params(params)?,
+                    )
+                    .await?,
                 )
-                .await?,
-            ),
+            }
             method::TURN_READ => result(drive::read(harness, steery_sdk::params(params)?)),
             method::RECEIPT_MARK => {
                 result(drive::mark(self.store()?, steery_sdk::params(params)?)?)

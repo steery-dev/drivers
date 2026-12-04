@@ -315,7 +315,9 @@ mod tests {
         let root = super::super::root(&home);
         std::fs::create_dir_all(&root).unwrap();
         let place = Place {
+            protocol: steery_sdk::TRACK_EXTERNAL,
             home: home.clone(),
+            steery_config: home.join(".config/steery"),
             root: root.clone(),
             store: Store::new(&root),
         };

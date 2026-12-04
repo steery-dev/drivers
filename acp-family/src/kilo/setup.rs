@@ -26,10 +26,28 @@ pub fn binary(home: &Path) -> Option<PathBuf> {
     program::on_path("kilo").or_else(|| program::executable(home.join(".kilo/bin/kilo")))
 }
 
-/// Steery's hook command line, which a turn runs at a permission Kilo asks for. Kilo reads
-/// nothing under its config folder's `steery`.
+/// Steery's hook command line in Kilo's global config folder (used when `track_external` is
+/// true or on older protocols).
 pub fn hook_file(config: &Path) -> PathBuf {
     config.join(STEERY).join("hook")
+}
+
+/// Steery-owned folder holding per-launch Kilo files (`plugin`, `skills`, `hook`,
+/// `launch.json`) so Steery-started turns run with zero files in `~/.config/kilo` when
+/// `track_external` is false.
+pub fn launch_dir(steery_config: &Path) -> PathBuf {
+    steery_config.join("kilo")
+}
+
+/// Steery's hook command line stored under Steery's own config folder.
+pub fn steery_hook_file(steery_config: &Path) -> PathBuf {
+    launch_dir(steery_config).join("hook")
+}
+
+/// Per-launch Kilo configuration overlay merged into `KILO_CONFIG_CONTENT` when global Kilo
+/// entries are absent.
+pub fn launch_config_file(steery_config: &Path) -> PathBuf {
+    launch_dir(steery_config).join("launch.json")
 }
 
 /// Steery's plugin with the door's address filled in.
@@ -42,7 +60,14 @@ fn plugin(door: &str) -> Result<String, Error> {
     Ok(PLUGIN.replace("__STEERY_DOOR__", door))
 }
 
-pub async fn plan(home: &Path, data: &Path, config: &Path, asked: Setup) -> Result<Planned, Error> {
+pub async fn plan(
+    home: &Path,
+    data: &Path,
+    config: &Path,
+    steery_config: &Path,
+    asked: Setup,
+    protocol: u32,
+) -> Result<Planned, Error> {
     let Some(binary) = binary(home) else {
         return Ok(Planned {
             install: Some(Install {
@@ -77,14 +102,54 @@ pub async fn plan(home: &Path, data: &Path, config: &Path, asked: Setup) -> Resu
         });
     };
     let plugin = plugin(&asked.door)?;
-    Ok(Planned {
-        found: Some(Found {
-            binary,
-            release,
-            root: data.to_path_buf(),
-        }),
-        refused: None,
-        entries: vec![
+    let external = program::should_track_external(protocol, asked.track_external);
+    // One MCP client serves every conversation of a Kilo process, so no header can name a
+    // conversation.
+    let mcp_server = json!({
+        "type": "remote",
+        "url": asked.mcp_url,
+        "oauth": false,
+        "timeout": u64::from(asked.timeout) * 1000,
+    });
+    let launch = launch_dir(steery_config);
+    let launch_plugin = launch.join("plugin/steery.ts");
+    let launch_skills = launch.join("skills");
+    let mut entries = vec![
+        Entry {
+            path: launch_skills.join(STEERY).join("SKILL.md"),
+            format: Format::Text,
+            at: None,
+            value: json!(asked.skill),
+            carries: vec![Part::Skill],
+        },
+        Entry {
+            path: launch_plugin.clone(),
+            format: Format::Text,
+            at: None,
+            value: json!(plugin),
+            carries: vec![Part::Plugin],
+        },
+        Entry {
+            path: steery_hook_file(steery_config),
+            format: Format::Text,
+            at: None,
+            value: json!(asked.hook),
+            carries: vec![Part::Hooks],
+        },
+        Entry {
+            path: launch_config_file(steery_config),
+            format: Format::Json,
+            at: None,
+            value: json!({
+                "mcp": { STEERY: mcp_server },
+                "plugin": [format!("file://{}", launch_plugin.display())],
+                "skills": { "paths": [launch_skills.to_string_lossy()] },
+            }),
+            carries: vec![Part::Mcp, Part::Plugin, Part::Skill],
+        },
+    ];
+    if external {
+        entries.extend([
             Entry {
                 path: config.join("skills").join(STEERY).join("SKILL.md"),
                 format: Format::Text,
@@ -103,14 +168,7 @@ pub async fn plan(home: &Path, data: &Path, config: &Path, asked: Setup) -> Resu
                 path: config.join("kilo.json"),
                 format: Format::Json,
                 at: Some(format!("/mcp/{STEERY}")),
-                // One MCP client serves every conversation of a Kilo process, so no header
-                // can name a conversation.
-                value: json!({
-                    "type": "remote",
-                    "url": asked.mcp_url,
-                    "oauth": false,
-                    "timeout": u64::from(asked.timeout) * 1000,
-                }),
+                value: mcp_server,
                 carries: vec![Part::Mcp],
             },
             Entry {
@@ -120,7 +178,16 @@ pub async fn plan(home: &Path, data: &Path, config: &Path, asked: Setup) -> Resu
                 value: json!(asked.hook),
                 carries: vec![Part::Hooks],
             },
-        ],
+        ]);
+    }
+    Ok(Planned {
+        found: Some(Found {
+            binary,
+            release,
+            root: data.to_path_buf(),
+        }),
+        refused: None,
+        entries,
         notes: Vec::new(),
         install: None,
         needs: Vec::new(),

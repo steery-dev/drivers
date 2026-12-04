@@ -415,6 +415,7 @@ fn recent(state: &Path, models: &[Model]) -> Option<String> {
 pub fn start(
     kilo: Option<&Path>,
     store: &Store,
+    steery_config: &Path,
     listed: &[Model],
     start: Start,
 ) -> Result<Launch, Error> {
@@ -429,18 +430,35 @@ pub fn start(
     if let Some(db) = store.moved() {
         env.insert("KILO_DB".to_owned(), db.to_string_lossy().into_owned());
     }
+    let mut overlay: serde_json::Map<String, Value> =
+        if !store.config().join("plugin").join("steery.ts").exists() {
+            std::fs::read(super::setup::launch_config_file(steery_config))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .and_then(|value| value.as_object().cloned())
+                .unwrap_or_default()
+        } else {
+            serde_json::Map::new()
+        };
     if !start.reads.is_empty() {
         let allowed: serde_json::Map<String, Value> = start
             .reads
             .iter()
             .map(|dir| (dir.join("*").to_string_lossy().into_owned(), json!("allow")))
             .collect();
-        env.insert(
-            "KILO_CONFIG_CONTENT".to_owned(),
-            json!({"permission": {"external_directory": allowed}}).to_string(),
+        overlay.insert(
+            "permission".into(),
+            json!({"external_directory": allowed}),
         );
     }
-    let hook = shared::hook(&super::setup::hook_file(store.config()));
+    if !overlay.is_empty() {
+        env.insert(
+            "KILO_CONFIG_CONTENT".to_owned(),
+            Value::Object(overlay).to_string(),
+        );
+    }
+    let hook = shared::hook(&super::setup::steery_hook_file(steery_config))
+        .or_else(|| shared::hook(&super::setup::hook_file(store.config())));
     shared::launch(
         "Kilo",
         kilo,

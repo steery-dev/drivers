@@ -23,7 +23,7 @@
 //! Codex is asked (`hooks/list`), never imitated.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -42,9 +42,21 @@ const LIST_WITHIN: Duration = Duration::from_secs(15);
 /// Codex's rule that runs `steery` outside its sandbox, without asking.
 const RULE: &str = "prefix_rule(pattern=[\"steery\"], decision=\"allow\", justification=\"Steery's CLI signs with this machine's Keychain key, which Codex's sandbox cannot reach\")\n";
 
+/// Steery's per-launch MCP configuration for Codex, stored under Steery's own config folder
+/// so Steery-started turns attach Steery's MCP server without writing `mcp_servers.steery`
+/// into global `config.toml` when `track_external` is false.
+pub(crate) fn mcp_file(config: &Path) -> PathBuf {
+    config.join("codex/mcp.json")
+}
+
 /// The plan for this machine; where `needs` (protocol 5) and `codex login status` says Codex
 /// is not logged in, its sign-in ([`crate::sign_in::need`]).
-pub async fn plan(home: &Path, setup: Setup, protocol: u32) -> Result<Planned, Error> {
+pub async fn plan(
+    home: &Path,
+    steery_config: &Path,
+    setup: Setup,
+    protocol: u32,
+) -> Result<Planned, Error> {
     let needs = protocol >= steery_driver_common::program::NEEDS;
     let root = match crate::home::root(home) {
         Ok(root) => root,
@@ -85,54 +97,8 @@ pub async fn plan(home: &Path, setup: Setup, protocol: u32) -> Result<Planned, E
         );
     }
     notes.extend(crate::home::others_note(&binary));
-    let hooks_file = root.join("hooks.json");
     let config = root.join("config.toml");
-    let mut entries = vec![
-        // Codex ends a tool call at 300 seconds unless the server's entry says otherwise.
-        // A Codex table is a URL and has nowhere to put a transport. Its one MCP client
-        // serves every thread, so the header names the harness alone and each call's
-        // `_meta` the conversation (`identity.call_meta`).
-        Entry {
-            path: config.clone(),
-            format: Format::Toml,
-            at: Some("mcp_servers.steery".into()),
-            value: json!({
-                "url": setup.mcp_url,
-                "tool_timeout_sec": setup.timeout,
-                "default_tools_approval_mode": "approve",
-                "http_headers": {"Steery-Harness": "codex"},
-            }),
-            carries: vec![Part::Mcp],
-        },
-        // The command the skill teaches, which must run where the Keychain is.
-        Entry {
-            path: root.join("rules/steery.rules"),
-            format: Format::Text,
-            at: None,
-            value: json!(RULE),
-            carries: vec![Part::Skill],
-        },
-        Entry {
-            path: root.join("skills/steery/SKILL.md"),
-            format: Format::Text,
-            at: None,
-            value: json!(setup.skill),
-            carries: vec![Part::Skill],
-        },
-    ];
-    // Codex reads a `SessionStart` matcher against how the session started, so a group
-    // for every start carries none at all rather than an empty one.
-    entries.extend(hooks::events().map(|event| Entry {
-        path: hooks_file.clone(),
-        format: Format::Json,
-        at: Some(format!("/hooks/{event}/-")),
-        value: json!({"hooks": [{
-            "type": "command",
-            "command": command(&setup.hook, event),
-            "timeout": hooks::timeout(event),
-        }]}),
-        carries: vec![Part::Hooks],
-    }));
+    let mut entries = static_entries(&root, steery_config, &setup, protocol);
     let lacks = async { needs && lacks(&SIGNED, crate::drive::signed_in(&binary, &root).await) };
     let (hooks, lacks) = tokio::join!(steery_hooks(&binary, &root, &setup.hook), lacks);
     let mut asked = Vec::new();
@@ -177,6 +143,73 @@ pub async fn plan(home: &Path, setup: Setup, protocol: u32) -> Result<Planned, E
         install: None,
         needs: asked,
     })
+}
+
+/// The entries planned without running Codex: Steery's per-launch MCP file, the sandbox
+/// rule, hooks, and — only when `should_track_external` is true — global `mcp_servers.steery`
+/// in `config.toml` and `skills/steery/SKILL.md`.
+fn static_entries(root: &Path, steery_config: &Path, setup: &Setup, protocol: u32) -> Vec<Entry> {
+    let hooks_file = root.join("hooks.json");
+    let config = root.join("config.toml");
+    let external =
+        steery_driver_common::program::should_track_external(protocol, setup.track_external);
+    // Codex ends a tool call at 300 seconds unless the server's entry says otherwise.
+    // A Codex table is a URL and has nowhere to put a transport. Its one MCP client
+    // serves every thread, so the header names the harness alone and each call's
+    // `_meta` the conversation (`identity.call_meta`).
+    let mcp_value = json!({
+        "url": setup.mcp_url,
+        "tool_timeout_sec": setup.timeout,
+        "default_tools_approval_mode": "approve",
+        "http_headers": {"Steery-Harness": "codex"},
+    });
+    let mut entries = vec![
+        Entry {
+            path: mcp_file(steery_config),
+            format: Format::Json,
+            at: None,
+            value: mcp_value.clone(),
+            carries: vec![Part::Mcp],
+        },
+        // The command the skill teaches, which must run where the Keychain is.
+        Entry {
+            path: root.join("rules/steery.rules"),
+            format: Format::Text,
+            at: None,
+            value: json!(RULE),
+            carries: vec![Part::Skill],
+        },
+    ];
+    if external {
+        entries.push(Entry {
+            path: config,
+            format: Format::Toml,
+            at: Some("mcp_servers.steery".into()),
+            value: mcp_value,
+            carries: vec![Part::Mcp],
+        });
+        entries.push(Entry {
+            path: root.join("skills/steery/SKILL.md"),
+            format: Format::Text,
+            at: None,
+            value: json!(setup.skill),
+            carries: vec![Part::Skill],
+        });
+    }
+    // Codex reads a `SessionStart` matcher against how the session started, so a group
+    // for every start carries none at all rather than an empty one.
+    entries.extend(hooks::events().map(|event| Entry {
+        path: hooks_file.clone(),
+        format: Format::Json,
+        at: Some(format!("/hooks/{event}/-")),
+        value: json!({"hooks": [{
+            "type": "command",
+            "command": command(&setup.hook, event),
+            "timeout": hooks::timeout(event),
+        }]}),
+        carries: vec![Part::Hooks],
+    }));
+    entries
 }
 
 /// The last answer of the sign-in probe in this process. A probe with no answer uses it.
@@ -412,7 +445,37 @@ mod tests {
             timeout: 120,
             trusts: Vec::new(),
             ask: ask.iter().map(|id| (*id).to_owned()).collect(),
+            track_external: false,
         }
+    }
+
+    #[test]
+    fn codex_omits_global_mcp_and_skill_when_track_external_is_false() {
+        let root = Path::new("/home/a/.codex");
+        let cfg = Path::new("/home/a/.config/steery");
+        let isolated = static_entries(root, cfg, &setup(&[]), steery_sdk::TRACK_EXTERNAL);
+        assert!(isolated.iter().any(|e| e.path == cfg.join("codex/mcp.json")));
+        assert!(!isolated.iter().any(|e| e.path == root.join("config.toml")));
+        assert!(
+            !isolated
+                .iter()
+                .any(|e| e.path == root.join("skills/steery/SKILL.md"))
+        );
+        let tracked = static_entries(
+            root,
+            cfg,
+            &Setup {
+                track_external: true,
+                ..setup(&[])
+            },
+            steery_sdk::TRACK_EXTERNAL,
+        );
+        assert!(tracked.iter().any(|e| e.path == root.join("config.toml")));
+        assert!(
+            tracked
+                .iter()
+                .any(|e| e.path == root.join("skills/steery/SKILL.md"))
+        );
     }
 
     /// A signed-in Codex plans the sign-in only where the person asked to give it again, at

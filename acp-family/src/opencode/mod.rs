@@ -13,6 +13,7 @@ mod place;
 mod setup;
 mod store;
 
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use serde_json::Value;
@@ -45,6 +46,7 @@ const TRANSCRIPT: &str = "One SQLite file, not a transcript: each message is a r
 pub struct Driver {
     protocol: OnceLock<u32>,
     place: OnceLock<Place>,
+    steery_config: OnceLock<PathBuf>,
     changes: steery_sdk::listing::Changes,
     listed: Mutex<Vec<harness::Model>>,
 }
@@ -52,6 +54,12 @@ pub struct Driver {
 impl Driver {
     fn place(&self) -> Result<&Place, Error> {
         self.place
+            .get()
+            .ok_or_else(|| Error::invalid("`initialize` must come first"))
+    }
+
+    fn steery_config(&self) -> Result<&PathBuf, Error> {
+        self.steery_config
             .get()
             .ok_or_else(|| Error::invalid("`initialize` must come first"))
     }
@@ -126,10 +134,14 @@ fn info(protocol: u32) -> wire::HarnessInfo {
 
 impl Program for Driver {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_driver_common::program::protocol(&params.protocol)
-            .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
+        let protocol = steery_driver_common::program::protocol_track_external(
+            &params.protocol,
+            steery_driver_common::program::protocol,
+        )
+        .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
         let _ = self.protocol.set(protocol);
         let _ = self.place.set(Place::new(&params.home));
+        let _ = self.steery_config.set(params.config.clone());
         self.changes.picked(protocol);
         Ok(wire::Initialized {
             protocol,
@@ -143,7 +155,16 @@ impl Program for Driver {
     async fn call(&self, method: &str, params: Value) -> Result<Value, Error> {
         match method {
             method::SETUP_PLAN => {
-                result(setup::plan(self.place()?, steery_sdk::params(params)?).await?)
+                let protocol = self.protocol.get().copied().unwrap_or_default();
+                result(
+                    setup::plan(
+                        self.place()?,
+                        self.steery_config()?,
+                        steery_sdk::params(params)?,
+                        protocol,
+                    )
+                    .await?,
+                )
             }
             method::SESSIONS_LIST => {
                 let asked: harness::List = steery_sdk::params(params)?;
@@ -190,6 +211,7 @@ impl Program for Driver {
                 result(drive::start(
                     binary.as_deref(),
                     self.place()?,
+                    self.steery_config()?,
                     &listed,
                     steery_sdk::params(params)?,
                 )?)
