@@ -122,10 +122,10 @@ impl Row {
         }
     }
 
-    fn sub_agent(&self) -> SubAgent {
+    fn sub_agent(&self, root_id: &str) -> SubAgent {
         SubAgent {
             external_id: self.id.clone(),
-            lead: self.parent.clone(),
+            lead: self.parent.clone().filter(|parent| parent != root_id),
             name: self.agent.clone(),
             task: self.title(),
             started_at: self.started,
@@ -238,14 +238,18 @@ impl<'a> Store<'a> {
         for lead in rows.iter().filter(|row| !row.is_sub_agent()) {
             let mut sub_agents = Vec::new();
             let mut updated = lead.updated;
+            let mut visited = std::collections::HashSet::from([lead.id.as_str()]);
             let mut stack = vec![lead.id.as_str()];
             while let Some(parent) = stack.pop() {
                 for child in rows
                     .iter()
                     .filter(|row| row.parent.as_deref() == Some(parent))
                 {
+                    if !visited.insert(child.id.as_str()) {
+                        continue;
+                    }
                     updated = updated.max(child.updated);
-                    sub_agents.push(child.sub_agent());
+                    sub_agents.push(child.sub_agent(&lead.id));
                     stack.push(&child.id);
                 }
             }
@@ -280,15 +284,23 @@ impl<'a> Store<'a> {
     /// `sessions/locate`: the conversation, or the lead of the sub-agent named.
     pub fn locate(&self, locate: Locate) -> Result<Located, Error> {
         let mut row = self.found(&locate.external_id)?;
+        let mut seen = std::collections::HashSet::from([row.id.clone()]);
         while let Some(parent) = row.parent.clone() {
+            if !seen.insert(parent.clone()) {
+                break;
+            }
             row = self.found(&parent)?;
         }
         let rows = self.rows()?;
         let mut sub_agents = Vec::new();
+        let mut visited = std::collections::HashSet::from([row.id.clone()]);
         let mut stack = vec![row.id.clone()];
         while let Some(parent) = stack.pop() {
             for child in rows.iter().filter(|r| r.parent.as_deref() == Some(&parent)) {
-                sub_agents.push(child.sub_agent());
+                if !visited.insert(child.id.clone()) {
+                    continue;
+                }
+                sub_agents.push(child.sub_agent(&row.id));
                 stack.push(child.id.clone());
             }
         }

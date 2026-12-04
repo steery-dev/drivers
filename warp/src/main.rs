@@ -105,10 +105,10 @@ impl Program for Warp {
             }
             method::SESSIONS_LIST => {
                 let asked: harness::List = steery_sdk::params(params)?;
-                result(store::Store::new(self.home()?).list(asked)?)
+                result(steery_driver_common::wire::sanitize_listed(store::Store::new(self.home()?).list(asked)?))
             }
             method::SESSIONS_LOCATE => {
-                result(store::Store::new(self.home()?).locate(steery_sdk::params(params)?)?)
+                result(steery_driver_common::wire::sanitize_located(store::Store::new(self.home()?).locate(steery_sdk::params(params)?)?))
             }
             method::SESSIONS_READ => {
                 result(store::Store::new(self.home()?).read(steery_sdk::params(params)?)?)

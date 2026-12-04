@@ -153,9 +153,9 @@ impl Program for Driver {
                 let after = asked.after.clone();
                 let store = Arc::clone(self.shared()?);
                 let listed = blocking(move || Ok(store.list(asked))).await?;
-                result(self.changes.answer(after.as_deref(), listed))
+                result(self.changes.answer(after.as_deref(), steery_driver_common::wire::sanitize_listed(listed)))
             }
-            method::SESSIONS_LOCATE => result(self.store()?.locate(given(params)?)?),
+            method::SESSIONS_LOCATE => result(steery_driver_common::wire::sanitize_located(self.store()?.locate(given(params)?)?)),
             method::SESSIONS_READ => {
                 let store = Arc::clone(self.shared()?);
                 let read = given(params)?;

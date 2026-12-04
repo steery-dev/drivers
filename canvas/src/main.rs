@@ -150,10 +150,10 @@ impl Program for Canvas {
                 )
             }
             method::SESSIONS_LIST => {
-                result(sessions::list(&self.root()?, steery_sdk::params(params)?))
+                result(steery_driver_common::wire::sanitize_listed(sessions::list(&self.root()?, steery_sdk::params(params)?)))
             }
             method::SESSIONS_LOCATE => {
-                result(sessions::locate(&self.root()?, steery_sdk::params(params)?)?)
+                result(steery_driver_common::wire::sanitize_located(sessions::locate(&self.root()?, steery_sdk::params(params)?)?))
             }
             method::SESSIONS_READ => {
                 result(sessions::read(&self.root()?, steery_sdk::params(params)?)?)

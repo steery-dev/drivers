@@ -89,10 +89,10 @@ impl Row {
         }
     }
 
-    fn sub_agent(&self) -> SubAgent {
+    fn sub_agent(&self, root_id: &str) -> SubAgent {
         SubAgent {
             external_id: self.id.clone(),
-            lead: self.parent.clone(),
+            lead: self.parent.clone().filter(|parent| parent != root_id),
             name: None,
             task: self.title(),
             started_at: self.created,
@@ -188,14 +188,18 @@ impl<'a> Store<'a> {
     fn sub_agents(rows: &[Row], lead: &str) -> (Vec<SubAgent>, u64) {
         let mut sub_agents = Vec::new();
         let mut updated = 0;
+        let mut visited = std::collections::HashSet::from([lead]);
         let mut stack = vec![lead];
         while let Some(parent) = stack.pop() {
             for child in rows
                 .iter()
                 .filter(|row| row.parent.as_deref() == Some(parent))
             {
+                if !visited.insert(child.id.as_str()) {
+                    continue;
+                }
                 updated = updated.max(child.updated);
-                sub_agents.push(child.sub_agent());
+                sub_agents.push(child.sub_agent(lead));
                 stack.push(&child.id);
             }
         }
@@ -230,7 +234,11 @@ impl<'a> Store<'a> {
     /// `sessions/locate`: the conversation, or the lead of the sub-agent named.
     pub fn locate(&self, locate: Locate) -> Result<Located, Error> {
         let mut row = self.found(&locate.external_id)?;
+        let mut seen = std::collections::HashSet::from([row.id.clone()]);
         while let Some(parent) = row.parent.clone() {
+            if !seen.insert(parent.clone()) {
+                break;
+            }
             row = self.found(&parent)?;
         }
         let (sub_agents, _) = Self::sub_agents(&self.rows()?, &row.id);

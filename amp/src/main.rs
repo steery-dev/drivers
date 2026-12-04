@@ -108,10 +108,10 @@ impl Program for Amp {
             }
             method::SESSIONS_LIST => {
                 let asked: harness::List = steery_sdk::params(params)?;
-                result(self.threads.list(self.home()?, asked).await)
+                result(steery_driver_common::wire::sanitize_listed(self.threads.list(self.home()?, asked).await))
             }
             method::SESSIONS_LOCATE => {
-                result(self.threads.locate(steery_sdk::params(params)?).await?)
+                result(steery_driver_common::wire::sanitize_located(self.threads.locate(steery_sdk::params(params)?).await?))
             }
             method::SESSIONS_READ => result(events::read(steery_sdk::params(params)?).await?),
             method::SESSIONS_FOLD => {

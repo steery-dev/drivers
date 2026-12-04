@@ -145,10 +145,10 @@ impl Program for Driver {
                 result(setup::plan(root, steery_sdk::params(params)?, place.protocol).await)
             }
             method::SESSIONS_LIST => {
-                result(store::Home::new(root).list(steery_sdk::params(params)?)?)
+                result(steery_driver_common::wire::sanitize_listed(store::Home::new(root).list(steery_sdk::params(params)?)?))
             }
             method::SESSIONS_LOCATE => {
-                result(store::Home::new(root).locate(steery_sdk::params(params)?)?)
+                result(steery_driver_common::wire::sanitize_located(store::Home::new(root).locate(steery_sdk::params(params)?)?))
             }
             method::SESSIONS_READ => {
                 result(store::Home::new(root).read(steery_sdk::params(params)?)?)

@@ -146,13 +146,15 @@ impl Program for Driver {
                 let after = asked.after.clone();
                 let db = self.place()?.db();
                 result(
-                    self.changes
-                        .answer(after.as_deref(), store::Store::new(&db).list(asked)?),
+                    self.changes.answer(
+                        after.as_deref(),
+                        steery_driver_common::wire::sanitize_listed(store::Store::new(&db).list(asked)?),
+                    ),
                 )
             }
             method::SESSIONS_LOCATE => {
                 let db = self.place()?.db();
-                result(store::Store::new(&db).locate(steery_sdk::params(params)?)?)
+                result(steery_driver_common::wire::sanitize_located(store::Store::new(&db).locate(steery_sdk::params(params)?)?))
             }
             method::SESSIONS_READ => {
                 let place = self.place()?;
