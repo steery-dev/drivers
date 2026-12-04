@@ -229,11 +229,13 @@ impl Program for ClaudeCode {
                 let asked: wire::harness::List = given(params)?;
                 let after = asked.after.clone();
                 result(
-                    self.changes
-                        .answer(after.as_deref(), self.store()?.list(asked)),
+                    self.changes.answer(
+                        after.as_deref(),
+                        steery_driver_common::wire::sanitize_listed(self.store()?.list(asked)),
+                    ),
                 )
             }
-            method::SESSIONS_LOCATE => result(self.store()?.locate(given(params)?)?),
+            method::SESSIONS_LOCATE => result(steery_driver_common::wire::sanitize_located(self.store()?.locate(given(params)?)?)),
             method::SESSIONS_READ => {
                 let mut read = self.store()?.read(given(params)?)?;
                 // A runtime on an older protocol rejects a field it does not know.

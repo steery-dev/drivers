@@ -145,9 +145,9 @@ impl Program for Driver {
             method::SESSIONS_LIST => {
                 let asked: harness::List = steery_sdk::params(params)?;
                 let after = asked.after.clone();
-                result(self.changes.answer(after.as_deref(), store.list(asked)?))
+                result(self.changes.answer(after.as_deref(), steery_driver_common::wire::sanitize_listed(store.list(asked)?)))
             }
-            method::SESSIONS_LOCATE => result(store.locate(steery_sdk::params(params)?)?),
+            method::SESSIONS_LOCATE => result(steery_driver_common::wire::sanitize_located(store.locate(steery_sdk::params(params)?)?)),
             method::SESSIONS_READ => result(store.read(steery_sdk::params(params)?)?),
             method::HOOK_READ => result(hooks::read(store, steery_sdk::params(params)?)?),
             method::HOOK_ANSWER => result(crate::turn::hooks::answer(

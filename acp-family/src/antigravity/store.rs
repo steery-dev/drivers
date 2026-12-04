@@ -404,24 +404,33 @@ impl Store {
     }
 
     /// The sub-agents that a conversation's calls started: when, and by which call.
+    /// Paginates across batches so sub-agents spawned past 4 MiB keep their lineage.
     fn started(&self, id: &str) -> BTreeMap<String, (u64, String)> {
-        let Ok(events) = events::read(&self.transcript(id), None, None, None, events::Settle::Hold)
-        else {
-            return BTreeMap::new();
-        };
-        events
-            .events
-            .into_iter()
-            .filter_map(|event| match event {
-                Event::SubAgent {
+        let path = self.transcript(id);
+        let mut cursor: Option<String> = None;
+        let mut out = BTreeMap::new();
+        loop {
+            let Ok(batch) = events::read(&path, None, cursor.as_deref(), None, events::Settle::Hold)
+            else {
+                break;
+            };
+            for event in batch.events {
+                if let Event::SubAgent {
                     at,
                     external_id,
                     call: Some(call),
                     ..
-                } => Some((external_id, (at, call))),
-                _ => None,
-            })
-            .collect()
+                } = event
+                {
+                    out.insert(external_id, (at, call));
+                }
+            }
+            if !batch.more || cursor.as_deref() == Some(batch.cursor.as_str()) {
+                break;
+            }
+            cursor = Some(batch.cursor);
+        }
+        out
     }
 
     fn index(&self) -> Index {
@@ -583,14 +592,12 @@ fn head(transcript: &Path) -> Head {
     head
 }
 
-/// First non-empty line of a lead's sub-agent message (`... content=<task>`).
+/// First non-empty line of a lead's sub-agent message (`... content=<task>`),
+/// sanitized and bounded to Steery's wire limit.
 fn subagent_task(content: &str) -> Option<String> {
     let (_, task) = content.split_once(" content=")?;
     let task = task.split("\n</SYSTEM_MESSAGE>").next().unwrap_or(task);
-    task.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(str::to_owned)
+    steery_driver_common::wire::first_line(task, steery_driver_common::wire::SUB_AGENT_TASK)
 }
 
 /// Whether a process holds an exclusive `flock` on `file`.
@@ -700,10 +707,16 @@ pub(super) fn hold(root: &Path, id: &str) -> std::io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd as _;
-        // SAFETY: `file` is open; `LOCK_SH` lets briefly overlapping turns share the lock
-        // while `held_shared`'s `LOCK_EX | LOCK_NB` probe detects any live holder.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
-            return Err(std::io::Error::last_os_error());
+        // SAFETY: `file` is open; blocking `LOCK_SH` waits out any microsecond `LOCK_EX | LOCK_NB`
+        // probe in `held_shared` instead of silently dropping the turn liveness lock.
+        loop {
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) } == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EINTR) {
+                return Err(err);
+            }
         }
     }
     Ok(file)
@@ -1135,5 +1148,29 @@ mod tests {
         assert_eq!(ends(&killed_child.events), ["Interrupted"]);
 
         drop(presence);
+    }
+
+    #[test]
+    fn subagent_task_is_bounded_and_hold_survives_concurrent_probes() {
+        let long = format!("<SYSTEM_MESSAGE>\n[Message] content=\x1b[31m{}\n</SYSTEM_MESSAGE>", "x".repeat(250));
+        let task = subagent_task(&long).unwrap();
+        assert_eq!(task.chars().count(), steery_driver_common::wire::SUB_AGENT_TASK);
+        assert!(task.ends_with('…'));
+        assert!(!task.chars().any(char::is_control));
+
+        let tmp = TempRoot::new("hold-race");
+        let id = "lead-race-1";
+        let store = Store::new(&tmp.dir);
+        let dir = tmp.dir.clone();
+        let probe = std::thread::spawn(move || {
+            for _ in 0..200 {
+                let _ = store.driven_running(id);
+            }
+        });
+        for _ in 0..200 {
+            let lock = hold(&dir, id).expect("blocking LOCK_SH must not fail on concurrent probe");
+            drop(lock);
+        }
+        probe.join().unwrap();
     }
 }

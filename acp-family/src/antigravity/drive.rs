@@ -83,7 +83,7 @@ impl crate::turn::Host for Turns {
         };
         let root = super::root(Path::new(&home));
         let _ = store::drove(&root, session);
-        Ok(store::hold(&root, session).ok())
+        store::hold(&root, session).map(Some)
     }
 
     /// Antigravity 1.5.22 answers a prompt whose model call the service refused `end_turn`,

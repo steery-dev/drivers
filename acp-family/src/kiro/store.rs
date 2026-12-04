@@ -337,7 +337,7 @@ fn session(folder: &Path, head: Head) -> Session {
 }
 
 /// The sub-agents the conversation started, each as its `sub_agent_start` names it.
-fn sub_agents(file: &Path, folder: &Path, lead: &str) -> Vec<SubAgent> {
+fn sub_agents(file: &Path, folder: &Path, _lead: &str) -> Vec<SubAgent> {
     let bytes = std::fs::read(file).unwrap_or_default();
     if memmem::find(&bytes, b"\"sub_agent_start\"").is_none() {
         return Vec::new();
@@ -351,7 +351,7 @@ fn sub_agents(file: &Path, folder: &Path, lead: &str) -> Vec<SubAgent> {
             let transcript = folder.join(SUB_EXECUTIONS).join(format!("{id}.jsonl"));
             Some(SubAgent {
                 external_id: id,
-                lead: Some(lead.to_owned()),
+                lead: None,
                 name: payload["subAgentName"].as_str().map(str::to_owned),
                 task: payload["prompt"].as_str().map(str::to_owned),
                 started_at: record["timestamp"].as_str().and_then(events::millis),

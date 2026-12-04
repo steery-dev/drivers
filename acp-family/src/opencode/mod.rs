@@ -170,11 +170,13 @@ impl Program for Driver {
                 let asked: harness::List = steery_sdk::params(params)?;
                 let after = asked.after.clone();
                 result(
-                    self.changes
-                        .answer(after.as_deref(), self.store()?.list(asked)?),
+                    self.changes.answer(
+                        after.as_deref(),
+                        steery_driver_common::wire::sanitize_listed(self.store()?.list(asked)?),
+                    ),
                 )
             }
-            method::SESSIONS_LOCATE => result(self.store()?.locate(steery_sdk::params(params)?)?),
+            method::SESSIONS_LOCATE => result(steery_driver_common::wire::sanitize_located(self.store()?.locate(steery_sdk::params(params)?)?)),
             method::SESSIONS_READ => {
                 let place = self.place()?;
                 let read = self.store()?.read(steery_sdk::params(params)?, |cwd| {

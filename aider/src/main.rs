@@ -118,9 +118,9 @@ impl Program for Aider {
             method::SETUP_PLAN => {
                 result(setup::plan(self.home()?, steery_sdk::params(params)?).await)
             }
-            method::SESSIONS_LIST => result(store.list(self.home()?, steery_sdk::params(params)?)),
+            method::SESSIONS_LIST => result(steery_driver_common::wire::sanitize_listed(store.list(self.home()?, steery_sdk::params(params)?))),
             method::SESSIONS_LOCATE => {
-                result(store.locate(self.home()?, steery_sdk::params(params)?)?)
+                result(steery_driver_common::wire::sanitize_located(store.locate(self.home()?, steery_sdk::params(params)?)?))
             }
             method::SESSIONS_READ => result(store.read(self.home()?, steery_sdk::params(params)?)?),
             method::SESSIONS_FOLD => {

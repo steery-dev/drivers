@@ -201,12 +201,14 @@ impl Program for Codex {
                 let asked: wire::harness::List = steery_sdk::params(params)?;
                 let after = asked.after.clone();
                 result(
-                    self.changes
-                        .answer(after.as_deref(), self.drive()?.store.list(asked)),
+                    self.changes.answer(
+                        after.as_deref(),
+                        steery_driver_common::wire::sanitize_listed(self.drive()?.store.list(asked)),
+                    ),
                 )
             }
             method::SESSIONS_LOCATE => {
-                result(self.drive()?.store.locate(steery_sdk::params(params)?)?)
+                result(steery_driver_common::wire::sanitize_located(self.drive()?.store.locate(steery_sdk::params(params)?)?))
             }
             method::SESSIONS_READ => {
                 let mut read = self.drive()?.store.read(steery_sdk::params(params)?)?;

@@ -267,7 +267,7 @@ impl Store {
         let still = SystemTime::now()
             .duration_since(stamp.modified())
             .is_ok_and(|since| since >= events::SETTLE);
-        let end = if still || more {
+        let end = if still && !more {
             End::Decided
         } else {
             End::Open
