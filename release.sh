@@ -84,7 +84,8 @@ step=packing
 
 [[ $publish -eq 1 ]] || exit 0
 step="publishing on GitHub"
-gh release create "$tag" --title "$tag" --target "$commit" dist/release/*
+# Pass --generate-notes and disable prompts so TTY runs never block waiting for title or notes input.
+GH_PROMPT_DISABLED=1 gh release create "$tag" --title "$tag" --target "$commit" --generate-notes dist/release/* </dev/null
 published=1
 record shipped "$release" --id "shipped-$tag" \
   --words "Published [its GitHub release](https://github.com/steery-dev/drivers/releases/tag/$tag)" || {
