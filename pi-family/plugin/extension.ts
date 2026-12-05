@@ -816,14 +816,36 @@ function worth(branch: Entry[], forgot: number, summary: number, now: number): b
   return !cached || forgot >= WARM_SHARE * (last.total - forgot + summary);
 }
 
+function hasCompactionBlock(value: unknown): boolean {
+  return (
+    Array.isArray(value) &&
+    value.some((block) => !!block && typeof block === "object" && "type" in block && block.type === "compaction")
+  );
+}
+
+/**
+ * Whether a `compactionSummary` message carries a provider-owned compaction payload or
+ * native `compaction` block. Providers require their own compaction block to stay first in
+ * the request (Anthropic rejects a shifted block with `compaction_block_misplaced`), so
+ * [`opened`] must leave it untouched.
+ */
+function hasProviderCompaction(message: object): boolean {
+  if ("providerPayload" in message && message.providerPayload != null) return true;
+  if ("content" in message && hasCompactionBlock(message.content)) return true;
+  if ("blocks" in message && hasCompactionBlock(message.blocks)) return true;
+  return false;
+}
+
 /**
  * The messages a call hands `model`, opened with [`OPENING`] and its answer where they start
- * with a compaction's summary; else nothing, and the call goes as it was.
+ * with a plain compaction's summary; else nothing, and the call goes as it was. A summary
+ * carrying a provider's own compaction payload or block stays first unchanged.
  */
 function opened(messages: unknown, model: Model | undefined): unknown[] | undefined {
   if (!Array.isArray(messages) || !model?.api) return undefined;
   const first: unknown = messages[0];
   if (!first || typeof first !== "object" || !("role" in first) || first.role !== "compactionSummary") return undefined;
+  if (hasProviderCompaction(first)) return undefined;
   const timestamp = "timestamp" in first && typeof first.timestamp === "number" ? first.timestamp : Date.now();
   const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
   const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost };
