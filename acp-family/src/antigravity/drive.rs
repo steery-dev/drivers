@@ -5,7 +5,7 @@
 //! holds that file, and what stands of a conversation is true only while nobody does.
 //!
 //! Every `agy` Steery starts runs with [`SKIP`]: Antigravity asks no permission of its own,
-//! and Steery's `PreToolUse` hook and its policies are the only gate (as Droid and Qwen run).
+//! and Steery's `PreToolUse` hook and its policies are the only gate.
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -60,18 +60,6 @@ impl crate::turn::Host for Turns {
 
     fn thinking(&self) -> &'static str {
         THINKING
-    }
-
-    /// Antigravity runs one prompt of a session at a time and nothing of it without one:
-    /// once it has answered every prompt the turn sent, it runs nothing more of it.
-    fn runs(
-        &self,
-        _acp: Option<u32>,
-        _session: &str,
-        _queued: &[String],
-        _: &mut Option<tokio::time::Instant>,
-    ) -> bool {
-        false
     }
 
     /// An ACP session writes no history and takes no presence lock, so the turn marks its

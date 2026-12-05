@@ -6,7 +6,7 @@
 //! Antigravity 1.5.21 takes a second `session/prompt` while one runs, answers the first at
 //! once and the second when the turn ends (measured against `agy acp` on 2026-12-01), so words
 //! told on its inbox are heard at once and the runtime has no cause to stop the turn. A
-//! harness that refuses a second prompt (Goose: `-32602`, "session already has active run")
+//! harness that refuses a second prompt (`-32602`, "session already has active run")
 //! has them wait for the run to end, and a turn that was cancelled meanwhile puts nothing
 //! more into its session: on 2026-12-01 the words of an answer went in as a prompt straight
 //! after the cancel, into a session that was being stopped to receive them.
@@ -24,7 +24,7 @@ const WAIT: Duration = Duration::from_secs(20);
 ///
 /// - `folds`: Antigravity's. The first prompt runs until a second comes; the second is folded
 ///   into the run, which answers the first prompt at once and the second after a moment.
-/// - `refuses`: Goose's. A prompt runs until the turn is cancelled, which it answers
+/// - `refuses`: A prompt runs until the turn is cancelled, which it answers
 ///   `cancelled`; a prompt that comes while one runs is refused. One that comes after is
 ///   answered.
 /// - `quota`: Antigravity's at a quota (1.5.22, 2026-12-02). Every prompt is answered
