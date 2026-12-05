@@ -53,6 +53,10 @@ impl crate::turn::Host for Turns {
         &["acp", SKIP]
     }
 
+    fn read_flag(&self) -> Option<&'static str> {
+        Some("--add-dir")
+    }
+
     /// `session/resume` opens a conversation without replaying it.
     fn opens(&self) -> crate::turn::Opens {
         crate::turn::Opens::Resume
@@ -345,6 +349,37 @@ mod tests {
         assert!(
             picked.contains("--model gemini-4-carbon --thinking high"),
             "a level picked beside it stands: {picked}"
+        );
+        let moved = start(
+            &place,
+            &listed,
+            false,
+            Start {
+                act: Act::New,
+                external_id: None,
+                cwd: home.clone(),
+                folder: home.join("turn"),
+                worktree: false,
+                model: Some("gemini-4-carbon".into()),
+                thinking: Some("high".into()),
+                reads: vec![home.join("carry"), home.join("source")],
+                bare: None,
+            },
+        )
+        .expect("it runs with reads");
+        let moved_args = moved.argv.join(" ");
+        assert!(
+            moved_args.contains(&format!(
+                "--reads {} --reads {}",
+                home.join("carry").display(),
+                home.join("source").display()
+            )),
+            "handoff reads are forwarded to the ACP turn: {moved_args}"
+        );
+        assert_eq!(
+            crate::turn::Host::read_flag(&Turns),
+            Some("--add-dir"),
+            "Antigravity passes --reads as --add-dir to agy acp"
         );
         let _ = std::fs::remove_dir_all(&home);
     }

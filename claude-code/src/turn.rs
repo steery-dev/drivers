@@ -357,13 +357,45 @@ async fn follow(
     out: &mut impl Write,
 ) -> Result<(), String> {
     let registry = crate::registry::dir(root);
-    let kept = match (turn.act, turn.id.as_deref()) {
+    let mut kept = match (turn.act, turn.id.as_deref()) {
         (Act::Continue, Some(id)) => Kept::of(&turn.binary, root, &registry, id).await?,
         _ => None,
     };
-    if let Some(kept) = &kept {
-        kept.takes(turn)?;
+    // A stopped background job keeps its own saved flags, so waking it with `--model`,
+    // `--effort` or `--add-dir` would make Claude Code start an unintended copy. When the
+    // job holds no worktree (`claude rm` deletes a job's worktree), discard the idle job
+    // metadata first and resume the same conversation with the requested flags.
+    let mut recreated: Option<Turn> = None;
+    if let Some(job) = kept.as_ref() {
+        let fits = job.takes(turn);
+        let needs_fresh = fits.is_err() || !turn.reads.is_empty();
+        if needs_fresh {
+            let reason = || match &fits {
+                Err(why) => why.clone(),
+                Ok(()) => format!(
+                    "background session {} {}: it cannot take --add-dir without recreating the job",
+                    job.job,
+                    agents::OWN_OPTIONS
+                ),
+            };
+            if job.worktree {
+                return Err(reason());
+            }
+            if let Err(why) = remove(&turn.binary, &job.job).await {
+                return Err(format!("{} ({why})", reason()));
+            }
+            let mut next = turn.clone();
+            if next.model.is_none() {
+                next.model = job.model.clone();
+            }
+            if fits.is_ok() && next.thinking.is_none() {
+                next.thinking = job.effort.clone();
+            }
+            recreated = Some(next);
+            kept = None;
+        }
     }
+    let turn = recreated.as_ref().unwrap_or(turn);
     let goes_on = turn.id.as_deref().filter(|_| turn.act == Act::Continue);
     let mut taking = Taking::before(words, root, goes_on);
     let launched = now();
@@ -667,8 +699,10 @@ fn now() -> u64 {
 /// conversation, with the flags it wakes it with (`respawnFlags`) and the provider's
 /// variables it saved (`providerEnv`). Claude Code wakes such a job with the options it
 /// saved, and starts a copy for any flag passed beside `--resume` (2.1.317, `own-options`),
-/// so the continue passes none ([`Turn::launching`]), and a pick the job would not run is
-/// refused before anything starts ([`Kept::takes`]).
+/// so an unchanged continue passes none ([`Turn::launching`]). When a pick or `--reads`
+/// differs and the job owns no worktree, [`follow`] removes the stopped job (`claude rm`)
+/// and resumes the same conversation with the new flags; a job with a worktree is kept and
+/// refused ([`Kept::takes`]) because `claude rm` deletes its worktree.
 struct Kept {
     job: String,
     model: Option<String>,
@@ -676,6 +710,9 @@ struct Kept {
     provider: serde_json::Map<String, Value>,
     /// Its flags name a system prompt of their own: a bare turn started it.
     bare: bool,
+    /// The job owns a worktree (`state.json` `worktree` or `-w`/`--worktree` in
+    /// `respawnFlags`), which `claude rm` would delete.
+    worktree: bool,
 }
 
 impl Kept {
@@ -715,6 +752,9 @@ impl Kept {
             let at = flags.iter().position(|given| *given == flag)?;
             flags.get(at + 1).map(|value| (*value).to_owned())
         };
+        let worktree = state.get("worktree").is_some_and(|value| !value.is_null())
+            || flags.contains(&"-w")
+            || flags.contains(&"--worktree");
         Ok(Some(Self {
             job: job.to_owned(),
             model: after("--model"),
@@ -725,20 +765,30 @@ impl Kept {
                 .cloned()
                 .unwrap_or_default(),
             bare: flags.contains(&"--system-prompt"),
+            worktree,
         }))
     }
 
     /// Whether the job runs the turn's pick anyway: the model its flags name, else its
     /// provider's `ANTHROPIC_MODEL`, and the effort its flags name, and bare where the
     /// turn is. Any other pick is refused in Claude Code's own words for it
-    /// ([`agents::OWN_OPTIONS`]), which read as `selection-unsupported`: woken, the job
-    /// would run its own, and a fork takes another.
+    /// ([`agents::OWN_OPTIONS`]), which read as `selection-unsupported`.
     fn takes(&self, turn: &Turn) -> Result<(), String> {
-        if turn.bare.is_some() && !self.bare {
+        if turn.bare.is_some() != self.bare {
             return Err(format!(
-                "background session {} {}: it runs Claude Code's own system prompt, not a bare one",
+                "background session {} {}: it runs {}, not {}",
                 self.job,
-                agents::OWN_OPTIONS
+                agents::OWN_OPTIONS,
+                if self.bare {
+                    "a bare system prompt"
+                } else {
+                    "Claude Code's own system prompt"
+                },
+                if turn.bare.is_some() {
+                    "a bare one"
+                } else {
+                    "Claude Code's own"
+                }
             ));
         }
         let runs = self
@@ -755,12 +805,13 @@ impl Kept {
                 runs.unwrap_or("Claude Code's default model")
             ));
         }
+        let takes_effort = turn
+            .model
+            .as_deref()
+            .or(runs)
+            .is_none_or(|model| !efforts(model).is_empty());
         if let Some(picked) = turn.thinking.as_deref()
-            && turn
-                .model
-                .as_deref()
-                .or(runs)
-                .is_none_or(|model| !efforts(model).is_empty())
+            && takes_effort
             && self.effort.as_deref() != Some(picked)
         {
             return Err(format!(
@@ -770,6 +821,15 @@ impl Kept {
                 self.effort
                     .as_deref()
                     .unwrap_or("Claude Code's default effort")
+            ));
+        }
+        if turn.model.is_some() && turn.thinking.is_none() && takes_effort && self.effort.is_some()
+        {
+            return Err(format!(
+                "background session {} {}: it runs at {}, not Claude Code's default effort",
+                self.job,
+                agents::OWN_OPTIONS,
+                self.effort.as_deref().unwrap_or_default()
             ));
         }
         Ok(())
@@ -788,6 +848,18 @@ impl Kept {
             .flatten()
             .unwrap_or(model)
     }
+}
+
+/// Remove an already-stopped background job (`claude rm <job>`) so the same conversation
+/// can be resumed with fresh `--model`, `--effort`, or `--add-dir` flags. Fails if `claude
+/// rm` refuses (for instance if a process started in the job concurrently).
+async fn remove(binary: &Path, job: &str) -> Result<(), String> {
+    let out = agents::said(binary, &["rm", job], agents::ASKED_WITHIN).await?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    Err(format!("`claude rm {job}` failed: {stderr}"))
 }
 
 /// Stop and remove a background session nobody asked for: `claude stop`, then `claude
@@ -1526,52 +1598,35 @@ mod tests {
 
         let job = dir.path().join("jobs/0199a1b2");
         std::fs::create_dir_all(&job).unwrap();
-        std::fs::write(
-            job.join("state.json"),
-            json!({
-                "sessionId": session,
-                "respawnFlags": ["--settings", "{\"env\":{}}", "--model", "haiku", "--effort", "high"],
-                "providerEnv": {"ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-5-5"},
-            })
-            .to_string(),
-        )
-        .unwrap();
+        let write_state = |worktree: Value| {
+            std::fs::write(
+                job.join("state.json"),
+                json!({
+                    "sessionId": session,
+                    "worktree": worktree,
+                    "respawnFlags": ["--settings", "{\"env\":{}}", "--model", "haiku", "--effort", "high"],
+                    "providerEnv": {"ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-5-5"},
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write_state(Value::Null);
         let woken = format!(
             r#"[{{"id":"0199a1b2","kind":"background","sessionId":"{session}","state":"done","startedAt":{}}}]"#,
             u64::MAX / 2
         );
         crate::tests::stand_in(&binary, &script(&woken, "backgrounded · 0199a1b2"));
         let launches = || std::fs::read_to_string(dir.path().join("launched")).unwrap();
-        let before = launches();
-        for (model, thinking) in [("sonnet", "high"), ("claude-haiku-5-5", "max")] {
-            let other = Turn {
-                model: Some(model.into()),
-                thinking: Some(thinking.into()),
-                ..continued.clone()
-            };
-            let error = follow(
-                &other,
-                dir.path(),
-                dir.path(),
-                false,
-                "go",
-                &Default::default(),
-                &mut out,
-            )
-            .await
-            .expect_err("the job runs its own options");
-            assert_eq!(
-                agents::refusal_of(&error),
-                "selection-unsupported",
-                "{error}"
-            );
-        }
-        assert_eq!(launches(), before, "nothing started for another pick");
+        let discarded = || std::fs::read_to_string(dir.path().join("discarded")).unwrap();
+
+        // Matching model + effort with no reads wakes the stopped job directly (no `rm`).
         let same = Turn {
             model: Some("claude-haiku-5-5".into()),
             thinking: Some("high".into()),
             ..continued.clone()
         };
+        let discarded_before = discarded();
         follow(
             &same,
             dir.path(),
@@ -1583,6 +1638,7 @@ mod tests {
         )
         .await
         .expect("the kept job is woken and followed");
+        assert_eq!(discarded(), discarded_before, "matching pick does not rm");
         assert_eq!(
             launches().lines().last(),
             Some(format!("--bg --resume {session} -- go").as_str())
@@ -1590,6 +1646,134 @@ mod tests {
         let last: Value =
             serde_json::from_str(String::from_utf8(out).unwrap().lines().last().unwrap()).unwrap();
         assert_eq!(last["settled"]["state"], "done", "{last}");
+
+        // On a non-worktree stopped job, picking another model, effort, default effort,
+        // thinking-only change, or `--reads` discards the stopped job (`claude rm`) and
+        // resumes the same conversation with the new flags.
+        for (other, expected_flags) in [
+            (
+                Turn {
+                    model: Some("sonnet".into()),
+                    thinking: Some("high".into()),
+                    ..continued.clone()
+                },
+                vec!["--resume", session, "--model", "sonnet", "--effort", "high"],
+            ),
+            (
+                Turn {
+                    model: Some("claude-haiku-5-5".into()),
+                    thinking: Some("max".into()),
+                    ..continued.clone()
+                },
+                vec![
+                    "--resume",
+                    session,
+                    "--model",
+                    "claude-haiku-5-5",
+                    "--effort",
+                    "max",
+                ],
+            ),
+            (
+                // Thinking-only switch preserves the job's previous model.
+                Turn {
+                    model: None,
+                    thinking: Some("max".into()),
+                    ..continued.clone()
+                },
+                vec!["--resume", session, "--model", "haiku", "--effort", "max"],
+            ),
+            (
+                // Switching back to default effort omits `--effort`.
+                Turn {
+                    model: Some("claude-haiku-5-5".into()),
+                    thinking: None,
+                    ..continued.clone()
+                },
+                vec!["--resume", session, "--model", "claude-haiku-5-5"],
+            ),
+            (
+                // Passing `--reads` recreates with `--add-dir` and preserves model + effort.
+                Turn {
+                    model: None,
+                    thinking: None,
+                    reads: vec![PathBuf::from("/prepared/7")],
+                    ..continued.clone()
+                },
+                vec![
+                    "--resume",
+                    session,
+                    "--add-dir",
+                    "/prepared/7",
+                    "--model",
+                    "haiku",
+                    "--effort",
+                    "high",
+                ],
+            ),
+        ] {
+            let mut out = Vec::new();
+            let before_rm = discarded().lines().count();
+            follow(
+                &other,
+                dir.path(),
+                dir.path(),
+                false,
+                "go",
+                &Default::default(),
+                &mut out,
+            )
+            .await
+            .expect("stopped non-worktree job is recreated with fresh options");
+            assert_eq!(
+                discarded().lines().last(),
+                Some("rm 0199a1b2"),
+                "old stopped job removed"
+            );
+            assert_eq!(discarded().lines().count(), before_rm + 1);
+            let line = launches().lines().last().unwrap().to_owned();
+            for fragment in expected_flags {
+                assert!(
+                    line.contains(fragment),
+                    "expected `{fragment}` in launch `{line}`"
+                );
+            }
+            if other.model.as_deref() == Some("claude-haiku-5-5") && other.thinking.is_none() {
+                assert!(
+                    !line.contains("--effort"),
+                    "default effort omits --effort: `{line}`"
+                );
+            }
+        }
+
+        // A stopped job holding a worktree is NEVER removed (`claude rm` deletes worktrees):
+        // another pick refuses with `selection-unsupported`.
+        write_state(json!({"path": "/tmp/wt"}));
+        let before_launches = launches();
+        let before_rm = discarded();
+        let mut out = Vec::new();
+        let error = follow(
+            &Turn {
+                model: Some("sonnet".into()),
+                thinking: Some("high".into()),
+                ..continued.clone()
+            },
+            dir.path(),
+            dir.path(),
+            false,
+            "go",
+            &Default::default(),
+            &mut out,
+        )
+        .await
+        .expect_err("a job owning a worktree keeps its own options");
+        assert_eq!(
+            agents::refusal_of(&error),
+            "selection-unsupported",
+            "{error}"
+        );
+        assert_eq!(launches(), before_launches, "nothing started");
+        assert_eq!(discarded(), before_rm, "worktree job not removed");
     }
 
     /// Claude Code replacing itself mid-turn leaves no `claude` to list its sessions for a
