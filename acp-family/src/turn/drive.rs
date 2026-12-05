@@ -125,6 +125,7 @@ pub fn launch(
         inbox: (!held).then(|| start.folder.join("inbox")),
         hook,
         door,
+        reads: start.reads,
     };
     let mut argv = vec![program.to_string_lossy().into_owned(), "turn".to_owned()];
     argv.extend(asked.args());

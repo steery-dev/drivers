@@ -96,6 +96,12 @@ pub trait Host {
         &["acp"]
     }
 
+    /// The repeatable flag that grants the ACP server read access to an extra directory
+    /// outside `cwd` (`Start.reads`). None where the harness takes no such flag.
+    fn read_flag(&self) -> Option<&'static str> {
+        None
+    }
+
     /// How a continue opens its conversation.
     fn opens(&self) -> Opens {
         Opens::Resume
@@ -198,6 +204,9 @@ pub struct Asked {
     /// The address of Steery's plugin door: a turn kept past its words, whose every word
     /// comes through that door ([`door`]).
     pub door: Option<String>,
+    /// Extra folders outside `cwd` that the turn may read (`Start.reads`, e.g. handoff
+    /// context and source transcripts).
+    pub reads: Vec<PathBuf>,
 }
 
 impl Asked {
@@ -225,6 +234,10 @@ impl Asked {
                 args.push(value.clone());
             }
         }
+        for folder in &self.reads {
+            args.push("--reads".into());
+            args.push(folder.to_string_lossy().into_owned());
+        }
         args
     }
 
@@ -239,6 +252,7 @@ impl Asked {
                 "--inbox" => asked.inbox = Some(PathBuf::from(value("--inbox")?)),
                 "--hook" => asked.hook = Some(value("--hook")?),
                 "--door" => asked.door = Some(value("--door")?),
+                "--reads" => asked.reads.push(PathBuf::from(value("--reads")?)),
                 _ if asked.act.is_empty() => asked.act = arg,
                 _ if asked.id.is_none() => asked.id = Some(arg),
                 other => return Err(format!("unexpected argument {other}")),
@@ -253,7 +267,8 @@ impl Asked {
         if asked.binary.as_os_str().is_empty() || !fits {
             return Err(
                 "usage: turn --binary <binary> <new | continue <id> | fork <id>> \
-                        [--model m] [--thinking t] [--inbox path] [--hook command] [--door url]"
+                        [--model m] [--thinking t] [--inbox path] [--hook command] [--door url] \
+                        [--reads path]..."
                     .into(),
             );
         }
@@ -346,7 +361,9 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
     let cwd = std::env::current_dir().map_err(failed)?;
     let mut terms = signal(SignalKind::terminate()).map_err(failed)?;
     let mut interrupts = signal(SignalKind::interrupt()).map_err(failed)?;
-    let mut acp = Acp::open(host, &asked.binary).await.map_err(failed)?;
+    let mut acp = Acp::open(host, &asked.binary, &asked.reads)
+        .await
+        .map_err(failed)?;
     let mut held = None;
     let outcome = async {
         let (session, _, lock) = open(host, &asked, &mut acp, &cwd).await?;
@@ -656,11 +673,20 @@ impl Acp {
     /// Start the host's ACP server in a process group of its own, so a signal meant for the
     /// turn reaches the harness only as the cancel this turn sends; its standard error is
     /// the harness's log, dropped.
-    async fn open(host: &impl Host, binary: &std::path::Path) -> std::io::Result<Self> {
+    async fn open(
+        host: &impl Host,
+        binary: &std::path::Path,
+        reads: &[PathBuf],
+    ) -> std::io::Result<Self> {
         let label = host.harness().label();
         let mut command = std::process::Command::new(binary);
+        command.args(host.serves());
+        if let Some(flag) = host.read_flag() {
+            for folder in reads {
+                command.arg(flag).arg(folder);
+            }
+        }
         command
-            .args(host.serves())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -903,6 +929,7 @@ mod tests {
             inbox: Some("/tmp/t/inbox".into()),
             hook: Some("'/opt/steery/bin/steery' hook antigravity".into()),
             door: Some("ws://127.0.0.1:7777/door".into()),
+            reads: vec!["/tmp/carry".into(), "/tmp/source-transcripts".into()],
         };
         assert_eq!(Asked::parse(asked.args().into_iter()), Ok(asked));
         let new = |args: &[&str]| Asked::parse(args.iter().map(|arg| (*arg).to_owned()));

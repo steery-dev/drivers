@@ -64,7 +64,9 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
     let cwd = std::env::current_dir().map_err(failed)?;
     let mut terms = signal(SignalKind::terminate()).map_err(failed)?;
     let mut interrupts = signal(SignalKind::interrupt()).map_err(failed)?;
-    let mut acp = Acp::open(host, &asked.binary).await.map_err(failed)?;
+    let mut acp = Acp::open(host, &asked.binary, &asked.reads)
+        .await
+        .map_err(failed)?;
     let outcome = async {
         let (session, opened, _lock) = open(host, &asked, &mut acp, &cwd).await?;
         let began = super::drive::now();
