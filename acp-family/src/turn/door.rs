@@ -67,8 +67,7 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
     let mut acp = Acp::open(host, &asked.binary).await.map_err(failed)?;
     let outcome = async {
         let (session, opened, _lock) = open(host, &asked, &mut acp, &cwd).await?;
-        let opened_at = super::drive::now();
-        let began = host.began(&session).unwrap_or(opened_at);
+        let began = super::drive::now();
         if let Some(file) = std::env::var_os(door::COMPACT_VAR) {
             compacted(Path::new(&file), began);
         }

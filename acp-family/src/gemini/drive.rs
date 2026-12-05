@@ -101,17 +101,6 @@ impl crate::turn::Host for Turns {
     fn goes_on(&self) -> bool {
         false
     }
-
-    /// Gemini runs one prompt of a session at a time and nothing of it without one.
-    fn runs(
-        &self,
-        _acp: Option<u32>,
-        _session: &str,
-        _queued: &[String],
-        _: &mut Option<tokio::time::Instant>,
-    ) -> bool {
-        false
-    }
 }
 
 /// `held`: the runtime looks for the processes that hold or name the conversation's chat

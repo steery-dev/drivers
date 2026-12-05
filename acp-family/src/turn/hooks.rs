@@ -1,4 +1,4 @@
-//! Steery's hooks on an ACP harness (Kilo, OpenCode), in a turn its driver runs. The
+//! Steery's hooks on an ACP harness (Gemini CLI, Antigravity), in a turn its driver runs. The
 //! harness runs no hook command itself. The turn ([`super`]) is the harness's ACP client
 //! there, and runs `<hook> <event>` with a document on standard input at two moments:
 //! - `session/request_permission`: the harness asks its client to allow a call. The document
