@@ -21,17 +21,21 @@
 //! `<root>/steery/running/<id>.lock` ([`hold`]) until the turn closes. A sub-agent's run has
 //! no lock of its own: it runs while its lead does and until its metadata marks it killed.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use serde_json::Value;
+use steery_driver_common::quiet::Stamp;
 use steery_sdk::wire::harness::{
-    Event, Events, Failure, List, Listed, Locate, Located, Read, Session, SubAgent, TurnState,
+    Event, Events, Execution, Failure, List, Listed, Locate, Located, Read, Sample, Session,
+    SubAgent, TurnState,
 };
 use steery_sdk::{Error, refusal};
 
@@ -62,31 +66,179 @@ const FIRST_STEP: u64 = 30_000;
 /// How deep sub-agents that start sub-agents are followed.
 pub(super) const DEPTH: usize = 4;
 
+/// Antigravity writes Go's zero time (`0001-01-01 00:00:00+00:00`) for empty, zero-step
+/// placeholder rows that never produce a transcript. Filtering `last_modified_time >= EPOCH`
+/// lets SQLite use `idx_conversation_summaries_last_modified_time` and skip tens of thousands
+/// of ghost rows.
+const EPOCH: &str = "1970-01-01";
+
+/// How recent a conversation must be to be checked as an unlisted candidate lead for a
+/// brand-new sub-agent hook before `conversation_summaries.db` records its parent.
+const RECENT_LEAD_MS: u64 = 15 * 60 * 1000;
+
 const COLUMNS: &str = "conversation_id, title, last_modified_time, workspace_uris, \
      parent_conversation_id, agent_name";
 
-/// Antigravity's conversations under its root.
+/// Antigravity's conversations under its root, with stamp-validated caches for the SQLite
+/// summary index, transcript heads, sub-agent spawn scans, and idle turn samples.
 #[derive(Clone)]
 pub struct Store {
+    inner: Arc<StoreInner>,
+}
+
+struct StoreInner {
     root: PathBuf,
+    index: Mutex<Option<CachedIndex>>,
+    heads: Mutex<HashMap<PathBuf, KeptHead>>,
+    started: Mutex<HashMap<String, KeptStarted>>,
+    idle: Mutex<HashMap<String, KeptIdle>>,
+}
+
+/// A SQLite database and its WAL file as they stood when read: file metadata plus the
+/// SQLite file-change counter (bytes 24..28 of the main database) and WAL header salt
+/// (bytes 16..24 of `-wal`), so even same-millisecond in-place page writes invalidate it.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct DbStamp {
+    db: Option<Stamp>,
+    change_counter: Option<[u8; 4]>,
+    wal: Option<Stamp>,
+    wal_salt: Option<[u8; 8]>,
+    shm_mx_frame: Option<[u8; 4]>,
+}
+
+impl DbStamp {
+    pub(super) fn at(db_path: &Path) -> Self {
+        let db = Stamp::at(db_path);
+        let change_counter = db.and_then(|_| read_bytes_at::<4>(db_path, 24));
+        let wal_path = suffix_path(db_path, "-wal");
+        // An empty `-wal` carries no frames; SQLite may create or delete it on read-only open/close.
+        let wal = Stamp::at(&wal_path).filter(|stamp| stamp.length() > 0);
+        let wal_salt = wal.and_then(|_| read_bytes_at::<8>(&wal_path, 16));
+        let shm_path = suffix_path(db_path, "-shm");
+        let shm_mx_frame = wal.and_then(|_| read_bytes_at::<4>(&shm_path, 16));
+        Self {
+            db,
+            change_counter,
+            wal,
+            wal_salt,
+            shm_mx_frame,
+        }
+    }
+}
+
+fn suffix_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = OsString::from(db_path.as_os_str());
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn read_bytes_at<const N: usize>(path: &Path, offset: u64) -> Option<[u8; N]> {
+    let mut file = File::open(path).ok()?;
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = [0u8; N];
+    file.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+struct CachedIndex {
+    db_stamp: DbStamp,
+    driven_stamp: Option<Stamp>,
+    history_stamp: Option<Stamp>,
+    has_firsts: bool,
+    index: Arc<Index>,
+}
+
+struct KeptHead {
+    stamp: Stamp,
+    settled: bool,
+    head: Head,
+}
+
+struct KeptStarted {
+    stamp: Stamp,
+    cursor: String,
+    map: BTreeMap<String, (u64, String)>,
+}
+
+#[derive(Clone, Default)]
+struct IdleAcc {
+    model: Option<String>,
+    began: Option<u64>,
+    ended: Option<(u64, TurnState, Option<Failure>)>,
+}
+
+impl IdleAcc {
+    fn fold(&mut self, events: &[Event]) {
+        for event in events {
+            match event {
+                Event::Model { model: named, .. } => self.model = Some(named.clone()),
+                Event::TurnBegan { at, .. } => self.began = Some(*at),
+                Event::TurnEnded {
+                    at, state, failure, ..
+                } => self.ended = Some((*at, *state, failure.clone())),
+                _ => {}
+            }
+        }
+    }
+
+    fn to_sample(&self, now: u64) -> Option<Sample> {
+        let (at, state, failure) = self.ended.as_ref()?;
+        let (state, error) = match state {
+            TurnState::Failed => (
+                Execution::Failed,
+                failure.as_ref().map(|failure| failure.line.clone()),
+            ),
+            TurnState::Interrupted => (Execution::Interrupted, None),
+            _ => (Execution::Finished, None),
+        };
+        Some(Sample {
+            state,
+            observed_at: now,
+            started_at: self.began,
+            ended_at: Some(*at),
+            model: self.model.clone(),
+            thinking: None,
+            error,
+            vacant: true,
+            if_unheld: true,
+        })
+    }
+}
+
+struct KeptIdle {
+    transcript_stamp: Stamp,
+    steps_stamp: DbStamp,
+    cursor: String,
+    base: IdleAcc,
+    settled: IdleAcc,
 }
 
 /// One row of the database.
+#[derive(Clone)]
 struct Row {
     id: String,
     title: String,
+    raw_modified: String,
     modified: Option<u64>,
     cwd: Option<PathBuf>,
     parent: String,
     agent: String,
 }
 
+struct LoadedRows {
+    rows: BTreeMap<String, Row>,
+    children: HashMap<String, Vec<String>>,
+    max_raw_modified: Option<String>,
+}
+
 /// What was read of the root at one call.
 struct Index {
     rows: BTreeMap<String, Row>,
+    children: HashMap<String, Vec<String>>,
     /// The conversations a person typed into.
     typed: HashSet<String>,
     complete: bool,
+    max_raw_modified: Option<String>,
 }
 
 /// A prompt a person typed, as the terminal kept it.
@@ -99,7 +251,7 @@ struct Typed {
 }
 
 /// What the first step of a transcript says.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Head {
     started: Option<u64>,
     prompt: Option<String>,
@@ -115,11 +267,57 @@ struct SubAgentMeta {
     killed: bool,
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn upsert_row(
+    rows: &mut BTreeMap<String, Row>,
+    children: &mut HashMap<String, Vec<String>>,
+    max_raw_modified: &mut Option<String>,
+    row: Row,
+) {
+    if !row.raw_modified.is_empty()
+        && max_raw_modified
+            .as_deref()
+            .is_none_or(|max| row.raw_modified.as_str() > max)
+    {
+        *max_raw_modified = Some(row.raw_modified.clone());
+    }
+    if let Some(old) = rows.get(&row.id)
+        && old.parent != row.parent
+        && !old.parent.is_empty()
+        && let Some(list) = children.get_mut(&old.parent)
+    {
+        list.retain(|id| id != &row.id);
+        if list.is_empty() {
+            children.remove(&old.parent);
+        }
+    }
+    if !row.parent.is_empty() {
+        let list = children.entry(row.parent.clone()).or_default();
+        if !list.iter().any(|id| id == &row.id) {
+            list.push(row.id.clone());
+        }
+    }
+    rows.insert(row.id.clone(), row);
+}
+
 impl Store {
     pub fn new(root: &Path) -> Self {
         Self {
-            root: root.to_owned(),
+            inner: Arc::new(StoreInner {
+                root: root.to_owned(),
+                index: Mutex::new(None),
+                heads: Mutex::new(HashMap::new()),
+                started: Mutex::new(HashMap::new()),
+                idle: Mutex::new(HashMap::new()),
+            }),
         }
+    }
+
+    pub(super) fn root(&self) -> &Path {
+        &self.inner.root
     }
 
     /// `sessions/list`.
@@ -129,15 +327,32 @@ impl Store {
         let mut excluded = Vec::new();
         for row in index.rows.values().filter(|row| row.parent.is_empty()) {
             if index.typed.contains(&row.id) {
-                sessions.push(self.session(&index, row));
-            } else {
+                let session = self.session(&index, row);
+                if list
+                    .seen_since
+                    .is_none_or(|since| session.updated_at >= since)
+                {
+                    sessions.push(session);
+                }
+            } else if list
+                .seen_since
+                .is_none_or(|since| row.modified.is_some_and(|at| at >= since))
+            {
                 excluded.push(row.id.clone());
             }
         }
-        sessions.retain(|session| {
-            list.seen_since
-                .is_none_or(|since| session.updated_at >= since)
-        });
+        if index.complete {
+            let root = &self.inner.root;
+            lock(&self.inner.started).retain(|id, _| index.rows.contains_key(id));
+            lock(&self.inner.idle).retain(|id, _| index.rows.contains_key(id));
+            lock(&self.inner.heads).retain(|path, _| {
+                path.strip_prefix(root.join(BRAIN))
+                    .ok()
+                    .and_then(|rest| rest.components().next())
+                    .and_then(|c| c.as_os_str().to_str())
+                    .is_some_and(|id| index.rows.contains_key(id))
+            });
+        }
         sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
         Listed {
             sessions,
@@ -205,12 +420,12 @@ impl Store {
     }
 
     pub(super) fn transcript(&self, id: &str) -> PathBuf {
-        self.root.join(BRAIN).join(id).join(TRANSCRIPT)
+        self.inner.root.join(BRAIN).join(id).join(TRANSCRIPT)
     }
 
     /// The step database of the conversation `id`.
     pub(super) fn steps(&self, id: &str) -> PathBuf {
-        self.root.join(STEPS).join(format!("{id}.db"))
+        self.inner.root.join(STEPS).join(format!("{id}.db"))
     }
 
     /// Why the newest turn of the conversation `id` failed, as its transcript's newest steps
@@ -241,12 +456,12 @@ impl Store {
 
     /// The presence lock of the conversation `id`, which an interactive Antigravity window holds.
     pub(super) fn lock(&self, id: &str) -> PathBuf {
-        self.root.join(PRESENCE).join(format!("{id}.lock"))
+        self.inner.root.join(PRESENCE).join(format!("{id}.lock"))
     }
 
     /// The liveness lock of the conversation `id`, which a turn this driver runs holds.
     pub(super) fn driven_lock(&self, id: &str) -> PathBuf {
-        self.root.join(RUNNING).join(format!("{id}.lock"))
+        self.inner.root.join(RUNNING).join(format!("{id}.lock"))
     }
 
     /// Whether an interactive Antigravity window holds `presence/<id>.lock`.
@@ -298,6 +513,7 @@ impl Store {
     /// Role, type name, and state recorded in `brain/<lead>/.system_generated/subagents/<child>.json`.
     fn subagent_meta(&self, lead_id: &str, child_id: &str) -> SubAgentMeta {
         let path = self
+            .inner
             .root
             .join(BRAIN)
             .join(lead_id)
@@ -325,21 +541,183 @@ impl Store {
 
     /// The folder the conversation `id` ran in, where the database names one.
     pub(super) fn folder(&self, id: &str) -> Result<Option<PathBuf>, Error> {
-        let rows = self.rows().map_err(|error| {
+        let path = self.inner.root.join(DATABASE);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let db_stamp = DbStamp::at(&path);
+        if let Some(cached) = lock(&self.inner.index).as_ref()
+            && cached.db_stamp == db_stamp
+            && cached.index.complete
+        {
+            return Ok(cached.index.rows.get(id).and_then(|row| row.cwd.clone()));
+        }
+        let lookup = || -> rusqlite::Result<Option<PathBuf>> {
+            let db = open_ro(&path)?;
+            let mut statement = db.prepare(
+                "select workspace_uris from conversation_summaries where conversation_id = ?1",
+            )?;
+            let mut rows = statement.query([id])?;
+            let Some(row) = rows.next()? else {
+                return Ok(None);
+            };
+            let uris = row.get::<_, Option<String>>(0)?.unwrap_or_default();
+            Ok(serde_json::from_str::<Vec<String>>(&uris)
+                .ok()
+                .and_then(|uris| uris.first().and_then(|uri| path_of(uri))))
+        };
+        lookup().map_err(|error| {
             Error::refused(
                 refusal::REFUSED,
                 format!("cannot read Antigravity's {DATABASE}: {error}"),
             )
-        })?;
-        Ok(rows
-            .into_iter()
-            .find(|row| row.id == id)
-            .and_then(|row| row.cwd))
+        })
+    }
+
+    /// The conversation at the top of the sub-agent `id` runs under, where it is one:
+    /// follows `parent_conversation_id` in the cached index first, then falls back to
+    /// `brain/<lead>/.system_generated/subagents/<child>.json` for a sub-agent whose first
+    /// hook fires before the database records its parent.
+    pub(super) fn lead(&self, id: &str) -> Option<String> {
+        let index = self.index();
+        let mut found = None;
+        let mut child = id.to_owned();
+        let mut steps = 0;
+        while steps < DEPTH {
+            let Some(parent) = index
+                .rows
+                .get(&child)
+                .map(|row| row.parent.as_str())
+                .filter(|parent| !parent.is_empty())
+            else {
+                break;
+            };
+            child = parent.to_owned();
+            found = Some(child.clone());
+            steps += 1;
+        }
+        if steps >= DEPTH {
+            return found;
+        }
+        let brain = self.inner.root.join(BRAIN);
+        let candidates: Vec<String> = if index.rows.is_empty() {
+            let Ok(entries) = std::fs::read_dir(&brain) else {
+                return found;
+            };
+            entries
+                .flatten()
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect()
+        } else {
+            let cutoff = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|d| u64::try_from(d.as_millis()).ok())
+                .unwrap_or_default()
+                .saturating_sub(RECENT_LEAD_MS);
+            let mut set: HashSet<&str> = HashSet::new();
+            for id in &index.typed {
+                set.insert(id.as_str());
+            }
+            for id in index.children.keys() {
+                set.insert(id.as_str());
+            }
+            for row in index.rows.values() {
+                if row.modified.is_some_and(|at| at >= cutoff) || index.rows.len() <= 256 {
+                    set.insert(row.id.as_str());
+                }
+            }
+            set.into_iter().map(str::to_owned).collect()
+        };
+        for _ in steps..DEPTH {
+            let file = format!("{child}.json");
+            let Some(lead) = candidates
+                .iter()
+                .find(|lead| brain.join(lead).join(SUBAGENTS).join(&file).is_file())
+            else {
+                break;
+            };
+            child = lead.clone();
+            found = Some(lead.clone());
+        }
+        found
+    }
+
+    /// How the conversation's last turn ended, read incrementally from the last cursor and
+    /// cached while both the transcript and its step database stand unchanged.
+    pub(super) fn idle(&self, id: &str, now: u64) -> Option<Sample> {
+        let path = self.transcript(id);
+        let Some(transcript_stamp) = Stamp::at(&path) else {
+            lock(&self.inner.idle).remove(id);
+            return None;
+        };
+        let steps = self.steps(id);
+        let steps_stamp = DbStamp::at(&steps);
+        let kept = {
+            let map = lock(&self.inner.idle);
+            if let Some(kept) = map.get(id) {
+                if kept.transcript_stamp == transcript_stamp && kept.steps_stamp == steps_stamp {
+                    return kept.settled.to_sample(now);
+                }
+                Some((kept.cursor.clone(), kept.base.clone()))
+            } else {
+                None
+            }
+        };
+        let (mut cursor, mut base) = match kept {
+            Some((cursor, base)) => (Some(cursor), base),
+            None => (None, IdleAcc::default()),
+        };
+        loop {
+            let batch = events::read(
+                &path,
+                Some(&steps),
+                cursor.as_deref(),
+                None,
+                events::Settle::Hold,
+            )
+            .ok()?;
+            if batch.reset {
+                base = IdleAcc::default();
+            }
+            base.fold(&batch.events);
+            let done = !batch.more || cursor.as_deref() == Some(batch.cursor.as_str());
+            cursor = Some(batch.cursor);
+            if done {
+                break;
+            }
+        }
+        let cursor = cursor?;
+        let mut settled = base.clone();
+        let end = events::read(
+            &path,
+            Some(&steps),
+            Some(&cursor),
+            None,
+            events::Settle::Ended,
+        )
+        .ok()?;
+        if end.reset {
+            settled = IdleAcc::default();
+        }
+        settled.fold(&end.events);
+        let sample = settled.to_sample(now);
+        lock(&self.inner.idle).insert(
+            id.to_owned(),
+            KeptIdle {
+                transcript_stamp,
+                steps_stamp,
+                cursor,
+                base,
+                settled,
+            },
+        );
+        sample
     }
 
     fn session(&self, index: &Index, row: &Row) -> Session {
         let transcript = self.transcript(&row.id);
-        let head = head(&transcript);
+        let head = self.head(&transcript);
         let updated_at = [row.modified, events::changed(&transcript), head.started]
             .into_iter()
             .flatten()
@@ -369,9 +747,9 @@ impl Store {
             let mut next = Vec::new();
             for (lead, lead_row) in leads {
                 let children: Vec<&Row> = index
-                    .rows
-                    .values()
-                    .filter(|child| child.parent == lead_row.id)
+                    .children_of(&lead_row.id)
+                    .iter()
+                    .filter_map(|id| index.rows.get(id))
                     .collect();
                 if children.is_empty() {
                     continue;
@@ -379,7 +757,7 @@ impl Store {
                 let started = self.started(&lead_row.id);
                 for child in children {
                     let transcript = self.transcript(&child.id);
-                    let head = head(&transcript);
+                    let head = self.head(&transcript);
                     let call = started.get(&child.id);
                     let meta = self.subagent_meta(&lead_row.id, &child.id);
                     let name = meta
@@ -404,16 +782,38 @@ impl Store {
     }
 
     /// The sub-agents that a conversation's calls started: when, and by which call.
-    /// Paginates across batches so sub-agents spawned past 4 MiB keep their lineage.
+    /// Paginates across batches and resumes from its last cursor while the transcript grows,
+    /// returning immediately without reading the file when unchanged.
     fn started(&self, id: &str) -> BTreeMap<String, (u64, String)> {
         let path = self.transcript(id);
-        let mut cursor: Option<String> = None;
-        let mut out = BTreeMap::new();
+        let Some(stamp) = Stamp::at(&path) else {
+            lock(&self.inner.started).remove(id);
+            return BTreeMap::new();
+        };
+        let kept = {
+            let map = lock(&self.inner.started);
+            if let Some(kept) = map.get(id) {
+                if kept.stamp == stamp {
+                    return kept.map.clone();
+                }
+                Some((kept.cursor.clone(), kept.map.clone()))
+            } else {
+                None
+            }
+        };
+        let (mut cursor, mut out) = match kept {
+            Some((cursor, out)) => (Some(cursor), out),
+            None => (None, BTreeMap::new()),
+        };
         loop {
-            let Ok(batch) = events::read(&path, None, cursor.as_deref(), None, events::Settle::Hold)
+            let Ok(batch) =
+                events::read(&path, None, cursor.as_deref(), None, events::Settle::Hold)
             else {
-                break;
+                return out;
             };
+            if batch.reset {
+                out.clear();
+            }
             for event in batch.events {
                 if let Event::SubAgent {
                     at,
@@ -425,71 +825,182 @@ impl Store {
                     out.insert(external_id, (at, call));
                 }
             }
-            if !batch.more || cursor.as_deref() == Some(batch.cursor.as_str()) {
+            let done = !batch.more || cursor.as_deref() == Some(batch.cursor.as_str());
+            cursor = Some(batch.cursor);
+            if done {
                 break;
             }
-            cursor = Some(batch.cursor);
+        }
+        if let Some(cursor) = cursor {
+            lock(&self.inner.started).insert(
+                id.to_owned(),
+                KeptStarted {
+                    stamp,
+                    cursor,
+                    map: out.clone(),
+                },
+            );
         }
         out
     }
 
-    fn index(&self) -> Index {
-        let (rows, complete) = match self.rows() {
-            Ok(rows) => (rows, true),
-            Err(_) => (Vec::new(), false),
+    /// Cached opening steps of a transcript: once its head has settled (`USER_INPUT`,
+    /// sub-agent task, model response, or `HEAD_LINES` scanned), an append-only file never
+    /// invalidates it.
+    fn head(&self, transcript: &Path) -> Head {
+        let Some(stamp) = Stamp::at(transcript) else {
+            lock(&self.inner.heads).remove(transcript);
+            return Head::default();
         };
-        let rows: BTreeMap<String, Row> =
-            rows.into_iter().map(|row| (row.id.clone(), row)).collect();
-        let typed = self.typed(&rows);
-        Index {
-            rows,
-            typed,
-            complete,
+        if let Some(kept) = lock(&self.inner.heads).get(transcript)
+            && (kept.stamp == stamp
+                || (kept.settled
+                    && kept.stamp.file() == stamp.file()
+                    && stamp.length() >= kept.stamp.length()))
+        {
+            return kept.head.clone();
         }
+        let (parsed, settled) = head(transcript);
+        lock(&self.inner.heads).insert(
+            transcript.to_owned(),
+            KeptHead {
+                stamp,
+                settled,
+                head: parsed.clone(),
+            },
+        );
+        parsed
     }
 
-    /// Every row; none where Antigravity has not made the database yet.
-    fn rows(&self) -> rusqlite::Result<Vec<Row>> {
-        let path = self.root.join(DATABASE);
-        if !path.exists() {
-            return Ok(Vec::new());
+    fn index(&self) -> Arc<Index> {
+        let db_path = self.inner.root.join(DATABASE);
+        let db_stamp = DbStamp::at(&db_path);
+        let driven_stamp = Stamp::at(&self.inner.root.join(DRIVEN));
+        let history_stamp = Stamp::at(&self.inner.root.join(HISTORY));
+        let mut guard = lock(&self.inner.index);
+        if let Some(cached) = guard.as_ref()
+            && cached.db_stamp == db_stamp
+            && cached.driven_stamp == driven_stamp
+            && cached.history_stamp == history_stamp
+        {
+            return Arc::clone(&cached.index);
         }
-        let db = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        db.busy_timeout(Duration::from_secs(2))?;
-        let mut statement = db.prepare(&format!("select {COLUMNS} from conversation_summaries"))?;
-        statement
-            .query_map([], |row| {
-                let text = |i| {
-                    row.get::<_, Option<String>>(i)
-                        .map(Option::unwrap_or_default)
-                };
-                Ok(Row {
-                    id: text(0)?,
-                    title: text(1)?,
-                    modified: sqlite_millis(&text(2)?),
-                    cwd: serde_json::from_str::<Vec<String>>(&text(3)?)
-                        .ok()
-                        .and_then(|uris| uris.first().and_then(|uri| path_of(uri))),
-                    parent: text(4)?,
-                    agent: text(5)?,
-                })
-            })?
-            .collect()
+        let (rows, children, max_raw_modified, complete) = if let Some(cached) = guard.as_ref()
+            && cached.db_stamp == db_stamp
+            && cached.index.complete
+        {
+            (
+                cached.index.rows.clone(),
+                cached.index.children.clone(),
+                cached.index.max_raw_modified.clone(),
+                true,
+            )
+        } else {
+            match self.load_rows(&db_path, guard.as_ref().map(|c| c.index.as_ref())) {
+                Ok(loaded) => (loaded.rows, loaded.children, loaded.max_raw_modified, true),
+                Err(_) => {
+                    return Arc::new(Index {
+                        rows: BTreeMap::new(),
+                        children: HashMap::new(),
+                        typed: HashSet::new(),
+                        complete: false,
+                        max_raw_modified: None,
+                    });
+                }
+            }
+        };
+        let (typed, has_firsts) = if let Some(cached) = guard.as_ref()
+            && !cached.has_firsts
+            && cached.driven_stamp == driven_stamp
+            && cached.history_stamp == history_stamp
+        {
+            (cached.index.typed.clone(), false)
+        } else {
+            self.typed(&rows)
+        };
+        let index = Arc::new(Index {
+            rows,
+            children,
+            typed,
+            complete,
+            max_raw_modified,
+        });
+        *guard = Some(CachedIndex {
+            db_stamp,
+            driven_stamp,
+            history_stamp,
+            has_firsts,
+            index: Arc::clone(&index),
+        });
+        index
+    }
+
+    /// Load rows from `conversation_summaries.db`, using an indexed delta query on
+    /// `last_modified_time` when a previous complete index is available and falling back to
+    /// a full scan if any row was deleted or inserted with an older timestamp.
+    fn load_rows(&self, path: &Path, prev: Option<&Index>) -> rusqlite::Result<LoadedRows> {
+        if !path.exists() {
+            return Ok(LoadedRows {
+                rows: BTreeMap::new(),
+                children: HashMap::new(),
+                max_raw_modified: None,
+            });
+        }
+        let db = open_ro(path)?;
+        if let Some(prev) = prev
+            && prev.complete
+            && let Some(since) = prev.max_raw_modified.as_deref()
+        {
+            let db_count: usize = db
+                .query_row(
+                    "select count(*) from conversation_summaries where last_modified_time >= ?1",
+                    [EPOCH],
+                    |row| row.get::<_, i64>(0),
+                )?
+                .try_into()
+                .unwrap_or(usize::MAX);
+            if db_count >= prev.rows.len() {
+                let mut rows = prev.rows.clone();
+                let mut children = prev.children.clone();
+                let mut max_raw_modified = prev.max_raw_modified.clone();
+                let window = delta_since(since);
+                let delta = read_rows_since(&db, &window)?;
+                for row in delta {
+                    upsert_row(&mut rows, &mut children, &mut max_raw_modified, row);
+                }
+                if rows.len() == db_count {
+                    return Ok(LoadedRows {
+                        rows,
+                        children,
+                        max_raw_modified,
+                    });
+                }
+            }
+        }
+        let all = read_rows_since(&db, EPOCH)?;
+        let mut rows = BTreeMap::new();
+        let mut children = HashMap::new();
+        let mut max_raw_modified = None;
+        for row in all {
+            upsert_row(&mut rows, &mut children, &mut max_raw_modified, row);
+        }
+        Ok(LoadedRows {
+            rows,
+            children,
+            max_raw_modified,
+        })
     }
 
     /// The conversations that `history.jsonl` says a person typed into, and those a turn
-    /// this driver ran opened.
-    fn typed(&self, rows: &BTreeMap<String, Row>) -> HashSet<String> {
-        let mut typed: HashSet<String> = std::fs::read_dir(self.root.join(DRIVEN))
+    /// this driver ran opened. Returns `(typed, has_firsts)`.
+    fn typed(&self, rows: &BTreeMap<String, Row>) -> (HashSet<String>, bool) {
+        let mut typed: HashSet<String> = std::fs::read_dir(self.inner.root.join(DRIVEN))
             .into_iter()
             .flatten()
             .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
             .collect();
-        let Ok(file) = File::open(self.root.join(HISTORY)) else {
-            return typed;
+        let Ok(file) = File::open(self.inner.root.join(HISTORY)) else {
+            return (typed, false);
         };
         let mut firsts = Vec::new();
         for line in BufReader::new(file).lines().map_while(Result::ok) {
@@ -504,12 +1015,23 @@ impl Store {
             }
         }
         if firsts.is_empty() {
-            return typed;
+            return (typed, false);
         }
+        let workspaces: HashSet<&Option<PathBuf>> =
+            firsts.iter().map(|prompt| &prompt.workspace).collect();
+        let min_from = firsts
+            .iter()
+            .map(|prompt| prompt.timestamp - prompt.timestamp % 1000)
+            .min()
+            .unwrap_or(0);
         let started: Vec<(&Row, u64)> = rows
             .values()
-            .filter(|row| row.parent.is_empty())
-            .filter_map(|row| Some((row, head(&self.transcript(&row.id)).started?)))
+            .filter(|row| {
+                row.parent.is_empty()
+                    && workspaces.contains(&row.cwd)
+                    && row.modified.is_none_or(|at| at >= min_from)
+            })
+            .filter_map(|row| Some((row, self.head(&self.transcript(&row.id)).started?)))
             .collect();
         for prompt in firsts {
             // The transcript's times are whole seconds; the prompt's are milliseconds.
@@ -524,8 +1046,52 @@ impl Store {
                 typed.insert(row.id.clone());
             }
         }
-        typed
+        (typed, true)
     }
+}
+
+fn open_ro(path: &Path) -> rusqlite::Result<Connection> {
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.busy_timeout(Duration::from_secs(2))?;
+    Ok(db)
+}
+
+fn row_from_sqlite(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
+    let text = |i| {
+        row.get::<_, Option<String>>(i)
+            .map(Option::unwrap_or_default)
+    };
+    let raw_modified = text(2)?;
+    Ok(Row {
+        id: text(0)?,
+        title: text(1)?,
+        modified: sqlite_millis(&raw_modified),
+        raw_modified,
+        cwd: serde_json::from_str::<Vec<String>>(&text(3)?)
+            .ok()
+            .and_then(|uris| uris.first().and_then(|uri| path_of(uri))),
+        parent: text(4)?,
+        agent: text(5)?,
+    })
+}
+
+fn delta_since(max_raw_modified: &str) -> String {
+    if let Ok(at) = chrono::DateTime::parse_from_str(max_raw_modified, "%Y-%m-%d %H:%M:%S%.f%:z") {
+        return (at.with_timezone(&chrono::Utc) - chrono::Duration::seconds(5))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+    }
+    max_raw_modified.to_owned()
+}
+
+fn read_rows_since(db: &Connection, since: &str) -> rusqlite::Result<Vec<Row>> {
+    let mut statement = db.prepare(&format!(
+        "select {COLUMNS} from conversation_summaries where last_modified_time >= ?1"
+    ))?;
+    statement.query_map([since], row_from_sqlite)?.collect()
 }
 
 impl Index {
@@ -537,18 +1103,28 @@ impl Index {
             .ok_or_else(|| not_found(id))
     }
 
+    fn children_of(&self, id: &str) -> &[String] {
+        self.children.get(id).map_or(&[], Vec::as_slice)
+    }
+
     /// The sub-agents' runs under a conversation, to [`DEPTH`].
     fn descendants(&self, id: &str) -> Vec<&Row> {
         let mut found = Vec::new();
-        let mut leads = vec![id.to_owned()];
+        let mut leads: Vec<&str> = vec![id];
         for _ in 0..DEPTH {
-            let children: Vec<&Row> = self
-                .rows
-                .values()
-                .filter(|row| leads.contains(&row.parent))
-                .collect();
-            leads = children.iter().map(|row| row.id.clone()).collect();
-            found.extend(children);
+            let mut next = Vec::new();
+            for lead in leads {
+                for child_id in self.children_of(lead) {
+                    if let Some(row) = self.rows.get(child_id) {
+                        next.push(row.id.as_str());
+                        found.push(row);
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            leads = next;
         }
         found
     }
@@ -557,16 +1133,20 @@ impl Index {
 /// What the opening steps of a transcript say: when it began, the person's first prompt, or
 /// the message a lead sent its sub-agent (`... content=<task>` inside `<SYSTEM_MESSAGE>`).
 /// Scans past any `SessionStart` (`SYSTEM_SDK`) steps that hooks inject at line 0.
-fn head(transcript: &Path) -> Head {
+/// Also returns whether the head is settled (will not change as further lines append).
+fn head(transcript: &Path) -> (Head, bool) {
     let Ok(file) = File::open(transcript) else {
-        return Head::default();
+        return (Head::default(), false);
     };
     let mut head = Head::default();
+    let mut seen = 0;
+    let mut settled = false;
     for line in BufReader::new(file)
         .lines()
         .take(HEAD_LINES)
         .map_while(Result::ok)
     {
+        seen += 1;
         let Ok(step) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -577,19 +1157,27 @@ fn head(transcript: &Path) -> Head {
         match step["type"].as_str() {
             Some("USER_INPUT") => {
                 head.prompt = events::title(content);
+                settled = true;
                 break;
             }
             Some("SYSTEM_MESSAGE") if step["source"].as_str() != Some("SYSTEM_SDK") => {
                 if let Some(task) = subagent_task(content) {
                     head.task = Some(task);
+                    settled = true;
                     break;
                 }
             }
-            Some("PLANNER_RESPONSE" | "GENERIC") => break,
+            Some("PLANNER_RESPONSE" | "GENERIC") => {
+                settled = true;
+                break;
+            }
             _ => {}
         }
     }
-    head
+    if seen >= HEAD_LINES {
+        settled = true;
+    }
+    (head, settled)
 }
 
 /// First non-empty line of a lead's sub-agent message (`... content=<task>`),
@@ -1152,9 +1740,15 @@ mod tests {
 
     #[test]
     fn subagent_task_is_bounded_and_hold_survives_concurrent_probes() {
-        let long = format!("<SYSTEM_MESSAGE>\n[Message] content=\x1b[31m{}\n</SYSTEM_MESSAGE>", "x".repeat(250));
+        let long = format!(
+            "<SYSTEM_MESSAGE>\n[Message] content=\x1b[31m{}\n</SYSTEM_MESSAGE>",
+            "x".repeat(250)
+        );
         let task = subagent_task(&long).unwrap();
-        assert_eq!(task.chars().count(), steery_driver_common::wire::SUB_AGENT_TASK);
+        assert_eq!(
+            task.chars().count(),
+            steery_driver_common::wire::SUB_AGENT_TASK
+        );
         assert!(task.ends_with('…'));
         assert!(!task.chars().any(char::is_control));
 
@@ -1172,5 +1766,178 @@ mod tests {
             drop(lock);
         }
         probe.join().unwrap();
+    }
+
+    #[test]
+    fn index_cache_tracks_inserts_updates_deletes_wal_and_seen_since() {
+        let tmp = TempRoot::new("index-cache");
+        // Enable WAL mode like live Antigravity.
+        {
+            let db = Connection::open(tmp.dir.join(DATABASE)).unwrap();
+            let _: String = db
+                .query_row("pragma journal_mode = wal", [], |r| r.get(0))
+                .unwrap();
+            db.execute(
+                "create index idx_mod on conversation_summaries(last_modified_time)",
+                [],
+            )
+            .unwrap();
+        }
+        let insert = |id: &str, title: &str, modified: &str, parent: &str| {
+            let db = Connection::open(tmp.dir.join(DATABASE)).unwrap();
+            db.execute(
+                "insert or replace into conversation_summaries values (?1, ?2, ?3, ?4, ?5, '')",
+                rusqlite::params![id, title, modified, r#"["file:///tmp/w"]"#, parent],
+            )
+            .unwrap();
+        };
+        let t_old = "2026-11-01 00:00:00.000000+00:00";
+        let t_new = "2026-12-05 10:00:00.000000+00:00";
+        let t_newer = "2026-12-05 10:05:00.000000+00:00";
+
+        drove(&tmp.dir, "lead-1").unwrap();
+        insert("ghost-zero", "", "0001-01-01 00:00:00+00:00", "");
+        insert("lead-1", "First title", t_new, "");
+        insert("excl-old", "Old headless", t_old, "");
+        insert("excl-new", "New headless", t_new, "");
+
+        let store = Store::new(&tmp.dir);
+        let idx1 = store.index();
+        let idx2 = store.index();
+        assert!(
+            Arc::ptr_eq(&idx1, &idx2),
+            "unchanged DB must reuse Arc<Index>"
+        );
+
+        // seen_since: None returns all excluded; seen_since: Some filters old excluded out.
+        let all = store.list(List::default());
+        assert_eq!(all.sessions.len(), 1);
+        assert_eq!(all.sessions[0].title.as_deref(), Some("First title"));
+        assert_eq!(all.excluded, vec!["excl-new", "excl-old"]);
+
+        let since = sqlite_millis("2026-12-01 00:00:00.000000+00:00").unwrap();
+        let recent = store.list(List {
+            seen_since: Some(since),
+            ..List::default()
+        });
+        assert_eq!(recent.sessions.len(), 1);
+        assert_eq!(recent.excluded, vec!["excl-new"]);
+
+        // WAL update in place -> delta refresh picks up updated title.
+        insert("lead-1", "Updated title", t_newer, "");
+        let after_update = store.list(List::default());
+        assert_eq!(
+            after_update.sessions[0].title.as_deref(),
+            Some("Updated title")
+        );
+        assert_eq!(
+            store.folder("lead-1").unwrap(),
+            Some(PathBuf::from("/tmp/w"))
+        );
+
+        // WAL insert of child -> children index updates incrementally.
+        insert("child-1", "Sub", t_newer, "lead-1");
+        let after_child = store.list(List::default());
+        assert_eq!(after_child.sessions[0].sub_agents.len(), 1);
+        assert_eq!(after_child.sessions[0].sub_agents[0].external_id, "child-1");
+        assert_eq!(store.lead("child-1").as_deref(), Some("lead-1"));
+
+        // WAL delete -> rows.len() != db_count falls back to full reload and drops row.
+        {
+            let db = Connection::open(tmp.dir.join(DATABASE)).unwrap();
+            db.execute(
+                "delete from conversation_summaries where conversation_id = 'excl-old'",
+                [],
+            )
+            .unwrap();
+        }
+        let after_delete = store.list(List::default());
+        assert_eq!(after_delete.excluded, vec!["excl-new"]);
+    }
+
+    #[test]
+    fn idle_and_started_caches_tail_incrementally_and_handle_late_step_errors() {
+        let tmp = TempRoot::new("idle-tail");
+        let id = "conv-idle";
+        drove(&tmp.dir, id).unwrap();
+        tmp.add_row(id, "", "");
+        tmp.write_transcript(
+            id,
+            &[
+                r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-05T10:00:00Z","content":"<USER_REQUEST>one</USER_REQUEST>"}"#,
+                r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-05T10:00:05Z","tool_calls":[{"name":"invoke_subagent","args":{}}]}"#,
+                r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-05T10:00:06Z","content":"{\"conversationId\":\"sub-1\"}"}"#,
+                r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-05T10:00:10Z","content":"done one"}"#,
+            ],
+        );
+
+        let store = Store::new(&tmp.dir);
+        let s1 = store.idle(id, 1000).unwrap();
+        assert_eq!(s1.state, Execution::Finished);
+        // Repeat hit returns same settled state with updated observed_at.
+        let s1_cached = store.idle(id, 2000).unwrap();
+        assert_eq!(s1_cached.state, Execution::Finished);
+        assert_eq!(s1_cached.observed_at, 2000);
+        assert_eq!(store.started(id).keys().collect::<Vec<_>>(), vec!["sub-1"]);
+
+        // Append a second prompt + second subagent call, left mid-turn (no answer yet).
+        tmp.append_transcript(
+            id,
+            r#"{"step_index":4,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-05T10:01:00Z","content":"<USER_REQUEST>two</USER_REQUEST>"}"#,
+        );
+        tmp.append_transcript(
+            id,
+            r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-05T10:01:02Z","tool_calls":[{"name":"invoke_subagent","args":{}}]}"#,
+        );
+        tmp.append_transcript(
+            id,
+            r#"{"step_index":6,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-05T10:01:03Z","content":"{\"conversationId\":\"sub-2\"}"}"#,
+        );
+        let s2 = store.idle(id, 3000).unwrap();
+        assert_eq!(s2.state, Execution::Interrupted);
+        assert_eq!(
+            store.started(id).keys().collect::<Vec<_>>(),
+            vec!["sub-1", "sub-2"]
+        );
+
+        // A late ERROR_MESSAGE step 7 lands in conversations/<id>.db -> idle picks it up.
+        let db_path = store.steps(id);
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let db = Connection::open(&db_path).unwrap();
+        db.execute(
+            "create table steps (idx integer primary key, step_type integer not null, step_payload blob)",
+            [],
+        )
+        .unwrap();
+        // Minimal valid ERROR_MESSAGE protobuf: field 24 -> field 3 -> field 1 = "rate limited", field 7 = 429.
+        let err_msg = b"rate limited";
+        let mut inner = vec![(1 << 3) | 2, err_msg.len() as u8];
+        inner.extend_from_slice(err_msg);
+        inner.extend_from_slice(&[7 << 3, 0xad, 0x03]); // varint 429
+        let mut step24 = vec![(3 << 3) | 2, inner.len() as u8];
+        step24.extend_from_slice(&inner);
+        // Field 24 wire-type 2 = (24 << 3) | 2 = 194 -> 2-byte varint [0xc2, 0x01].
+        let mut payload = vec![0xc2, 0x01, step24.len() as u8];
+        payload.extend_from_slice(&step24);
+        db.execute("insert into steps values (7, 17, ?1)", [&payload])
+            .unwrap();
+        drop(db);
+
+        let s3 = store.idle(id, 4000).unwrap();
+        assert_eq!(s3.state, Execution::Failed);
+        assert_eq!(s3.error.as_deref(), Some("rate limited"));
+
+        // Append a third turn that finishes cleanly -> idle advances past step 7.
+        tmp.append_transcript(
+            id,
+            r#"{"step_index":8,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-05T10:02:00Z","content":"<USER_REQUEST>three</USER_REQUEST>"}"#,
+        );
+        tmp.append_transcript(
+            id,
+            r#"{"step_index":9,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-05T10:02:05Z","content":"all good"}"#,
+        );
+        let s4 = store.idle(id, 5000).unwrap();
+        assert_eq!(s4.state, Execution::Finished);
+        assert!(s4.error.is_none());
     }
 }

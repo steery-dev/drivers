@@ -18,7 +18,7 @@ use std::fs::File;
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 
-use super::store::{BRAIN, DEPTH, Store, TRANSCRIPT};
+use super::store::{BRAIN, Store, TRANSCRIPT};
 use crate::turn::hooks as turn_hooks;
 use serde_json::{Value, json};
 use steery_sdk::Error;
@@ -118,14 +118,15 @@ pub fn table(protocol: u32) -> Vec<Hook> {
 /// document that names no conversation, a model call within a turn, or a lead that paused
 /// for its sub-agents. Its model is said as Antigravity's models last listed it (`listed`,
 /// [`super::models::said`]).
-pub fn read(root: &Path, listed: &[Model], read: HookRead) -> Result<HookMoment, Error> {
+pub fn read(store: &Store, listed: &[Model], read: HookRead) -> Result<HookMoment, Error> {
     let document = parse(&read.document)?;
     Ok(HookMoment {
-        moment: moment(root, listed, &read.event, &document),
+        moment: moment(store, listed, &read.event, &document),
     })
 }
 
-fn moment(root: &Path, listed: &[Model], name: &str, document: &Value) -> Option<Moment> {
+fn moment(store: &Store, listed: &[Model], name: &str, document: &Value) -> Option<Moment> {
+    let root = store.root();
     let event = event(name)?;
     let id = text(document, "conversationId")?;
     match event.kind {
@@ -151,7 +152,7 @@ fn moment(root: &Path, listed: &[Model], name: &str, document: &Value) -> Option
             Some("USER_CANCELED") => TurnState::Interrupted,
             _ => TurnState::Finished,
         });
-    let (external_id, sub_agent) = match lead(root, id) {
+    let (external_id, sub_agent) = match store.lead(id) {
         Some(lead) => (lead, Some(id.to_owned())),
         None => (id.to_owned(), None),
     };
@@ -172,7 +173,7 @@ fn moment(root: &Path, listed: &[Model], name: &str, document: &Value) -> Option
         // and when the service takes requests again.
         failure: (outcome == Some(TurnState::Failed))
             .then(|| {
-                Store::new(root)
+                store
                     .failure(id)
                     .or_else(|| error.map(|error| super::events::failure(error.to_owned())))
             })
@@ -216,34 +217,6 @@ fn prompted(root: &Path, id: &str, document: &Value) -> bool {
         .and_then(Result::ok)
         .and_then(|line| serde_json::from_str::<Value>(&line).ok())
         .is_some_and(|step| step["type"] == "USER_INPUT")
-}
-
-/// The conversation at the top of the sub-agent `id` runs under, where it is one: the
-/// lead whose `subagents/` names it, and in turn that lead's, to [`DEPTH`].
-fn lead(root: &Path, id: &str) -> Option<String> {
-    let brain = root.join(BRAIN);
-    let leads: Vec<String> = std::fs::read_dir(&brain)
-        .ok()?
-        .flatten()
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .collect();
-    let mut found = None;
-    let mut child = id.to_owned();
-    for _ in 0..DEPTH {
-        let file = format!("{child}.json");
-        let Some(lead) = leads.iter().find(|lead| {
-            brain
-                .join(lead)
-                .join(".system_generated/subagents")
-                .join(&file)
-                .is_file()
-        }) else {
-            break;
-        };
-        child = lead.clone();
-        found = Some(lead.clone());
-    }
-    found
 }
 
 /// What Steery decided, printed as Antigravity parses it on this event: a paragraph as a
@@ -396,7 +369,7 @@ mod tests {
 
     fn read(root: &Path, event: &str, document: &str) -> Option<Moment> {
         super::read(
-            root,
+            &Store::new(root),
             &listed(),
             HookRead {
                 event: event.into(),

@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use steery_sdk::wire::harness::{
-    Act, Event, Execution, Held, HeldBy, Holder, Launch, Look, Looked, Marked, Model, Receipt,
-    ReceiptFind, ReceiptMark, Sample, Sampled, Start, Terminal, TerminalCommand, TurnState, Voice,
+    Act, Event, Held, HeldBy, Holder, Launch, Look, Looked, Marked, Model, Receipt, ReceiptFind,
+    ReceiptMark, Sampled, Start, Terminal, TerminalCommand, Voice,
 };
 use steery_sdk::{Error, refusal};
 
@@ -120,81 +120,36 @@ pub fn held(place: &Place, held: &Held) -> Result<HeldBy, Error> {
 /// A turn left open at the end of its transcript was cut off.
 pub fn idle(place: &Place, held: &Held) -> Sampled {
     Sampled {
-        sample: events(&place.store, &held.external_id)
-            .ok()
-            .and_then(|events| sample(&events, now())),
-    }
-}
-
-/// Where a conversation stands by its events; none before its first turn ends.
-fn sample(events: &[Event], now: u64) -> Option<Sample> {
-    let mut model = None;
-    let mut began = None;
-    let mut ended = None;
-    for event in events {
-        match event {
-            Event::Model { model: named, .. } => model = Some(named.clone()),
-            Event::TurnBegan { at, .. } => began = Some(*at),
-            Event::TurnEnded {
-                at, state, failure, ..
-            } => ended = Some((*at, *state, failure.clone())),
-            _ => {}
-        }
-    }
-    let (at, state, failure) = ended?;
-    let (state, error) = match state {
-        TurnState::Failed => (Execution::Failed, failure.map(|failure| failure.line)),
-        TurnState::Interrupted => (Execution::Interrupted, None),
-        _ => (Execution::Finished, None),
-    };
-    Some(Sample {
-        state,
-        observed_at: now,
-        started_at: began,
-        ended_at: Some(at),
-        model,
-        thinking: None,
-        error,
-        vacant: true,
-        if_unheld: true,
-    })
-}
-
-/// Every event of the conversation's transcript, read as one nobody runs.
-fn events(store: &Store, id: &str) -> Result<Vec<Event>, Error> {
-    let path = store.transcript(id);
-    let steps = store.steps(id);
-    let mut cursor = None;
-    let mut all = Vec::new();
-    loop {
-        let read = super::events::read(
-            &path,
-            Some(&steps),
-            cursor.as_deref(),
-            None,
-            super::events::Settle::Ended,
-        )?;
-        all.extend(read.events);
-        if !read.more {
-            return Ok(all);
-        }
-        cursor = Some(read.cursor);
+        sample: place.store.idle(&held.external_id, now()),
     }
 }
 
 /// The person's words in the conversation, in order.
 fn said(store: &Store, id: &str) -> Result<Vec<String>, Error> {
-    Ok(events(store, id)?
-        .into_iter()
-        .filter_map(|event| match event {
+    let path = store.transcript(id);
+    let mut cursor = None;
+    let mut words = Vec::new();
+    loop {
+        let read = super::events::read(
+            &path,
+            None,
+            cursor.as_deref(),
+            None,
+            super::events::Settle::Hold,
+        )?;
+        words.extend(read.events.into_iter().filter_map(|event| match event {
             Event::Words {
                 voice: Voice::Person,
                 text,
                 ..
             } => Some(text),
             _ => None,
-        })
-        .collect())
+        }));
+        if !read.more || cursor.as_deref() == Some(read.cursor.as_str()) {
+            return Ok(words);
+        }
+        cursor = Some(read.cursor);
+    }
 }
 
 /// `start`: the launch plan of a turn ([`shared::launch`]). Antigravity's ACP server resumes

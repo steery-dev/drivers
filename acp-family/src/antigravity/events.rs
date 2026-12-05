@@ -178,6 +178,7 @@ pub fn read(
         state,
         events: Vec::new(),
         steps,
+        errors: None,
     };
     let mut at = start;
     let mut more = false;
@@ -261,17 +262,43 @@ struct Fold<'a> {
     state: State,
     events: Vec<Event>,
     steps: Option<&'a Path>,
+    /// All `ERROR_MESSAGE` steps after the given `after` index, loaded at most once per
+    /// read so transcripts with many step-index gaps do not reopen the step database on
+    /// every gap.
+    errors: Option<(u64, Vec<super::steps::Errored>)>,
 }
 
 impl Fold<'_> {
+    fn step_errors(&mut self, after: u64, before: Option<u64>) -> Vec<super::steps::Errored> {
+        let Some(steps) = self.steps else {
+            return Vec::new();
+        };
+        let reload = match &self.errors {
+            Some((loaded_after, _)) => after < *loaded_after,
+            None => true,
+        };
+        if reload {
+            self.errors = Some((after, super::steps::errors(steps, Some(after), None)));
+        }
+        let Some((_, loaded)) = &self.errors else {
+            return Vec::new();
+        };
+        let from = loaded.partition_point(|errored| errored.index <= after);
+        let to = match before {
+            Some(before) => loaded.partition_point(|errored| errored.index < before),
+            None => loaded.len(),
+        };
+        loaded[from..to].to_vec()
+    }
+
     fn step(&mut self, step: &Value) {
         let Some(index) = step["step_index"].as_u64() else {
             return;
         };
-        if let (Some(steps), Some(newest)) = (self.steps, self.state.step)
+        if let Some(newest) = self.state.step
             && index > newest + 1
         {
-            for errored in super::steps::errors(steps, Some(newest), Some(index)) {
+            for errored in self.step_errors(newest, Some(index)) {
                 self.errored(errored);
             }
         }
@@ -296,15 +323,13 @@ impl Fold<'_> {
     /// The errors right after the newest step, each the step after the one before: one
     /// past a step the transcript has yet to write waits for that step.
     fn errors_after(&mut self) {
-        let (Some(steps), Some(newest)) = (self.steps, self.state.step) else {
+        let Some(newest) = self.state.step else {
             return;
         };
-        let mut next = newest + 1;
-        for errored in super::steps::errors(steps, Some(newest), None) {
+        for (next, errored) in (newest + 1..).zip(self.step_errors(newest, None)) {
             if errored.index != next {
                 break;
             }
-            next += 1;
             self.errored(errored);
         }
     }

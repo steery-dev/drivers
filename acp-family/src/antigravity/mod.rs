@@ -250,7 +250,7 @@ impl Program for Driver {
                     result(hooks::turn(self.store()?, read)?)
                 } else {
                     let listed = self.listed().await;
-                    result(hooks::read(&self.place()?.root, &listed, read)?)
+                    result(hooks::read(self.store()?, &listed, read)?)
                 }
             }
             method::HOOK_ANSWER => {
