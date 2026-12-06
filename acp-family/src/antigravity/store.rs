@@ -214,7 +214,7 @@ struct KeptIdle {
 }
 
 /// One row of the database.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Row {
     id: String,
     title: String,
@@ -540,38 +540,17 @@ impl Store {
     }
 
     /// The folder the conversation `id` ran in, where the database names one.
+    ///
+    /// Reuses (and incrementally refreshes once per DB/WAL change) the cached index rather
+    /// than opening a fresh SQLite connection on every `terminal` call.
     pub(super) fn folder(&self, id: &str) -> Result<Option<PathBuf>, Error> {
-        let path = self.inner.root.join(DATABASE);
-        if !path.exists() {
-            return Ok(None);
-        }
-        let db_stamp = DbStamp::at(&path);
-        if let Some(cached) = lock(&self.inner.index).as_ref()
-            && cached.db_stamp == db_stamp
-            && cached.index.complete
-        {
-            return Ok(cached.index.rows.get(id).and_then(|row| row.cwd.clone()));
-        }
-        let lookup = || -> rusqlite::Result<Option<PathBuf>> {
-            let db = open_ro(&path)?;
-            let mut statement = db.prepare(
-                "select workspace_uris from conversation_summaries where conversation_id = ?1",
-            )?;
-            let mut rows = statement.query([id])?;
-            let Some(row) = rows.next()? else {
-                return Ok(None);
-            };
-            let uris = row.get::<_, Option<String>>(0)?.unwrap_or_default();
-            Ok(serde_json::from_str::<Vec<String>>(&uris)
-                .ok()
-                .and_then(|uris| uris.first().and_then(|uri| path_of(uri))))
-        };
-        lookup().map_err(|error| {
+        let index = self.try_index().map_err(|error| {
             Error::refused(
                 refusal::REFUSED,
                 format!("cannot read Antigravity's {DATABASE}: {error}"),
             )
-        })
+        })?;
+        Ok(index.rows.get(id).and_then(|row| row.cwd.clone()))
     }
 
     /// The conversation at the top of the sub-agent `id` runs under, where it is one:
@@ -873,6 +852,18 @@ impl Store {
     }
 
     fn index(&self) -> Arc<Index> {
+        self.try_index().unwrap_or_else(|_| {
+            Arc::new(Index {
+                rows: BTreeMap::new(),
+                children: HashMap::new(),
+                typed: HashSet::new(),
+                complete: false,
+                max_raw_modified: None,
+            })
+        })
+    }
+
+    fn try_index(&self) -> rusqlite::Result<Arc<Index>> {
         let db_path = self.inner.root.join(DATABASE);
         let db_stamp = DbStamp::at(&db_path);
         let driven_stamp = Stamp::at(&self.inner.root.join(DRIVEN));
@@ -883,7 +874,7 @@ impl Store {
             && cached.driven_stamp == driven_stamp
             && cached.history_stamp == history_stamp
         {
-            return Arc::clone(&cached.index);
+            return Ok(Arc::clone(&cached.index));
         }
         let (rows, children, max_raw_modified, complete) = if let Some(cached) = guard.as_ref()
             && cached.db_stamp == db_stamp
@@ -896,16 +887,25 @@ impl Store {
                 true,
             )
         } else {
-            match self.load_rows(&db_path, guard.as_ref().map(|c| c.index.as_ref())) {
-                Ok(loaded) => (loaded.rows, loaded.children, loaded.max_raw_modified, true),
-                Err(_) => {
-                    return Arc::new(Index {
-                        rows: BTreeMap::new(),
-                        children: HashMap::new(),
-                        typed: HashSet::new(),
-                        complete: false,
-                        max_raw_modified: None,
-                    });
+            match self.load_rows(&db_path, guard.as_ref().map(|c| c.index.as_ref()))? {
+                Some(loaded) => (loaded.rows, loaded.children, loaded.max_raw_modified, true),
+                None => {
+                    if let Some(cached) = guard.as_mut()
+                        && cached.driven_stamp == driven_stamp
+                        && cached.history_stamp == history_stamp
+                    {
+                        cached.db_stamp = db_stamp;
+                        return Ok(Arc::clone(&cached.index));
+                    }
+                    let Some(prev) = guard.as_ref() else {
+                        unreachable!("load_rows returns None only when a previous index exists");
+                    };
+                    (
+                        prev.index.rows.clone(),
+                        prev.index.children.clone(),
+                        prev.index.max_raw_modified.clone(),
+                        true,
+                    )
                 }
             }
         };
@@ -932,19 +932,20 @@ impl Store {
             has_firsts,
             index: Arc::clone(&index),
         });
-        index
+        Ok(index)
     }
 
     /// Load rows from `conversation_summaries.db`, using an indexed delta query on
     /// `last_modified_time` when a previous complete index is available and falling back to
-    /// a full scan if any row was deleted or inserted with an older timestamp.
-    fn load_rows(&self, path: &Path, prev: Option<&Index>) -> rusqlite::Result<LoadedRows> {
+    /// a full scan if any row was deleted or inserted with an older timestamp. Returns
+    /// `Ok(None)` when `prev` is already identical to the database so callers avoid cloning.
+    fn load_rows(&self, path: &Path, prev: Option<&Index>) -> rusqlite::Result<Option<LoadedRows>> {
         if !path.exists() {
-            return Ok(LoadedRows {
+            return Ok(Some(LoadedRows {
                 rows: BTreeMap::new(),
                 children: HashMap::new(),
                 max_raw_modified: None,
-            });
+            }));
         }
         let db = open_ro(path)?;
         if let Some(prev) = prev
@@ -960,20 +961,25 @@ impl Store {
                 .try_into()
                 .unwrap_or(usize::MAX);
             if db_count >= prev.rows.len() {
+                let window = delta_since(since);
+                let delta = read_rows_since(&db, &window)?;
+                if db_count == prev.rows.len()
+                    && delta.iter().all(|row| prev.rows.get(&row.id) == Some(row))
+                {
+                    return Ok(None);
+                }
                 let mut rows = prev.rows.clone();
                 let mut children = prev.children.clone();
                 let mut max_raw_modified = prev.max_raw_modified.clone();
-                let window = delta_since(since);
-                let delta = read_rows_since(&db, &window)?;
                 for row in delta {
                     upsert_row(&mut rows, &mut children, &mut max_raw_modified, row);
                 }
                 if rows.len() == db_count {
-                    return Ok(LoadedRows {
+                    return Ok(Some(LoadedRows {
                         rows,
                         children,
                         max_raw_modified,
-                    });
+                    }));
                 }
             }
         }
@@ -984,11 +990,11 @@ impl Store {
         for row in all {
             upsert_row(&mut rows, &mut children, &mut max_raw_modified, row);
         }
-        Ok(LoadedRows {
+        Ok(Some(LoadedRows {
             rows,
             children,
             max_raw_modified,
-        })
+        }))
     }
 
     /// The conversations that `history.jsonl` says a person typed into, and those a turn
@@ -1823,16 +1829,36 @@ mod tests {
         assert_eq!(recent.sessions.len(), 1);
         assert_eq!(recent.excluded, vec!["excl-new"]);
 
-        // WAL update in place -> delta refresh picks up updated title.
+        // WAL update in place -> folder() refreshes the cached index once, so index() reuses it.
         insert("lead-1", "Updated title", t_newer, "");
+        assert_eq!(
+            store.folder("lead-1").unwrap(),
+            Some(PathBuf::from("/tmp/w"))
+        );
+        let idx_after_folder = store.index();
+        assert_eq!(
+            idx_after_folder.rows["lead-1"].title, "Updated title",
+            "folder() must refresh the shared index on WAL changes"
+        );
+        assert!(
+            Arc::ptr_eq(&idx_after_folder, &store.index()),
+            "subsequent reads after folder() must hit the updated cache"
+        );
         let after_update = store.list(List::default());
         assert_eq!(
             after_update.sessions[0].title.as_deref(),
             Some("Updated title")
         );
+
+        // No-op WAL write (same row values) -> advances db_stamp without cloning Arc<Index>.
+        insert("lead-1", "Updated title", t_newer, "");
         assert_eq!(
             store.folder("lead-1").unwrap(),
             Some(PathBuf::from("/tmp/w"))
+        );
+        assert!(
+            Arc::ptr_eq(&idx_after_folder, &store.index()),
+            "unchanged rows after WAL touch must reuse Arc<Index>"
         );
 
         // WAL insert of child -> children index updates incrementally.
