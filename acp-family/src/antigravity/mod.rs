@@ -37,6 +37,7 @@ pub struct Driver {
     place: OnceLock<Place>,
     changes: steery_sdk::listing::Changes,
     listed: Arc<Mutex<Vec<harness::Model>>>,
+    refreshed: AtomicBool,
     signed_out: AtomicBool,
     live: Arc<live::Live>,
 }
@@ -77,6 +78,7 @@ impl Driver {
             changes: steery_sdk::listing::Changes::default(),
             live: Arc::new(live::Live::new(notifier, Arc::clone(&listed))),
             listed,
+            refreshed: AtomicBool::new(false),
             signed_out: AtomicBool::new(false),
         }
     }
@@ -91,31 +93,38 @@ impl Driver {
         Ok(&self.place()?.store)
     }
 
-    /// Antigravity's models as `models` last listed them, listed now where this driver has
-    /// not listed them since it started: the runtime asks again only every few minutes, and
-    /// a model Antigravity names with its level written on (`gemini-4-neon-high`) is read as
-    /// a listed model and level by this list alone ([`models::run_of`]). A list that fails
-    /// leaves none, and `start` takes the pick as it is spelled.
-    async fn listed(&self) -> Vec<harness::Model> {
-        let kept = self
-            .listed
+    /// Models already in memory (preloaded from `antigravity/models.json` at `initialize`
+    /// and updated by `models`), without spawning `agy models` or `agy acp`.
+    fn cached_listed(&self) -> Vec<harness::Model> {
+        self.listed
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if !kept.is_empty() {
+            .clone()
+    }
+
+    /// Antigravity's models as `models` last listed them, listed now where this driver has
+    /// not refreshed them since it started: the runtime asks again only every few minutes,
+    /// and a model Antigravity names with its level written on (`gemini-4-neon-high`) is read
+    /// as a listed model and level by this list alone ([`models::run_of`]). A list that fails
+    /// keeps whatever was cached on disk, else leaves none.
+    async fn listed(&self) -> Vec<harness::Model> {
+        let kept = self.cached_listed();
+        if self.refreshed.load(Ordering::Relaxed) && !kept.is_empty() {
             return kept;
         }
         self.list()
             .await
             .map(|models| models.models)
-            .unwrap_or_default()
+            .unwrap_or(kept)
     }
 
-    /// `models` now, kept for `start` and the windows' state.
+    /// `models` now, kept for `start`, hooks (via disk cache) and the windows' state.
     async fn list(&self) -> Result<harness::Models, Error> {
         let place = self.place()?;
         let models = models::list(&place.home, &place.root).await?;
         *self.listed.lock().unwrap_or_else(|e| e.into_inner()) = models.models.clone();
+        self.refreshed.store(true, Ordering::Relaxed);
+        models::save_cached(&place.steery_config, &models.models);
         self.signed_out
             .store(models.signed_in == Some(false), Ordering::Relaxed);
         Ok(models)
@@ -190,6 +199,10 @@ impl Program for Driver {
         )
         .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
         let root = root(&params.home);
+        let cached = models::load_cached(&params.config);
+        if !cached.is_empty() {
+            *self.listed.lock().unwrap_or_else(|e| e.into_inner()) = cached;
+        }
         let _ = self.place.set(Place {
             protocol,
             home: params.home.clone(),
@@ -212,14 +225,14 @@ impl Program for Driver {
             method::SESSIONS_LIST => {
                 let asked: harness::List = steery_sdk::params(params)?;
                 let after = asked.after.clone();
-                result(
-                    self.changes.answer(
-                        after.as_deref(),
-                        steery_driver_common::wire::sanitize_listed(self.store()?.list(asked)),
-                    ),
-                )
+                result(self.changes.answer(
+                    after.as_deref(),
+                    steery_driver_common::wire::sanitize_listed(self.store()?.list(asked)),
+                ))
             }
-            method::SESSIONS_LOCATE => result(steery_driver_common::wire::sanitize_located(self.store()?.locate(steery_sdk::params(params)?)?)),
+            method::SESSIONS_LOCATE => result(steery_driver_common::wire::sanitize_located(
+                self.store()?.locate(steery_sdk::params(params)?)?,
+            )),
             method::SESSIONS_READ => result(self.store()?.read(steery_sdk::params(params)?)?),
             method::SESSIONS_FOLD => {
                 let _: harness::Fold = steery_sdk::params(params)?;
@@ -249,7 +262,7 @@ impl Program for Driver {
                 {
                     result(hooks::turn(self.store()?, read)?)
                 } else {
-                    let listed = self.listed().await;
+                    let listed = self.cached_listed();
                     result(hooks::read(self.store()?, &listed, read)?)
                 }
             }

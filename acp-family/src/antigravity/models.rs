@@ -12,13 +12,51 @@
 //! `modelProvider` `gemini` in its settings and no `GEMINI_API_KEY`, it says that the variable
 //! is not set. A Google sign-in lives in the system keyring, which no driver reads.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use steery_driver_common::program::{PROBE, helper};
 use steery_sdk::wire::harness::{Model, Models};
 use steery_sdk::{Error, refusal};
 
 use crate::listing;
+
+/// Relative path under Steery's config folder where the last listed models are kept so
+/// short-lived hook processes resolve `modelName` without running `agy models` or `agy acp`.
+const CACHE_FILE: &str = "antigravity/models.json";
+
+fn cache_path(steery_config: &Path) -> PathBuf {
+    steery_config.join(CACHE_FILE)
+}
+
+/// The models the long-lived driver last saved under `steery_config`, or none when absent
+/// or unreadable.
+pub(super) fn load_cached(steery_config: &Path) -> Vec<Model> {
+    let Ok(bytes) = std::fs::read(cache_path(steery_config)) else {
+        return Vec::new();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+/// Best-effort atomic save of `models` under `steery_config` for short-lived hook processes.
+pub(super) fn save_cached(steery_config: &Path, models: &[Model]) {
+    if models.is_empty() {
+        return;
+    }
+    let path = cache_path(steery_config);
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(models) else {
+        return;
+    };
+    let tmp = parent.join(format!("models.json.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
 
 /// What `agy models` says where there is no sign-in, and where the key its settings ask for
 /// is not in the environment.
