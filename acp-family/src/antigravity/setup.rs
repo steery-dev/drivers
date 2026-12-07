@@ -23,6 +23,13 @@ pub(crate) fn hook_file(root: &Path) -> PathBuf {
     root.join("steery").join("hook")
 }
 
+/// The address of the runtime's plugin door, which a kept turn this driver runs
+/// ([`super::drive`]) dials as the conversation's copy. Antigravity reads nothing under its
+/// root's `steery`.
+pub(crate) fn door_file(root: &Path) -> PathBuf {
+    root.join("steery").join("door")
+}
+
 /// The plan for this machine, with the person's home `home`, Antigravity's root `root`, and
 /// Steery's config folder `steery_config`. Antigravity has no offline check of its sign-in,
 /// so the plan asks for none.
@@ -173,6 +180,13 @@ fn entries(
         value: json!(setup.hook),
         carries: vec![Part::Hooks],
     });
+    entries.push(Entry {
+        path: door_file(root),
+        format: Format::Text,
+        at: None,
+        value: json!(setup.door),
+        carries: vec![Part::Plugin],
+    });
     // Antigravity's terminal asks whether to trust a folder before it opens a conversation
     // there; on a host made for its conversations nobody answers, so the folders the runtime
     // names are trusted as their person would, by the real path it writes.
@@ -288,6 +302,15 @@ mod tests {
         assert_eq!(
             (hook.path, hook.value),
             (root.join("steery/hook"), json!("/opt/steery/hook"))
+        );
+        let door = entries.next().unwrap();
+        assert_eq!(
+            (door.path, door.value, door.carries),
+            (
+                root.join("steery/door"),
+                json!("http://127.0.0.1:7777/door"),
+                vec![Part::Plugin]
+            )
         );
         let trust = entries.next().unwrap();
         assert_eq!(
