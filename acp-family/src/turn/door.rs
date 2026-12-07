@@ -23,7 +23,8 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use steery_sdk::refusal;
 use steery_sdk::wire::door::{
-    self, Ask, DoorCompacted, DoorMode, DoorSaid, DoorStopped, PluginFrame, RuntimeFrame,
+    self, Ask, DoorCompacted, DoorMode, DoorSaid, DoorSayMode, DoorStopped, PluginFrame,
+    RuntimeFrame,
 };
 use steery_sdk::wire::harness::{LiveCall, LiveEnded, LiveSettled, LiveState, LiveTurn, Picked};
 use tokio::net::TcpStream;
@@ -37,7 +38,10 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
-use super::{Acp, Asked, CANCELLED, CANCELLED_WITHIN, Host, abandon, ask, open, rejected, word};
+use super::{
+    Acp, Answering, Asked, CANCELLED, CANCELLED_WITHIN, Host, Told, abandon, ask, open, rejected,
+    word,
+};
 
 /// How long a stop waits for the turn to end before it answers `no-answer`.
 const STOP_WITHIN: Duration = Duration::from_millis(2500);
@@ -233,13 +237,30 @@ fn compacted(file: &Path, began: u64) {
         .and_then(|mut written| written.write_all(&bytes));
 }
 
-/// The turn that runs: its prompt's id, when it began, and the says whose words began it.
+/// The turn that runs: its newest prompt's id, any earlier prompts superseded by an immediate
+/// mid-turn steer (`Told::Prompt`), when it began, the says whose words entered it, and failure
+/// detection for harnesses that report refusal text with `end_turn`.
 struct Turn {
     prompt: u64,
+    superseded: Vec<u64>,
     began_at: u64,
     says: Vec<String>,
     /// The copy asked the harness to cancel it.
     cancelled: bool,
+    answering: Answering,
+}
+
+#[derive(Clone, Copy)]
+enum PickOption {
+    Model,
+    Thinking,
+}
+
+struct PendingPick {
+    ask: String,
+    option: PickOption,
+    value: String,
+    then_thinking: Option<String>,
 }
 
 /// What became of a say's words.
@@ -264,6 +285,10 @@ struct Copy<'h, H: Host> {
     /// The models the harness offered when it opened the session; empty where it named none.
     models: Vec<String>,
     model: Option<String>,
+    /// The thinking level and its offered values where the session exposes ACP `configOptions`.
+    thinking: Option<String>,
+    thinking_options: Vec<String>,
+    config_options: bool,
     /// When the context starts.
     began: u64,
     turn: Option<Turn>,
@@ -278,8 +303,8 @@ struct Copy<'h, H: Host> {
     owed: Vec<(String, String)>,
     /// Stops that wait for the turn to end, and until when.
     stops: Vec<(String, Instant)>,
-    /// Picks that wait for the harness's answer, by the request id: the ask id and the model.
-    picks: HashMap<u64, (String, String)>,
+    /// Picks that wait for the harness's answer, by the request id.
+    picks: HashMap<u64, PendingPick>,
     /// The answers kept for asks asked again, newest last.
     answers: VecDeque<(String, PluginFrame)>,
     calls: Vec<LiveCall>,
@@ -303,23 +328,15 @@ impl<'h, H: Host> Copy<'h, H> {
         out: mpsc::UnboundedSender<String>,
         state: watch::Sender<LiveState>,
     ) -> Self {
-        let models = opened
-            .pointer("/models/availableModels")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|model| model.get("modelId")?.as_str().map(str::to_owned))
-            .collect();
-        let model = opened
-            .pointer("/models/currentModelId")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        Self {
+        let mut copy = Self {
             host,
             session,
             hook,
-            models,
-            model,
+            models: Vec::new(),
+            model: None,
+            thinking: None,
+            thinking_options: Vec::new(),
+            config_options: false,
             began,
             turn: None,
             held: Vec::new(),
@@ -338,6 +355,75 @@ impl<'h, H: Host> Copy<'h, H> {
             ending: false,
             out,
             state,
+        };
+        if let Some(options) = opened.get("configOptions")
+            && copy.apply_config_options(options)
+        {
+            copy.config_options = true;
+        } else {
+            copy.models = opened
+                .pointer("/models/availableModels")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|model| model.get("modelId")?.as_str().map(str::to_owned))
+                .collect();
+            copy.model = opened
+                .pointer("/models/currentModelId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+        copy
+    }
+
+    /// Refresh model, thinking level, and their offered values from ACP `configOptions`.
+    /// Returns true when `options` carries a `model` config option.
+    fn apply_config_options(&mut self, options: &Value) -> bool {
+        let Some(model_opt) = config_option(options, "model") else {
+            return false;
+        };
+        self.models = option_values(Some(model_opt));
+        self.model = model_opt
+            .get("currentValue")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if let Some(think_opt) = config_option(options, self.host.thinking()) {
+            self.thinking_options = option_values(Some(think_opt));
+            self.thinking = think_opt
+                .get("currentValue")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        } else {
+            self.thinking_options.clear();
+            self.thinking = None;
+        }
+        true
+    }
+
+    /// Normalize a joined model name like `gemini-4-carbon-low` against known base models when
+    /// the session uses ACP `configOptions`.
+    fn normalize_pick(
+        &self,
+        model: Option<String>,
+        thinking: Option<String>,
+    ) -> (Option<String>, Option<String>) {
+        let Some(named) = model else {
+            return (None, thinking);
+        };
+        if !self.config_options || self.models.is_empty() || self.models.contains(&named) {
+            return (Some(named), thinking);
+        }
+        let split = self
+            .models
+            .iter()
+            .filter_map(|known| {
+                let level = named.strip_prefix(known.as_str())?.strip_prefix('-')?;
+                (!level.is_empty()).then(|| (known.clone(), level.to_owned()))
+            })
+            .max_by_key(|(known, _)| known.len());
+        match split {
+            Some((base, level)) => (Some(base), thinking.or(Some(level))),
+            None => (Some(named), thinking),
         }
     }
 
@@ -361,6 +447,7 @@ impl<'h, H: Host> Copy<'h, H> {
             pending: (!self.held.is_empty()).then_some(true),
             typing: Some(false),
             model: self.model.clone(),
+            thinking: self.thinking.clone(),
             context_left: self.context_left,
             calls: self.calls.clone(),
             ended: self.ended.iter().cloned().collect(),
@@ -441,11 +528,30 @@ impl<'h, H: Host> Copy<'h, H> {
         }
         self.turn = Some(Turn {
             prompt,
+            superseded: Vec::new(),
             began_at: at,
             says: ids,
             cancelled: false,
+            answering: Answering::default(),
         });
         self.parked = false;
+        self.publish();
+        Ok(())
+    }
+
+    /// Steer words directly into a running turn on a harness that takes a second `session/prompt`
+    /// mid-turn ([`Told::Prompt`]): the older prompt is superseded and ignored when it answers.
+    async fn steer(&mut self, acp: &mut Acp, id: String, words: String) -> Result<(), String> {
+        let prompt = acp.prompt(&self.session, &words).await?;
+        let at = super::drive::now();
+        self.said.insert(id.clone(), Said::Taken(at, at));
+        if let Some(turn) = self.turn.as_mut() {
+            turn.superseded.push(turn.prompt);
+            turn.prompt = prompt;
+            turn.says.push(id.clone());
+            turn.answering = Answering::default();
+        }
+        self.reply(&id, Ok(Self::taken(at, at)));
         self.publish();
         Ok(())
     }
@@ -488,24 +594,61 @@ impl<'h, H: Host> Copy<'h, H> {
     async fn message(&mut self, acp: &mut Acp, message: Value) -> Result<bool, String> {
         let id = message.get("id").and_then(Value::as_u64);
         if let Some(id) = id
+            && let Some(turn) = self.turn.as_mut()
+            && let Some(pos) = turn.superseded.iter().position(|&old| old == id)
+        {
+            turn.superseded.remove(pos);
+            return Ok(false);
+        }
+        if let Some(id) = id
             && self.turn.as_ref().is_some_and(|turn| turn.prompt == id)
         {
             self.turn_ended(acp, &message).await?;
             return Ok(false);
         }
-        if let Some((ask, model)) = id.and_then(|id| self.picks.remove(&id)) {
-            let answer = match message.get("error") {
-                Some(error) => Err((word(error), said(error))),
-                None => {
-                    self.model = Some(model.clone());
-                    self.publish();
-                    Ok(json!(Picked {
-                        model: Some(model),
-                        thinking: None,
-                    }))
+        if let Some(pending) = id.and_then(|id| self.picks.remove(&id)) {
+            if let Some(error) = message.get("error") {
+                self.reply(&pending.ask, Err((word(error), said(error))));
+                return Ok(false);
+            }
+            if let Some(options) = message.pointer("/result/configOptions") {
+                self.apply_config_options(options);
+            } else {
+                match pending.option {
+                    PickOption::Model => self.model = Some(pending.value),
+                    PickOption::Thinking => self.thinking = Some(pending.value),
                 }
-            };
-            self.reply(&ask, answer);
+            }
+            if let Some(level) = pending.then_thinking {
+                if self.thinking_options.is_empty() || !self.thinking_options.contains(&level) {
+                    let label = self.host.harness().label();
+                    let model = self.model.as_deref().unwrap_or("this model");
+                    let line = format!("{label}'s {model} has no thinking level {level}");
+                    self.publish();
+                    self.reply(&pending.ask, Err((refusal::SELECTION_UNSUPPORTED, line)));
+                    return Ok(false);
+                }
+                let (method, params) = self.host.pick(&self.session, self.host.thinking(), &level);
+                let request = acp.request(method, params).await?;
+                self.picks.insert(
+                    request,
+                    PendingPick {
+                        ask: pending.ask,
+                        option: PickOption::Thinking,
+                        value: level,
+                        then_thinking: None,
+                    },
+                );
+                return Ok(false);
+            }
+            self.publish();
+            self.reply(
+                &pending.ask,
+                Ok(json!(Picked {
+                    model: self.model.clone(),
+                    thinking: self.thinking.clone(),
+                })),
+            );
             return Ok(false);
         }
         if message.get("method").and_then(Value::as_str) == Some("session/update")
@@ -527,11 +670,13 @@ impl<'h, H: Host> Copy<'h, H> {
         let label = self.host.harness().label();
         let (failed, error) = match (answer.get("error"), answer.pointer("/result/stopReason")) {
             (Some(error), _) => (true, Some(said(error))),
-            (None, Some(Value::String(reason)))
-                if reason == "end_turn" || reason == "cancelled" =>
-            {
-                (false, None)
+            (None, Some(Value::String(reason))) if reason == "end_turn" => {
+                match turn.answering.failure() {
+                    Some(line) => (true, Some(line.to_owned())),
+                    None => (false, None),
+                }
             }
+            (None, Some(Value::String(reason))) if reason == "cancelled" => (false, None),
             (None, reason) => (
                 true,
                 Some(format!(
@@ -581,8 +726,11 @@ impl<'h, H: Host> Copy<'h, H> {
         }
     }
 
-    /// A `session/update` of the session: the calls that run and end, and the context left.
+    /// A `session/update` of the session: the calls that run and end, failure text, and context left.
     fn update(&mut self, update: &Value) {
+        if let Some(turn) = self.turn.as_mut() {
+            turn.answering.hear(self.host, update);
+        }
         let text = |key: &str| update.get(key).and_then(Value::as_str);
         match text("sessionUpdate") {
             Some("tool_call" | "tool_call_update") => {
@@ -651,7 +799,11 @@ impl<'h, H: Host> Copy<'h, H> {
         let label = self.host.harness().label();
         match ask {
             Ask::Say {
-                words, idle, throw, ..
+                words,
+                mode,
+                idle,
+                throw,
+                ..
             } => {
                 if let Some(first) = throw.as_ref().and_then(|throw| self.throws.get(throw))
                     && *first != id
@@ -685,6 +837,11 @@ impl<'h, H: Host> Copy<'h, H> {
                             if let Some(Said::Taken(queued, taken)) = self.said.get(&id).copied() {
                                 self.reply(&id, Ok(Self::taken(queued, taken)));
                             }
+                        } else if self.host.told() == Told::Prompt
+                            && mode == DoorSayMode::Steer
+                            && !self.turn.as_ref().is_some_and(|turn| turn.cancelled)
+                        {
+                            self.steer(acp, id, words).await?;
                         } else {
                             let at = super::drive::now();
                             self.held.push((id.clone(), words));
@@ -703,28 +860,64 @@ impl<'h, H: Host> Copy<'h, H> {
             Ask::Pick {
                 model, thinking, ..
             } => {
-                if thinking.is_some() {
+                let (model, thinking) = self.normalize_pick(model, thinking);
+                if thinking.is_some() && !self.config_options {
                     let line = format!("{label} takes no thinking level from its ACP client");
                     self.reply(&id, Err((refusal::SELECTION_UNSUPPORTED, line)));
                     return Ok(false);
                 }
-                let Some(model) = model else {
-                    let picked = Picked {
-                        model: self.model.clone(),
-                        thinking: None,
-                    };
-                    self.reply(&id, Ok(json!(picked)));
-                    return Ok(false);
-                };
-                if !self.models.is_empty() && !self.models.contains(&model) {
-                    let line = format!("{label} offers no model {model} here");
-                    self.reply(&id, Err((refusal::MODEL_MISSING, line)));
-                    return Ok(false);
+                match (model, thinking) {
+                    (None, None) => {
+                        let picked = Picked {
+                            model: self.model.clone(),
+                            thinking: self.thinking.clone(),
+                        };
+                        self.reply(&id, Ok(json!(picked)));
+                        Ok(false)
+                    }
+                    (Some(model), thinking) => {
+                        if !self.models.is_empty() && !self.models.contains(&model) {
+                            let line = format!("{label} offers no model {model} here");
+                            self.reply(&id, Err((refusal::MODEL_MISSING, line)));
+                            return Ok(false);
+                        }
+                        let (method, params) = self.host.pick(&self.session, "model", &model);
+                        let request = acp.request(method, params).await?;
+                        self.picks.insert(
+                            request,
+                            PendingPick {
+                                ask: id,
+                                option: PickOption::Model,
+                                value: model,
+                                then_thinking: thinking,
+                            },
+                        );
+                        Ok(false)
+                    }
+                    (None, Some(level)) => {
+                        if self.thinking_options.is_empty()
+                            || !self.thinking_options.contains(&level)
+                        {
+                            let model = self.model.as_deref().unwrap_or("this model");
+                            let line = format!("{label}'s {model} has no thinking level {level}");
+                            self.reply(&id, Err((refusal::SELECTION_UNSUPPORTED, line)));
+                            return Ok(false);
+                        }
+                        let (method, params) =
+                            self.host.pick(&self.session, self.host.thinking(), &level);
+                        let request = acp.request(method, params).await?;
+                        self.picks.insert(
+                            request,
+                            PendingPick {
+                                ask: id,
+                                option: PickOption::Thinking,
+                                value: level,
+                                then_thinking: None,
+                            },
+                        );
+                        Ok(false)
+                    }
                 }
-                let (method, params) = self.host.pick(&self.session, "model", &model);
-                let request = acp.request(method, params).await?;
-                self.picks.insert(request, (id, model));
-                Ok(false)
             }
             Ask::Stop { say, .. } => {
                 let Some(turn) = &self.turn else {
@@ -805,6 +998,35 @@ fn said(error: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or("refused")
         .to_owned()
+}
+
+fn config_option<'a>(options: &'a Value, id: &str) -> Option<&'a Value> {
+    options
+        .as_array()?
+        .iter()
+        .find(|option| option.get("id").and_then(Value::as_str) == Some(id))
+}
+
+fn option_values(option: Option<&Value>) -> Vec<String> {
+    let mut values = Vec::new();
+    let Some(entries) = option
+        .and_then(|option| option.get("options"))
+        .and_then(Value::as_array)
+    else {
+        return values;
+    };
+    for entry in entries {
+        if let Some(value) = entry.get("value").and_then(Value::as_str) {
+            values.push(value.to_owned());
+        } else if let Some(group) = entry.get("options").and_then(Value::as_array) {
+            for item in group {
+                if let Some(value) = item.get("value").and_then(Value::as_str) {
+                    values.push(value.to_owned());
+                }
+            }
+        }
+    }
+    values
 }
 
 /// What the link heard from the door.

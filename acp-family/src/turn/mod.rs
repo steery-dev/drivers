@@ -308,7 +308,7 @@ async fn open(
     )
     .await?;
     let cwd = cwd.to_string_lossy();
-    let (session, opened) = match (asked.act.as_str(), asked.id.as_deref()) {
+    let (session, mut opened) = match (asked.act.as_str(), asked.id.as_deref()) {
         ("continue", Some(id)) => {
             let params = json!({"sessionId": id, "cwd": cwd, "mcpServers": []});
             let opened = match host.opens() {
@@ -344,7 +344,12 @@ async fn open(
     for (option, value) in [("model", &asked.model), (host.thinking(), &asked.thinking)] {
         if let Some(value) = value {
             let (method, params) = host.pick(&session, option, value);
-            acp.call(method, params).await?;
+            let set = acp.call(method, params).await?;
+            if let Some(options) = set.get("configOptions") {
+                opened["configOptions"] = options.clone();
+            } else if option == "model" && opened.pointer("/models/currentModelId").is_some() {
+                opened["models"]["currentModelId"] = json!(value);
+            }
         }
     }
     Ok((session, opened, lock))

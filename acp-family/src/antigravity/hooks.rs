@@ -129,8 +129,21 @@ fn moment(store: &Store, listed: &[Model], name: &str, document: &Value) -> Opti
     let root = store.root();
     let event = event(name)?;
     let id = text(document, "conversationId")?;
+    let (external_id, sub_agent) = match store.lead(id) {
+        Some(lead) => (lead, Some(id.to_owned())),
+        None => (id.to_owned(), None),
+    };
+    let is_prompt = event.kind == HookKind::Prompt && prompted(root, id, document);
     match event.kind {
-        HookKind::Prompt if !prompted(root, id, document) => return None,
+        HookKind::Prompt if !is_prompt => {
+            // A lead's later model call inside a running turn (`invocationNum > 0`) is passed
+            // through with `prompt: None` so the runtime can nudge an undescribed session
+            // mid-turn without starting a new turn. Sub-agent invocations and non-user wakes
+            // (`invocationNum == 0` without a preceding `USER_INPUT`) stay silent.
+            if sub_agent.is_some() || !document["invocationNum"].as_u64().is_some_and(|n| n > 0) {
+                return None;
+            }
+        }
         HookKind::TurnEnd if document["fullyIdle"].as_bool() == Some(false) => return None,
         _ => {}
     }
@@ -152,10 +165,6 @@ fn moment(store: &Store, listed: &[Model], name: &str, document: &Value) -> Opti
             Some("USER_CANCELED") => TurnState::Interrupted,
             _ => TurnState::Finished,
         });
-    let (external_id, sub_agent) = match store.lead(id) {
-        Some(lead) => (lead, Some(id.to_owned())),
-        None => (id.to_owned(), None),
-    };
     let (model, thinking) = super::models::said(listed, text(document, "modelName"));
     Some(Moment {
         event: name.to_owned(),
@@ -183,7 +192,7 @@ fn moment(store: &Store, listed: &[Model], name: &str, document: &Value) -> Opti
             && document["executionNum"].as_u64().is_some_and(|n| n > 0),
         person_exited: false,
         forked_from: None,
-        prompt: (event.kind == HookKind::Prompt)
+        prompt: is_prompt
             .then(|| text(document, "lastUserInput"))
             .flatten()
             .map(str::to_owned),
@@ -434,8 +443,10 @@ mod tests {
                     None
                 ),
                 // The lead paused for its sub-agent: no moment. The sub-agent's own, whose
-                // task came from its lead, not a person:
+                // task came from its lead, not a person, and the lead's mid-turn invocation
+                // (`invocationNum > 0`, `prompt: None`):
                 ("SessionStart", true, None, None, None, None),
+                ("PreInvocation", false, None, None, None, None),
                 (
                     "PreToolUse",
                     true,
@@ -482,11 +493,22 @@ mod tests {
             (FailureKind::SignIn, Some(401))
         );
         let nowhere = Path::new("/nonexistent");
+        // Mid-turn lead PreInvocation (invocationNum > 0) emits a non-instructed moment
+        // (`prompt: None`) so the runtime can nudge an undescribed session without starting a
+        // new turn; invocationNum == 0 without a preceding USER_INPUT still emits nothing.
+        let mid_turn = read(
+            nowhere,
+            "PreInvocation",
+            r#"{"conversationId":"c","invocationNum":1,"lastUserInput":"ignored"}"#,
+        )
+        .expect("mid-turn lead PreInvocation yields a moment");
+        assert_eq!(mid_turn.event, "PreInvocation");
+        assert_eq!(mid_turn.prompt, None);
         assert!(
             read(
                 nowhere,
                 "PreInvocation",
-                r#"{"conversationId":"c","invocationNum":1}"#
+                r#"{"conversationId":"c","invocationNum":0,"lastUserInput":"wake"}"#,
             )
             .is_none()
         );

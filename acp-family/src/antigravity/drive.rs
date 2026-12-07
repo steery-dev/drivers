@@ -187,13 +187,14 @@ pub fn start(
         start.thinking.as_deref(),
     )?;
     let hook = shared::hook(&super::setup::hook_file(&place.root));
+    let door = shared::hook(&super::setup::door_file(&place.root));
     shared::launch(
         LABEL,
         super::binary(&place.home).as_deref(),
         start,
         |id| place.store.folder(id),
         hook,
-        None,
+        door,
         BTreeMap::from([("HOME".to_owned(), place.home.to_string_lossy().into_owned())]),
     )
 }
@@ -335,6 +336,37 @@ mod tests {
             crate::turn::Host::read_flag(&Turns),
             Some("--add-dir"),
             "Antigravity passes --reads as --add-dir to agy acp"
+        );
+        // Without `<root>/steery/door`, launch falls back to one-shot `Stdin::Words`.
+        assert_eq!(moved.stdin, steery_sdk::wire::harness::Stdin::Words);
+        assert!(moved.inbox);
+        // With `<root>/steery/door`, launch starts a kept process behind the plugin door.
+        let door_path = super::super::setup::door_file(&root);
+        std::fs::create_dir_all(door_path.parent().unwrap()).unwrap();
+        std::fs::write(&door_path, "ws://127.0.0.1:7777/door\n").unwrap();
+        let kept = start(
+            &place,
+            &listed,
+            false,
+            Start {
+                act: Act::New,
+                external_id: None,
+                cwd: home.clone(),
+                folder: home.join("turn"),
+                worktree: false,
+                model: Some("gemini-4-carbon".into()),
+                thinking: Some("high".into()),
+                reads: Vec::new(),
+                bare: None,
+            },
+        )
+        .expect("kept launch succeeds");
+        assert_eq!(kept.stdin, steery_sdk::wire::harness::Stdin::Held);
+        assert!(!kept.inbox);
+        let kept_args = kept.argv.join(" ");
+        assert!(
+            kept_args.contains("--door ws://127.0.0.1:7777/door"),
+            "kept launch passes --door: {kept_args}"
         );
         let _ = std::fs::remove_dir_all(&home);
     }
