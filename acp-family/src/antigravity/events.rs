@@ -116,16 +116,33 @@ enum Last {
     Other,
 }
 
-/// The events of `path` after `cursor`, or of its newest `tail` bytes. `running` says
-/// whether Antigravity still runs the conversation: where it does not, a turn left open
-/// at the end of the file ended. `steps` is the conversation's step database, which holds
-/// the errors the transcript leaves out ([`super::steps`]).
+/// How a turn left open at the end of a transcript settles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settle {
+    /// No process runs the conversation: any open turn ended with its newest step.
+    Ended,
+    /// A driven ACP turn is still inside its open prompt: only a new `USER_INPUT` settles an
+    /// earlier turn, never a quiet pause while waiting on sub-agents or background tasks.
+    Hold,
+    /// An interactive window holds the conversation open between prompts: settle an answer or
+    /// error once `activity` (the newest write of the conversation or its sub-agents) has
+    /// stood still for [`SETTLE`], and never settle mid-step.
+    WhenStill { activity: Option<SystemTime> },
+    /// A sub-agent under a running lead: never settle mid-step, and settle an answer or error
+    /// at once (sub-agents take no `Stop` continue hook, and Steery does not re-read unchanged
+    /// files after [`SETTLE`]).
+    SubAgent,
+}
+
+/// The events of `path` after `cursor`, or of its newest `tail` bytes. `settle` says how a
+/// turn left open at the end of the file settles ([`Settle`]). `steps` is the conversation's
+/// step database, which holds the errors the transcript leaves out ([`super::steps`]).
 pub fn read(
     path: &Path,
     steps: Option<&Path>,
     cursor: Option<&str>,
     tail: Option<u64>,
-    running: bool,
+    settle: Settle,
 ) -> Result<Events, Error> {
     let unreadable = |e: std::io::Error| {
         Error::refused(
@@ -161,6 +178,7 @@ pub fn read(
         state,
         events: Vec::new(),
         steps,
+        errors: None,
     };
     let mut at = start;
     let mut more = false;
@@ -190,17 +208,26 @@ pub fn read(
     if ended && fold.state.open.is_some() && matches!(fold.state.last, Last::Other) {
         fold.errors_after();
     }
-    let still = meta
-        .modified()
-        .ok()
-        .and_then(|at| SystemTime::now().duration_since(at).ok())
-        .is_some_and(|still| still >= SETTLE);
-    let settled = matches!(
-        fold.state.last,
-        Last::Answer | Last::Error(_) | Last::Failed(_)
-    );
-    if ended && (!running || still && settled) {
-        fold.settle();
+    if ended {
+        let settled = matches!(
+            fold.state.last,
+            Last::Answer | Last::Error(_) | Last::Failed(_)
+        );
+        let should_settle = match settle {
+            Settle::Ended => true,
+            Settle::Hold => false,
+            Settle::SubAgent => settled,
+            Settle::WhenStill { activity } => {
+                settled
+                    && activity
+                        .or_else(|| meta.modified().ok())
+                        .and_then(|at| SystemTime::now().duration_since(at).ok())
+                        .is_some_and(|still| still >= SETTLE)
+            }
+        };
+        if should_settle {
+            fold.settle();
+        }
     }
     Ok(Events {
         cursor: Cursor {
@@ -235,17 +262,43 @@ struct Fold<'a> {
     state: State,
     events: Vec<Event>,
     steps: Option<&'a Path>,
+    /// All `ERROR_MESSAGE` steps after the given `after` index, loaded at most once per
+    /// read so transcripts with many step-index gaps do not reopen the step database on
+    /// every gap.
+    errors: Option<(u64, Vec<super::steps::Errored>)>,
 }
 
 impl Fold<'_> {
+    fn step_errors(&mut self, after: u64, before: Option<u64>) -> Vec<super::steps::Errored> {
+        let Some(steps) = self.steps else {
+            return Vec::new();
+        };
+        let reload = match &self.errors {
+            Some((loaded_after, _)) => after < *loaded_after,
+            None => true,
+        };
+        if reload {
+            self.errors = Some((after, super::steps::errors(steps, Some(after), None)));
+        }
+        let Some((_, loaded)) = &self.errors else {
+            return Vec::new();
+        };
+        let from = loaded.partition_point(|errored| errored.index <= after);
+        let to = match before {
+            Some(before) => loaded.partition_point(|errored| errored.index < before),
+            None => loaded.len(),
+        };
+        loaded[from..to].to_vec()
+    }
+
     fn step(&mut self, step: &Value) {
         let Some(index) = step["step_index"].as_u64() else {
             return;
         };
-        if let (Some(steps), Some(newest)) = (self.steps, self.state.step)
+        if let Some(newest) = self.state.step
             && index > newest + 1
         {
-            for errored in super::steps::errors(steps, Some(newest), Some(index)) {
+            for errored in self.step_errors(newest, Some(index)) {
                 self.errored(errored);
             }
         }
@@ -270,15 +323,13 @@ impl Fold<'_> {
     /// The errors right after the newest step, each the step after the one before: one
     /// past a step the transcript has yet to write waits for that step.
     fn errors_after(&mut self) {
-        let (Some(steps), Some(newest)) = (self.steps, self.state.step) else {
+        let Some(newest) = self.state.step else {
             return;
         };
-        let mut next = newest + 1;
-        for errored in super::steps::errors(steps, Some(newest), None) {
+        for (next, errored) in (newest + 1..).zip(self.step_errors(newest, None)) {
             if errored.index != next {
                 break;
             }
-            next += 1;
             self.errored(errored);
         }
     }

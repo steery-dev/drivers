@@ -18,7 +18,7 @@ use std::fs::File;
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 
-use super::store::{BRAIN, DEPTH, Store, TRANSCRIPT};
+use super::store::{BRAIN, Store, TRANSCRIPT};
 use crate::turn::hooks as turn_hooks;
 use serde_json::{Value, json};
 use steery_sdk::Error;
@@ -89,15 +89,21 @@ pub(crate) const EVENTS: [Event; 5] = [
     },
 ];
 
-/// The hooks `initialize` declares.
-pub fn table() -> Vec<Hook> {
+/// The hooks `initialize` declares, under the protocol `picked`.
+pub fn table(protocol: u32) -> Vec<Hook> {
+    let words = steery_driver_common::program::words(protocol);
     EVENTS
         .iter()
         .map(|event| Hook {
             event: event.name.to_owned(),
             kind: event.kind,
             via: Via::Command,
-            says: event.says.to_vec(),
+            says: event
+                .says
+                .iter()
+                .copied()
+                .filter(|say| !(words && *say == Says::Notice))
+                .collect(),
             waits: Some(event.waits),
             // Antigravity hands a hook no file to export a lead into.
             env: Vec::new(),
@@ -112,18 +118,32 @@ pub fn table() -> Vec<Hook> {
 /// document that names no conversation, a model call within a turn, or a lead that paused
 /// for its sub-agents. Its model is said as Antigravity's models last listed it (`listed`,
 /// [`super::models::said`]).
-pub fn read(root: &Path, listed: &[Model], read: HookRead) -> Result<HookMoment, Error> {
+pub fn read(store: &Store, listed: &[Model], read: HookRead) -> Result<HookMoment, Error> {
     let document = parse(&read.document)?;
     Ok(HookMoment {
-        moment: moment(root, listed, &read.event, &document),
+        moment: moment(store, listed, &read.event, &document),
     })
 }
 
-fn moment(root: &Path, listed: &[Model], name: &str, document: &Value) -> Option<Moment> {
+fn moment(store: &Store, listed: &[Model], name: &str, document: &Value) -> Option<Moment> {
+    let root = store.root();
     let event = event(name)?;
     let id = text(document, "conversationId")?;
+    let (external_id, sub_agent) = match store.lead(id) {
+        Some(lead) => (lead, Some(id.to_owned())),
+        None => (id.to_owned(), None),
+    };
+    let is_prompt = event.kind == HookKind::Prompt && prompted(root, id, document);
     match event.kind {
-        HookKind::Prompt if !prompted(root, id, document) => return None,
+        HookKind::Prompt if !is_prompt => {
+            // A lead's later model call inside a running turn (`invocationNum > 0`) is passed
+            // through with `prompt: None` so the runtime can nudge an undescribed session
+            // mid-turn without starting a new turn. Sub-agent invocations and non-user wakes
+            // (`invocationNum == 0` without a preceding `USER_INPUT`) stay silent.
+            if sub_agent.is_some() || !document["invocationNum"].as_u64().is_some_and(|n| n > 0) {
+                return None;
+            }
+        }
         HookKind::TurnEnd if document["fullyIdle"].as_bool() == Some(false) => return None,
         _ => {}
     }
@@ -145,10 +165,6 @@ fn moment(root: &Path, listed: &[Model], name: &str, document: &Value) -> Option
             Some("USER_CANCELED") => TurnState::Interrupted,
             _ => TurnState::Finished,
         });
-    let (external_id, sub_agent) = match lead(root, id) {
-        Some(lead) => (lead, Some(id.to_owned())),
-        None => (id.to_owned(), None),
-    };
     let (model, thinking) = super::models::said(listed, text(document, "modelName"));
     Some(Moment {
         event: name.to_owned(),
@@ -166,7 +182,7 @@ fn moment(root: &Path, listed: &[Model], name: &str, document: &Value) -> Option
         // and when the service takes requests again.
         failure: (outcome == Some(TurnState::Failed))
             .then(|| {
-                Store::new(root)
+                store
                     .failure(id)
                     .or_else(|| error.map(|error| super::events::failure(error.to_owned())))
             })
@@ -176,7 +192,7 @@ fn moment(root: &Path, listed: &[Model], name: &str, document: &Value) -> Option
             && document["executionNum"].as_u64().is_some_and(|n| n > 0),
         person_exited: false,
         forked_from: None,
-        prompt: (event.kind == HookKind::Prompt)
+        prompt: is_prompt
             .then(|| text(document, "lastUserInput"))
             .flatten()
             .map(str::to_owned),
@@ -210,34 +226,6 @@ fn prompted(root: &Path, id: &str, document: &Value) -> bool {
         .and_then(Result::ok)
         .and_then(|line| serde_json::from_str::<Value>(&line).ok())
         .is_some_and(|step| step["type"] == "USER_INPUT")
-}
-
-/// The conversation at the top of the sub-agent `id` runs under, where it is one: the
-/// lead whose `subagents/` names it, and in turn that lead's, to [`DEPTH`].
-fn lead(root: &Path, id: &str) -> Option<String> {
-    let brain = root.join(BRAIN);
-    let leads: Vec<String> = std::fs::read_dir(&brain)
-        .ok()?
-        .flatten()
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .collect();
-    let mut found = None;
-    let mut child = id.to_owned();
-    for _ in 0..DEPTH {
-        let file = format!("{child}.json");
-        let Some(lead) = leads.iter().find(|lead| {
-            brain
-                .join(lead)
-                .join(".system_generated/subagents")
-                .join(&file)
-                .is_file()
-        }) else {
-            break;
-        };
-        child = lead.clone();
-        found = Some(lead.clone());
-    }
-    found
 }
 
 /// What Steery decided, printed as Antigravity parses it on this event: a paragraph as a
@@ -390,7 +378,7 @@ mod tests {
 
     fn read(root: &Path, event: &str, document: &str) -> Option<Moment> {
         super::read(
-            root,
+            &Store::new(root),
             &listed(),
             HookRead {
                 event: event.into(),
@@ -455,8 +443,10 @@ mod tests {
                     None
                 ),
                 // The lead paused for its sub-agent: no moment. The sub-agent's own, whose
-                // task came from its lead, not a person:
+                // task came from its lead, not a person, and the lead's mid-turn invocation
+                // (`invocationNum > 0`, `prompt: None`):
                 ("SessionStart", true, None, None, None, None),
+                ("PreInvocation", false, None, None, None, None),
                 (
                     "PreToolUse",
                     true,
@@ -503,11 +493,22 @@ mod tests {
             (FailureKind::SignIn, Some(401))
         );
         let nowhere = Path::new("/nonexistent");
+        // Mid-turn lead PreInvocation (invocationNum > 0) emits a non-instructed moment
+        // (`prompt: None`) so the runtime can nudge an undescribed session without starting a
+        // new turn; invocationNum == 0 without a preceding USER_INPUT still emits nothing.
+        let mid_turn = read(
+            nowhere,
+            "PreInvocation",
+            r#"{"conversationId":"c","invocationNum":1,"lastUserInput":"ignored"}"#,
+        )
+        .expect("mid-turn lead PreInvocation yields a moment");
+        assert_eq!(mid_turn.event, "PreInvocation");
+        assert_eq!(mid_turn.prompt, None);
         assert!(
             read(
                 nowhere,
                 "PreInvocation",
-                r#"{"conversationId":"c","invocationNum":1}"#
+                r#"{"conversationId":"c","invocationNum":0,"lastUserInput":"wake"}"#,
             )
             .is_none()
         );

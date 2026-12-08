@@ -1,4 +1,4 @@
-//! A turn of an ACP harness (Kilo, OpenCode, Cline), run by its driver's own binary in its
+//! A turn of an ACP harness (Gemini CLI, Antigravity), run by its driver's own binary in its
 //! turn mode: the words on standard input, the harness's own ACP server ([`Host::serves`])
 //! spoken to — `session/new`, `session/resume` or `session/load` ([`Opens`]), or
 //! `session/fork`, the model and the effort set as
@@ -28,7 +28,7 @@ pub mod door;
 pub mod drive;
 pub mod hooks;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -56,25 +56,14 @@ const CANCELLED_WITHIN: Duration = Duration::from_secs(15);
 /// How long the harness has to end once its standard input closes.
 const CLOSED_WITHIN: Duration = Duration::from_secs(5);
 
-/// How often the turn looks again whether the harness still runs a turn of the session,
-/// once every prompt it sent has its answer.
-const LOOKS_EVERY: Duration = Duration::from_millis(100);
-
-/// OpenCode's extension that puts words into the running turn of a session.
-const STEERING: &str = "_session/steering";
-
 /// How words told on the inbox go into the harness mid-turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Told {
     /// As one more `session/prompt` while one runs, which the harness takes without refusing
-    /// it. Kilo and OpenCode queue it behind the running one and answer it at once. Antigravity
-    /// (1.5.21, measured 2026-12-01) folds it into the running turn at its next step: it
-    /// answers the older prompt at once, `end_turn` with no usage, and the newer one when the
-    /// turn ends. Either way the caller hears `heard` at once, and the turn runs on.
+    /// it. Antigravity (1.5.21, measured 2026-12-01) folds it into the running turn at its
+    /// next step: it answers the older prompt at once, `end_turn` with no usage, and the newer
+    /// one when the turn ends. The caller hears `heard` at once, and the turn runs on.
     Prompt,
-    /// Into the running turn, through [`STEERING`]; where no turn runs any more, as one
-    /// more `session/prompt`. The harness refuses a second prompt while one runs.
-    Steer,
     /// As one prompt once the harness has answered every prompt: it refuses a second prompt
     /// while one runs, and has no stable way to steer words into the running turn. The
     /// caller hears nothing until they went in, so the runtime reads them as handed over and
@@ -107,9 +96,10 @@ pub trait Host {
         &["acp"]
     }
 
-    /// The environment the harness's ACP server starts with, beside the turn's own.
-    fn env(&self) -> &'static [(&'static str, &'static str)] {
-        &[]
+    /// The repeatable flag that grants the ACP server read access to an extra directory
+    /// outside `cwd` (`Start.reads`). None where the harness takes no such flag.
+    fn read_flag(&self) -> Option<&'static str> {
+        None
     }
 
     /// How a continue opens its conversation.
@@ -137,9 +127,10 @@ pub trait Host {
     }
 
     /// The harness opened `session` for the turn, before any words go in: a harness whose
-    /// store does not tell a driven conversation from a headless one marks it here.
-    fn opened(&self, _session: &str) -> std::io::Result<()> {
-        Ok(())
+    /// store does not tell a driven conversation from a headless one marks it here, and may
+    /// return an open lock file kept alive until the turn closes.
+    fn opened(&self, _session: &str) -> std::io::Result<Option<std::fs::File>> {
+        Ok(None)
     }
 
     /// Whether the turn asks Steery's hook for words to go on once the harness runs
@@ -147,37 +138,6 @@ pub trait Host {
     /// turn's end, which makes it go on.
     fn goes_on(&self) -> bool {
         true
-    }
-
-    /// Whether the harness still runs a turn of `session` once every prompt the turn sent
-    /// has its answer, as words another client queued into it can make it; `acp` is the pid
-    /// of the harness's ACP server, `queued` the words whose prompt the harness answered
-    /// at once, queued behind a turn still running, which it runs later with no prompt
-    /// open, and `unmarked` the turn's own memory between looks.
-    fn runs(
-        &self,
-        acp: Option<u32>,
-        session: &str,
-        queued: &[String],
-        unmarked: &mut Option<tokio::time::Instant>,
-    ) -> bool;
-
-    /// The command that sets `session`'s model, where the harness's ACP has no `model`
-    /// config option; none sets it with [`Host::pick`].
-    fn sets_model(
-        &self,
-        _binary: &std::path::Path,
-        _session: &str,
-        _model: &str,
-    ) -> Option<tokio::process::Command> {
-        None
-    }
-
-    /// When the context of `session` starts, in milliseconds since 1970, as a kept turn's
-    /// copy answers a compaction it does not run ([`door`]); none where the harness cannot
-    /// say, and the copy names when it opened the session.
-    fn began(&self, _session: &str) -> Option<u64> {
-        None
     }
 
     /// The line of a failure that the harness says only as words of its message, where
@@ -244,6 +204,9 @@ pub struct Asked {
     /// The address of Steery's plugin door: a turn kept past its words, whose every word
     /// comes through that door ([`door`]).
     pub door: Option<String>,
+    /// Extra folders outside `cwd` that the turn may read (`Start.reads`, e.g. handoff
+    /// context and source transcripts).
+    pub reads: Vec<PathBuf>,
 }
 
 impl Asked {
@@ -271,6 +234,10 @@ impl Asked {
                 args.push(value.clone());
             }
         }
+        for folder in &self.reads {
+            args.push("--reads".into());
+            args.push(folder.to_string_lossy().into_owned());
+        }
         args
     }
 
@@ -285,6 +252,7 @@ impl Asked {
                 "--inbox" => asked.inbox = Some(PathBuf::from(value("--inbox")?)),
                 "--hook" => asked.hook = Some(value("--hook")?),
                 "--door" => asked.door = Some(value("--door")?),
+                "--reads" => asked.reads.push(PathBuf::from(value("--reads")?)),
                 _ if asked.act.is_empty() => asked.act = arg,
                 _ if asked.id.is_none() => asked.id = Some(arg),
                 other => return Err(format!("unexpected argument {other}")),
@@ -299,7 +267,8 @@ impl Asked {
         if asked.binary.as_os_str().is_empty() || !fits {
             return Err(
                 "usage: turn --binary <binary> <new | continue <id> | fork <id>> \
-                        [--model m] [--thinking t] [--inbox path] [--hook command] [--door url]"
+                        [--model m] [--thinking t] [--inbox path] [--hook command] [--door url] \
+                        [--reads path]..."
                     .into(),
             );
         }
@@ -323,13 +292,14 @@ pub async fn main(host: impl Host, args: impl Iterator<Item = String>) -> std::i
 }
 
 /// Open the conversation the turn acts on in the harness's ACP server, its model and
-/// thinking set: the session's id, and the harness's answer that opened it.
+/// thinking set: the session's id, the harness's answer that opened it, and any liveness lock
+/// file the host holds until the turn closes.
 async fn open(
     host: &impl Host,
     asked: &Asked,
     acp: &mut Acp,
     cwd: &Path,
-) -> Result<(String, Value), String> {
+) -> Result<(String, Value, Option<std::fs::File>), String> {
     let failed = |e: std::io::Error| format!("{}: {e}", refusal::START_FAILED);
     let label = host.harness().label();
     acp.call(
@@ -338,7 +308,7 @@ async fn open(
     )
     .await?;
     let cwd = cwd.to_string_lossy();
-    let (session, opened) = match (asked.act.as_str(), asked.id.as_deref()) {
+    let (session, mut opened) = match (asked.act.as_str(), asked.id.as_deref()) {
         ("continue", Some(id)) => {
             let params = json!({"sessionId": id, "cwd": cwd, "mcpServers": []});
             let opened = match host.opens() {
@@ -370,20 +340,19 @@ async fn open(
             (session, opened)
         }
     };
-    host.opened(&session).map_err(failed)?;
+    let lock = host.opened(&session).map_err(failed)?;
     for (option, value) in [("model", &asked.model), (host.thinking(), &asked.thinking)] {
         if let Some(value) = value {
-            if option == "model"
-                && let Some(command) = host.sets_model(&asked.binary, &session, value)
-            {
-                set_model(command, label).await?;
-                continue;
-            }
             let (method, params) = host.pick(&session, option, value);
-            acp.call(method, params).await?;
+            let set = acp.call(method, params).await?;
+            if let Some(options) = set.get("configOptions") {
+                opened["configOptions"] = options.clone();
+            } else if option == "model" && opened.pointer("/models/currentModelId").is_some() {
+                opened["models"]["currentModelId"] = json!(value);
+            }
         }
     }
-    Ok((session, opened))
+    Ok((session, opened, lock))
 }
 
 /// Run one turn; the error is the line for standard error.
@@ -397,9 +366,13 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
     let cwd = std::env::current_dir().map_err(failed)?;
     let mut terms = signal(SignalKind::terminate()).map_err(failed)?;
     let mut interrupts = signal(SignalKind::interrupt()).map_err(failed)?;
-    let mut acp = Acp::open(host, &asked.binary).await.map_err(failed)?;
+    let mut acp = Acp::open(host, &asked.binary, &asked.reads)
+        .await
+        .map_err(failed)?;
+    let mut held = None;
     let outcome = async {
-        let (session, _) = open(host, &asked, &mut acp, &cwd).await?;
+        let (session, _, lock) = open(host, &asked, &mut acp, &cwd).await?;
+        held = lock;
         // The prompts that wait for the harness's answer, with their words, by their ids.
         let mut prompts = HashMap::from([(acp.prompt(&session, &words).await?, words)]);
         // Bound once the session is named: words heard before that would have no turn to
@@ -408,21 +381,13 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
             .inbox
             .as_ref()
             .and_then(|path| UnixListener::bind(path).ok());
-        // Words told on the inbox that wait for the harness to say whether it steered them
-        // in, with the caller who told them, by the steering request's id.
-        let mut steering: HashMap<u64, (String, UnixStream)> = HashMap::new();
         // Words that wait to go in as one prompt once the harness answered every prompt, as
-        // it takes no second prompt while one runs: words it would not steer in, as no turn
-        // ran, and every word told to a harness that takes them only after ([`Told::After`]).
+        // it takes no second prompt while one runs ([`Told::After`]).
         let mut later: Vec<(String, UnixStream)> = Vec::new();
         let mut cancelled: Option<tokio::time::Instant> = None;
         // The permissions that wait on the hook, by their request ids.
         let mut asking = JoinSet::new();
         let mut waiting: Vec<Value> = Vec::new();
-        let mut unmarked: Option<tokio::time::Instant> = None;
-        // Words whose prompt the harness answered while an older prompt still ran: it queued
-        // them, to run once that turn ends.
-        let mut queued: Vec<String> = Vec::new();
         // How the harness's answer to the newest prompt says the turn ended, the failure it
         // said only in words, and whether Steery's hook already made the turn go on.
         let mut stopped: Option<String> = None;
@@ -430,11 +395,7 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
         let mut answering = Answering::default();
         let mut continued = false;
         loop {
-        while !prompts.is_empty()
-            || !steering.is_empty()
-            || !later.is_empty()
-            || (cancelled.is_none() && host.runs(acp.child.id(), &session, &queued, &mut unmarked))
-        {
+        while !prompts.is_empty() || !later.is_empty() {
             if prompts.is_empty() && !later.is_empty() {
                 let told = std::mem::take(&mut later);
                 let words = told.iter().map(|(words, _)| words.as_str()).collect::<Vec<_>>().join("\n\n");
@@ -493,28 +454,18 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
                         answering.hear(host, update);
                     }
                     let id = answered.as_ref().and_then(|message| message.get("id")?.as_u64());
-                    if let (Some(message), Some(id)) = (answered, id) {
-                        if let Some(words) = prompts.remove(&id) {
-                            if message.get("result").is_some() && prompts.keys().any(|open| *open < id) {
-                                queued.push(words);
-                            } else {
-                                let reason = message.pointer("/result/stopReason").and_then(Value::as_str);
-                                failure = (reason == Some("end_turn"))
-                                    .then(|| answering.failure())
-                                    .flatten()
-                                    .map(str::to_owned);
-                                if let Some(line) = &failure {
-                                    out(&format!("{}\n", json!({ (FAILED): line }))).await?;
-                                }
-                                stopped = Some(reason.unwrap_or("error").to_owned());
-                            }
-                        } else if let Some((words, stream)) = steering.remove(&id) {
-                            match steered(acp.label, &message) {
-                                Ok(true) => reply(stream, HEARD).await,
-                                Ok(false) => later.push((words, stream)),
-                                Err(line) => reply(stream, &line).await,
-                            }
+                    if let (Some(message), Some(id)) = (answered, id)
+                        && prompts.remove(&id).is_some()
+                    {
+                        let reason = message.pointer("/result/stopReason").and_then(Value::as_str);
+                        failure = (reason == Some("end_turn"))
+                            .then(|| answering.failure())
+                            .flatten()
+                            .map(str::to_owned);
+                        if let Some(line) = &failure {
+                            out(&format!("{}\n", json!({ (FAILED): line }))).await?;
                         }
+                        stopped = Some(reason.unwrap_or("error").to_owned());
                     }
                 }
                 Some(Ok((id, answer))) = asking.join_next() => {
@@ -526,9 +477,6 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
                         Heard::Prompted(id, words) => {
                             prompts.insert(id, words);
                             answering = Answering::default();
-                        }
-                        Heard::Steering(id, words, stream) => {
-                            steering.insert(id, (words, stream));
                         }
                         Heard::Later(words, stream) => later.push((words, stream)),
                         Heard::Not => {}
@@ -549,7 +497,6 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
                     }
                 },
                 () = deadline => break,
-                () = tokio::time::sleep(LOOKS_EVERY), if prompts.is_empty() && steering.is_empty() => {}
             }
         }
         // The harness runs nothing more of the session: Steery's hook may give it words to
@@ -563,7 +510,6 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
             break;
         };
         continued = true;
-        unmarked = None;
         prompts.insert(acp.prompt(&session, &words).await?, words);
         answering = Answering::default();
         }
@@ -577,41 +523,8 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
         let _ = std::fs::remove_file(inbox);
     }
     acp.close().await;
+    drop(held);
     outcome
-}
-
-/// Run the command that sets the session's model ([`Host::sets_model`]); a failure is the
-/// turn's refusal line.
-async fn set_model(mut command: tokio::process::Command, label: &str) -> Result<(), String> {
-    let output = command
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|e| {
-            format!(
-                "{}: {label} did not set the model: {e}",
-                refusal::START_FAILED
-            )
-        })?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let said = String::from_utf8_lossy(&output.stderr);
-    let said = said
-        .lines()
-        .chain(
-            std::str::from_utf8(&output.stdout)
-                .unwrap_or_default()
-                .lines(),
-        )
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("it exited without a line");
-    Err(format!(
-        "{}: {label} kept its model: {said}",
-        refusal::REFUSED
-    ))
 }
 
 /// The answer to a permission asked in a turn that is cancelled.
@@ -703,8 +616,6 @@ async fn accept(
 enum Heard {
     /// They went in as a prompt of this id.
     Prompted(u64, String),
-    /// The steering request of this id carries them; the caller waits for its answer.
-    Steering(u64, String, UnixStream),
     /// They wait to go in once the harness answered every prompt; the caller hears then.
     Later(String, UnixStream),
     /// They did not go in, and the caller heard why.
@@ -726,41 +637,18 @@ async fn hear(acp: &mut Acp, told: Told, session: &str, mut stream: UnixStream) 
         reply(stream, &said).await;
         return Heard::Not;
     }
-    let sent = match told {
-        Told::Prompt => acp.prompt(session, &words).await,
-        Told::Steer => acp.steer(session, &words).await,
-        Told::After => return Heard::Later(words, stream),
-    };
-    match sent {
-        Ok(id) if told == Told::Prompt => {
-            reply(stream, HEARD).await;
-            Heard::Prompted(id, words)
-        }
-        Ok(id) => Heard::Steering(id, words, stream),
-        Err(line) => {
-            reply(stream, &line).await;
-            Heard::Not
-        }
-    }
-}
-
-/// The harness's answer to words steered in: true where they went into the running turn,
-/// false where no turn ran to take them, or the harness's refusal.
-fn steered(label: &str, answer: &Value) -> Result<bool, String> {
-    if let Some(error) = answer.get("error") {
-        let said = error
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("refused");
-        return Err(format!("{label} did not take the words: {said}"));
-    }
-    match answer.pointer("/result/outcome").and_then(Value::as_str) {
-        Some("injected") => Ok(true),
-        Some("promptRequired") => Ok(false),
-        other => Err(format!(
-            "{label} answered the words with {}",
-            other.unwrap_or("no outcome")
-        )),
+    match told {
+        Told::Prompt => match acp.prompt(session, &words).await {
+            Ok(id) => {
+                reply(stream, HEARD).await;
+                Heard::Prompted(id, words)
+            }
+            Err(line) => {
+                reply(stream, &line).await;
+                Heard::Not
+            }
+        },
+        Told::After => Heard::Later(words, stream),
     }
 }
 
@@ -781,9 +669,6 @@ struct Acp {
     next: u64,
     /// The harness's permission requests that the turn has yet to answer, whole.
     asks: Vec<Value>,
-    /// The steering requests whose answers stay off standard output: the runtime reads an
-    /// answer there that refuses as the end of the turn.
-    quiet: HashSet<u64>,
     /// Whether the harness replays a conversation's history ([`Opens::Load`]): its
     /// notifications stay off standard output until the load is answered.
     replaying: bool,
@@ -793,12 +678,20 @@ impl Acp {
     /// Start the host's ACP server in a process group of its own, so a signal meant for the
     /// turn reaches the harness only as the cancel this turn sends; its standard error is
     /// the harness's log, dropped.
-    async fn open(host: &impl Host, binary: &std::path::Path) -> std::io::Result<Self> {
+    async fn open(
+        host: &impl Host,
+        binary: &std::path::Path,
+        reads: &[PathBuf],
+    ) -> std::io::Result<Self> {
         let label = host.harness().label();
         let mut command = std::process::Command::new(binary);
+        command.args(host.serves());
+        if let Some(flag) = host.read_flag() {
+            for folder in reads {
+                command.arg(flag).arg(folder);
+            }
+        }
         command
-            .args(host.serves())
-            .envs(host.env().iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -823,7 +716,6 @@ impl Acp {
             lines: BufReader::new(stdout).lines(),
             next: 0,
             asks: Vec::new(),
-            quiet: HashSet::new(),
             replaying: false,
         })
     }
@@ -867,8 +759,7 @@ impl Acp {
     /// is a permission the harness asks for, which then waits in `asks` for the turn to
     /// answer. Any other request of the harness's is answered here as a method this client
     /// does not have. No answer of this client's is written out, so every answer on standard
-    /// output is the harness's; nor is the harness's answer to a steering request, nor a
-    /// notification of a history it replays.
+    /// output is the harness's; nor is a notification of a history it replays.
     async fn next(&mut self) -> Result<Option<Value>, String> {
         let label = self.label;
         loop {
@@ -882,16 +773,11 @@ impl Acp {
                 continue;
             }
             let message = serde_json::from_str::<Value>(&line).ok();
-            let steering = message
-                .as_ref()
-                .filter(|message| message.get("method").is_none())
-                .and_then(|message| message.get("id")?.as_u64())
-                .is_some_and(|id| self.quiet.remove(&id));
             let replayed = self.replaying
                 && message.as_ref().is_some_and(|message| {
                     message.get("method").is_some() && message.get("id").is_none()
                 });
-            if !steering && !replayed {
+            if !replayed {
                 out(&format!("{line}\n")).await?;
             }
             let Some(message) = message else {
@@ -945,17 +831,6 @@ impl Acp {
     async fn prompt(&mut self, session: &str, words: &str) -> Result<u64, String> {
         let params = json!({"sessionId": session, "prompt": [{"type": "text", "text": words}]});
         self.request("session/prompt", params).await
-    }
-
-    /// Steer the words into the session's running turn ([`STEERING`]); the request's id.
-    /// Neither the request nor its answer goes to standard output.
-    async fn steer(&mut self, session: &str, words: &str) -> Result<u64, String> {
-        let id = self.id();
-        let params = json!({"sessionId": session, "prompt": [{"type": "text", "text": words}]});
-        self.write(&json!({"jsonrpc": "2.0", "id": id, "method": STEERING, "params": params}))
-            .await?;
-        self.quiet.insert(id);
-        Ok(id)
     }
 
     /// Ask the harness to cancel the session's turn; when the turn ends without its answer.
@@ -1028,9 +903,8 @@ fn rejected(options: Option<&Value>) -> Value {
         )
 }
 
-/// The refusal word an error of the family's ACP means, by what its data names (Kilo's and
-/// OpenCode's `acp/error.ts`): a session it does not have, a model, an effort or a config
-/// option it does not know.
+/// The refusal word an ACP error means, by what its `data` names: a session it does not
+/// have, a model, an effort or a config option it does not know.
 pub(super) fn word(error: &Value) -> &'static str {
     let data = error.get("data");
     let names = |key: &str| data.and_then(|data| data.get(key)).is_some();
@@ -1052,21 +926,22 @@ mod tests {
     #[test]
     fn a_turn_s_command_line_reads_back_as_it_was_asked() {
         let asked = Asked {
-            binary: "/opt/homebrew/bin/kilo".into(),
+            binary: "/usr/local/bin/agy".into(),
             act: "fork".into(),
             id: Some("ses_1".into()),
-            model: Some("kilo/anthropic/claude-opus-4.5".into()),
+            model: Some("gemini-3.5-pro".into()),
             thinking: Some("high".into()),
             inbox: Some("/tmp/t/inbox".into()),
-            hook: Some("'/opt/steery/bin/steery' hook kilo".into()),
+            hook: Some("'/opt/steery/bin/steery' hook antigravity".into()),
             door: Some("ws://127.0.0.1:7777/door".into()),
+            reads: vec!["/tmp/carry".into(), "/tmp/source-transcripts".into()],
         };
         assert_eq!(Asked::parse(asked.args().into_iter()), Ok(asked));
         let new = |args: &[&str]| Asked::parse(args.iter().map(|arg| (*arg).to_owned()));
-        assert!(new(&["--binary", "kilo", "new"]).is_ok());
-        assert!(new(&["--binary", "kilo", "new", "ses_1"]).is_err());
-        assert!(new(&["--binary", "kilo", "continue"]).is_err());
-        assert!(new(&["--binary", "kilo", "hand", "ses_1"]).is_err());
+        assert!(new(&["--binary", "agy", "new"]).is_ok());
+        assert!(new(&["--binary", "agy", "new", "ses_1"]).is_err());
+        assert!(new(&["--binary", "agy", "continue"]).is_err());
+        assert!(new(&["--binary", "agy", "hand", "ses_1"]).is_err());
         assert!(new(&["new"]).is_err());
     }
 
@@ -1078,7 +953,7 @@ mod tests {
             refusal::NOT_FOUND
         );
         assert_eq!(
-            word(&error(json!({"providerId": "kilo", "modelId": "nope"}))),
+            word(&error(json!({"providerId": "google", "modelId": "nope"}))),
             refusal::MODEL_MISSING
         );
         assert_eq!(

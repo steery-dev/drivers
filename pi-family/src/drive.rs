@@ -85,6 +85,7 @@ const STEERY_THINKING: &str = "steery-thinking";
 /// words to come through its door.
 pub async fn start(
     home: &Path,
+    config: &Path,
     store: &Store,
     catalog: &Catalog,
     start: Start,
@@ -159,10 +160,11 @@ pub async fn start(
             .unwrap_or(start.cwd),
         false => start.cwd,
     };
-    let bare = match &start.bare {
-        Some(bare) => bared(harness, store.root(), &start.folder, &bare.system)
+    let extra = match &start.bare {
+        Some(bare) => bared(harness, store.root(), config, &start.folder, &bare.system)
             .map_err(|why| Error::refused(refusal::START_FAILED, why))?,
-        None => Vec::new(),
+        None => isolated_extension(harness, store.root(), config)
+            .map_err(|why| Error::refused(refusal::START_FAILED, why))?,
     };
     let mut argv: Vec<String> = vec![binary.to_string_lossy().into_owned()];
     argv.extend(args(
@@ -170,7 +172,7 @@ pub async fn start(
         opened,
         start.model.as_deref(),
         start.thinking.as_deref(),
-        bare,
+        extra,
     ));
     Ok(Launch {
         argv,
@@ -264,16 +266,41 @@ autolearn:
 /// The file a bare omp turn's overlay is written to, in the turn's folder.
 const OMP_BARE_FILE: &str = "omp-bare.yml";
 
+/// Per-launch `-e` flag for a normal turn when global `extensions/steery.ts` is absent
+/// (non-Steery sessions isolated, `track_external == false`): omp loads the extension package
+/// directory (`omp-pkg`, bringing both `index.ts` and unprefixed `.mcp.json`); pi loads
+/// `pi-loader.ts`. Empty when global `extensions/steery.ts` is present, so the extension is
+/// never loaded twice.
+fn isolated_extension(
+    harness: Harness,
+    root: &Path,
+    config: &Path,
+) -> Result<Vec<String>, String> {
+    if root.join("extensions/steery.ts").exists() {
+        return Ok(Vec::new());
+    }
+    let ext = crate::setup::launch_extension(harness, config, false);
+    if !ext.exists() {
+        return Ok(Vec::new());
+    }
+    let ext = ext
+        .into_os_string()
+        .into_string()
+        .map_err(|path| format!("{} is not UTF-8", PathBuf::from(path).display()))?;
+    Ok(vec!["-e".to_owned(), ext])
+}
+
 /// The flags of a bare turn (`start`'s `bare`, the same for a new conversation, a fork
 /// and a continue): `system` alone as the system prompt; no rules, skills, context files
 /// or prompt templates; the shell as the only tool; and of every extension only Steery's,
-/// loaded by its path under `root`, so its door stays. `--steery-bare` tells Steery's plugin
-/// so: it adds no skill block, and in pi registers no MCP entry. For omp the overlay
-/// [`OMP_BARE`] is written into the turn's `folder` first; it also drops omp's extension
-/// discovery.
+/// loaded from Steery's config folder (or `root` as fallback), so its door stays.
+/// `--steery-bare` tells Steery's plugin so: it adds no skill block, and in pi registers no
+/// MCP entry. For omp the overlay [`OMP_BARE`] is written into the turn's `folder` first; it
+/// also drops omp's extension and package discovery.
 fn bared(
     harness: Harness,
     root: &Path,
+    config: &Path,
     folder: &Path,
     system: &str,
 ) -> Result<Vec<String>, String> {
@@ -282,7 +309,12 @@ fn bared(
             .into_string()
             .map_err(|path| format!("{} is not UTF-8", PathBuf::from(path).display()))
     };
-    let extension = path(root.join("extensions/steery.ts"))?;
+    let launch_ext = crate::setup::launch_extension(harness, config, true);
+    let extension = if launch_ext.exists() {
+        path(launch_ext)?
+    } else {
+        path(root.join("extensions/steery.ts"))?
+    };
     // An explicit empty append keeps the person's `APPEND_SYSTEM.md` out.
     let mut flags = [
         "--system-prompt",

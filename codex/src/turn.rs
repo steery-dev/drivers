@@ -40,6 +40,7 @@ pub struct Asked {
     pub thinking: Option<String>,
     pub inbox: Option<PathBuf>,
     pub bare: Option<String>,
+    pub steery_config: Option<PathBuf>,
 }
 
 impl Asked {
@@ -68,6 +69,10 @@ impl Asked {
             args.push("--inbox".into());
             args.push(inbox.to_string_lossy().into_owned());
         }
+        if let Some(config) = &self.steery_config {
+            args.push("--steery-config".into());
+            args.push(config.to_string_lossy().into_owned());
+        }
         args
     }
 
@@ -82,13 +87,14 @@ impl Asked {
                 "--thinking" => asked.thinking = Some(value("--thinking")?),
                 "--inbox" => asked.inbox = Some(PathBuf::from(value("--inbox")?)),
                 "--bare" => asked.bare = Some(value("--bare")?),
+                "--steery-config" => asked.steery_config = Some(PathBuf::from(value("--steery-config")?)),
                 _ if asked.act.is_empty() => asked.act = arg,
                 _ if asked.id.is_none() => asked.id = Some(arg),
                 other => return Err(format!("unexpected argument {other}")),
             }
         }
         if asked.codex.as_os_str().is_empty() || asked.act.is_empty() {
-            return Err("usage: turn --codex <binary> <continue|fork|new> [id] [--worktree] [--model m] [--thinking t] [--bare system] [--inbox path]".into());
+            return Err("usage: turn --codex <binary> <continue|fork|new> [id] [--worktree] [--model m] [--thinking t] [--bare system] [--inbox path] [--steery-config path]".into());
         }
         Ok(asked)
     }
@@ -113,7 +119,7 @@ pub async fn run(asked: Asked) -> Result<(), String> {
     let mut server = AppServer::open(command, true)
         .await
         .map_err(|e| e.to_string())?;
-    let sandbox = sandbox(&mut server, place, asked.bare.is_some()).await;
+    let (sandbox, has_global_mcp) = config_state(&mut server, place, asked.bare.is_some()).await;
     let bare = match &asked.bare {
         Some(system) => Some((
             system.as_str(),
@@ -123,7 +129,18 @@ pub async fn run(asked: Asked) -> Result<(), String> {
         )),
         None => None,
     };
-    let (method, params) = opening(&asked.act, asked.id.as_deref(), place, sandbox, bare)?;
+    let extra_config = match (bare.is_none() && !has_global_mcp, asked.steery_config.as_deref()) {
+        (true, Some(config)) => load_steery_mcp(config),
+        _ => None,
+    };
+    let (method, params) = opening(
+        &asked.act,
+        asked.id.as_deref(),
+        place,
+        sandbox,
+        bare,
+        extra_config,
+    )?;
     let opened = server
         .call(method, params)
         .await
@@ -248,13 +265,15 @@ fn ends(message: &Value, thread: &str, turn: &str) -> bool {
 /// The request that opens the thread for an act, in `place`, in the `sandbox` named, and
 /// for a bare turn on its system prompt alone (`baseInstructions`, which replaces Codex's
 /// own) and its configuration ([`crate::drive::bare_config`]): the same for a start, a
-/// fork and a resume.
+/// fork and a resume. For a non-bare turn when global `mcp_servers.steery` is absent,
+/// `extra_config` injects Steery's MCP server per-thread.
 fn opening(
     act: &str,
     id: Option<&str>,
     place: &Path,
     sandbox: Option<&str>,
     bare: Option<(&str, Value)>,
+    extra_config: Option<Value>,
 ) -> Result<(&'static str, Value), String> {
     let cwd = place.to_string_lossy();
     let (method, mut params) = match (act, id) {
@@ -276,30 +295,68 @@ fn opening(
     if let Some((system, config)) = bare {
         params["baseInstructions"] = json!(system);
         params["config"] = config;
+    } else if let Some(config) = extra_config {
+        params["config"] = config;
     }
     Ok((method, params))
 }
 
-/// The sandbox a turn asks for: none where the person's configuration, as Codex reads it
+/// Read `<config>/codex/mcp.json` and flatten it into Codex dotted override keys under
+/// `mcp_servers.steery.*` for `thread/start`, `thread/resume`, and `thread/fork`.
+fn load_steery_mcp(config: &Path) -> Option<Value> {
+    let raw: Value = serde_json::from_slice(&std::fs::read(crate::setup::mcp_file(config)).ok()?)
+        .ok()?;
+    let object = raw.as_object()?;
+    let mut flat = serde_json::Map::new();
+    flatten_dotted("mcp_servers.steery", object, &mut flat);
+    (!flat.is_empty()).then_some(Value::Object(flat))
+}
+
+fn flatten_dotted(
+    prefix: &str,
+    object: &serde_json::Map<String, Value>,
+    out: &mut serde_json::Map<String, Value>,
+) {
+    for (key, value) in object {
+        let dotted = format!("{prefix}.{key}");
+        match value {
+            Value::Object(nested) => flatten_dotted(&dotted, nested, out),
+            other => {
+                out.insert(dotted, other.clone());
+            }
+        }
+    }
+}
+
+/// The sandbox a turn asks for and whether Codex's config already defines
+/// `mcp_servers.steery`: none where the person's configuration, as Codex reads it
 /// for `place`, names one, else `workspace-write`, the sandbox Codex gives a project its
 /// person trusts and the Codex app gives each thread it starts. Without it Codex runs a
 /// folder nobody trusted in its `read-only` sandbox, and the turn writes nothing (2026-11-08:
 /// asked to write a file, a Steery turn wrote nothing in 3 of 3 tries). A `bare` turn
 /// needs the network for `steery`, which only `workspace-write` (with its network on) and
 /// `danger-full-access` give: it takes `workspace-write` over any other the person named.
-async fn sandbox(server: &mut AppServer, place: &Path, bare: bool) -> Option<&'static str> {
-    let read = server
+async fn config_state(
+    server: &mut AppServer,
+    place: &Path,
+    bare: bool,
+) -> (Option<&'static str>, bool) {
+    let Ok(read) = server
         .call(
             "config/read",
             json!({"cwd": place.to_string_lossy(), "includeLayers": false}),
         )
         .await
-        .ok()?;
-    match read.pointer("/config/sandbox_mode").and_then(Value::as_str) {
+    else {
+        return (None, false);
+    };
+    let has_mcp = read.pointer("/config/mcp_servers/steery").is_some();
+    let sandbox = match read.pointer("/config/sandbox_mode").and_then(Value::as_str) {
         None => Some("workspace-write"),
         Some("danger-full-access") => None,
         Some(_) => bare.then_some("workspace-write"),
-    }
+    };
+    (sandbox, has_mcp)
 }
 
 /// A new worktree of the repository `cwd` is in, where Codex makes its own, and the folder
@@ -359,12 +416,27 @@ mod tests {
     #[test]
     fn each_act_opens_its_thread() {
         let place = Path::new("/w");
-        let (method, params) = opening("new", None, place, Some("workspace-write"), None).unwrap();
+        let (method, params) =
+            opening("new", None, place, Some("workspace-write"), None, None).unwrap();
         assert_eq!(
             (method, params["sandbox"].as_str()),
             ("thread/start", Some("workspace-write"))
         );
-        let (method, params) = opening("fork", Some("t"), place, None, None).unwrap();
+        let (method, params) = opening(
+            "new",
+            None,
+            place,
+            None,
+            None,
+            Some(json!({"mcp_servers.steery.url": "http://127.0.0.1:7777/mcp"})),
+        )
+        .unwrap();
+        assert_eq!(method, "thread/start");
+        assert_eq!(
+            params["config"]["mcp_servers.steery.url"],
+            "http://127.0.0.1:7777/mcp"
+        );
+        let (method, params) = opening("fork", Some("t"), place, None, None, None).unwrap();
         assert_eq!(
             (method, params["cwd"].as_str()),
             ("thread/fork", Some("/w"))
@@ -376,6 +448,7 @@ mod tests {
             place,
             Some("workspace-write"),
             Some(("BARE", json!({"project_doc_max_bytes": 0}))),
+            Some(json!({"mcp_servers.steery.url": "ignored"})),
         )
         .unwrap();
         assert_eq!(method, "thread/resume");
@@ -383,8 +456,9 @@ mod tests {
         assert_eq!(params["sandbox"], "workspace-write");
         assert_eq!(params["baseInstructions"], "BARE");
         assert_eq!(params["config"]["project_doc_max_bytes"], 0);
-        assert!(opening("continue", None, place, None, None).is_err());
-        assert!(opening("hand", Some("t"), place, None, None).is_err());
+        assert!(params["config"].get("mcp_servers.steery.url").is_none());
+        assert!(opening("continue", None, place, None, None, None).is_err());
+        assert!(opening("hand", Some("t"), place, None, None, None).is_err());
     }
 
     #[test]
@@ -398,6 +472,7 @@ mod tests {
             thinking: Some("high".into()),
             inbox: Some("/f/inbox".into()),
             bare: Some("Answer only: BARE".into()),
+            steery_config: Some("/home/a/.config/steery".into()),
         };
         assert_eq!(Asked::parse(asked.args().into_iter()).unwrap(), asked);
         assert!(Asked::parse(["new".to_owned()].into_iter()).is_err());

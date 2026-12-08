@@ -1,7 +1,7 @@
 //! `listing`: a harness's models as its ACP server offers them, in a session opened only to
 //! read them. The session's `model` config option lists each model, the one it runs now
-//! first. A harness offers each model its own thinking levels (Goose's `claude-haiku-4.5`
-//! has only `off`, Antigravity's Orchestrators none), so each other model is picked in turn
+//! first. A harness offers each model its own thinking levels (Antigravity's Orchestrators
+//! have none), so each other model is picked in turn
 //! and the levels its thinking option offers then are read. The session is ended again, so
 //! the harness keeps nothing of it.
 use std::collections::BTreeMap;
@@ -24,14 +24,13 @@ const MODEL: &str = "model";
 
 /// A harness's ACP server, as a listing asks it.
 pub struct Server<'a> {
-    /// Its command, as a refusal names it: `` `goose acp` ``.
+    /// Its command, as a refusal names it: `` `agy acp` ``.
     pub named: &'a str,
     pub binary: &'a Path,
     pub env: &'a [(&'a str, &'a OsStr)],
     /// Its config option that picks a session's thinking level.
     pub thinking: &'a str,
-    /// The request that ends a session: Goose's `session/delete`, Antigravity's
-    /// `session/close`.
+    /// The request that ends a session: Antigravity's `session/close`.
     pub end: &'a str,
 }
 

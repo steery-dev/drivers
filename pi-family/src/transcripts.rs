@@ -54,7 +54,7 @@ pub struct Store {
     /// `PI_CODING_AGENT_SESSION_DIR`, where this driver was started with it.
     chosen: Option<PathBuf>,
     named: Mutex<BTreeSet<PathBuf>>,
-    filing: Mutex<BTreeMap<String, Vec<PathBuf>>>,
+    filing: Mutex<Arc<BTreeMap<String, Vec<PathBuf>>>>,
     trees: Trees<Entries>,
     quiet: Quiet,
     titles: Titles,
@@ -79,7 +79,7 @@ impl Store {
             root,
             chosen,
             named: Mutex::new(BTreeSet::new()),
-            filing: Mutex::new(BTreeMap::new()),
+            filing: Mutex::new(Arc::new(BTreeMap::new())),
             trees: Trees::default(),
             quiet: Quiet::default(),
             titles: Titles::default(),
@@ -101,7 +101,8 @@ impl Store {
     /// `sessions/list`: every conversation updated since `seen_since`.
     pub fn list(&self, list: List) -> Listed {
         self.remember(&list.transcripts);
-        let filed = self.filed();
+        let mut stats = StatCache::default();
+        let filed = self.filed(&mut stats);
         let mut complete = filed.complete;
         let mut sessions = Vec::new();
         // A read that said nothing is answered again only while its conversation is still
@@ -118,17 +119,18 @@ impl Store {
                 complete = false;
                 continue;
             };
-            if let Some(session) = self.session(id, file, list.seen_since) {
+            if let Some(session) = self.session(id, file, list.seen_since, &mut stats) {
                 sessions.push(session);
             }
         }
         self.sessions.keep_only(filed.by_id.values().flatten());
         // A filing that missed a folder stands for nothing: each lookup reads them all.
-        *self.filing.lock().unwrap_or_else(|e| e.into_inner()) = if filed.complete {
+        let next_filing = Arc::new(if filed.complete {
             filed.by_id
         } else {
             BTreeMap::new()
-        };
+        });
+        *self.filing.lock().unwrap_or_else(|e| e.into_inner()) = next_filing;
         sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
         Listed {
             sessions,
@@ -143,8 +145,9 @@ impl Store {
     /// `sessions/locate`.
     pub fn locate(&self, locate: Locate) -> Result<Located, Error> {
         let file = self.find(&locate.external_id)?;
+        let mut stats = StatCache::default();
         let session = self
-            .session(&locate.external_id, &file, None)
+            .session(&locate.external_id, &file, None, &mut stats)
             .ok_or_else(|| {
                 Error::refused(
                     refusal::REFUSED,
@@ -310,8 +313,9 @@ impl Store {
         let file = match sub_agent {
             None => lead.clone(),
             Some(agent) => {
+                let mut stats = StatCache::default();
                 let found = self
-                    .sub_agents(&lead, &mut None)
+                    .sub_agents(&lead, &mut None, &mut stats)
                     .into_iter()
                     .find(|found| {
                         found.external_id == *agent || found.name.as_deref() == Some(agent)
@@ -372,10 +376,8 @@ impl Store {
         if id.is_empty() || id.chars().any(char::is_control) {
             return Vec::new();
         }
-        if let Some(files) = self
-            .filing
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let filing = Arc::clone(&self.filing.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(files) = filing
             .get(id)
             // A link is never read, as no folder's listing takes one.
             .filter(|files| {
@@ -387,9 +389,10 @@ impl Store {
             return files.clone();
         }
         let (folders, _) = self.folders();
+        let mut stats = StatCache::default();
         let mut found = Vec::new();
         for folder in folders {
-            if let Some((files, _)) = self.listings.files(&folder) {
+            if let Some((files, _)) = self.listings.files(&folder, &mut stats) {
                 found.extend(files.iter().filter(|path| id_of(path) == Some(id)).cloned());
             }
         }
@@ -462,11 +465,11 @@ impl Store {
         (folders, complete)
     }
 
-    fn filed(&self) -> Filed {
+    fn filed(&self, stats: &mut StatCache) -> Filed {
         let (folders, mut complete) = self.folders();
         let mut by_id: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
         for folder in folders {
-            let Some((files, whole)) = self.listings.files(&folder) else {
+            let Some((files, whole)) = self.listings.files(&folder, stats) else {
                 complete = false;
                 continue;
             };
@@ -499,14 +502,25 @@ impl Store {
     /// A conversation as `sessions/list` says it, where it changed at or after `since`:
     /// one that did not is never read. One whose files and folders all stand as they did
     /// when it was last said is said again as it was ([`Sessions`]).
-    fn session(&self, id: &str, file: &Path, since: Option<u64>) -> Option<Session> {
+    fn session(
+        &self,
+        id: &str,
+        file: &Path,
+        since: Option<u64>,
+        stats: &mut StatCache,
+    ) -> Option<Session> {
         let meta = std::fs::metadata(file).ok()?;
         let updated_at =
             millis_of(meta.modified().ok()?).filter(|at| since.is_none_or(|since| *at >= since))?;
-        if let Some(session) = self.sessions.again(file) {
+        let file_mark = Mark::of(&meta);
+        stats.remember(file, file_mark);
+        if let Some(session) = self.sessions.again(file, file_mark, stats) {
             return Some(session);
         }
-        let mut read = Mark::of(&meta).map(|mark| vec![(file.to_owned(), mark)]);
+        let mut read = file_mark.map(|mark| Marks {
+            present: vec![(file.to_owned(), mark)],
+            absent: Vec::new(),
+        });
         let head = head(file);
         let parent = parent(id, &head);
         let title = match self.harness {
@@ -522,10 +536,30 @@ impl Store {
             updated_at,
             transcripts: vec![file.to_owned()],
             app: false,
-            sub_agents: self.sub_agents(file, &mut read),
+            sub_agents: self.sub_agents(file, &mut read, stats),
         };
         self.sessions.keep(file, &session, read);
         Some(session)
+    }
+}
+
+/// Memoized `Mark::at` lookups for the duration of one `sessions/list` call, so shared
+/// project folders and sub-agent directories are `stat`ed at most once per sweep.
+#[derive(Default)]
+struct StatCache(HashMap<PathBuf, Option<Mark>>);
+
+impl StatCache {
+    fn mark(&mut self, path: &Path) -> Option<Mark> {
+        if let Some(&cached) = self.0.get(path) {
+            return cached;
+        }
+        let mark = Mark::at(path);
+        self.0.insert(path.to_owned(), mark);
+        mark
+    }
+
+    fn remember(&mut self, path: &Path, mark: Option<Mark>) {
+        self.0.insert(path.to_owned(), mark);
     }
 }
 
@@ -540,8 +574,21 @@ struct Sessions {
     kept: Mutex<HashMap<PathBuf, (Session, Marks)>>,
 }
 
-/// Each file and folder a listing of one conversation read, with its [`Mark`] as it was read.
-type Marks = Vec<(PathBuf, Mark)>;
+/// What a cached conversation depends on:
+/// - `present`: deduplicated files and sub-agent folders that existed when read.
+/// - `absent`: sub-agent folders that did not exist when read, paired with their parent
+///   folder's [`Mark`] as a fast-path so sibling sessions changing the parent never evict
+///   unrelated cached conversations.
+struct Marks {
+    present: Vec<(PathBuf, Mark)>,
+    absent: Vec<AbsentDir>,
+}
+
+struct AbsentDir {
+    folder: PathBuf,
+    parent: PathBuf,
+    parent_mark: Mark,
+}
 
 /// What a listing of one conversation was read from ([`Marks`]); `None` where something
 /// read cannot be vouched for by a mark: it is read again at the next listing.
@@ -573,10 +620,36 @@ impl Mark {
 }
 
 /// `path`, as `mark` says it stood, among what `read` was read from; where it cannot be
-/// marked, nothing vouches for the read.
+/// marked, nothing vouches for the read. Duplicate paths are skipped so a conversation with
+/// many sub-agents never `stat`s the same folder repeatedly.
 fn depend(read: &mut ReadFrom, path: &Path, mark: Option<Mark>) {
     match (read.as_mut(), mark) {
-        (Some(marks), Some(mark)) => marks.push((path.to_owned(), mark)),
+        (Some(marks), Some(mark)) => {
+            if !marks.present.iter().any(|(kept, _)| kept == path) {
+                marks.present.push((path.to_owned(), mark));
+            }
+        }
+        _ => *read = None,
+    }
+}
+
+/// A sub-agent `folder` that did not exist when read, with its `parent`'s current mark.
+/// Skipped when `parent` is already tracked in `present`, because any new child directory
+/// inside `parent` moves `parent`'s mark and invalidates the conversation directly.
+fn depend_absent(read: &mut ReadFrom, folder: &Path, parent: &Path, parent_mark: Option<Mark>) {
+    match (read.as_mut(), parent_mark) {
+        (Some(marks), Some(parent_mark)) => {
+            if marks.present.iter().any(|(kept, _)| kept == parent) {
+                return;
+            }
+            if !marks.absent.iter().any(|kept| kept.folder == folder) {
+                marks.absent.push(AbsentDir {
+                    folder: folder.to_owned(),
+                    parent: parent.to_owned(),
+                    parent_mark,
+                });
+            }
+        }
         _ => *read = None,
     }
 }
@@ -588,12 +661,37 @@ impl Sessions {
 
     /// The conversation of `file` as it was last said, where everything it was read from
     /// stands as it did.
-    fn again(&self, file: &Path) -> Option<Session> {
-        let kept = self.lock();
-        let (session, read) = kept.get(file)?;
-        read.iter()
-            .all(|(path, mark)| Mark::at(path) == Some(*mark))
-            .then(|| session.clone())
+    fn again(
+        &self,
+        file: &Path,
+        file_mark: Option<Mark>,
+        stats: &mut StatCache,
+    ) -> Option<Session> {
+        let mut kept = self.lock();
+        let (session, read) = kept.get_mut(file)?;
+        for (path, mark) in &read.present {
+            let current = if path == file {
+                file_mark
+            } else {
+                stats.mark(path)
+            };
+            if current != Some(*mark) {
+                return None;
+            }
+        }
+        for absent in &mut read.absent {
+            let parent_now = stats.mark(&absent.parent)?;
+            if parent_now == absent.parent_mark {
+                continue;
+            }
+            if stats.mark(&absent.folder).is_some() {
+                return None;
+            }
+            if parent_now.changed.elapsed().is_ok_and(|age| age >= SETTLED) {
+                absent.parent_mark = parent_now;
+            }
+        }
+        Some(session.clone())
     }
 
     /// Keep `session` as `file`'s, where what it was read from can vouch for it: every
@@ -602,7 +700,10 @@ impl Sessions {
     fn keep(&self, file: &Path, session: &Session, read: ReadFrom) {
         let settled = |mark: &Mark| mark.changed.elapsed().is_ok_and(|age| age >= SETTLED);
         let mut kept = self.lock();
-        match read.filter(|read| read.iter().all(|(_, mark)| settled(mark))) {
+        match read.filter(|read| {
+            read.present.iter().all(|(_, mark)| settled(mark))
+                && read.absent.iter().all(|a| settled(&a.parent_mark))
+        }) {
             Some(read) => kept.insert(file.to_owned(), (session.clone(), read)),
             None => kept.remove(file),
         };
@@ -765,9 +866,9 @@ impl Store {
     /// whose header names who started it (`parentSession`), named for its job, with the
     /// `task` call that started it and what that call asked of it. `read` gets each file and
     /// folder they were read from.
-    fn sub_agents(&self, file: &Path, read: &mut ReadFrom) -> Vec<SubAgent> {
+    fn sub_agents(&self, file: &Path, read: &mut ReadFrom, stats: &mut StatCache) -> Vec<SubAgent> {
         let mut found = Vec::new();
-        self.visit(file, None, 1, &mut found, read);
+        self.visit(file, None, 1, &mut found, read, stats);
         found.sort_by(|a, b| {
             a.started_at
                 .cmp(&b.started_at)
@@ -778,9 +879,9 @@ impl Store {
 
     /// The sub-agents `starter` started, filed in the folder named for its transcript, and
     /// those they started in turn, `lead` being the sub-agent `starter` is. `read` gets each
-    /// file and folder read: the folder, or where there is none the folder it would be made
-    /// in, which making it changes; each file whose head names no starter yet, which writing
-    /// it changes; and `starter`, whose `task` calls name what each started.
+    /// file and folder read: the folder, or where there is none an [`AbsentDir`] guarded by
+    /// the folder it would be made in; each file whose head names no starter yet, which
+    /// writing it changes; and `starter`, whose `task` calls name what each started.
     fn visit(
         &self,
         starter: &Path,
@@ -788,13 +889,19 @@ impl Store {
         depth: usize,
         out: &mut Vec<SubAgent>,
         read: &mut ReadFrom,
+        stats: &mut StatCache,
     ) {
         let folder = starter.with_extension("");
         match std::fs::metadata(&folder) {
-            Ok(meta) => depend(read, &folder, Mark::of(&meta)),
+            Ok(meta) => {
+                let mark = Mark::of(&meta);
+                stats.remember(&folder, mark);
+                depend(read, &folder, mark);
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                stats.remember(&folder, None);
                 match folder.parent() {
-                    Some(up) => depend(read, up, Mark::at(up)),
+                    Some(up) => depend_absent(read, &folder, up, stats.mark(up)),
                     None => *read = None,
                 }
                 return;
@@ -804,7 +911,7 @@ impl Store {
                 return;
             }
         }
-        let Some((files, whole)) = self.listings.files(&folder) else {
+        let Some((files, whole)) = self.listings.files(&folder, stats) else {
             *read = None;
             return;
         };
@@ -818,13 +925,13 @@ impl Store {
             };
             match self.listings.head(&folder, path) {
                 Some(head) => filed.push((path, job.to_owned(), head)),
-                None => depend(read, path, Mark::at(path)),
+                None => depend(read, path, stats.mark(path)),
             }
         }
         if filed.is_empty() {
             return;
         }
-        depend(read, starter, Mark::at(starter));
+        depend(read, starter, stats.mark(starter));
         let jobs = self
             .starts
             .jobs(starter, filed.iter().map(|(_, job, _)| job.as_str()));
@@ -842,7 +949,7 @@ impl Store {
                 transcripts: vec![path.clone()],
             });
             if depth < SUB_AGENT_DEPTH {
-                self.visit(path, Some(&external_id), depth + 1, out, read);
+                self.visit(path, Some(&external_id), depth + 1, out, read, stats);
             }
         }
     }
@@ -882,9 +989,9 @@ struct SubHead {
 impl Listings {
     /// The `.jsonl` files in `folder`, never a link, and whether every entry was read;
     /// `None` where it cannot be read.
-    fn files(&self, folder: &Path) -> Option<(Arc<[PathBuf]>, bool)> {
+    fn files(&self, folder: &Path, stats: &mut StatCache) -> Option<(Arc<[PathBuf]>, bool)> {
         // Stamped before it is read: a change while it is read moves the stamp past this.
-        let changed = std::fs::metadata(folder).and_then(|m| m.modified()).ok()?;
+        let changed = stats.mark(folder)?.changed;
         if let Some(listing) = self.lock().get(folder)
             && listing.changed == changed
         {
@@ -1908,6 +2015,67 @@ pub(crate) mod tests {
             transcripts: vec![third],
         });
         assert_eq!(listed(&store, &[]).sessions[0].sub_agents, expected);
+
+        // Adding a sibling conversation in the same project folder changes the parent folder's
+        // mtime, but must not evict an existing cached conversation whose own sub-agent folder
+        // is still absent; creating that conversation's sub-agent folder later invalidates it.
+        let solo_filed = ".omp/agent/sessions/--tmp--/2026-10-09T10-05-00-000Z_solo";
+        let solo_file = home.write(
+            &format!("{solo_filed}.jsonl"),
+            &[
+                r#"{"type":"title","v":1,"title":"Solo"}"#.to_owned(),
+                r#"{"type":"session","version":3,"id":"solo","timestamp":"2026-10-09T10:05:00Z","cwd":"/tmp"}"#.to_owned(),
+            ],
+        );
+        home.age();
+        assert_eq!(listed(&store, &[]).sessions.len(), 2);
+        // Deduplication check: lead's present marks contain each path once even with multiple sub-agents.
+        {
+            let kept = store.sessions.lock();
+            let (_, lead_marks) = kept.get(&lead_file).expect("lead is cached");
+            let unique: HashSet<&PathBuf> = lead_marks.present.iter().map(|(p, _)| p).collect();
+            assert_eq!(
+                unique.len(),
+                lead_marks.present.len(),
+                "present marks must be deduplicated"
+            );
+            assert!(
+                lead_marks.absent.is_empty(),
+                "absent sub-agent folders under an already-tracked present folder need no AbsentDir"
+            );
+            assert!(kept.contains_key(&solo_file), "solo is cached");
+        }
+        // Add an unrelated sibling in the same project folder and verify solo stays cached.
+        home.write(
+            ".omp/agent/sessions/--tmp--/2026-10-09T10-06-00-000Z_sibling.jsonl",
+            &[r#"{"type":"session","version":3,"id":"sibling","timestamp":"2026-10-09T10:06:00Z","cwd":"/tmp"}"#],
+        );
+        let mut stats = StatCache::default();
+        let solo_mark = Mark::at(&solo_file);
+        assert!(
+            store
+                .sessions
+                .again(&solo_file, solo_mark, &mut stats)
+                .is_some(),
+            "adding a sibling conversation must not evict cached solo"
+        );
+        // Now create solo's own sub-agent folder -> solo must invalidate and report the sub-agent.
+        let solo_sub = home.write(
+            &format!("{solo_filed}/Helper.jsonl"),
+            &[format!(
+                r#"{{"type":"session","version":3,"id":"solo-helper","parentSession":"{}","timestamp":"2026-10-09T10:07:00Z"}}"#,
+                solo_file.display()
+            )],
+        );
+        let after_solo_sub = listed(&store, &[]);
+        let solo_listed = after_solo_sub
+            .sessions
+            .iter()
+            .find(|s| s.external_id == "solo")
+            .expect("solo listed");
+        assert_eq!(solo_listed.sub_agents.len(), 1);
+        assert_eq!(solo_listed.sub_agents[0].external_id, "solo-helper");
+        assert_eq!(solo_listed.sub_agents[0].transcripts, vec![solo_sub]);
     }
 
     /// omp's title is the one it keeps current at the head of its file, else the one the

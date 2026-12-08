@@ -49,9 +49,21 @@ if [[ $publish -eq 1 ]]; then
   git fetch --quiet origin
   [[ -n $(git branch -r --contains "$commit") ]] || { echo "release.sh: push $commit first" >&2; exit 1; }
   commit_url=https://github.com/steery-dev/drivers/commit/$commit
-  record build "{\"release\":\"$tag\",\"source\":\"$commit_url\"}"
+  is_w3=0
+  "${STEERY:-steery}" --workspace steery-dev instances get --address resource/drivers-releases >/dev/null 2>&1 && is_w3=1
+  if [[ $is_w3 -eq 1 ]]; then
+    record build "{\"release\":\"$tag\",\"source\":\"$commit_url\"}"
+  else
+    record build "{\"version\":\"$tag\",\"commit\":\"$commit_url\"}"
+  fi
   published=0
-  trap 'code=$?; [[ $code -eq 0 || $published -eq 1 ]] || record failed "{\"release\":\"$tag\",\"reason\":\"release.sh exited $code while $step\"}" || true' EXIT
+  trap 'code=$?; if [[ $code -ne 0 && $published -eq 0 ]]; then
+    if [[ $is_w3 -eq 1 ]]; then
+      record failed "{\"release\":\"$tag\",\"reason\":\"release.sh exited $code while $step\"}" || true
+    else
+      record failed "{\"version\":\"$tag\",\"reason\":\"release.sh exited $code while $step\"}" || true
+    fi
+  fi' EXIT
 fi
 
 # Each driver says this release in `initialize` (`program.release`, .cargo/config.toml).
@@ -60,7 +72,7 @@ export STEERY_PROGRAM_RELEASE=$tag
 # Linux builds link glibc 2.30 at most, so they run in every current Linux image.
 targets=(aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu.2.30 aarch64-unknown-linux-gnu.2.30)
 # Each crate and the executables it builds.
-crates=(pi-family:steery-driver-omp,steery-driver-pi claude-code:steery-driver-claude-code codex:steery-driver-codex acp-family:steery-driver-grok,steery-driver-hermes,steery-driver-kilo,steery-driver-cursor,steery-driver-copilot,steery-driver-opencode,steery-driver-cline,steery-driver-goose,steery-driver-gemini,steery-driver-qwen,steery-driver-antigravity,steery-driver-openclaw,steery-driver-droid,steery-driver-kiro,steery-driver-openhands amp:steery-driver-amp crush:steery-driver-crush warp:steery-driver-warp aider:steery-driver-aider canvas:steery-driver-canvas)
+crates=(pi-family:steery-driver-omp,steery-driver-pi claude-code:steery-driver-claude-code codex:steery-driver-codex acp-family:steery-driver-gemini,steery-driver-antigravity canvas:steery-driver-canvas)
 
 rm -rf dist
 for zig_target in "${targets[@]}"; do
@@ -92,7 +104,8 @@ step=packing
 
 [[ $publish -eq 1 ]] || exit 0
 step="publishing on GitHub"
-gh release create "$tag" --title "$tag" --target "$commit" dist/release/*
+# Pass --generate-notes and disable prompts so TTY runs never block waiting for title or notes input.
+GH_PROMPT_DISABLED=1 gh release create "$tag" --title "$tag" --target "$commit" --generate-notes dist/release/* </dev/null
 published=1
 shipment="{\"version\":\"$tag\",\"commit\":\"$commit_url\"}"
 id=$(uuid7)

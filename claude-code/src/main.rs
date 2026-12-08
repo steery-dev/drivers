@@ -92,11 +92,12 @@ struct ClaudeCode {
     changes: steery_sdk::listing::Changes,
 }
 
-/// The protocol the driver picked, the person's home, and Claude Code's configuration root
-/// with its conversations, or why there is none.
+/// The protocol the driver picked, the person's home, the runtime's config folder, and
+/// Claude Code's configuration root with its conversations, or why there is none.
 struct Place {
     protocol: u32,
     home: PathBuf,
+    config: PathBuf,
     store: Result<Arc<transcripts::Store>, String>,
 }
 
@@ -151,15 +152,21 @@ pub(crate) async fn blocking<T: Send + 'static>(
 
 impl Program for ClaudeCode {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_driver_common::program::protocol_call_error(
+        let protocol = steery_driver_common::program::protocol_track_external(
             &params.protocol,
-            steery_driver_common::program::protocol_signed_in_at,
+            |offered| {
+                steery_driver_common::program::protocol_call_error(
+                    offered,
+                    steery_driver_common::program::protocol_signed_in_at,
+                )
+            },
         )
         .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
         let store = root(&params.home).map(|root| Arc::new(transcripts::Store::new(root)));
         let place = Place {
             protocol,
             home: params.home.clone(),
+            config: params.config.clone(),
             store,
         };
         // The first `initialize` places the driver and starts the one watcher, which runs
@@ -202,7 +209,16 @@ impl Program for ClaudeCode {
                     .as_ref()
                     .map_err(|why| Error::refused(refusal::REFUSED, why.clone()))?
                     .root();
-                result(setup::plan(&place.home, root, given(params)?, place.protocol).await?)
+                result(
+                    setup::plan(
+                        &place.home,
+                        root,
+                        &place.config,
+                        given(params)?,
+                        place.protocol,
+                    )
+                    .await?,
+                )
             }
             method::NEEDS_GIVE if self.needs()? => result(
                 self.sign_ins
@@ -213,11 +229,13 @@ impl Program for ClaudeCode {
                 let asked: wire::harness::List = given(params)?;
                 let after = asked.after.clone();
                 result(
-                    self.changes
-                        .answer(after.as_deref(), self.store()?.list(asked)),
+                    self.changes.answer(
+                        after.as_deref(),
+                        steery_driver_common::wire::sanitize_listed(self.store()?.list(asked)),
+                    ),
                 )
             }
-            method::SESSIONS_LOCATE => result(self.store()?.locate(given(params)?)?),
+            method::SESSIONS_LOCATE => result(steery_driver_common::wire::sanitize_located(self.store()?.locate(given(params)?)?)),
             method::SESSIONS_READ => {
                 let mut read = self.store()?.read(given(params)?)?;
                 // A runtime on an older protocol rejects a field it does not know.
@@ -261,7 +279,11 @@ impl Program for ClaudeCode {
                 let place = self.place()?;
                 result(drive::models(&place.home, self.root()?, place.protocol).await)
             }
-            method::START => result(drive::start(self.store()?, given(params)?)?),
+            method::START => result(drive::start(
+                self.store()?,
+                &self.place()?.config,
+                given(params)?,
+            )?),
             method::TURN_READ => result(turn::read(given(params)?)),
             method::STOP => {
                 result(drive::stop(self.root()?, self.store()?, &self.says, given(params)?).await?)
@@ -444,7 +466,11 @@ mod tests {
 
     #[test]
     fn claude_code_states_itself_as_the_protocol_checks() {
-        for protocol in [steery_sdk::BARE, steery_sdk::WORDS] {
+        for protocol in [
+            steery_sdk::BARE,
+            steery_sdk::WORDS,
+            steery_sdk::TRACK_EXTERNAL,
+        ] {
             let initialized = steery_sdk::wire::Initialized {
                 protocol,
                 program: steery_sdk::wire::ProgramInfo {

@@ -860,7 +860,7 @@ fn listed(root: &Path, managed: &[PathBuf]) -> Vec<Model> {
 /// Claude Code has here; a model is one its `availableModels` let run ([`allows`]), as
 /// `models` lists it or as any other model it runs; an effort is one of Claude's own
 /// levels.
-pub fn start(store: &Store, start: Start) -> Result<Launch, Error> {
+pub fn start(store: &Store, config: &Path, start: Start) -> Result<Launch, Error> {
     let binary = crate::binary()
         .ok_or_else(|| Error::refused(refusal::NO_BINARY, "claude is not installed here"))?;
     match (start.act, start.external_id.as_deref()) {
@@ -919,6 +919,7 @@ pub fn start(store: &Store, start: Start) -> Result<Launch, Error> {
             thinking: start.thinking,
             reads: start.reads,
             bare: start.bare.map(|bare| bare.system),
+            steery_config: Some(config.to_owned()),
         }
         .args()
         .map_err(|why| Error::refused(refusal::START_FAILED, why))?,

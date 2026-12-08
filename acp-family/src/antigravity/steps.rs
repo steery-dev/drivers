@@ -20,6 +20,7 @@ use steery_sdk::wire::harness::Failure;
 const ERROR_MESSAGE: i64 = 17;
 
 /// A model service's error, as a step of the conversation.
+#[derive(Clone)]
 pub(super) struct Errored {
     /// The step's index, as the transcript numbers its steps.
     pub index: u64,
@@ -350,7 +351,14 @@ mod tests {
             ],
         );
 
-        let read = super::super::events::read(&transcript, Some(&db), None, None, false).unwrap();
+        let read = super::super::events::read(
+            &transcript,
+            Some(&db),
+            None,
+            None,
+            super::super::events::Settle::Ended,
+        )
+        .unwrap();
         let ended: Vec<_> = read
             .events
             .iter()
@@ -388,7 +396,7 @@ mod tests {
         let document =
             format!(r#"{{"conversationId":"{id}","terminationReason":"ERROR","error":"quota"}}"#);
         let moment = super::super::hooks::read(
-            &root,
+            &store,
             &[],
             HookRead {
                 event: "Stop".into(),

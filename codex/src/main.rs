@@ -90,6 +90,7 @@ struct Codex {
     protocol: OnceLock<u32>,
     place: OnceLock<Result<drive::Drive, String>>,
     home: OnceLock<PathBuf>,
+    config: OnceLock<PathBuf>,
     sign_ins: sign_in::SignIns,
     hook: std::sync::Mutex<Option<String>>,
     changes: steery_sdk::listing::Changes,
@@ -102,6 +103,7 @@ impl Codex {
             protocol: OnceLock::new(),
             place: OnceLock::new(),
             home: OnceLock::new(),
+            config: OnceLock::new(),
             sign_ins: sign_in::SignIns::default(),
             hook: std::sync::Mutex::new(None),
             changes: steery_sdk::listing::Changes::default(),
@@ -126,22 +128,35 @@ impl Codex {
             .get()
             .ok_or_else(|| Error::invalid("`initialize` must come first"))
     }
+
+    fn config(&self) -> Result<&PathBuf, Error> {
+        self.config
+            .get()
+            .ok_or_else(|| Error::invalid("`initialize` must come first"))
+    }
 }
 
 impl Program for Codex {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_driver_common::program::protocol_call_error(
+        let protocol = steery_driver_common::program::protocol_track_external(
             &params.protocol,
-            steery_driver_common::program::protocol_signed_in_at,
+            |offered| {
+                steery_driver_common::program::protocol_call_error(
+                    offered,
+                    steery_driver_common::program::protocol_signed_in_at,
+                )
+            },
         )
         .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
         let protocol = *self.protocol.get_or_init(|| protocol);
         self.changes.picked(protocol);
         let _ = self.home.set(params.home.clone());
+        let _ = self.config.set(params.config.clone());
         let _ = self.place.set(home::root(&params.home).map(|root| {
             let store = Arc::new(rollout::Store::new(root.clone()));
             drive::Drive {
                 home: params.home.clone(),
+                config: params.config.clone(),
                 followers: router::Followers::new(
                     Some(root.join("ipc").join("ipc.sock")),
                     self.notifier.clone(),
@@ -175,6 +190,7 @@ impl Program for Codex {
                 result(
                     setup::plan(
                         self.home()?,
+                        self.config()?,
                         setup,
                         self.protocol.get().copied().unwrap_or_default(),
                     )
@@ -185,12 +201,14 @@ impl Program for Codex {
                 let asked: wire::harness::List = steery_sdk::params(params)?;
                 let after = asked.after.clone();
                 result(
-                    self.changes
-                        .answer(after.as_deref(), self.drive()?.store.list(asked)),
+                    self.changes.answer(
+                        after.as_deref(),
+                        steery_driver_common::wire::sanitize_listed(self.drive()?.store.list(asked)),
+                    ),
                 )
             }
             method::SESSIONS_LOCATE => {
-                result(self.drive()?.store.locate(steery_sdk::params(params)?)?)
+                result(steery_driver_common::wire::sanitize_located(self.drive()?.store.locate(steery_sdk::params(params)?)?))
             }
             method::SESSIONS_READ => {
                 let mut read = self.drive()?.store.read(steery_sdk::params(params)?)?;

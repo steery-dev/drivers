@@ -1,4 +1,4 @@
-//! JSON with comments, as Kilo, OpenCode and Gemini CLI write their configuration: `//`
+//! JSON with comments, as Gemini CLI writes its configuration: `//`
 //! and `/* */` comments and trailing commas allowed.
 
 use std::path::Path;

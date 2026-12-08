@@ -29,3 +29,4 @@ pub mod quiet;
 pub mod receipt;
 pub mod signed;
 pub mod tree;
+pub mod wire;

@@ -118,6 +118,31 @@ pub fn call_error(picked: u32) -> bool {
     picked >= steery_sdk::CALL_ERROR
 }
 
+/// Like `otherwise`, for a driver that isolates sessions started outside Steery unless
+/// `setup/plan`'s `track_external` is true (`steery_sdk::TRACK_EXTERNAL`, protocol 20):
+/// 20 where the runtime offered it, else what `otherwise` gives.
+pub fn protocol_track_external(
+    offered: &[u32],
+    otherwise: impl FnOnce(&[u32]) -> Option<u32>,
+) -> Option<u32> {
+    offered
+        .contains(&steery_sdk::TRACK_EXTERNAL)
+        .then_some(steery_sdk::TRACK_EXTERNAL)
+        .or_else(|| otherwise(offered))
+}
+
+/// Whether the protocol `picked` has `setup/plan`'s `track_external`: 20 or newer.
+pub fn track_external(picked: u32) -> bool {
+    picked >= steery_sdk::TRACK_EXTERNAL
+}
+
+/// Whether `setup/plan` writes global entries that reach sessions started outside Steery:
+/// always on protocols older than 20 (which do not send `track_external`), and on 20 or
+/// newer only where `track_external` is true.
+pub fn should_track_external(picked: u32, flag: bool) -> bool {
+    !track_external(picked) || flag
+}
+
 /// Whether the person asked to give the need `id` again: the protocol `picked` is 15 or
 /// newer, and `ask` of `setup/plan` names the need. The runtime sends no `ask` to an older
 /// protocol; a driver ignores one it was given.
@@ -325,6 +350,20 @@ mod tests {
         );
         assert_eq!(protocol_call_error(&[4, 17, 18], protocol_words), Some(17));
         assert!(call_error(19) && !call_error(18));
+        assert_eq!(
+            protocol_track_external(&[4, 14, 19, 20], |o| protocol_call_error(o, protocol_words)),
+            Some(20)
+        );
+        assert_eq!(
+            protocol_track_external(&[4, 14, 19], |o| protocol_call_error(o, protocol_words)),
+            Some(19)
+        );
+        assert_eq!(protocol_track_external(&[4, 14, 20], protocol), Some(20));
+        assert_eq!(protocol_track_external(&[4, 14], protocol), Some(14));
+        assert!(track_external(20) && !track_external(19));
+        assert!(should_track_external(19, false));
+        assert!(!should_track_external(20, false));
+        assert!(should_track_external(20, true));
     }
 
     #[test]

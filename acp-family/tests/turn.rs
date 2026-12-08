@@ -6,7 +6,7 @@
 //! Antigravity 1.5.21 takes a second `session/prompt` while one runs, answers the first at
 //! once and the second when the turn ends (measured against `agy acp` on 2026-12-01), so words
 //! told on its inbox are heard at once and the runtime has no cause to stop the turn. A
-//! harness that refuses a second prompt (Goose: `-32602`, "session already has active run")
+//! harness that refuses a second prompt (`-32602`, "session already has active run")
 //! has them wait for the run to end, and a turn that was cancelled meanwhile puts nothing
 //! more into its session: on 2026-12-01 the words of an answer went in as a prompt straight
 //! after the cancel, into a session that was being stopped to receive them.
@@ -24,7 +24,7 @@ const WAIT: Duration = Duration::from_secs(20);
 ///
 /// - `folds`: Antigravity's. The first prompt runs until a second comes; the second is folded
 ///   into the run, which answers the first prompt at once and the second after a moment.
-/// - `refuses`: Goose's. A prompt runs until the turn is cancelled, which it answers
+/// - `refuses`: A prompt runs until the turn is cancelled, which it answers
 ///   `cancelled`; a prompt that comes while one runs is refused. One that comes after is
 ///   answered.
 /// - `quota`: Antigravity's at a quota (1.5.22, 2026-12-02). Every prompt is answered
@@ -196,7 +196,7 @@ impl Turn {
 fn bin(driver: &str) -> &'static Path {
     Path::new(match driver {
         "antigravity" => env!("CARGO_BIN_EXE_steery-driver-antigravity"),
-        "goose" => env!("CARGO_BIN_EXE_steery-driver-goose"),
+        "gemini" => env!("CARGO_BIN_EXE_steery-driver-gemini"),
         other => panic!("no binary of {other}"),
     })
 }
@@ -222,6 +222,16 @@ fn heard(stream: UnixStream, within: Duration) -> String {
 #[test]
 fn antigravity_hears_words_told_mid_turn_while_its_first_prompt_runs() {
     let turn = Turn::start("antigravity", "folds", "folds");
+    // While the driven ACP turn runs, it holds a shared flock on steery/running/<id>.lock so
+    // sessions/read knows the conversation and its sub-agents are live without a presence lock.
+    let lock_path = turn
+        .root
+        .join(".gemini/antigravity-cli/steery/running/sess-1.lock");
+    let probe = std::fs::File::open(&lock_path).expect("the driven turn created its liveness lock");
+    assert!(
+        lock_held_shared(&probe),
+        "the driven turn holds its liveness lock while its prompt runs"
+    );
     // The first prompt runs until another comes, so a turn that held these words until it
     // ended would never answer, and the runtime would stop it to put them in.
     let said = heard(turn.tell("and also this"), Duration::from_secs(5));
@@ -243,6 +253,10 @@ fn antigravity_hears_words_told_mid_turn_while_its_first_prompt_runs() {
     );
     let (status, lines) = turn.ended();
     assert!(status.success(), "the turn ended well: {status}");
+    assert!(
+        !lock_held_shared(&probe),
+        "the driven turn released its liveness lock once it closed"
+    );
     let answers: Vec<_> = lines
         .iter()
         .filter(|line| line.get("method").is_none())
@@ -257,8 +271,8 @@ fn antigravity_hears_words_told_mid_turn_while_its_first_prompt_runs() {
 
 #[test]
 fn a_cancelled_turn_puts_no_told_words_into_its_session() {
-    let turn = Turn::start("goose", "refuses", "cancelled");
-    // Goose refuses a second prompt while one runs: the words wait for its end, and their
+    let turn = Turn::start("gemini", "refuses", "cancelled");
+    // Gemini refuses a second prompt while one runs: the words wait for its end, and their
     // caller is told once they went in, or why not.
     let caller = turn.tell("an answer that waits");
     std::thread::sleep(Duration::from_millis(300));
@@ -324,4 +338,358 @@ fn antigravity_ends_a_turn_failed_on_a_quota_it_says_only_in_words() {
         "Individual quota reached. Resets in 3h10m24s."
     );
     let _ = std::fs::remove_file(&ended);
+}
+
+#[cfg(unix)]
+fn lock_held_shared(file: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd as _;
+    let fd = file.as_raw_fd();
+    unsafe {
+        if libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) == 0 {
+            libc::flock(fd, libc::LOCK_UN);
+            false
+        } else {
+            std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)
+        }
+    }
+}
+
+/// Fake ACP server with Antigravity-shaped `configOptions` (model + thought_level), immediate
+/// mid-turn prompt folding, and silent `⚠` `end_turn` quota failures.
+const FAKE_DOOR: &str = r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+log = open(os.environ["FAKE_LOG"], "a")
+model = "gemini-4-neon"
+thinking = "high"
+open_prompts = []
+
+LEVELS = {
+    "gemini-4-neon": ["low", "medium", "high", "xhigh"],
+    "gemini-4-carbon": ["low", "medium", "high"],
+    "gemini-pro-orchestrator-neon": [],
+}
+
+def config_options():
+    opts = [{
+        "id": "model",
+        "name": "Model",
+        "type": "select",
+        "currentValue": model,
+        "options": [{"value": m, "name": m} for m in LEVELS],
+    }]
+    levels = LEVELS.get(model, [])
+    if levels:
+        opts.append({
+            "id": "thought_level",
+            "name": "Thinking Level",
+            "type": "select",
+            "currentValue": thinking if thinking in levels else levels[0],
+            "options": [{"value": l, "name": l} for l in levels],
+        })
+    return opts
+
+def send(message):
+    sys.stdout.write(json.dumps(message) + "\n")
+    sys.stdout.flush()
+
+def note(what):
+    log.write(json.dumps(what) + "\n")
+    log.flush()
+
+for line in sys.stdin:
+    message = json.loads(line)
+    method, id = message.get("method"), message.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": id, "result": {
+            "sessionId": "sess-door-1",
+            "models": {
+                "currentModelId": f"{model}-{thinking}",
+                "availableModels": [{"modelId": "gemini-4-neon-high"}, {"modelId": "gemini-4-carbon-medium"}],
+            },
+            "configOptions": config_options(),
+        }})
+    elif method == "session/set_config_option":
+        cid = message["params"]["configId"]
+        val = message["params"]["value"]
+        note({"pick": cid, "value": val})
+        if cid == "model":
+            model = val
+            levels = LEVELS.get(model, [])
+            if levels and thinking not in levels:
+                thinking = levels[0]
+        elif cid == "thought_level":
+            thinking = val
+        send({"jsonrpc": "2.0", "id": id, "result": {"configOptions": config_options()}})
+    elif method == "session/prompt":
+        text = message["params"]["prompt"][0]["text"]
+        note({"prompt": text})
+        if text == "quota":
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "sess-door-1",
+                  "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text",
+                  "text": "\n\u26a0 Individual quota reached. Resets in 3h10m24s.\n"}}}})
+            send({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}})
+        else:
+            open_prompts.append(id)
+            if len(open_prompts) == 2:
+                send({"jsonrpc": "2.0", "id": open_prompts[0], "result": {"stopReason": "end_turn"}})
+                time.sleep(0.15)
+                send({"jsonrpc": "2.0", "id": open_prompts[1], "result": {"stopReason": "end_turn"}})
+                open_prompts = []
+    elif method == "session/cancel":
+        note({"cancel": True})
+        for pid in open_prompts:
+            send({"jsonrpc": "2.0", "id": pid, "result": {"stopReason": "cancelled"}})
+        open_prompts = []
+"#;
+
+#[tokio::test]
+async fn antigravity_kept_door_handles_config_options_mid_turn_steer_and_quota_failure() {
+    use futures_util::{SinkExt, StreamExt};
+    use steery_sdk::wire::door::{Ask, DoorSayMode, PluginFrame, RuntimeFrame};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let root = std::env::temp_dir().join(format!("steery-antigravity-door-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let binary = root.join("harness");
+    let log = root.join("log");
+    std::fs::write(&binary, FAKE_DOOR).unwrap();
+    std::fs::set_permissions(&binary, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("ws://{addr}/door");
+
+    let mut child = Command::new(bin("antigravity"))
+        .args(["turn", "--binary"])
+        .arg(&binary)
+        .args([
+            "new",
+            "--model",
+            "gemini-4-neon",
+            "--thinking",
+            "medium",
+            "--door",
+            &url,
+        ])
+        .current_dir(&root)
+        .env("HOME", &root)
+        .env("FAKE_LOG", &log)
+        .env_remove("STEERY_STARTED")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let (stream, _) = tokio::time::timeout(WAIT, listener.accept())
+        .await
+        .expect("kept turn dials door")
+        .unwrap();
+    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+    // 1. Hello carries base model & thinking set by open() via configOptions, never joined modelId.
+    let first = tokio::time::timeout(WAIT, ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let hello: PluginFrame = serde_json::from_str(first.to_text().unwrap()).unwrap();
+    let PluginFrame::Hello {
+        harness,
+        session_id,
+        state,
+        ..
+    } = hello
+    else {
+        panic!("expected Hello, got {hello:?}");
+    };
+    assert_eq!(harness, "antigravity");
+    assert_eq!(session_id, "sess-door-1");
+    let state = state.expect("initial LiveState present");
+    assert_eq!(state.model.as_deref(), Some("gemini-4-neon"));
+    assert_eq!(state.thinking.as_deref(), Some("medium"));
+    assert_eq!(state.idle, Some(true));
+
+    let welcome = serde_json::to_string(&RuntimeFrame::Welcome {
+        door: steery_sdk::wire::door::DOOR,
+        entries: None,
+        live: false,
+    })
+    .unwrap();
+    ws.send(Message::text(welcome)).await.unwrap();
+
+    async fn next_answer(
+        ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        want: &str,
+        last_state: &mut Option<steery_sdk::wire::harness::LiveState>,
+    ) -> (Option<serde_json::Value>, Option<String>, Option<String>) {
+        use futures_util::StreamExt;
+        use steery_sdk::wire::door::PluginFrame;
+        use tokio_tungstenite::tungstenite::Message;
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            let msg = tokio::time::timeout_at(deadline, ws.next())
+                .await
+                .expect("timed out waiting for answer")
+                .unwrap()
+                .unwrap();
+            let Message::Text(text) = msg else { continue };
+            match serde_json::from_str::<PluginFrame>(&text) {
+                Ok(PluginFrame::State { state }) => *last_state = Some(state),
+                Ok(PluginFrame::Answer {
+                    id,
+                    ok,
+                    refused,
+                    error,
+                }) if id == want => return (ok, refused, error),
+                _ => {}
+            }
+        }
+    }
+
+    async fn wait_settled(
+        ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        last_state: &mut Option<steery_sdk::wire::harness::LiveState>,
+        count: usize,
+    ) -> Vec<steery_sdk::wire::harness::LiveSettled> {
+        use futures_util::StreamExt;
+        use steery_sdk::wire::door::PluginFrame;
+        use tokio_tungstenite::tungstenite::Message;
+        if let Some(state) = last_state.as_ref()
+            && state.idle == Some(true)
+            && state.settled.len() == count
+        {
+            return state.settled.clone();
+        }
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            let msg = tokio::time::timeout_at(deadline, ws.next())
+                .await
+                .expect("timed out waiting for settled state")
+                .unwrap()
+                .unwrap();
+            let Message::Text(text) = msg else { continue };
+            if let Ok(PluginFrame::State { state }) = serde_json::from_str::<PluginFrame>(&text) {
+                let done = state.idle == Some(true) && state.settled.len() == count;
+                let settled = state.settled.clone();
+                *last_state = Some(state);
+                if done {
+                    return settled;
+                }
+            }
+        }
+    }
+
+    let mut last_state = Some(state);
+
+    // 2. Ask::Pick switches both model and thinking level cleanly.
+    let pick_both = serde_json::to_string(&RuntimeFrame::Ask(Ask::Pick {
+        id: "p1".into(),
+        model: Some("gemini-4-carbon".into()),
+        thinking: Some("low".into()),
+    }))
+    .unwrap();
+    ws.send(Message::text(pick_both)).await.unwrap();
+    let (ok, refused, _) = next_answer(&mut ws, "p1", &mut last_state).await;
+    assert_eq!(refused, None);
+    let picked = ok.unwrap();
+    assert_eq!(picked["model"], "gemini-4-carbon");
+    assert_eq!(picked["thinking"], "low");
+
+    // 3. Joined model name normalizes to base model + thinking level.
+    let pick_joined = serde_json::to_string(&RuntimeFrame::Ask(Ask::Pick {
+        id: "p2".into(),
+        model: Some("gemini-4-neon-xhigh".into()),
+        thinking: None,
+    }))
+    .unwrap();
+    ws.send(Message::text(pick_joined)).await.unwrap();
+    let (ok, refused, _) = next_answer(&mut ws, "p2", &mut last_state).await;
+    assert_eq!(refused, None);
+    let picked = ok.unwrap();
+    assert_eq!(picked["model"], "gemini-4-neon");
+    assert_eq!(picked["thinking"], "xhigh");
+
+    // 4. Orchestrator model has no thought_level option: picking thinking refuses cleanly.
+    let pick_bad = serde_json::to_string(&RuntimeFrame::Ask(Ask::Pick {
+        id: "p3".into(),
+        model: Some("gemini-pro-orchestrator-neon".into()),
+        thinking: Some("high".into()),
+    }))
+    .unwrap();
+    ws.send(Message::text(pick_bad)).await.unwrap();
+    let (_, refused, _) = next_answer(&mut ws, "p3", &mut last_state).await;
+    assert_eq!(
+        refused.as_deref(),
+        Some(steery_sdk::refusal::SELECTION_UNSUPPORTED)
+    );
+
+    // 5. Immediate mid-turn steer (`Told::Prompt`): s1 stays open until s2 arrives; s2 enters
+    // immediately without cancel and both settle in one turn with failed=false.
+    let s1 = serde_json::to_string(&RuntimeFrame::Ask(Ask::Say {
+        id: "s1".into(),
+        words: "first prompt".into(),
+        mode: DoorSayMode::Steer,
+        idle: false,
+        throw: None,
+    }))
+    .unwrap();
+    ws.send(Message::text(s1)).await.unwrap();
+    let (ok, refused, _) = next_answer(&mut ws, "s1", &mut last_state).await;
+    assert_eq!(refused, None);
+    assert!(ok.unwrap().get("taken_at").is_some());
+
+    let s2 = serde_json::to_string(&RuntimeFrame::Ask(Ask::Say {
+        id: "s2".into(),
+        words: "mid-turn steer".into(),
+        mode: DoorSayMode::Steer,
+        idle: false,
+        throw: None,
+    }))
+    .unwrap();
+    ws.send(Message::text(s2)).await.unwrap();
+    let (ok, refused, _) = next_answer(&mut ws, "s2", &mut last_state).await;
+    assert_eq!(refused, None);
+    assert!(
+        ok.unwrap().get("taken_at").is_some(),
+        "mid-turn steer enters immediately with taken_at"
+    );
+
+    let settled = wait_settled(&mut ws, &mut last_state, 1).await;
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0].says, vec!["s1", "s2"]);
+    assert!(!settled[0].failed);
+
+    // 6. Silent `⚠` end_turn refusal settles with failed=true and the refusal message.
+    let q = serde_json::to_string(&RuntimeFrame::Ask(Ask::Say {
+        id: "s3".into(),
+        words: "quota".into(),
+        mode: DoorSayMode::Steer,
+        idle: true,
+        throw: None,
+    }))
+    .unwrap();
+    ws.send(Message::text(q)).await.unwrap();
+    let (_, refused, _) = next_answer(&mut ws, "s3", &mut last_state).await;
+    assert_eq!(refused, None);
+
+    let settled = wait_settled(&mut ws, &mut last_state, 2).await;
+    assert!(settled[1].failed);
+    assert_eq!(
+        settled[1].error.as_deref(),
+        Some("Individual quota reached. Resets in 3h10m24s.")
+    );
+
+    // 7. SIGTERM closes cleanly and releases lock.
+    let pid = child.id().to_string();
+    assert!(Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
+    let status = child.wait().unwrap();
+    assert!(status.success(), "kept turn exited cleanly: {status}");
+    let _ = std::fs::remove_dir_all(&root);
 }

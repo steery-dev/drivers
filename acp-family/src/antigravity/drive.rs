@@ -5,13 +5,13 @@
 //! holds that file, and what stands of a conversation is true only while nobody does.
 //!
 //! Every `agy` Steery starts runs with [`SKIP`]: Antigravity asks no permission of its own,
-//! and Steery's `PreToolUse` hook and its policies are the only gate (as Droid and Qwen run).
+//! and Steery's `PreToolUse` hook and its policies are the only gate.
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use steery_sdk::wire::harness::{
-    Act, Event, Execution, Held, HeldBy, Holder, Launch, Look, Looked, Marked, Model, Receipt,
-    ReceiptFind, ReceiptMark, Sample, Sampled, Start, Terminal, TerminalCommand, TurnState, Voice,
+    Act, Event, Held, HeldBy, Holder, Launch, Look, Looked, Marked, Model, Receipt, ReceiptFind,
+    ReceiptMark, Sampled, Start, Terminal, TerminalCommand, Voice,
 };
 use steery_sdk::{Error, refusal};
 
@@ -53,6 +53,10 @@ impl crate::turn::Host for Turns {
         &["acp", SKIP]
     }
 
+    fn read_flag(&self) -> Option<&'static str> {
+        Some("--add-dir")
+    }
+
     /// `session/resume` opens a conversation without replaying it.
     fn opens(&self) -> crate::turn::Opens {
         crate::turn::Opens::Resume
@@ -62,26 +66,16 @@ impl crate::turn::Host for Turns {
         THINKING
     }
 
-    /// Antigravity runs one prompt of a session at a time and nothing of it without one:
-    /// once it has answered every prompt the turn sent, it runs nothing more of it.
-    fn runs(
-        &self,
-        _acp: Option<u32>,
-        _session: &str,
-        _queued: &[String],
-        _: &mut Option<tokio::time::Instant>,
-    ) -> bool {
-        false
-    }
-
-    /// An ACP session writes no history, so the turn marks its conversation as driven, in
-    /// the root of the home `start` gave it ([`store::drove`]). A mark it cannot write leaves
-    /// the conversation unlisted; standard error is the turn's refusal, so it says nothing.
-    fn opened(&self, session: &str) -> std::io::Result<()> {
-        if let Some(home) = std::env::var_os("HOME") {
-            let _ = store::drove(&super::root(Path::new(&home)), session);
-        }
-        Ok(())
+    /// An ACP session writes no history and takes no presence lock, so the turn marks its
+    /// conversation as driven ([`store::drove`]) and holds a kernel liveness lock
+    /// ([`store::hold`]) until the turn closes, in the root of the home `start` gave it.
+    fn opened(&self, session: &str) -> std::io::Result<Option<std::fs::File>> {
+        let Some(home) = std::env::var_os("HOME") else {
+            return Ok(None);
+        };
+        let root = super::root(Path::new(&home));
+        let _ = store::drove(&root, session);
+        store::hold(&root, session).map(Some)
     }
 
     /// Antigravity 1.5.22 answers a prompt whose model call the service refused `end_turn`,
@@ -93,8 +87,9 @@ impl crate::turn::Host for Turns {
     }
 }
 
-/// `held`: with no such conversation, or with its presence lock free, nobody runs a turn of
-/// it. Else the runtime looks for the process that holds the lock open.
+/// `held`: with no such conversation, or with neither its presence lock nor a driven turn's
+/// lock held, nobody runs a turn of it. Else the runtime looks for the process that holds the
+/// active lock open.
 pub fn held(place: &Place, held: &Held) -> Result<HeldBy, Error> {
     let store = &place.store;
     let id = &held.external_id;
@@ -103,14 +98,18 @@ pub fn held(place: &Place, held: &Held) -> Result<HeldBy, Error> {
             proof: "Antigravity has no such conversation".into(),
         }));
     }
-    if !store.running(id) {
+    let lock = if store.presence_running(id) {
+        store.lock(id)
+    } else if store.driven_running(id) {
+        store.driven_lock(id)
+    } else {
         return Ok(HeldBy::Holder(Holder::Nobody {
-            proof: "no process holds the conversation's presence lock".into(),
+            proof: "no process holds the conversation's presence or turn lock".into(),
         }));
-    }
+    };
     Ok(HeldBy::Look(Looked {
         look: Look {
-            transcripts: vec![store.lock(id)],
+            transcripts: vec![lock],
             strays: false,
             beyond: Vec::new(),
         },
@@ -121,75 +120,36 @@ pub fn held(place: &Place, held: &Held) -> Result<HeldBy, Error> {
 /// A turn left open at the end of its transcript was cut off.
 pub fn idle(place: &Place, held: &Held) -> Sampled {
     Sampled {
-        sample: events(&place.store, &held.external_id)
-            .ok()
-            .and_then(|events| sample(&events, now())),
-    }
-}
-
-/// Where a conversation stands by its events; none before its first turn ends.
-fn sample(events: &[Event], now: u64) -> Option<Sample> {
-    let mut model = None;
-    let mut began = None;
-    let mut ended = None;
-    for event in events {
-        match event {
-            Event::Model { model: named, .. } => model = Some(named.clone()),
-            Event::TurnBegan { at, .. } => began = Some(*at),
-            Event::TurnEnded {
-                at, state, failure, ..
-            } => ended = Some((*at, *state, failure.clone())),
-            _ => {}
-        }
-    }
-    let (at, state, failure) = ended?;
-    let (state, error) = match state {
-        TurnState::Failed => (Execution::Failed, failure.map(|failure| failure.line)),
-        TurnState::Interrupted => (Execution::Interrupted, None),
-        _ => (Execution::Finished, None),
-    };
-    Some(Sample {
-        state,
-        observed_at: now,
-        started_at: began,
-        ended_at: Some(at),
-        model,
-        thinking: None,
-        error,
-        vacant: true,
-        if_unheld: true,
-    })
-}
-
-/// Every event of the conversation's transcript, read as one nobody runs.
-fn events(store: &Store, id: &str) -> Result<Vec<Event>, Error> {
-    let path = store.transcript(id);
-    let steps = store.steps(id);
-    let mut cursor = None;
-    let mut all = Vec::new();
-    loop {
-        let read = super::events::read(&path, Some(&steps), cursor.as_deref(), None, false)?;
-        all.extend(read.events);
-        if !read.more {
-            return Ok(all);
-        }
-        cursor = Some(read.cursor);
+        sample: place.store.idle(&held.external_id, now()),
     }
 }
 
 /// The person's words in the conversation, in order.
 fn said(store: &Store, id: &str) -> Result<Vec<String>, Error> {
-    Ok(events(store, id)?
-        .into_iter()
-        .filter_map(|event| match event {
+    let path = store.transcript(id);
+    let mut cursor = None;
+    let mut words = Vec::new();
+    loop {
+        let read = super::events::read(
+            &path,
+            None,
+            cursor.as_deref(),
+            None,
+            super::events::Settle::Hold,
+        )?;
+        words.extend(read.events.into_iter().filter_map(|event| match event {
             Event::Words {
                 voice: Voice::Person,
                 text,
                 ..
             } => Some(text),
             _ => None,
-        })
-        .collect())
+        }));
+        if !read.more || cursor.as_deref() == Some(read.cursor.as_str()) {
+            return Ok(words);
+        }
+        cursor = Some(read.cursor);
+    }
 }
 
 /// `start`: the launch plan of a turn ([`shared::launch`]). Antigravity's ACP server resumes
@@ -227,13 +187,14 @@ pub fn start(
         start.thinking.as_deref(),
     )?;
     let hook = shared::hook(&super::setup::hook_file(&place.root));
+    let door = shared::hook(&super::setup::door_file(&place.root));
     shared::launch(
         LABEL,
         super::binary(&place.home).as_deref(),
         start,
         |id| place.store.folder(id),
         hook,
-        None,
+        door,
         BTreeMap::from([("HOME".to_owned(), place.home.to_string_lossy().into_owned())]),
     )
 }
@@ -302,7 +263,9 @@ mod tests {
         let root = super::super::root(&home);
         std::fs::create_dir_all(&root).unwrap();
         let place = Place {
+            protocol: steery_sdk::TRACK_EXTERNAL,
             home: home.clone(),
+            steery_config: home.join(".config/steery"),
             root: root.clone(),
             store: Store::new(&root),
         };
@@ -342,6 +305,68 @@ mod tests {
         assert!(
             picked.contains("--model gemini-4-carbon --thinking high"),
             "a level picked beside it stands: {picked}"
+        );
+        let moved = start(
+            &place,
+            &listed,
+            false,
+            Start {
+                act: Act::New,
+                external_id: None,
+                cwd: home.clone(),
+                folder: home.join("turn"),
+                worktree: false,
+                model: Some("gemini-4-carbon".into()),
+                thinking: Some("high".into()),
+                reads: vec![home.join("carry"), home.join("source")],
+                bare: None,
+            },
+        )
+        .expect("it runs with reads");
+        let moved_args = moved.argv.join(" ");
+        assert!(
+            moved_args.contains(&format!(
+                "--reads {} --reads {}",
+                home.join("carry").display(),
+                home.join("source").display()
+            )),
+            "handoff reads are forwarded to the ACP turn: {moved_args}"
+        );
+        assert_eq!(
+            crate::turn::Host::read_flag(&Turns),
+            Some("--add-dir"),
+            "Antigravity passes --reads as --add-dir to agy acp"
+        );
+        // Without `<root>/steery/door`, launch falls back to one-shot `Stdin::Words`.
+        assert_eq!(moved.stdin, steery_sdk::wire::harness::Stdin::Words);
+        assert!(moved.inbox);
+        // With `<root>/steery/door`, launch starts a kept process behind the plugin door.
+        let door_path = super::super::setup::door_file(&root);
+        std::fs::create_dir_all(door_path.parent().unwrap()).unwrap();
+        std::fs::write(&door_path, "ws://127.0.0.1:7777/door\n").unwrap();
+        let kept = start(
+            &place,
+            &listed,
+            false,
+            Start {
+                act: Act::New,
+                external_id: None,
+                cwd: home.clone(),
+                folder: home.join("turn"),
+                worktree: false,
+                model: Some("gemini-4-carbon".into()),
+                thinking: Some("high".into()),
+                reads: Vec::new(),
+                bare: None,
+            },
+        )
+        .expect("kept launch succeeds");
+        assert_eq!(kept.stdin, steery_sdk::wire::harness::Stdin::Held);
+        assert!(!kept.inbox);
+        let kept_args = kept.argv.join(" ");
+        assert!(
+            kept_args.contains("--door ws://127.0.0.1:7777/door"),
+            "kept launch passes --door: {kept_args}"
         );
         let _ = std::fs::remove_dir_all(&home);
     }
