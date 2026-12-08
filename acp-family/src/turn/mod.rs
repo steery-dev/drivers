@@ -28,10 +28,11 @@ pub mod door;
 pub mod drive;
 pub mod hooks;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -53,8 +54,52 @@ const WORDS_WITHIN: Duration = Duration::from_secs(10);
 /// How long the harness has to answer a cancel before the turn ends without its answer.
 const CANCELLED_WITHIN: Duration = Duration::from_secs(15);
 
-/// How long the harness has to end once its standard input closes.
-const CLOSED_WITHIN: Duration = Duration::from_secs(5);
+/// How long the harness has to end once its standard input closes before SIGTERM, and then
+/// after SIGTERM before SIGKILL: together well inside the runtime's 3 s graceful stop window so
+/// the driver always reaps its child process group and flushes stderr before the runtime SIGKILLs.
+const CLOSED_STDIN_WITHIN: Duration = Duration::from_secs(1);
+const CLOSED_TERM_WITHIN: Duration = Duration::from_secs(1);
+
+/// How many non-empty lines of the harness ACP server's stderr are kept in memory for failure
+/// diagnostics, and the maximum characters kept per line.
+const STDERR_LINES: usize = 16;
+const STDERR_LINE_MAX: usize = 512;
+
+/// How long an EOF on ACP stdout waits for the stderr drain task to capture the child's final
+/// error line before formatting the failure.
+const STDERR_FLUSH: Duration = Duration::from_millis(50);
+
+/// Bounded ring buffer of recent non-empty stderr lines from the child ACP server.
+#[derive(Clone, Default)]
+struct StderrTail {
+    lines: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl StderrTail {
+    fn push(&self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let line: String = trimmed.chars().take(STDERR_LINE_MAX).collect();
+        let mut lines = self
+            .lines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if lines.len() >= STDERR_LINES {
+            lines.pop_front();
+        }
+        lines.push_back(line);
+    }
+
+    fn last(&self) -> Option<String> {
+        self.lines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .back()
+            .cloned()
+    }
+}
 
 /// How words told on the inbox go into the harness mid-turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -355,6 +400,43 @@ async fn open(
     Ok((session, opened, lock))
 }
 
+/// Open the conversation in the harness's ACP server, or stop cleanly if SIGTERM/SIGINT
+/// arrives while the harness is still booting (`initialize`, `session/new`, `session/resume`,
+/// `session/load`, `session/fork`, or initial model/thinking pick). Without selecting on the
+/// installed signal handlers during `open`, SIGTERM is trapped and ignored until SIGKILL,
+/// leaving `acp.close()` unrun and stderr empty.
+async fn open_or_stop(
+    host: &impl Host,
+    asked: &Asked,
+    acp: &mut Acp,
+    cwd: &Path,
+    terms: &mut tokio::signal::unix::Signal,
+    interrupts: &mut tokio::signal::unix::Signal,
+) -> Result<(String, Value, Option<std::fs::File>), String> {
+    let opened = tokio::select! {
+        opened = open(host, asked, acp, cwd) => Some(opened),
+        _ = terms.recv() => None,
+        _ = interrupts.recv() => None,
+    };
+    match opened {
+        Some(result) => result,
+        None => {
+            let label = host.harness().label();
+            let base = match acp.stage.as_deref() {
+                Some(stage) => format!(
+                    "{}: stopped while {label} waited on {stage}",
+                    refusal::START_FAILED
+                ),
+                None => format!(
+                    "{}: stopped while {label} was starting",
+                    refusal::START_FAILED
+                ),
+            };
+            Err(acp.note_stderr(base))
+        }
+    }
+}
+
 /// Run one turn; the error is the line for standard error.
 async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
     let failed = |e: std::io::Error| format!("{}: {e}", refusal::START_FAILED);
@@ -371,7 +453,8 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
         .map_err(failed)?;
     let mut held = None;
     let outcome = async {
-        let (session, _, lock) = open(host, &asked, &mut acp, &cwd).await?;
+        let (session, _, lock) =
+            open_or_stop(host, &asked, &mut acp, &cwd, &mut terms, &mut interrupts).await?;
         held = lock;
         // The prompts that wait for the harness's answer, with their words, by their ids.
         let mut prompts = HashMap::from([(acp.prompt(&session, &words).await?, words)]);
@@ -672,12 +755,18 @@ struct Acp {
     /// Whether the harness replays a conversation's history ([`Opens::Load`]): its
     /// notifications stay off standard output until the load is answered.
     replaying: bool,
+    /// The ACP RPC method currently awaiting an answer (used to diagnose startup stalls/cancels).
+    stage: Option<String>,
+    /// Recent non-empty stderr lines drained continuously from the child ACP server.
+    stderr: StderrTail,
+    /// Background task draining the child's stderr pipe until EOF.
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Acp {
     /// Start the host's ACP server in a process group of its own, so a signal meant for the
     /// turn reaches the harness only as the cancel this turn sends; its standard error is
-    /// the harness's log, dropped.
+    /// drained continuously into a bounded tail buffer for failure diagnostics.
     async fn open(
         host: &impl Host,
         binary: &std::path::Path,
@@ -694,7 +783,7 @@ impl Acp {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .process_group(0);
         // Steery's plugin trusts `STEERY_STARTED` only from its own parent, which is this
         // turn: it passes on what the runtime started it as, under its own pid.
@@ -709,6 +798,16 @@ impl Acp {
         let stdout = child.stdout.take().ok_or_else(|| {
             std::io::Error::other(format!("{label}'s acp has no standard output"))
         })?;
+        let stderr = StderrTail::default();
+        let stderr_task = child.stderr.take().map(|pipe| {
+            let tail = stderr.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(pipe).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    tail.push(&line);
+                }
+            })
+        });
         Ok(Self {
             label,
             child,
@@ -717,7 +816,25 @@ impl Acp {
             next: 0,
             asks: Vec::new(),
             replaying: false,
+            stage: None,
+            stderr,
+            stderr_task,
         })
+    }
+
+    /// Append the newest captured child stderr line to `base`, if any was written.
+    fn note_stderr(&self, base: String) -> String {
+        match self.stderr.last() {
+            Some(line) => format!("{base} (stderr: {line})"),
+            None => base,
+        }
+    }
+
+    /// Give the stderr drain task a brief moment to capture a final error line after stdout EOF.
+    async fn flush_stderr(&mut self) {
+        if let Some(task) = self.stderr_task.take() {
+            let _ = tokio::time::timeout(STDERR_FLUSH, task).await;
+        }
     }
 
     /// Write one message to the harness, and the same line to standard output.
@@ -763,12 +880,26 @@ impl Acp {
     async fn next(&mut self) -> Result<Option<Value>, String> {
         let label = self.label;
         loop {
-            let line = self
-                .lines
-                .next_line()
-                .await
-                .map_err(|e| format!("{}: {label}'s output did not read: {e}", refusal::REFUSED))?
-                .ok_or_else(|| format!("{}: {label} ended before it answered", refusal::REFUSED))?;
+            let line = match self.lines.next_line().await {
+                Ok(Some(line)) => line,
+                Ok(None) => {
+                    self.flush_stderr().await;
+                    let base = match self.stage.as_deref() {
+                        Some(stage) => format!(
+                            "{}: {label} ended before it answered {stage}",
+                            refusal::REFUSED
+                        ),
+                        None => format!("{}: {label} ended before it answered", refusal::REFUSED),
+                    };
+                    return Err(self.note_stderr(base));
+                }
+                Err(e) => {
+                    return Err(self.note_stderr(format!(
+                        "{}: {label}'s output did not read: {e}",
+                        refusal::REFUSED
+                    )));
+                }
+            };
             if line.trim().is_empty() {
                 continue;
             }
@@ -803,6 +934,7 @@ impl Acp {
     /// Call `method` and wait for its answer; the harness's refusal is the line for
     /// standard error, with the refusal word it means.
     async fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.stage = Some(method.to_owned());
         let id = self.request(method, params).await?;
         loop {
             let Some(message) = self.next().await? else {
@@ -811,6 +943,7 @@ impl Acp {
             if message.get("id").and_then(Value::as_u64) != Some(id) {
                 continue;
             }
+            self.stage = None;
             if let Some(error) = message.get("error") {
                 let said = error
                     .get("message")
@@ -848,8 +981,9 @@ impl Acp {
             .map(drop)
     }
 
-    /// Close the harness's input, which ends it, and end whatever of it still runs after
-    /// [`CLOSED_WITHIN`].
+    /// Close the harness's input, which ends a responsive server cleanly; if it stays running
+    /// past [`CLOSED_STDIN_WITHIN`], send SIGTERM to its process tree and wait up to
+    /// [`CLOSED_TERM_WITHIN`] before SIGKILLing any survivors.
     async fn close(mut self) {
         drop(self.stdin.take());
         let running = self.child.id().map(|pid| {
@@ -857,14 +991,26 @@ impl Acp {
             running.extend(kernel::started(pid).map(|start| (pid, start)));
             running
         });
-        if tokio::time::timeout(CLOSED_WITHIN, self.child.wait())
+        if tokio::time::timeout(CLOSED_STDIN_WITHIN, self.child.wait())
             .await
             .is_err()
         {
-            let _ = self.child.start_kill();
+            if let Some(running) = &running {
+                kernel::signal(running, libc::SIGTERM);
+            }
+            if tokio::time::timeout(CLOSED_TERM_WITHIN, self.child.wait())
+                .await
+                .is_err()
+            {
+                let _ = self.child.start_kill();
+                let _ = self.child.wait().await;
+            }
         }
         if let Some(running) = running {
             kernel::signal(&running, libc::SIGKILL);
+        }
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
         }
     }
 }
@@ -977,5 +1123,109 @@ mod tests {
             json!({"outcome": "selected", "optionId": "reject"})
         );
         assert_eq!(rejected(None), json!({"outcome": "cancelled"}));
+    }
+
+    #[test]
+    fn stderr_tail_caps_lines_and_length() {
+        let tail = StderrTail::default();
+        assert_eq!(tail.last(), None);
+        tail.push("   \n");
+        assert_eq!(tail.last(), None);
+        for i in 0..(STDERR_LINES + 5) {
+            tail.push(&format!("line {i}"));
+        }
+        assert_eq!(
+            tail.last().as_deref(),
+            Some(format!("line {}", STDERR_LINES + 4).as_str())
+        );
+        let long = "x".repeat(STDERR_LINE_MAX + 50);
+        tail.push(&long);
+        assert_eq!(tail.last().unwrap().chars().count(), STDERR_LINE_MAX);
+    }
+
+    struct StubHost;
+    impl Host for StubHost {
+        fn harness(&self) -> Harness {
+            Harness::Antigravity
+        }
+        fn told(&self) -> Told {
+            Told::Prompt
+        }
+        fn serves(&self) -> &'static [&'static str] {
+            &[]
+        }
+    }
+
+    #[tokio::test]
+    async fn early_acp_exit_surfaces_stage_and_stderr() {
+        let dir = std::env::temp_dir().join(format!("acp-early-exit-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let script = dir.join("fake-acp.sh");
+        std::fs::write(&script, "#!/bin/sh\necho 'oauth token refresh failed' >&2\nexit 1\n")
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut acp = Acp::open(&StubHost, &script, &[]).await.unwrap();
+        let asked = Asked {
+            binary: script.clone(),
+            act: "new".into(),
+            ..Asked::default()
+        };
+        let err = open(&StubHost, &asked, &mut acp, &dir).await.unwrap_err();
+        acp.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            err.contains("initialize") && err.contains("oauth token refresh failed"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_or_stop_exits_promptly_on_sigterm_with_stage_and_stderr() {
+        let dir = std::env::temp_dir().join(format!("acp-sigterm-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let script = dir.join("hang-acp.sh");
+        // Answer initialize, then stall on session/new after writing to stderr.
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nread -r _\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'\necho 'waiting for keychain' >&2\nsleep 60\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut terms = signal(SignalKind::terminate()).unwrap();
+        let mut interrupts = signal(SignalKind::interrupt()).unwrap();
+        let mut acp = Acp::open(&StubHost, &script, &[]).await.unwrap();
+        let asked = Asked {
+            binary: script.clone(),
+            act: "new".into(),
+            ..Asked::default()
+        };
+        tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            // SAFETY: self-signal to test `open_or_stop`'s SIGTERM handler.
+            unsafe { libc::kill(std::process::id() as libc::pid_t, libc::SIGTERM) };
+        });
+        let began = std::time::Instant::now();
+        let err = open_or_stop(&StubHost, &asked, &mut acp, &dir, &mut terms, &mut interrupts)
+            .await
+            .unwrap_err();
+        acp.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "SIGTERM took too long: {:?}",
+            began.elapsed()
+        );
+        assert!(
+            err.contains("session/new") && err.contains("waiting for keychain"),
+            "unexpected error: {err}"
+        );
     }
 }
