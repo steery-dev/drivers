@@ -184,7 +184,9 @@ pub fn turn_line(label: &str, read: TurnRead) -> TurnLine {
                 .line
                 .split_once(':')
                 .map(|(word, _)| word.trim())
-                .filter(|word| refusal::ALL.contains(word))
+                .filter(|word| {
+                    refusal::ALL.contains(word) || matches!(*word, super::SIGNED_OUT | super::LIMITED)
+                })
                 .map(str::to_owned)
                 .or_else(|| (!read.line.trim().is_empty()).then(|| refusal::REFUSED.to_owned())),
             ..TurnLine::default()
@@ -210,16 +212,16 @@ pub fn turn_line(label: &str, read: TurnRead) -> TurnLine {
             let kind = update
                 .and_then(|update| update.get("sessionUpdate"))
                 .and_then(Value::as_str);
+            let failed_line = (!answer && method.is_none())
+                .then(|| line.get(super::FAILED).and_then(Value::as_str))
+                .flatten();
             let ended = if answer {
                 ended(label, &line)
             } else {
-                line.get(super::FAILED)
-                    .and_then(Value::as_str)
-                    .filter(|_| method.is_none())
-                    .map(|error| Ended {
-                        state: TurnState::Failed,
-                        error: Some(error.to_owned()),
-                    })
+                failed_line.map(|error| Ended {
+                    state: TurnState::Failed,
+                    error: Some(error.to_owned()),
+                })
             };
             let took = read.delivery.as_ref().and_then(|_| {
                 if kind.is_some_and(|kind| ANSWERING.contains(&kind))
@@ -232,14 +234,16 @@ pub fn turn_line(label: &str, read: TurnRead) -> TurnLine {
                     named.is_some().then_some(false)
                 }
             });
+            let refused = answer
+                .then(|| line.get("error"))
+                .flatten()
+                .map(|error| super::word(error).to_owned())
+                .or_else(|| failed_line.and_then(super::service_refusal).map(str::to_owned));
             TurnLine {
                 named,
                 took,
                 ended,
-                refused: answer
-                    .then(|| line.get("error"))
-                    .flatten()
-                    .map(|error| super::word(error).to_owned()),
+                refused,
                 events: Vec::new(),
                 title: (kind == Some("session_info_update"))
                     .then(|| update?.get("title")?.as_str().map(str::to_owned))
@@ -282,4 +286,65 @@ pub fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_line_preserves_signed_out_and_limited_refusals() {
+        let stderr = |line: &str| {
+            turn_line(
+                "Antigravity",
+                TurnRead {
+                    turn: "t1".into(),
+                    stream: Stream::Stderr,
+                    line: line.into(),
+                    delivery: None,
+                },
+            )
+            .refused
+        };
+        assert_eq!(
+            stderr("signed-out: Antigravity's session/new: Authentication required").as_deref(),
+            Some(super::super::SIGNED_OUT)
+        );
+        assert_eq!(
+            stderr("limited: Antigravity's session/prompt: quota exceeded").as_deref(),
+            Some(super::super::LIMITED)
+        );
+
+        let failed_limit = turn_line(
+            "Antigravity",
+            TurnRead {
+                turn: "t1".into(),
+                stream: Stream::Stdout,
+                line: r#"{"failed":"API error (attempt 1): Error 429, Message: quota, Status: RESOURCE_EXHAUSTED"}"#.into(),
+                delivery: Some("d1".into()),
+            },
+        );
+        assert_eq!(
+            failed_limit.refused.as_deref(),
+            Some(super::super::LIMITED)
+        );
+        assert_eq!(
+            failed_limit.ended.as_ref().map(|e| e.state),
+            Some(TurnState::Failed)
+        );
+
+        let failed_auth = turn_line(
+            "Antigravity",
+            TurnRead {
+                turn: "t1".into(),
+                stream: Stream::Stdout,
+                line: r#"{"failed":"API error: Error 401, Status: UNAUTHENTICATED"}"#.into(),
+                delivery: Some("d1".into()),
+            },
+        );
+        assert_eq!(
+            failed_auth.refused.as_deref(),
+            Some(super::super::SIGNED_OUT)
+        );
+    }
 }
