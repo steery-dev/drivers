@@ -39,8 +39,8 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 use super::{
-    Acp, Answering, Asked, CANCELLED, CANCELLED_WITHIN, Host, Told, abandon, ask, open, rejected,
-    word,
+    Acp, Answering, Asked, CANCELLED, CANCELLED_WITHIN, Host, Told, abandon, ask, open_or_stop,
+    rejected, word,
 };
 
 /// How long a stop waits for the turn to end before it answers `no-answer`.
@@ -72,7 +72,8 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
         .await
         .map_err(failed)?;
     let outcome = async {
-        let (session, opened, _lock) = open(host, &asked, &mut acp, &cwd).await?;
+        let (session, opened, _lock) =
+            open_or_stop(host, &asked, &mut acp, &cwd, &mut terms, &mut interrupts).await?;
         let began = super::drive::now();
         if let Some(file) = std::env::var_os(door::COMPACT_VAR) {
             compacted(Path::new(&file), began);
