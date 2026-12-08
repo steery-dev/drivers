@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use steery_sdk::refusal;
-use steery_sdk::wire::harness::{Ended, TurnState};
+use steery_sdk::wire::harness::{Ended, FailureKind, TurnState};
 
 /// How long `claude agents`, `claude stop` or `claude rm` has to answer: listing its
 /// sessions starts the whole harness, about a second.
@@ -161,6 +161,67 @@ pub fn backgrounded(said: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Turn-level refusal words the runtime accepts on `turn/read` beyond `steery_sdk::refusal::ALL`
+/// (`crates/steery/src/attach/mod.rs`).
+pub const SIGNED_OUT: &str = "signed-out";
+pub const LIMITED: &str = "limited";
+
+/// Whether a failure line from Claude Code says its sign-in expired or is missing (never a
+/// context-full compaction failure whose error line also mentions `/login`).
+pub fn is_sign_in_error(said: &str) -> bool {
+    if crate::events::context_full(None, said) {
+        return false;
+    }
+    let lower = said.to_ascii_lowercase();
+    [
+        "login expired",
+        "not logged in",
+        "please run /login",
+        "failed to authenticate",
+        "invalid api key",
+        "invalid x-api-key",
+        "oauth token has expired",
+        "authentication_failed",
+        "authentication_error",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// The protocol refusal word for a structured Claude Code failure kind, where one maps to a
+/// turn-level refusal class (`signed-out` or `limited`).
+pub fn refusal_of_kind(kind: FailureKind) -> Option<&'static str> {
+    match kind {
+        FailureKind::SignIn => Some(SIGNED_OUT),
+        FailureKind::RateLimit => Some(LIMITED),
+        _ => None,
+    }
+}
+
+/// The protocol refusal word carried by a settled background entry, if any: an explicit
+/// refusal word attached by the follower (from `StopFailure` or transcript `isApiErrorMessage`),
+/// else sign-in failure wording on a failed entry's `error`.
+pub fn refusal_of_settled(entry: &Value) -> Option<&'static str> {
+    if let Some(given) = entry.get("refusal").and_then(Value::as_str) {
+        if given == SIGNED_OUT {
+            return Some(SIGNED_OUT);
+        }
+        if given == LIMITED {
+            return Some(LIMITED);
+        }
+        if let Some(word) = refusal::ALL.iter().find(|word| **word == given) {
+            return Some(word);
+        }
+    }
+    match end(entry) {
+        Some(Ended {
+            state: TurnState::Failed,
+            error: Some(error),
+        }) if is_sign_in_error(&error) => Some(SIGNED_OUT),
+        _ => None,
+    }
+}
+
 /// The refusal word Claude Code's own words for what it would not start mean.
 pub fn refusal_of(said: &str) -> &'static str {
     if said.contains("No conversation found") {
@@ -169,6 +230,8 @@ pub fn refusal_of(said: &str) -> &'static str {
         refusal::UNTRUSTED
     } else if said.contains(OWN_OPTIONS) {
         refusal::SELECTION_UNSUPPORTED
+    } else if is_sign_in_error(said) {
+        SIGNED_OUT
     } else if RUNNING.iter().any(|running| said.contains(running))
         || said.contains("already")
         || said.contains("in use")
@@ -398,6 +461,32 @@ mod tests {
         assert_eq!(
             refusal_of("No conversation found with session ID"),
             refusal::NOT_FOUND
+        );
+        for sign_in in [
+            "Login expired · Please run /login",
+            "Not logged in · Please run /login",
+            "Failed to authenticate. API Error: 403 Request not allowed",
+            "Invalid API key · Fix external API key",
+            "OAuth token has expired. Please obtain a new token.",
+        ] {
+            assert_eq!(refusal_of(sign_in), SIGNED_OUT, "{sign_in}");
+            assert_eq!(
+                refusal_of_settled(&json!({"state": "failed", "error": sign_in})),
+                Some(SIGNED_OUT),
+                "{sign_in}"
+            );
+        }
+        let context_full =
+            "Prompt is too long · automatic compaction failed: Please run /login · API Error: 403";
+        assert!(!is_sign_in_error(context_full));
+        assert_eq!(refusal_of(context_full), refusal::START_FAILED);
+        assert_eq!(
+            refusal_of_settled(&json!({"state": "failed", "error": context_full})),
+            None
+        );
+        assert_eq!(
+            refusal_of_settled(&json!({"state": "failed", "refusal": "limited", "error": "429"})),
+            Some(LIMITED)
         );
     }
 
