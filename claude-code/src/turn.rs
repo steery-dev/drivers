@@ -40,7 +40,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use steery_driver_common::{anthropic, receipt};
-use steery_sdk::wire::harness::{Act, Ended, Stream, TurnLine, TurnRead, TurnState};
+use steery_sdk::wire::harness::{Act, Ended, FailureKind, Stream, TurnLine, TurnRead, TurnState};
 
 use crate::agents::{self, Follow, RUNNING};
 
@@ -79,6 +79,12 @@ const LISTED_WITHIN: Duration = Duration::from_secs(90);
 /// 2.1.314 to 2.1.316 left no `claude` at its path for 35 s, and every turn followed then
 /// read as never started while its session worked on.
 const UNLISTED_FOR: Duration = Duration::from_secs(300);
+
+/// How long a `continue` whose background job lists a different `sessionId` waits before
+/// exposing that mismatch while the words are not taken yet: an expired login fails in 1–2 s
+/// before taking any words, so waiting briefly lets the turn settle as `signed-out` instead of
+/// being killed mid-auth as `other-session`.
+const MISMATCH_SETTLE: Duration = Duration::from_secs(5);
 
 /// How long Claude Code gives the `heard` hook: it appends one line to a file.
 const HEARD_WAITS: u32 = 5;
@@ -509,8 +515,10 @@ async fn follow(
     let _ = job.set(short.clone());
     let listed_by = tokio::time::Instant::now() + LISTED_WITHIN;
     let mut last: Option<Value> = None;
+    let mut seen = false;
     let mut follow = Follow::default();
     let mut unlisted_since: Option<tokio::time::Instant> = None;
+    let mut mismatched_since: Option<tokio::time::Instant> = None;
     loop {
         let listed = match agents::agents(&turn.binary).await {
             Ok(listed) => {
@@ -534,21 +542,37 @@ async fn follow(
             .find(|entry| entry.get("id").and_then(Value::as_str) == Some(&short))
         {
             Some(mut entry) => {
+                seen = true;
                 let short_of_done = agents::end(&entry).is_some()
                     && entry.get("state").and_then(Value::as_str) != Some("done");
                 let end = heard.as_ref().and_then(Heard::end);
                 // What went wrong as the turn's own StopFailure said it, else as Claude Code
                 // recorded its own error in the transcript: StopFailure names API errors, and
                 // a person's settings may run no hooks.
+                let mut kind = FailureKind::Other;
                 if short_of_done
-                    && let Some(error) = end.as_ref().and_then(failed_on).or_else(|| {
-                        let session = entry.get("sessionId").and_then(Value::as_str)?;
-                        let transcript = taking.store.transcript(session).ok()?;
-                        stopped_on(&transcript, 0)
-                    })
+                    && let Some((error, found_kind)) =
+                        end.as_ref().and_then(failed_on).or_else(|| {
+                            let session = entry.get("sessionId").and_then(Value::as_str)?;
+                            let transcript = taking.store.transcript(session).ok()?;
+                            stopped_on_with_kind(&transcript, 0)
+                        })
                     && let Some(object) = entry.as_object_mut()
                 {
                     object.insert("error".into(), Value::from(error));
+                    kind = found_kind;
+                }
+                if short_of_done
+                    && let Some(word) = agents::refusal_of_kind(kind).or_else(|| {
+                        entry
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .filter(|error| agents::is_sign_in_error(error))
+                            .map(|_| agents::SIGNED_OUT)
+                    })
+                    && let Some(object) = entry.as_object_mut()
+                {
+                    object.insert("refusal".into(), Value::from(word));
                 }
                 // The stop is this turn's where its own hook said so, or where the row is
                 // of the process this launch started: hooks may not run at all.
@@ -558,15 +582,31 @@ async fn follow(
                 // says the entry again.
                 let newly = taking.look(&entry);
                 let took = taking.delivery.is_some().then_some(taking.took);
+                let mismatched = goes_on.is_some_and(|asked| {
+                    entry
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|actual| actual != asked)
+                });
                 if follow.settled_by(&entry, ended) {
+                    if mismatched {
+                        discard(&turn.binary, &short).await;
+                    }
                     return say(out, json!({ "settled": entry, "took": took }));
+                }
+                if mismatched && !taking.took {
+                    let since = *mismatched_since.get_or_insert_with(tokio::time::Instant::now);
+                    if since.elapsed() < MISMATCH_SETTLE {
+                        tokio::time::sleep(FOLLOW_EVERY).await;
+                        continue;
+                    }
                 }
                 if newly || last.as_ref() != Some(&entry) {
                     say(out, json!({ "listed": entry, "took": took }))?;
                 }
                 last = Some(entry);
             }
-            None if last.is_some() => {
+            None if seen => {
                 return Err(format!(
                     "background session {short} ended before its turn did"
                 ));
@@ -1129,17 +1169,26 @@ impl Drop for Heard {
     }
 }
 
-/// What Claude Code said went wrong, where a turn end it handed over is a `StopFailure`.
-fn failed_on(end: &Value) -> Option<String> {
-    (end.get("hook_event_name").and_then(Value::as_str) == Some("StopFailure"))
-        .then(|| crate::hooks::failure(end).line)
-        .filter(|line| !line.is_empty())
+/// What Claude Code said went wrong, and its failure kind, where a turn end it handed over
+/// is a `StopFailure`.
+fn failed_on(end: &Value) -> Option<(String, FailureKind)> {
+    if end.get("hook_event_name").and_then(Value::as_str) != Some("StopFailure") {
+        return None;
+    }
+    let failure = crate::hooks::failure(end);
+    (!failure.line.is_empty()).then_some((failure.line, failure.kind))
 }
 
 /// What Claude Code said went wrong, when the last assistant record of a transcript is
 /// its own error (`isApiErrorMessage`) rather than the model's words, written at or after
 /// `since` (milliseconds since 1970) where it says when.
 pub(crate) fn stopped_on(transcript: &Path, since: u64) -> Option<String> {
+    stopped_on_with_kind(transcript, since).map(|(text, _)| text)
+}
+
+/// [`stopped_on`] together with its structured [`FailureKind`] from the transcript record's
+/// `error`, `apiError`, and `apiErrorStatus` fields.
+fn stopped_on_with_kind(transcript: &Path, since: u64) -> Option<(String, FailureKind)> {
     let last = crate::context::newest(transcript, |record| {
         record.get("type").and_then(Value::as_str) == Some("assistant")
     })?;
@@ -1159,7 +1208,21 @@ pub(crate) fn stopped_on(transcript: &Path, since: u64) -> Option<String> {
         .filter_map(|part| part.get("text").and_then(Value::as_str))
         .collect::<Vec<_>>()
         .join(" ");
-    (!text.trim().is_empty()).then_some(text)
+    if text.trim().is_empty() {
+        return None;
+    }
+    let code = last.get("error").and_then(Value::as_str);
+    let api_error = last.get("apiError").and_then(Value::as_str);
+    let status = last
+        .get("apiErrorStatus")
+        .and_then(Value::as_u64)
+        .and_then(|code| u16::try_from(code).ok());
+    let kind = if crate::events::context_full(api_error, &text) {
+        FailureKind::ContextFull
+    } else {
+        crate::events::failure_kind(status, code)
+    };
+    Some((text, kind))
 }
 
 /// The [`HEARD`] mode, the hook a turn's own session runs as a turn ends: its document, off
@@ -1206,13 +1269,23 @@ pub fn read(read: TurnRead) -> TurnLine {
     let Some(entry) = line.get("settled") else {
         return TurnLine::default();
     };
+    let refused = agents::refusal_of_settled(entry).map(str::to_owned);
+    // When a turn failed with a classified refusal (`signed-out`, `limited`) without taking the
+    // words, omit `named` so even an older runtime reports that refusal instead of misreading a
+    // stray `sessionId` as `other-session`.
+    let named = if took == Some(false) && refused.is_some() {
+        None
+    } else {
+        agents::named(entry)
+    };
     TurnLine {
-        named: agents::named(entry),
+        named,
         took,
         ended: Some(agents::end(entry).unwrap_or(Ended {
             state: TurnState::Interrupted,
             error: None,
         })),
+        refused,
         ..TurnLine::default()
     }
 }
@@ -1418,8 +1491,11 @@ mod tests {
             "last_assistant_message": "API Error: 400 unknown provider for model claude-nonexistent-9"});
         std::fs::write(&heard.0, format!("{stop}\n{failed}\n")).unwrap();
         assert_eq!(
-            heard.end().as_ref().and_then(failed_on).as_deref(),
-            Some("API Error: 400 unknown provider for model claude-nonexistent-9")
+            heard.end().as_ref().and_then(failed_on),
+            Some((
+                "API Error: 400 unknown provider for model claude-nonexistent-9".into(),
+                FailureKind::Other,
+            ))
         );
         let path = heard.0.clone();
         drop(heard);
@@ -1835,5 +1911,104 @@ mod tests {
             .parse()
             .unwrap();
         assert!(listings >= 3, "it listed again once claude was back");
+    }
+
+    /// An expired login during `continue` — even when Claude Code spawns a background job under
+    /// a different `sessionId` and stays `working` for one poll before settling — must be
+    /// classified as `signed-out` (never `other-session`), carry the login error, and discard
+    /// the stray background job.
+    #[tokio::test]
+    async fn expired_login_during_continue_reports_signed_out_not_other_session() {
+        let dir = Scratch::new("expired-login");
+        let binary = dir.path().join("claude");
+        let asked = "cb7ecd42-f12f-43fd-b92c-8595fa614deb";
+        let stray = "99999999-aaaa-4bbb-8ccc-dddddddddddd";
+        let working = format!(
+            r#"[{{"id":"99999999","kind":"background","sessionId":"{stray}","pid":99,"startedAt":{},"state":"working","status":"busy"}}]"#,
+            u64::MAX / 2
+        );
+        let failed = format!(
+            r#"[{{"id":"99999999","kind":"background","sessionId":"{stray}","startedAt":{},"state":"failed","error":"Login expired · Please run /login"}}]"#,
+            u64::MAX / 2
+        );
+        crate::tests::stand_in(
+            &binary,
+            &format!(
+                "#!/bin/sh\nd='{d}'\ncase \"$1\" in\n  --bg) echo 'backgrounded · 99999999' ;;\n  stop|rm) echo \"$1 $2\" >> \"$d/discarded\" ;;\n  agents)\n    n=$(( $(cat \"$d/n\" 2>/dev/null || echo 0) + 1 )); echo $n > \"$d/n\"\n    case $n in\n      1) printf '%s\\n' '[]' ;;\n      2) printf '%s\\n' '{working}' ;;\n      *) printf '%s\\n' '{failed}' ;;\n    esac ;;\nesac\n",
+                d = dir.path().display(),
+                working = working,
+                failed = failed,
+            ),
+        );
+        let continued = Turn {
+            binary: binary.clone(),
+            ..turn(Act::Continue, Some(asked), false)
+        };
+        let mut out = Vec::new();
+        follow(
+            &continued,
+            dir.path(),
+            dir.path(),
+            false,
+            "go\n\nsteery-delivery:landing.1",
+            &Default::default(),
+            &mut out,
+        )
+        .await
+        .expect("follow settles cleanly on the failed login");
+
+        let output = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = output.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "mismatched working poll is held until login failure settles: {output}"
+        );
+        let parsed = read(TurnRead {
+            turn: "t1".into(),
+            stream: Stream::Stdout,
+            line: lines[0].to_owned(),
+            delivery: Some("landing.1".into()),
+        });
+        assert_eq!(parsed.refused.as_deref(), Some(agents::SIGNED_OUT));
+        assert_eq!(
+            parsed.named, None,
+            "refused untaken settled line omits stray session id"
+        );
+        assert_eq!(parsed.took, Some(false));
+        assert_eq!(
+            parsed.ended,
+            Some(Ended {
+                state: TurnState::Failed,
+                error: Some("Login expired · Please run /login".into()),
+            })
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("discarded")).unwrap(),
+            "stop 99999999\nrm 99999999\n",
+            "stray background job is cleaned up"
+        );
+
+        // Transcript `isApiErrorMessage` with `authentication_failed` and `rate_limit` also
+        // propagate structured refusals through `stopped_on_with_kind`.
+        let transcript = dir.path().join("auth-fail.jsonl");
+        std::fs::write(
+            &transcript,
+            format!(
+                "{}\n",
+                json!({
+                    "type": "assistant",
+                    "isApiErrorMessage": true,
+                    "error": "authentication_failed",
+                    "apiErrorStatus": 401,
+                    "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "OAuth token rejected"}]}
+                })
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            stopped_on_with_kind(&transcript, 0),
+            Some(("OAuth token rejected".into(), FailureKind::SignIn))
+        );
     }
 }
