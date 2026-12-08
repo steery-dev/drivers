@@ -496,6 +496,32 @@ fn refused_by(harness: Harness, said: &str) -> Option<&'static str> {
     }
 }
 
+/// Turn-level refusal words the runtime accepts on `turn/read` beyond `steery_sdk::refusal::ALL`.
+const SIGNED_OUT: &str = "signed-out";
+const LIMITED: &str = "limited";
+
+/// Missing-credential lines shared by omp and pi when a picked model's provider has no sign-in.
+const NO_SIGN_IN: [&str; 2] = ["No API key found for ", "No API key for "];
+
+/// Parse a `steery-refused: <word>[: why]` line emitted by Steery's plugin before its door opens.
+fn steery_refused(said: &str) -> Option<&'static str> {
+    let word = said
+        .trim()
+        .strip_prefix("steery-refused: ")?
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .trim();
+    Some(match word {
+        refusal::MODEL_MISSING => refusal::MODEL_MISSING,
+        SIGNED_OUT => SIGNED_OUT,
+        LIMITED => LIMITED,
+        refusal::NO_PLACE => refusal::NO_PLACE,
+        refusal::NOT_FOUND => refusal::NOT_FOUND,
+        _ => refusal::SELECTION_UNSUPPORTED,
+    })
+}
+
 /// omp 18.4.12's own lines: a `--resume` conversation whose folder is gone; `Session
 /// "<id>" not found.` for an id it has no conversation for; `Model "<pick>" not found`;
 /// and no model or a provider it does not know, where the run exits before the words go
@@ -512,12 +538,14 @@ fn omp_refused(said: &str) -> Option<&'static str> {
         "Unknown provider \"",
         "No model selected",
     ];
-    const NO_SIGN_IN: [&str; 2] = ["No API key found for ", "No API key for "];
+    if let Some(word) = steery_refused(said) {
+        return Some(word);
+    }
     let says = |what: &str| said.contains(what) && said.contains(NOT_FOUND);
     if said.contains(NO_FOLDER) {
         Some(refusal::NO_PLACE)
     } else if NO_SIGN_IN.iter().any(|line| said.contains(line)) {
-        Some("signed-out")
+        Some(SIGNED_OUT)
     } else if says(MODEL) || NO_MODEL.iter().any(|line| said.contains(line)) {
         Some(refusal::MODEL_MISSING)
     } else if says(SESSION) {
@@ -529,20 +557,17 @@ fn omp_refused(said: &str) -> Option<&'static str> {
 
 /// pi 1.0's own lines, and Steery's plugin's `steery-refused: <word>[: why]`, which it
 /// says as the kept process starts, before its door opens, and then ends it: a `--session`
-/// folder gone, a fork of a file that is not there, a model pi cannot find, finds twice or
-/// resolves to another than the pick, and a thinking level or a flag of the plugin's it
-/// does not take.
+/// folder gone, a fork of a file that is not there, missing provider credentials, a model pi
+/// cannot find, finds twice or resolves to another than the pick, and a thinking level or a
+/// flag of the plugin's it does not take.
 fn pi_refused(said: &str) -> Option<&'static str> {
-    if let Some(word) = said.trim().strip_prefix("steery-refused: ") {
-        let word = word.split(':').next().unwrap_or_default().trim();
-        return Some(if word == refusal::MODEL_MISSING {
-            refusal::MODEL_MISSING
-        } else {
-            refusal::SELECTION_UNSUPPORTED
-        });
+    if let Some(word) = steery_refused(said) {
+        return Some(word);
     }
     if said.contains("Stored session working directory does not exist: ") {
         Some(refusal::NO_PLACE)
+    } else if NO_SIGN_IN.iter().any(|line| said.contains(line)) {
+        Some(SIGNED_OUT)
     } else if said.contains("Cannot fork: source session ") {
         Some(refusal::NOT_FOUND)
     } else if said.contains("\" not found. Use --list-models")
@@ -813,6 +838,35 @@ mod tests {
         assert_eq!(
             refused_by(Harness::Pi, "steery-refused: model-missing: no such model"),
             Some(refusal::MODEL_MISSING)
+        );
+        assert_eq!(
+            refused_by(
+                Harness::Pi,
+                "steery-refused: signed-out: no credentials for anthropic"
+            ),
+            Some("signed-out")
+        );
+        assert_eq!(
+            refused_by(Harness::Pi, "steery-refused: limited: quota exceeded"),
+            Some("limited")
+        );
+        assert_eq!(
+            refused_by(
+                Harness::Omp,
+                "steery-refused: signed-out: no credentials for anthropic"
+            ),
+            Some("signed-out")
+        );
+        assert_eq!(
+            refused_by(Harness::Pi, "No API key found for anthropic."),
+            Some("signed-out")
+        );
+        assert_eq!(
+            refused_by(
+                Harness::Pi,
+                "Error: No API key for anthropic/claude-opus-5-5"
+            ),
+            Some("signed-out")
         );
         assert_eq!(
             refused_by(Harness::Pi, "Cannot fork: source session /x.jsonl"),

@@ -1049,8 +1049,34 @@ fn rejected(options: Option<&Value>) -> Value {
         )
 }
 
-/// The refusal word an ACP error means, by what its `data` names: a session it does not
-/// have, a model, an effort or a config option it does not know.
+/// Turn-level refusal words the runtime accepts on `turn/read` beyond `steery_sdk::refusal::ALL`.
+pub(super) const SIGNED_OUT: &str = "signed-out";
+pub(super) const LIMITED: &str = "limited";
+
+/// Classify a structured service failure line (`Error 401`, `Error 429`, `Status: UNAUTHENTICATED`,
+/// `Status: RESOURCE_EXHAUSTED`, etc.) into a turn-level refusal class (`signed-out` or `limited`).
+pub(super) fn service_refusal(line: &str) -> Option<&'static str> {
+    let http_status = line
+        .split_once("Error ")
+        .and_then(|(_, rest)| rest.get(..3))
+        .and_then(|code| code.parse::<u16>().ok());
+    let grpc_status = line
+        .split_once("Status: ")
+        .and_then(|(_, rest)| rest.split([',', ' ', '\n']).next())
+        .filter(|code| !code.is_empty());
+    match (http_status, grpc_status) {
+        (Some(429 | 503 | 529), _) | (_, Some("RESOURCE_EXHAUSTED")) => Some(LIMITED),
+        (Some(401 | 403), _) | (_, Some("UNAUTHENTICATED" | "PERMISSION_DENIED")) => {
+            Some(SIGNED_OUT)
+        }
+        _ => None,
+    }
+}
+
+/// The refusal word an ACP error means, by its structured `data` (a missing session, model,
+/// effort/config option, ACP `authMethods`, HTTP status, or gRPC status) or a structured
+/// service error line (`Error 401` / `Error 429` / `Status: UNAUTHENTICATED` /
+/// `Status: RESOURCE_EXHAUSTED`).
 pub(super) fn word(error: &Value) -> &'static str {
     let data = error.get("data");
     let names = |key: &str| data.and_then(|data| data.get(key)).is_some();
@@ -1060,9 +1086,44 @@ pub(super) fn word(error: &Value) -> &'static str {
         refusal::MODEL_MISSING
     } else if names("effort") || names("configId") {
         refusal::SELECTION_UNSUPPORTED
+    } else if let Some(classified) = structured_refusal(error) {
+        classified
     } else {
         refusal::REFUSED
     }
+}
+
+/// Structured sign-in or rate-limit classification on an ACP JSON-RPC error object.
+fn structured_refusal(error: &Value) -> Option<&'static str> {
+    if let Some(data) = error.get("data") {
+        if data
+            .get("authMethods")
+            .and_then(Value::as_array)
+            .is_some_and(|methods| !methods.is_empty())
+        {
+            return Some(SIGNED_OUT);
+        }
+        let http_status = ["httpStatus", "httpStatusCode", "statusCode", "status"]
+            .into_iter()
+            .find_map(|key| data.get(key).and_then(Value::as_u64))
+            .and_then(|code| u16::try_from(code).ok());
+        let grpc_status = ["status", "code", "reason"]
+            .into_iter()
+            .find_map(|key| data.get(key).and_then(Value::as_str));
+        match (http_status, grpc_status) {
+            (Some(429 | 503 | 529), _)
+            | (_, Some("RESOURCE_EXHAUSTED" | "RATE_LIMIT_EXCEEDED")) => return Some(LIMITED),
+            (Some(401 | 403), _)
+            | (_, Some("UNAUTHENTICATED" | "PERMISSION_DENIED" | "AUTH_REQUIRED")) => {
+                return Some(SIGNED_OUT);
+            }
+            _ => {}
+        }
+    }
+    error
+        .get("message")
+        .and_then(Value::as_str)
+        .and_then(service_refusal)
 }
 
 #[cfg(test)]
@@ -1109,6 +1170,45 @@ mod tests {
         assert_eq!(
             word(&json!({"code": -32000, "message": "auth"})),
             refusal::REFUSED
+        );
+        assert_eq!(
+            word(&json!({
+                "code": -32000,
+                "message": "Authentication required",
+                "data": {"authMethods": [{"id": "oauth"}]}
+            })),
+            SIGNED_OUT
+        );
+        assert_eq!(
+            word(&json!({
+                "code": -32000,
+                "message": "failed",
+                "data": {"status": "UNAUTHENTICATED"}
+            })),
+            SIGNED_OUT
+        );
+        assert_eq!(
+            word(&json!({
+                "code": -32000,
+                "message": "failed",
+                "data": {"httpStatus": 429}
+            })),
+            LIMITED
+        );
+        assert_eq!(
+            word(&json!({
+                "code": -32000,
+                "message": "API error (attempt 1): Error 429, Message: quota, Status: RESOURCE_EXHAUSTED"
+            })),
+            LIMITED
+        );
+        assert_eq!(
+            service_refusal("API error: Error 401, Status: UNAUTHENTICATED"),
+            Some(SIGNED_OUT)
+        );
+        assert_eq!(
+            service_refusal("API error (attempt 1): Error 429, Status: RESOURCE_EXHAUSTED"),
+            Some(LIMITED)
         );
     }
 
