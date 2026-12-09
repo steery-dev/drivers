@@ -119,7 +119,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -547,8 +547,8 @@ dependencies = [
 
 [[package]]
 name = "steery-sdk"
-version = "20.0.0"
-source = "git+https://github.com/steery-dev/sdk?tag=v20.0.0#716e1fb299ad805b6bf578aa41ed934ccb3fe95a"
+version = "21.0.0"
+source = "git+https://github.com/steery-dev/sdk?tag=v21.0.0#3ccef0c95d4cdd1ef8512ef7cae053a4d319834c"
 dependencies = [
  "libc",
  "serde",

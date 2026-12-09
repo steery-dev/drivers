@@ -194,6 +194,7 @@ fn info() -> wire::HarnessInfo {
         // The plan's `sign-in` need asks it; a person at the machine signs Claude Code in.
         sign_in: Some("run `claude auth login` in a terminal".into()),
         knowing: KNOWING.into(),
+        taste: None,
         lines: wire::Lines::Agent,
         hosted: Default::default(),
         transcript: Some(TRANSCRIPT.into()),

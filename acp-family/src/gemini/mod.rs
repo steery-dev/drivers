@@ -85,6 +85,7 @@ impl Driver {
                       `external_id`. Read them there and send exactly those values. If the\n\
                       instructions name no conversation, describe nothing."
                 .into(),
+            taste: None,
             lines: wire::Lines::Agent,
             hosted: Default::default(),
             transcript: Some(

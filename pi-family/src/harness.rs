@@ -113,6 +113,7 @@ impl Harness {
             }),
             sign_in: Some(self.sign_in().into()),
             knowing: self.knowing().into(),
+            taste: None,
             lines: wire::Lines::Agent,
             hosted: Default::default(),
             transcript: Some(

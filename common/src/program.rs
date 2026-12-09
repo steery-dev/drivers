@@ -131,6 +131,18 @@ pub fn protocol_track_external(
         .or_else(|| otherwise(offered))
 }
 
+/// Like `otherwise`, for a driver that gives its harness's own taste (`steery_sdk::TASTE`,
+/// protocol 21): 21 where the runtime offered it, else what `otherwise` gives.
+pub fn protocol_taste(
+    offered: &[u32],
+    otherwise: impl FnOnce(&[u32]) -> Option<u32>,
+) -> Option<u32> {
+    offered
+        .contains(&steery_sdk::TASTE)
+        .then_some(steery_sdk::TASTE)
+        .or_else(|| otherwise(offered))
+}
+
 /// Whether the protocol `picked` has `setup/plan`'s `track_external`: 20 or newer.
 pub fn track_external(picked: u32) -> bool {
     picked >= steery_sdk::TRACK_EXTERNAL

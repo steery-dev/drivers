@@ -23,6 +23,12 @@ use serde_json::Value;
 use steery_sdk::wire::{self, harness};
 use steery_sdk::{Error, Program, method, refusal, result};
 
+/// How an agent works best in Antigravity: Steery's skill says it after Steery's own taste
+/// (protocol 21). Claude Opus has more taste for design than the other models Antigravity runs.
+const TASTE: &str = "- Give design, UI and visual work to a Claude Opus subagent in this same \
+Antigravity session. Never throw a separate session for design work. Claude Opus models have \
+more taste for design.";
+
 /// The oldest release whose transcripts, hooks and settings this driver reads.
 pub(crate) const MINIMUM: &str = "1.5.5";
 
@@ -145,6 +151,7 @@ impl Driver {
                  environment of every command it runs. Describe with `harness` `antigravity`\n\
                  and `external_id` that value. Where it is unset, describe nothing."
             ),
+            taste: Some(TASTE.into()),
             lines: wire::Lines::Agent,
             hosted: Default::default(),
             transcript: Some(
@@ -193,10 +200,12 @@ impl Driver {
 
 impl Program for Driver {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_driver_common::program::protocol_track_external(
-            &params.protocol,
-            steery_driver_common::program::protocol,
-        )
+        let protocol = steery_driver_common::program::protocol_taste(&params.protocol, |offered| {
+            steery_driver_common::program::protocol_track_external(
+                offered,
+                steery_driver_common::program::protocol,
+            )
+        })
         .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
         let root = root(&params.home);
         let cached = models::load_cached(&params.config);
