@@ -302,10 +302,10 @@ const REPLACED = 4410;
 const LET_GO = 1000;
 
 /** At most one `state` per this many milliseconds; changes in between go in the next. */
-const STATE_EVERY_MS = 100;
+const STATE_EVERY_MS = 25;
 
 /** At most one `live` frame of a message per this many milliseconds (PROTOCOL.md §4.4). */
-const LIVE_EVERY_MS = 16;
+const LIVE_EVERY_MS = 12;
 
 /** The most bytes of one `live` frame: longer text goes on in the next. */
 const LIVE_FRAME_MAX = 64 << 10;
@@ -1570,10 +1570,14 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
   // Once a moment's answer says the runtime tells this session nothing of Steery (a chat's),
   // it stays so: no skill block goes into its system prompt.
   let untold = kept.untold;
+  // Once a Steery-delivered prompt still answered `quiet: true` (guaranteed chat session,
+  // never an untracked manual session that later gets steered), `UserPromptSubmit` never
+  // returns a paragraph so `prepare` fires it asynchronously without blocking the model call.
+  let chatQuiet = false;
   // The turn `before_agent_start` prepares, until it runs. omp calls the handler again for
   // the same turn where its own system prompt changed while the handler ran, and gives up
   // after a few such calls: the turn is answered as it was the first time, at once.
-  let preparing: { prompt: unknown; answer: Promise<Frame | undefined> } | undefined;
+  let preparing: { prompt: unknown; answer: Promise<Frame | undefined>; steered: boolean } | undefined;
   // omp mutates its SessionManager in place before announcing a switch. Keep the
   // identity this copy took up, not another read through that mutable object.
   let sessionId: string | undefined;
@@ -2270,10 +2274,20 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     return speaking;
   };
 
-  /** The message changed: its newest form goes within [`LIVE_EVERY_MS`]. */
+  /** The message changed: first token and end flush immediately; steady updates within [`LIVE_EVERY_MS`]. */
   const noteLive = () => {
+    const one = speaking;
+    if (!one) return;
+    const urgent =
+      (one.agent.count === 0 && one.thought.count === 0) ||
+      one.stop !== undefined ||
+      Date.now() >= liveAt + LIVE_EVERY_MS;
+    if (urgent) {
+      flushLive();
+      return;
+    }
     if (liveTimer) return;
-    liveTimer = setTimeout(flushLive, Math.max(0, liveAt + LIVE_EVERY_MS - Date.now()));
+    liveTimer = setTimeout(flushLive, Math.max(1, liveAt + LIVE_EVERY_MS - Date.now()));
     liveTimer.unref?.();
   };
 
@@ -2778,10 +2792,17 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       // A steer into a running turn is held once the harness's queue holds it, a moment
       // after the call (omp queues it after an await); taken sooner, it was held too.
       say.running = true;
+      let tries = 0;
       const look = () => {
         if (say.queued_at !== undefined || !says.includes(say)) return;
-        if (ctx.hasPendingMessages?.() !== false) queued(say);
-        else setTimeout(look, 10);
+        if (ctx.hasPendingMessages?.() !== false) {
+          queued(say);
+          return;
+        }
+        tries += 1;
+        if (tries === 1) queueMicrotask(look);
+        else if (tries === 2) setImmediate(look);
+        else setTimeout(look, tries <= 6 ? 2 : 10);
       };
       look();
     };
@@ -3378,6 +3399,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       continued = undefined;
       // The conversation moved to is told what its own answers say.
       untold = false;
+      chatQuiet = false;
       const { promise, resolve } = Promise.withResolvers<void>();
       setTimeout(resolve, 0);
       await promise;
@@ -3403,10 +3425,13 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     const turn =
       preparing !== undefined && preparing.prompt === event.prompt
         ? preparing
-        : (preparing = { prompt: event.prompt, answer: prepare(event, ctx) });
+        : (preparing = prepare(event, ctx));
     const answer = await turn.answer;
     // An answer that did not come in time leaves the session as it was.
-    if (quietOf(answer)) untold = true;
+    if (quietOf(answer)) {
+      untold = true;
+      if (turn.steered) chatQuiet = true;
+    }
     const line = sayOf(answer);
     const systemPrompt =
       skill === undefined || untold || bare() || led(ctx) ? undefined : skilled(event.systemPrompt, skill);
@@ -3425,7 +3450,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     };
   });
   /** A turn the person starts: whose it is, said to the runtime, and the runtime's answer, if it came in time. */
-  const prepare = async (event: Event, ctx: Context): Promise<Frame | undefined> => {
+  const prepare = (event: Event, ctx: Context): { prompt: unknown; answer: Promise<Frame | undefined>; steered: boolean } => {
     // Steery's words the batch holds are taken now ([`heard`], [`took`]).
     // Whose the stretch is now. omp going on with the reminder its stop hook asked for
     // carries on whoever's turn that was.
@@ -3441,6 +3466,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     began ??= Date.now();
     const going = continued !== undefined && input === continued.trim();
     const said = whose(input);
+    const steered = !going && said.mine.length > 0;
     if (going) opening = false;
     else heard(said);
     continued = undefined;
@@ -3451,7 +3477,11 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     noteState();
     reminded = false;
     const prompt = typeof event.prompt === "string" ? { prompt: event.prompt } : {};
-    return awaited(moment("UserPromptSubmit", document(ctx, prompt)), PROMPT_MS);
+    const id = moment("UserPromptSubmit", document(ctx, prompt));
+    // A confirmed chat session receives no `say` paragraph or system prompt block on prompts,
+    // so notify the runtime asynchronously without delaying the model call.
+    const answer = chatQuiet ? Promise.resolve(undefined) : awaited(id, PROMPT_MS);
+    return { prompt: event.prompt, answer, steered };
   };
   pi.on("agent_start", (_event, ctx) => {
     live = ctx;

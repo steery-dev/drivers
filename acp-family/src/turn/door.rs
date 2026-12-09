@@ -48,7 +48,7 @@ const STOP_WITHIN: Duration = Duration::from_millis(2500);
 /// How long a dial and its handshake, and then the runtime's welcome, may take.
 const DIAL_WITHIN: Duration = Duration::from_secs(5);
 /// The shortest time between two `state` frames.
-const STATE_EVERY: Duration = Duration::from_millis(100);
+const STATE_EVERY: Duration = Duration::from_millis(15);
 /// The first wait before a redial after a drop, and the longest.
 const REDIAL_FIRST: Duration = Duration::from_millis(250);
 const REDIAL_MOST: Duration = Duration::from_secs(2);
@@ -1107,6 +1107,7 @@ async fn dial(url: &str) -> Option<WebSocketStream<TcpStream>> {
         .await
         .ok()?
         .ok()?;
+    let _ = stream.set_nodelay(true);
     let (socket, _) = tokio::time::timeout(
         DIAL_WITHIN,
         tokio_tungstenite::client_async(request, stream),

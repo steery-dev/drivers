@@ -135,6 +135,7 @@ impl Window {
         let mut stream = TcpStream::connect(("127.0.0.1", self.port))
             .await
             .map_err(|e| e.to_string())?;
+        let _ = stream.set_nodelay(true);
         let head = format!(
             "POST /{SERVICE}/{method} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\
              Content-Type: {kind}\r\nConnect-Protocol-Version: 1\r\n\

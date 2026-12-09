@@ -166,6 +166,12 @@ impl AppServer {
         self.home.as_deref()
     }
 
+    /// Whether the child process is still running and no unconsumed notifications remain
+    /// buffered, so this initialized server can safely be reused for another request.
+    pub(crate) fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None)) && self.pending.is_empty()
+    }
+
     /// A request, and its result once the response to it arrives. Notifications that
     /// arrive first are kept for [`AppServer::recv`].
     pub(crate) async fn call(&mut self, method: &str, params: Value) -> Result<Value, Failed> {

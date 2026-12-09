@@ -10,13 +10,17 @@
 //! What a thread's turns are is asked of an app server of the driver's own, in the
 //! thread's home (`thread/turns/list`), which loads nothing and writes nothing.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use steery_driver_common::receipt::{DELIVERED, marked};
+use tokio::sync::OwnedMutexGuard;
 
 use crate::appserver::{AppServer, Failed};
 
@@ -24,6 +28,102 @@ use crate::appserver::{AppServer, Failed};
 pub const WITHIN: Duration = Duration::from_secs(8);
 const LOADED_PAGES_MAX: usize = 100;
 const TURN_PAGES_MAX: usize = 200;
+/// Maximum idle lifetime and entry count for warm pooled `codex app-server` readers.
+const READER_IDLE_MAX: Duration = Duration::from_secs(300);
+const READERS_MAX: usize = 8;
+
+type BinaryStamp = (u64, u64, SystemTime);
+type PoolKey = (PathBuf, PathBuf, Option<BinaryStamp>);
+
+struct Pooled {
+    server: AppServer,
+    used: Instant,
+}
+
+type ReaderSlot = Arc<tokio::sync::Mutex<Option<Pooled>>>;
+
+static READERS: LazyLock<Mutex<HashMap<PoolKey, ReaderSlot>>> = LazyLock::new(Mutex::default);
+
+fn binary_stamp(binary: &Path) -> Option<BinaryStamp> {
+    let meta = std::fs::metadata(binary).ok()?;
+    Some((meta.ino(), meta.len(), meta.modified().ok()?))
+}
+
+/// Exclusive lease on a warm pooled `codex app-server` for one `(binary, home)`.
+///
+/// The server is moved out of the pool slot while leased. Calling [`Reader::close`] after a
+/// clean RPC sequence returns a still-healthy process to the pool; dropping early on timeout
+/// or error kills the child via `kill_on_drop` so no half-read stream is ever reused.
+pub(crate) struct Reader {
+    slot: OwnedMutexGuard<Option<Pooled>>,
+    server: Option<AppServer>,
+}
+
+impl Deref for Reader {
+    type Target = AppServer;
+
+    fn deref(&self) -> &Self::Target {
+        self.server.as_ref().expect("reader holds an AppServer")
+    }
+}
+
+impl DerefMut for Reader {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.server.as_mut().expect("reader holds an AppServer")
+    }
+}
+
+impl Reader {
+    /// Return a healthy reader to the warm pool, or close it if its process exited or left
+    /// buffered notifications behind.
+    pub async fn close(mut self) {
+        if let Some(mut server) = self.server.take() {
+            if server.is_alive() {
+                *self.slot = Some(Pooled {
+                    server,
+                    used: Instant::now(),
+                });
+            } else {
+                server.close().await;
+            }
+        }
+    }
+}
+
+/// Either a warm pooled read-only `codex app-server` or an owned `proxy` connection.
+pub(crate) enum Server {
+    Pooled(Reader),
+    Owned(AppServer),
+}
+
+impl Deref for Server {
+    type Target = AppServer;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Pooled(reader) => reader,
+            Self::Owned(server) => server,
+        }
+    }
+}
+
+impl DerefMut for Server {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Pooled(reader) => reader,
+            Self::Owned(server) => server,
+        }
+    }
+}
+
+impl Server {
+    pub async fn close(self) {
+        match self {
+            Self::Pooled(reader) => reader.close().await,
+            Self::Owned(server) => server.close().await,
+        }
+    }
+}
 
 /// The owner of a thread that runs its turns, as `held` gives it to the runtime and
 /// `stop` and `receipt/find` give it back: the window of the app, or a running app
@@ -73,13 +173,50 @@ fn read<T>(result: Result<T, Failed>) -> Result<T, String> {
     result.map_err(|e| e.to_string())
 }
 
-/// An app server of the driver's own in `home`, its home checked.
-pub async fn reader(binary: &Path, home: &Path) -> Result<AppServer, String> {
+/// A warm read-only app server of the driver's own in `home`, its home checked.
+/// Reuses an initialized `codex app-server` per `(binary, home, binary metadata)` to avoid
+/// ~400 ms cold subprocess spawn and JSON-RPC handshake on every read/receipt call.
+pub(crate) async fn reader(binary: &Path, home: &Path) -> Result<Reader, String> {
+    let key: PoolKey = (binary.to_path_buf(), home.to_path_buf(), binary_stamp(binary));
+    let slot = {
+        let mut pool = READERS.lock().unwrap_or_else(PoisonError::into_inner);
+        if pool.len() >= READERS_MAX && !pool.contains_key(&key) {
+            pool.retain(|_, entry| {
+                entry
+                    .try_lock()
+                    .ok()
+                    .and_then(|guard| guard.as_ref().map(|p| p.used.elapsed() < READER_IDLE_MAX))
+                    .unwrap_or(true)
+            });
+            if pool.len() >= READERS_MAX
+                && let Some(evict) = pool.keys().next().cloned()
+            {
+                pool.remove(&evict);
+            }
+        }
+        Arc::clone(
+            pool.entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None))),
+        )
+    };
+    let mut guard = slot.lock_owned().await;
+    if let Some(mut cached) = guard.take() {
+        if cached.used.elapsed() < READER_IDLE_MAX && cached.server.is_alive() {
+            return Ok(Reader {
+                slot: guard,
+                server: Some(cached.server),
+            });
+        }
+        cached.server.close().await;
+    }
     let mut command = steery_driver_common::program::helper(binary);
     command.env("CODEX_HOME", home);
     let server = read(AppServer::open(command, false).await)?;
     same_home(&server, home)?;
-    Ok(server)
+    Ok(Reader {
+        slot: guard,
+        server: Some(server),
+    })
 }
 
 /// The app server already running for `home`, where one owns `thread`: loaded there, its
@@ -666,6 +803,42 @@ for line in sys.stdin:
         assert!(same_home(&server, &dir).is_err());
         assert!(same_home(&server, &dir.join("elsewhere")).is_ok());
         server.close().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Repeated `reader` calls for the same `(binary, home)` reuse one warm initialized
+    /// `codex app-server` subprocess instead of cold-spawning on every read.
+    #[tokio::test]
+    async fn reader_reuses_warm_app_server_across_calls() {
+        let dir = std::env::temp_dir().join(format!("steery-codex-pool-{}", uuid::Uuid::now_v7()));
+        let spawns = dir.join("spawns.log");
+        let binary = app_server(&dir, &json!({"start": {"data": [], "nextCursor": null}}));
+        // Wrap the mock script so each fresh subprocess launch appends one line to `spawns.log`.
+        let wrapper = dir.join("codex-counted");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\necho x >> {}\nexec {} \"$@\"\n",
+                spawns.display(),
+                binary.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut first = reader(&wrapper, &dir).await.unwrap();
+        assert_eq!(latest(&mut first, "thread").await.unwrap(), None);
+        first.close().await;
+
+        let mut second = reader(&wrapper, &dir).await.unwrap();
+        assert_eq!(latest(&mut second, "thread").await.unwrap(), None);
+        second.close().await;
+
+        let lines = std::fs::read_to_string(&spawns).unwrap();
+        assert_eq!(lines.lines().count(), 1, "expected 1 warm spawn, got {lines:?}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

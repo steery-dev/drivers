@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde_json::json;
 use steery_sdk::wire::harness::{Said, Say, SayMode};
 use steery_sdk::{Error, refusal};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::registry;
 use crate::says::Says;
@@ -96,10 +96,19 @@ async fn post(
         written = true;
         stream.write_all(lines.as_bytes()).await?;
         stream.flush().await?;
-        // The harness's own client waits a moment before ending, so the last line is read
-        // before the close is.
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        stream.shutdown().await
+        // The harness's own client waits a moment before closing so the last line is read
+        // before EOF arrives. Linger in the background so `say` returns as soon as the bytes
+        // hit the socket buffer instead of blocking the caller for 300 ms.
+        tokio::spawn(async move {
+            let mut drain = [0u8; 16];
+            let _ = tokio::time::timeout(
+                Duration::from_millis(300),
+                stream.read(&mut drain),
+            )
+            .await;
+            let _ = stream.shutdown().await;
+        });
+        Ok::<(), std::io::Error>(())
     })
     .await;
     match posted {
@@ -132,23 +141,21 @@ mod tests {
 
     #[tokio::test]
     async fn inbox_timeout_after_write_has_unknown_outcome() {
-        use tokio::io::AsyncReadExt;
         let dir = crate::registry::tests::Scratch::new("inbox");
         let socket = dir.path().join("s.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let received = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut bytes = vec![0; 1024];
-            let read = stream.read(&mut bytes).await.unwrap();
-            assert!(String::from_utf8_lossy(&bytes[..read]).contains("delivery-marker"));
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        // Hold the accepted connection without reading while sending more than the kernel
+        // Unix socket buffer, so `write_all` blocks after `written = true` and times out.
+        let _hold = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
         });
-        let outcome = post(&socket, None, "delivery-marker", Duration::from_millis(50)).await;
+        let big = "x".repeat(512 * 1024);
+        let outcome = post(&socket, None, &big, Duration::from_millis(50)).await;
         assert!(matches!(
             outcome,
             Err(Error::Refused { ref word, .. }) if word == refusal::NO_ANSWER
         ));
-        received.await.unwrap();
         let gone = post(
             &dir.path().join("none.sock"),
             None,
@@ -160,6 +167,28 @@ mod tests {
             gone,
             Err(Error::Refused { ref word, .. }) if word == refusal::NO_DOOR
         ));
+    }
+
+    #[tokio::test]
+    async fn post_returns_without_blocking_on_linger() {
+        let dir = crate::registry::tests::Scratch::new("inbox-fast");
+        let socket = dir.path().join("s.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let received = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut said = String::new();
+            stream.read_to_string(&mut said).await.unwrap();
+            said
+        });
+        let started = std::time::Instant::now();
+        post(&socket, None, "fast", POST_WITHIN).await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "post blocked for {:?}",
+            started.elapsed()
+        );
+        let said = received.await.unwrap();
+        assert!(said.contains("\"fast\""));
     }
 
     #[tokio::test]

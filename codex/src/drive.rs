@@ -404,11 +404,17 @@ impl Drive {
                 let home = self
                     .thread_home(thread)
                     .map_err(|_| "the thread is gone".to_owned())?;
-                (thread, turn, native::reader(codex, &home).await?)
+                (
+                    thread,
+                    turn,
+                    native::Server::Pooled(native::reader(codex, &home).await?),
+                )
             }
-            Owner::Queue { home, thread, turn } => {
-                (thread, turn, native::queue(codex, home, thread).await?)
-            }
+            Owner::Queue { home, thread, turn } => (
+                thread,
+                turn,
+                native::Server::Owned(native::queue(codex, home, thread).await?),
+            ),
         };
         let halted = self.halt_in(&mut server, owner, thread, turn, say).await;
         server.close().await;
@@ -491,8 +497,11 @@ impl Drive {
         let codex = binary()?;
         let marked = tokio::time::timeout(native::WITHIN, async {
             let (mut server, queue) = match native::queue(&codex, &home, thread).await {
-                Ok(server) => (server, true),
-                Err(_) => (native::reader(&codex, &home).await?, false),
+                Ok(server) => (native::Server::Owned(server), true),
+                Err(_) => (
+                    native::Server::Pooled(native::reader(&codex, &home).await?),
+                    false,
+                ),
             };
             let latest = native::latest(&mut server, thread).await;
             server.close().await;
@@ -534,10 +543,16 @@ impl Drive {
             // the history as well.
             let (mut server, queued) = match queue {
                 true => match native::queue(&codex, &home, thread).await {
-                    Ok(server) => (server, true),
-                    Err(_) => (native::reader(&codex, &home).await?, false),
+                    Ok(server) => (native::Server::Owned(server), true),
+                    Err(_) => (
+                        native::Server::Pooled(native::reader(&codex, &home).await?),
+                        false,
+                    ),
                 },
-                false => (native::reader(&codex, &home).await?, false),
+                false => (
+                    native::Server::Pooled(native::reader(&codex, &home).await?),
+                    false,
+                ),
             };
             let found = native::carrying(&mut server, thread, before.as_deref(), &marker).await;
             server.close().await;
