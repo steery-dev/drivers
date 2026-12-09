@@ -33,10 +33,11 @@ const READER_IDLE_MAX: Duration = Duration::from_secs(300);
 const READERS_MAX: usize = 8;
 
 type BinaryStamp = (u64, u64, SystemTime);
-type PoolKey = (PathBuf, PathBuf, Option<BinaryStamp>);
+type PoolKey = (PathBuf, PathBuf);
 
 struct Pooled {
     server: AppServer,
+    stamp: Option<BinaryStamp>,
     used: Instant,
 }
 
@@ -56,6 +57,7 @@ fn binary_stamp(binary: &Path) -> Option<BinaryStamp> {
 /// or error kills the child via `kill_on_drop` so no half-read stream is ever reused.
 pub(crate) struct Reader {
     slot: OwnedMutexGuard<Option<Pooled>>,
+    stamp: Option<BinaryStamp>,
     server: Option<AppServer>,
 }
 
@@ -74,17 +76,20 @@ impl DerefMut for Reader {
 }
 
 impl Reader {
-    /// Return a healthy reader to the warm pool, or close it if its process exited or left
-    /// buffered notifications behind.
+    /// Return a healthy reader to the warm pool, or close a broken/exited one asynchronously
+    /// so cleanup never stalls the caller.
     pub async fn close(mut self) {
         if let Some(mut server) = self.server.take() {
             if server.is_alive() {
                 *self.slot = Some(Pooled {
                     server,
+                    stamp: self.stamp,
                     used: Instant::now(),
                 });
             } else {
-                server.close().await;
+                tokio::spawn(async move {
+                    server.close().await;
+                });
             }
         }
     }
@@ -174,24 +179,53 @@ fn read<T>(result: Result<T, Failed>) -> Result<T, String> {
 }
 
 /// A warm read-only app server of the driver's own in `home`, its home checked.
-/// Reuses an initialized `codex app-server` per `(binary, home, binary metadata)` to avoid
-/// ~400 ms cold subprocess spawn and JSON-RPC handshake on every read/receipt call.
+/// Reuses an initialized `codex app-server` per `(binary, home)` while the binary metadata
+/// stays unchanged, avoiding ~400 ms cold spawns without leaking old processes or blocking
+/// caller timeouts on stale-child shutdown.
 pub(crate) async fn reader(binary: &Path, home: &Path) -> Result<Reader, String> {
-    let key: PoolKey = (binary.to_path_buf(), home.to_path_buf(), binary_stamp(binary));
+    let key: PoolKey = (binary.to_path_buf(), home.to_path_buf());
+    let stamp = binary_stamp(binary);
+    let mut retired: Vec<AppServer> = Vec::new();
     let slot = {
         let mut pool = READERS.lock().unwrap_or_else(PoisonError::into_inner);
         if pool.len() >= READERS_MAX && !pool.contains_key(&key) {
-            pool.retain(|_, entry| {
-                entry
-                    .try_lock()
-                    .ok()
-                    .and_then(|guard| guard.as_ref().map(|p| p.used.elapsed() < READER_IDLE_MAX))
-                    .unwrap_or(true)
-            });
-            if pool.len() >= READERS_MAX
-                && let Some(evict) = pool.keys().next().cloned()
-            {
-                pool.remove(&evict);
+            // First drop unlocked empty or idle-expired slots; never remove a currently leased slot.
+            let mut drop_keys = Vec::new();
+            for (k, entry) in pool.iter() {
+                if let Ok(mut guard) = entry.try_lock() {
+                    match guard.as_ref() {
+                        None => drop_keys.push(k.clone()),
+                        Some(p) if p.used.elapsed() >= READER_IDLE_MAX => {
+                            if let Some(old) = guard.take() {
+                                retired.push(old.server);
+                            }
+                            drop_keys.push(k.clone());
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            for k in drop_keys {
+                pool.remove(&k);
+            }
+            // If still at capacity, evict the least-recently-used unlocked idle slot.
+            if pool.len() >= READERS_MAX {
+                let oldest = pool
+                    .iter()
+                    .filter_map(|(k, entry)| {
+                        let guard = entry.try_lock().ok()?;
+                        let used = guard.as_ref()?.used;
+                        Some((used, k.clone()))
+                    })
+                    .min_by_key(|(used, _)| *used)
+                    .map(|(_, k)| k);
+                if let Some(evict) = oldest
+                    && let Some(entry) = pool.remove(&evict)
+                    && let Ok(mut guard) = entry.try_lock()
+                    && let Some(old) = guard.take()
+                {
+                    retired.push(old.server);
+                }
             }
         }
         Arc::clone(
@@ -199,15 +233,26 @@ pub(crate) async fn reader(binary: &Path, home: &Path) -> Result<Reader, String>
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None))),
         )
     };
+    for server in retired {
+        tokio::spawn(async move {
+            server.close().await;
+        });
+    }
     let mut guard = slot.lock_owned().await;
     if let Some(mut cached) = guard.take() {
-        if cached.used.elapsed() < READER_IDLE_MAX && cached.server.is_alive() {
+        if cached.stamp == stamp
+            && cached.used.elapsed() < READER_IDLE_MAX
+            && cached.server.is_alive()
+        {
             return Ok(Reader {
                 slot: guard,
+                stamp,
                 server: Some(cached.server),
             });
         }
-        cached.server.close().await;
+        tokio::spawn(async move {
+            cached.server.close().await;
+        });
     }
     let mut command = steery_driver_common::program::helper(binary);
     command.env("CODEX_HOME", home);
@@ -215,6 +260,7 @@ pub(crate) async fn reader(binary: &Path, home: &Path) -> Result<Reader, String>
     same_home(&server, home)?;
     Ok(Reader {
         slot: guard,
+        stamp,
         server: Some(server),
     })
 }
