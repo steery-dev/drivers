@@ -329,6 +329,7 @@ fn info(protocol: u32) -> wire::HarnessInfo {
         // Anthropic account".
         sign_in: Some("run `claude auth login` in a terminal".into()),
         knowing: KNOWING.into(),
+        taste: None,
         lines: wire::Lines::Agent,
         hosted: Default::default(),
         transcript: Some(TRANSCRIPT.into()),

@@ -296,6 +296,7 @@ fn info(protocol: u32) -> wire::HarnessInfo {
         }),
         sign_in: Some("run `codex login` in a terminal".into()),
         knowing: KNOWING.into(),
+        taste: None,
         lines: wire::Lines::Agent,
         hosted: Default::default(),
         transcript: Some(TRANSCRIPT.into()),
