@@ -10,6 +10,7 @@ mod hooks;
 mod live;
 mod mcp;
 mod models;
+mod quota;
 mod setup;
 mod steps;
 mod store;
@@ -200,11 +201,13 @@ impl Driver {
 
 impl Program for Driver {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_driver_common::program::protocol_taste(&params.protocol, |offered| {
-            steery_driver_common::program::protocol_track_external(
-                offered,
-                steery_driver_common::program::protocol,
-            )
+        let protocol = steery_driver_common::program::protocol_quota(&params.protocol, |offered| {
+            steery_driver_common::program::protocol_taste(offered, |offered| {
+                steery_driver_common::program::protocol_track_external(
+                    offered,
+                    steery_driver_common::program::protocol,
+                )
+            })
         })
         .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
         let root = root(&params.home);
@@ -288,6 +291,11 @@ impl Program for Driver {
             method::MODELS => {
                 let _: wire::Empty = steery_sdk::params(params)?;
                 result(self.list().await?)
+            }
+            method::QUOTA if steery_driver_common::program::quota(self.place()?.protocol) => {
+                let _: wire::Empty = steery_sdk::params(params)?;
+                let listed = self.listed().await;
+                result(quota::read(&self.place()?.home, &listed).await?)
             }
             method::HELD => {
                 let held: harness::Held = steery_sdk::params(params)?;

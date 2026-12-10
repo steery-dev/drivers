@@ -474,6 +474,7 @@ dependencies = [
  "chrono",
  "libc",
  "serde_json",
+ "sha2",
  "steery-sdk",
  "tokio",
 ]

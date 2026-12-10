@@ -15,6 +15,7 @@ mod hooks;
 mod mcp;
 mod models;
 mod omp_gateway;
+mod quota;
 mod setup;
 mod sign_in;
 mod transcripts;
@@ -38,7 +39,8 @@ pub async fn serve(harness: Harness) -> std::io::Result<()> {
 
 /// The driver: the harness it speaks for, where that keeps everything, from
 /// `initialize`, the models it listed last, the sign-in it started that waits for its
-/// person, and the listings it answered, to answer the next with only what changed.
+/// person, the listings it answered, to answer the next with only what changed, and the
+/// newest refusal for quota that it read in a conversation ([`quota`]).
 struct Driver {
     harness: Harness,
     place: OnceLock<Place>,
@@ -47,6 +49,7 @@ struct Driver {
     listed_none: Known,
     sign_ins: sign_in::SignIns,
     changes: steery_sdk::listing::Changes,
+    refusals: steery_driver_common::quota::Refusals,
 }
 
 /// The protocol the driver picked, the person's home, the runtime's config folder, and the
@@ -67,6 +70,7 @@ impl Driver {
             listed_none: Known::new(),
             sign_ins: sign_in::SignIns::default(),
             changes: steery_sdk::listing::Changes::default(),
+            refusals: steery_driver_common::quota::Refusals::default(),
         }
     }
 
@@ -99,15 +103,14 @@ impl Driver {
 
 impl Program for Driver {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_driver_common::program::protocol_track_external(
-            &params.protocol,
-            |offered| {
+        let protocol = steery_driver_common::program::protocol_quota(&params.protocol, |offered| {
+            steery_driver_common::program::protocol_track_external(offered, |offered| {
                 steery_driver_common::program::protocol_call_error(
                     offered,
                     steery_driver_common::program::protocol_words,
                 )
-            },
-        )
+            })
+        })
         .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
         let harness = self.harness;
         let _ = self.place.set(Place {
@@ -213,11 +216,13 @@ impl Program for Driver {
             method::SESSIONS_LOCATE => result(steery_driver_common::wire::sanitize_located(self.store()?.locate(steery_sdk::params(params)?)?)),
             method::SESSIONS_READ => {
                 let mut read = self.store()?.read(steery_sdk::params(params)?)?;
+                self.refusals.note(&read.events, steery_driver_common::quota::is_quota);
                 self.older(&mut read.events)?;
                 result(read)
             }
             method::SESSIONS_FOLD => {
                 let mut fold = self.store()?.fold(steery_sdk::params(params)?)?;
+                self.refusals.note(&fold.events, steery_driver_common::quota::is_quota);
                 self.older(&mut fold.events)?;
                 result(fold)
             }
@@ -239,6 +244,13 @@ impl Program for Driver {
                 result(
                     self.catalog
                         .list(harness, &place.home, self.store()?.root())
+                        .await?,
+                )
+            }
+            method::QUOTA if steery_driver_common::program::quota(self.place()?.protocol) => {
+                let _: wire::Empty = steery_sdk::params(params)?;
+                result(
+                    quota::read(harness, self.store()?.root(), &self.catalog, &self.refusals)
                         .await?,
                 )
             }
