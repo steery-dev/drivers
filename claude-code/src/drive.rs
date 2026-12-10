@@ -700,16 +700,16 @@ fn allows(allowed: Option<&[String]>, model: &str) -> bool {
     })
 }
 
-/// Whether Claude Code is logged in here, as `claude auth status --json` says it: its
-/// `loggedIn`. None where it is not here, or it gave no such answer: it did not start, did
-/// not end within [`steery_driver_common::program::PROBE`] (it is killed then), or printed
-/// no `loggedIn` whatever its exit. Why is written to standard error, the program's log the
+/// What `claude auth status --json` says: an object that holds a boolean `loggedIn`. None
+/// where Claude Code is not here, or it gave no such answer: it did not start, did not end
+/// within [`steery_driver_common::program::PROBE`] (it is killed then), or printed no
+/// `loggedIn` whatever its exit. Why is written to standard error, the program's log the
 /// runtime keeps: `Models` has no field for a reason (PROTOCOL.md §4.2), so a person sees
 /// none. `claude auth status --help`: "Show authentication status". It writes nothing a
 /// login does not also write. An `ANTHROPIC_API_KEY` in the driver's environment counts:
 /// `"loggedIn": true, "authMethod": "api_key"` (Claude Code 2.1.310); `key: false` asks
 /// with that variable taken away, so it says whether Claude Code is signed in by itself.
-pub(crate) async fn signed_in(key: bool) -> Option<bool> {
+pub(crate) async fn auth_status(key: bool) -> Option<Value> {
     let binary = crate::binary()?;
     let mut command = steery_driver_common::program::helper(&binary);
     command.args(["auth", "status", "--json"]);
@@ -725,7 +725,7 @@ pub(crate) async fn signed_in(key: bool) -> Option<bool> {
     };
     let said = serde_json::from_slice::<Value>(&answer.stdout)
         .ok()
-        .and_then(|status| status.get("loggedIn")?.as_bool());
+        .filter(|status| status.get("loggedIn").is_some_and(Value::is_boolean));
     if said.is_none() {
         eprintln!(
             "claude auth status: exit {}, no `loggedIn` in its output{}, so nothing is claimed of \
@@ -741,6 +741,12 @@ pub(crate) async fn signed_in(key: bool) -> Option<bool> {
         );
     }
     said
+}
+
+/// Whether Claude Code is logged in here, as `claude auth status --json` says it: its
+/// `loggedIn` ([`auth_status`]).
+pub(crate) async fn signed_in(key: bool) -> Option<bool> {
+    auth_status(key).await?.get("loggedIn")?.as_bool()
 }
 
 /// `models`: Claude Code names no models on its command line. It lists its documented
@@ -811,6 +817,15 @@ fn keychain_service() -> String {
         }
     }
     service
+}
+
+/// The ids of the models [`models`] lists, in the configuration folder `root`: each one
+/// spends the account that Claude Code is signed in to.
+pub(crate) fn model_ids(root: &Path) -> Vec<String> {
+    listed(root, &managed_files())
+        .into_iter()
+        .map(|model| model.model)
+        .collect()
 }
 
 /// The models [`models`] lists, read from the configuration folder `root` and the

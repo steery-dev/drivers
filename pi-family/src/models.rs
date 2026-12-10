@@ -120,6 +120,18 @@ impl Catalog {
             .map(|models| models.is_empty())
     }
 
+    /// The models the harness listed last, as old as that list is: listed now where it has
+    /// listed none, and none where that gives none. For a caller that only maps what
+    /// `models` says, such as `quota`, which a list from before its last ask serves as well.
+    pub async fn known(&self, harness: Harness, root: &Path) -> Vec<Model> {
+        if let Some(listed) = self.listed().clone() {
+            return listed;
+        }
+        answer(self.asking(harness, root, false))
+            .await
+            .unwrap_or_default()
+    }
+
     fn listed(&self) -> std::sync::MutexGuard<'_, Option<Vec<Model>>> {
         self.0.listed.lock().unwrap_or_else(|e| e.into_inner())
     }

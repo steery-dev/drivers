@@ -143,6 +143,25 @@ pub fn protocol_taste(
         .or_else(|| otherwise(offered))
 }
 
+/// Like `otherwise`, for a driver that says what its harness's account has left
+/// (`steery_sdk::QUOTA`, protocol 22: the method `quota`): 22 where the runtime offered it, else
+/// what `otherwise` gives.
+pub fn protocol_quota(
+    offered: &[u32],
+    otherwise: impl FnOnce(&[u32]) -> Option<u32>,
+) -> Option<u32> {
+    offered
+        .contains(&steery_sdk::QUOTA)
+        .then_some(steery_sdk::QUOTA)
+        .or_else(|| otherwise(offered))
+}
+
+/// Whether the protocol `picked` has `quota`: 22 or newer. A driver answers it to no older
+/// pick, and the runtime does not ask it.
+pub fn quota(picked: u32) -> bool {
+    picked >= steery_sdk::QUOTA
+}
+
 /// Whether the protocol `picked` has `setup/plan`'s `track_external`: 20 or newer.
 pub fn track_external(picked: u32) -> bool {
     picked >= steery_sdk::TRACK_EXTERNAL
@@ -281,16 +300,25 @@ pub struct Answer {
 /// `command` (a [`helper`], its arguments given) run to its end within [`PROBE`], its
 /// standard output and error read. Why it gave no answer, in a few words, where it did not
 /// start or did not end in time, in which case it is killed.
-pub async fn ask(mut command: tokio::process::Command) -> Result<Answer, String> {
+pub async fn ask(command: tokio::process::Command) -> Result<Answer, String> {
+    ask_within(command, PROBE).await
+}
+
+/// Like [`ask`], for a command that may take up to `within`: one that asks a service over the
+/// network, such as a usage report.
+pub async fn ask_within(
+    mut command: tokio::process::Command,
+    within: Duration,
+) -> Result<Answer, String> {
     let output = tokio::time::timeout(
-        PROBE,
+        within,
         command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output(),
     )
     .await
-    .map_err(|_| format!("did not answer within {} s", PROBE.as_secs()))?
+    .map_err(|_| format!("did not answer within {} s", within.as_secs()))?
     .map_err(|error| format!("did not start: {error}"))?;
     Ok(Answer {
         code: output.status.code(),
@@ -376,6 +404,16 @@ mod tests {
         assert!(should_track_external(19, false));
         assert!(!should_track_external(20, false));
         assert!(should_track_external(20, true));
+        assert_eq!(
+            protocol_quota(&[4, 14, 21, 22], |o| protocol_taste(o, protocol)),
+            Some(22)
+        );
+        assert_eq!(
+            protocol_quota(&[4, 14, 21], |o| protocol_taste(o, protocol)),
+            Some(21)
+        );
+        assert_eq!(protocol_quota(&[3], protocol), None);
+        assert!(quota(22) && !quota(21));
     }
 
     #[test]
