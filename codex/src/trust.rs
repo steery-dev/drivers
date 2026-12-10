@@ -50,7 +50,10 @@ pub fn need() -> Need {
 }
 
 /// `needs/give`: trust each Steery hook that Codex in its home `root` lists as not run.
-/// `hook` is the runtime's hook line, from the plan that asked the need.
+/// `hook` is the runtime's hook line from the last plan this driver answered. A driver that
+/// started since has none, and reads it from the hooks that Codex lists
+/// ([`crate::setup::written_hook`]): the person's one answer is enough, and is not asked
+/// again after the next plan.
 pub async fn give(
     binary: &Path,
     root: &Path,
@@ -63,13 +66,7 @@ pub async fn give(
             give.way
         )));
     }
-    let hook = hook.ok_or_else(|| {
-        Error::refused(
-            refusal::REFUSED,
-            "This driver has not planned Codex's setup since it started. Ask again after the next plan.",
-        )
-    })?;
-    let hooks = crate::setup::steery_hooks(binary, root, hook)
+    let listed = crate::setup::listed_hooks(binary, root)
         .await
         .map_err(|why| {
             Error::refused(
@@ -77,6 +74,23 @@ pub async fn give(
                 format!("Codex did not list its hooks: {why}"),
             )
         })?;
+    let hook = match hook {
+        Some(hook) => hook.to_owned(),
+        None => crate::setup::written_hook(&listed)
+            .map_err(|why| {
+                Error::refused(
+                    refusal::REFUSED,
+                    format!("{why}. Ask again after the next plan."),
+                )
+            })?
+            .ok_or_else(|| gone("Codex lists no hook of Steery's here"))?,
+    };
+    let hooks = crate::setup::steery_hooks_in(&listed, root, &hook).map_err(|why| {
+        Error::refused(
+            refusal::REFUSED,
+            format!("Codex did not list its hooks: {why}"),
+        )
+    })?;
     if hooks.untrusted.is_empty() {
         return Err(gone("Codex runs every Steery hook already"));
     }
