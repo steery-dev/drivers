@@ -33,17 +33,23 @@ pub const PLOTTER: Role = Role {
     variable: "CANVAS_PLOTTER_MODEL",
     default: "claude-sonnet-5-5",
 };
+pub const SIMPLIFIER: Role = Role {
+    role: "simplifier",
+    variable: "CANVAS_SIMPLIFIER_MODEL",
+    default: "claude-sonnet-5-5",
+};
 
 /// `models`: the plotter's model alone. A canvas session is its plotter, which writes the
-/// reply; the sketcher runs beside it in every turn. Steery names a listed model in each
-/// start, so the one listed is the one a start may name ([`crate::drive::start`]).
+/// reply; the sketcher draws unsettled partials and the simplifier compacts the board. Steery
+/// names a listed model in each start, so the one listed is the one a start may name
+/// ([`crate::drive::start`]).
 pub async fn models() -> Models {
     let signed_in = Source::read().check().await.is_none();
     let model = PLOTTER.model();
     Models {
         models: vec![Model {
             provider: Some(PROVIDER.into()),
-            label: Some(format!("{model} (refines; {} sketches)", SKETCHER.model())),
+            label: Some(format!("{model} (plots & simplifies; {} sketches)", SKETCHER.model())),
             model,
             thinking: Vec::new(),
             cost: None,

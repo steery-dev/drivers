@@ -28,7 +28,7 @@ use tokio::sync::Notify;
 
 use crate::claude::{Failure, Line, Source};
 use crate::door::{self, Door};
-use crate::models::{PLOTTER, SKETCHER};
+use crate::models::{PLOTTER, SIMPLIFIER, SKETCHER};
 use crate::{home, transcript};
 
 /// The word that starts the turn mode, as `start`'s plan runs this binary.
@@ -36,6 +36,12 @@ pub const MODE: &str = "turn";
 
 const SKETCHER_PROMPT: &str = include_str!("../prompts/SKETCHER.md");
 const PLOTTER_PROMPT: &str = include_str!("../prompts/PLOTTER.md");
+const SIMPLIFIER_PROMPT: &str = include_str!("../prompts/SIMPLIFIER.md");
+
+/// Prefix marking a server-triggered background simplification pass.
+const SIMPLIFY_PREFIX: &str = "[simplify]";
+/// Marker on a spoken/typed line indicating an unsettled partial utterance (fast Haiku path).
+const PARTIAL_MARKER: &str = "partial=true";
 
 /// The head of a composed message's outline part (API.md §4.1).
 const OUTLINE_HEAD: &str = "Canvas outline:\n";
@@ -299,29 +305,39 @@ impl Turn {
         }
     }
 
-    /// The sketch of `message`, then the refine.
+    /// Two-speed single-pass drawing:
+    /// - `[simplify]` background cleanup -> Sonnet simplifier only (`<pass>/simplifier`).
+    /// - Unsettled `partial=true` speech -> Haiku sketcher only (`<pass>/sketcher`).
+    /// - Settled speech or typed input -> Sonnet plotter only (`<pass>/plotter`).
     async fn drawing(&self, pass: &str, message: &str) -> Result<(), Failure> {
-        let (sketcher, plotter) = (SKETCHER.model(), PLOTTER.model());
-        // Both lines open at once: on a plan, the plotter's `claude` starts while the
-        // sketcher draws.
-        let mut sketching = Line::open(&self.source, sketcher.clone(), SKETCHER_PROMPT, &self.cwd)?;
-        let mut refining = Line::open(&self.source, plotter.clone(), PLOTTER_PROMPT, &self.cwd)?;
-        let sketch = self
-            .draw(
-                &mut sketching,
+        if is_simplify(message) {
+            let model = SIMPLIFIER.model();
+            let mut line = Line::open(&self.source, model.clone(), SIMPLIFIER_PROMPT, &self.cwd)?;
+            self.draw(&mut line, pass, SIMPLIFIER.role, &model, message)
+                .await?;
+            return Ok(());
+        }
+        if is_partial(message) {
+            let model = SKETCHER.model();
+            let mut line = Line::open(&self.source, model.clone(), SKETCHER_PROMPT, &self.cwd)?;
+            self.draw(
+                &mut line,
                 pass,
                 SKETCHER.role,
-                &sketcher,
+                &model,
                 &sketch_message(message),
             )
             .await?;
-        drop(sketching);
+            return Ok(());
+        }
+        let model = PLOTTER.model();
+        let mut line = Line::open(&self.source, model.clone(), PLOTTER_PROMPT, &self.cwd)?;
         self.draw(
-            &mut refining,
+            &mut line,
             pass,
             PLOTTER.role,
-            &plotter,
-            &refine_message(message, &sketch),
+            &model,
+            &plotter_message(message),
         )
         .await?;
         Ok(())
@@ -489,8 +505,20 @@ fn typed(words: &str) -> String {
     )
 }
 
-/// The sketcher's message: a composed one as it is; bare words as one final typed
-/// utterance on an empty canvas.
+fn is_simplify(message: &str) -> bool {
+    message.trim_start().starts_with(SIMPLIFY_PREFIX)
+}
+
+fn is_partial(message: &str) -> bool {
+    message.lines().rev().take(4).any(|line| {
+        let trimmed = line.trim();
+        (trimmed.starts_with("say ") || trimmed.starts_with("type "))
+            && trimmed.contains(PARTIAL_MARKER)
+    })
+}
+
+/// The sketcher's message: a composed one as it is; bare words as one partial typed line
+/// on an empty canvas.
 fn sketch_message(message: &str) -> String {
     match message.contains(OUTLINE_HEAD) {
         true => message.to_owned(),
@@ -501,17 +529,13 @@ fn sketch_message(message: &str) -> String {
     }
 }
 
-/// The plotter's message: the same context, the sketch's lines, and the words.
-fn refine_message(message: &str, sketch: &[String]) -> String {
-    let sketch = match sketch.is_empty() {
-        true => "(none)".to_owned(),
-        false => sketch.join("\n"),
-    };
-    let part = format!("Sketch to refine:\n{sketch}");
+/// The plotter's message: a composed server message as it is; bare words wrapped cleanly for an
+/// empty canvas.
+fn plotter_message(message: &str) -> String {
     match message.contains(OUTLINE_HEAD) {
-        true => format!("{}\n\n{part}", message.trim_end()),
+        true => message.trim_end().to_owned(),
         false => format!(
-            "{OUTLINE_HEAD}(empty)\n\n{part}\n\nWords (the person stopped):\n{}",
+            "{OUTLINE_HEAD}(empty)\n\nWords (the person stopped):\n{}",
             typed(message.trim())
         ),
     }

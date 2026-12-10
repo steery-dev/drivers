@@ -305,6 +305,7 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
             cwd.display().to_string()]
     );
 
+    // 1. Settled utterance runs single-pass Sonnet plotter only (`<turn>/plotter`).
     let (said, ok) = run(&home, &launch, &signed, "Sketch the login flow");
     assert!(ok, "{said:?}");
     let id = said[0]["named"].as_str().unwrap().to_owned();
@@ -315,8 +316,6 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
     assert_eq!(
         voices,
         [
-            ("sketcher", "box login \"Login\""),
-            ("sketcher", "box home \"Home\""),
             ("plotter", "box login \"Login\" in=flow"),
             ("plotter", "login -> home \"signs in\""),
             ("plotter", "reply \"Drew the login flow.\""),
@@ -327,36 +326,26 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
         .iter()
         .map(|line| line.as_object().unwrap().keys().next().unwrap().as_str())
         .collect();
-    assert_eq!(
-        shapes,
-        ["named", "line", "line", "tokens", "line", "line", "line", "tokens", "ended"]
-    );
+    assert_eq!(shapes, ["named", "line", "line", "line", "tokens", "ended"]);
     let tokens: Vec<&Value> = said.iter().filter_map(|line| line.get("tokens")).collect();
     assert_eq!(
         (&tokens[0]["voice"], &tokens[0]["model"], &tokens[0]["in"], &tokens[0]["cached"],
             &tokens[0]["out"]),
-        (&json!("sketcher"), &json!("claude-haiku-5-5"), &json!(100), &json!(40), &json!(12))
+        (&json!("plotter"), &json!("claude-sonnet-5-5"), &json!(900), &json!(600), &json!(30))
     );
-    assert_eq!(tokens[1]["model"], "claude-sonnet-5-5");
     let ended = &said.last().unwrap()["ended"];
     assert_eq!(ended["state"], "finished", "{said:?}");
     assert!(ended.get("failure").is_none(), "{ended}");
 
     let asked = mock.asked();
-    assert_eq!(asked.len(), 2, "{asked:?}");
-    assert_eq!(asked[0]["model"], "claude-haiku-5-5");
+    assert_eq!(asked.len(), 1, "settled turn makes one Sonnet call: {asked:?}");
+    assert_eq!(asked[0]["model"], "claude-sonnet-5-5");
     assert_eq!(
         asked[0]["messages"][0]["content"],
-        "Canvas outline:\n(empty)\n\nNew words:\ntype \"Sketch the login flow\""
+        "Canvas outline:\n(empty)\n\nWords (the person stopped):\ntype \"Sketch the login flow\""
     );
     assert_eq!(asked[0]["thinking"]["type"], "disabled");
     assert_eq!(asked[0]["system"][0]["cache_control"]["type"], "ephemeral");
-    assert_eq!(asked[1]["model"], "claude-sonnet-5-5");
-    assert_eq!(
-        asked[1]["messages"][0]["content"],
-        "Canvas outline:\n(empty)\n\nSketch to refine:\nbox login \"Login\"\nbox home \"Home\"\
-         \n\nWords (the person stopped):\ntype \"Sketch the login flow\""
-    );
 
     let path = canvas_home(&home).join(format!("sessions/{id}.jsonl"));
     let records: Vec<Value> = std::fs::read_to_string(&path)
@@ -367,15 +356,13 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
     let record_kinds: Vec<&str> = records.iter().map(|r| r["kind"].as_str().unwrap()).collect();
     assert_eq!(
         record_kinds,
-        ["session", "turn_began", "words", "line", "line", "tokens", "line", "line", "line",
-            "tokens", "turn_ended"]
+        ["session", "turn_began", "words", "line", "line", "line", "tokens", "turn_ended"]
     );
     assert_eq!(records[0]["title"], "Sketch the login flow");
     assert_eq!(records[0]["cwd"], json!(cwd));
     assert_eq!(records[2]["text"], "Sketch the login flow");
     let turn_id = records[1]["turn"].as_str().unwrap();
-    assert_eq!(records[3]["message"], format!("{turn_id}/sketcher"));
-    assert_eq!(records[6]["message"], format!("{turn_id}/plotter"));
+    assert_eq!(records[3]["message"], format!("{turn_id}/plotter"));
     // Each JSON line is its record: the same id, time and fields.
     for (line, record) in said[1..].iter().zip(&records[3..]) {
         let body = line.as_object().unwrap().values().next().unwrap();
@@ -395,10 +382,38 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
     let given = read_lines(&driver, &said).await;
     let words = of_type(&read, "words");
     let spent = of_type(&read, "tokens");
-    let expected: Vec<&Value> = vec![words[1], words[2], spent[0], words[3], words[4], words[5],
-        spent[1]];
+    let expected: Vec<&Value> = vec![words[1], words[2], words[3], spent[0]];
     assert_eq!(given.iter().collect::<Vec<_>>(), expected, "{read}");
     assert_eq!(of_type(&read, "model")[0]["model"], "claude-sonnet-5-5");
+
+    // 2. Partial speech runs single-pass Haiku sketcher only (`<turn>/sketcher`).
+    let partial_msg = "Canvas outline:\n(empty)\n\nsay \"sketch login\" partial=true";
+    let (partial_said, ok) = run(&home, &launch, &signed, partial_msg);
+    assert!(ok, "{partial_said:?}");
+    let partial_voices: Vec<&str> = partial_said
+        .iter()
+        .filter_map(|line| line["line"]["voice"].as_str())
+        .collect();
+    assert_eq!(partial_voices, ["sketcher", "sketcher"], "{partial_said:?}");
+    let asked_after_partial = mock.asked();
+    assert_eq!(asked_after_partial.len(), 2, "{asked_after_partial:?}");
+    assert_eq!(asked_after_partial[1]["model"], "claude-haiku-5-5");
+
+    // 3. Background simplification (`[simplify]`) runs single-pass simplifier (`<turn>/simplifier`).
+    let simplify_msg = "[simplify] Audit and aggressively simplify this board.\n\nCanvas outline:\nbox login \"Login\"";
+    let (simp_said, ok) = run(&home, &launch, &signed, simplify_msg);
+    assert!(ok, "{simp_said:?}");
+    let simp_voices: Vec<&str> = simp_said
+        .iter()
+        .filter_map(|line| line["line"]["voice"].as_str())
+        .collect();
+    assert!(
+        !simp_voices.is_empty() && simp_voices.iter().all(|v| *v == "simplifier"),
+        "{simp_said:?}"
+    );
+    let asked_after_simp = mock.asked();
+    assert_eq!(asked_after_simp.len(), 3, "{asked_after_simp:?}");
+    assert_eq!(asked_after_simp[2]["model"], "claude-sonnet-5-5");
 
     let mark = call(&driver, method::RECEIPT_MARK, json!({"external_id": id}))
         .await
@@ -563,10 +578,10 @@ fn canvas_takes_words_said_while_it_draws() {
     );
 
     let asked = mock.asked();
-    assert_eq!(asked.len(), 4, "two drawings, of two calls each: {asked:?}");
+    assert_eq!(asked.len(), 2, "two settled drawings, one Sonnet call each: {asked:?}");
     assert_eq!(
-        asked[2]["messages"][0]["content"],
-        "Canvas outline:\n(empty)\n\nNew words:\ntype \"Add a logout\""
+        asked[1]["messages"][0]["content"],
+        "Canvas outline:\n(empty)\n\nWords (the person stopped):\ntype \"Add a logout\""
     );
     let id = said[0]["named"].as_str().unwrap();
     let path = canvas_home(&home).join(format!("sessions/{id}.jsonl"));
@@ -586,8 +601,8 @@ fn canvas_takes_words_said_while_it_draws() {
         .filter_map(|record| record["message"].as_str())
         .collect();
     let turn = records[1]["turn"].as_str().unwrap();
-    assert!(keys[..5].iter().all(|key| key.starts_with(turn)), "{keys:?}");
-    assert!(keys[5..].iter().all(|key| !key.starts_with(turn)), "a drawing's own key: {keys:?}");
+    assert!(keys[..3].iter().all(|key| key.starts_with(turn)), "{keys:?}");
+    assert!(keys[3..].iter().all(|key| !key.starts_with(turn)), "a drawing's own key: {keys:?}");
 }
 
 /// Run a launch as the runtime does, in an environment of `HOME`, `PATH`, `CANVAS_HOME` and
