@@ -302,10 +302,10 @@ const REPLACED = 4410;
 const LET_GO = 1000;
 
 /** At most one `state` per this many milliseconds; changes in between go in the next. */
-const STATE_EVERY_MS = 100;
+const STATE_EVERY_MS = 25;
 
 /** At most one `live` frame of a message per this many milliseconds (PROTOCOL.md §4.4). */
-const LIVE_EVERY_MS = 16;
+const LIVE_EVERY_MS = 12;
 
 /** The most bytes of one `live` frame: longer text goes on in the next. */
 const LIVE_FRAME_MAX = 64 << 10;
@@ -2270,10 +2270,20 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     return speaking;
   };
 
-  /** The message changed: its newest form goes within [`LIVE_EVERY_MS`]. */
+  /** The message changed: first token and end flush immediately; steady updates within [`LIVE_EVERY_MS`]. */
   const noteLive = () => {
+    const one = speaking;
+    if (!one) return;
+    const urgent =
+      (one.agent.count === 0 && one.thought.count === 0) ||
+      one.stop !== undefined ||
+      Date.now() >= liveAt + LIVE_EVERY_MS;
+    if (urgent) {
+      flushLive();
+      return;
+    }
     if (liveTimer) return;
-    liveTimer = setTimeout(flushLive, Math.max(0, liveAt + LIVE_EVERY_MS - Date.now()));
+    liveTimer = setTimeout(flushLive, Math.max(1, liveAt + LIVE_EVERY_MS - Date.now()));
     liveTimer.unref?.();
   };
 
@@ -2778,10 +2788,17 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       // A steer into a running turn is held once the harness's queue holds it, a moment
       // after the call (omp queues it after an await); taken sooner, it was held too.
       say.running = true;
+      let tries = 0;
       const look = () => {
         if (say.queued_at !== undefined || !says.includes(say)) return;
-        if (ctx.hasPendingMessages?.() !== false) queued(say);
-        else setTimeout(look, 10);
+        if (ctx.hasPendingMessages?.() !== false) {
+          queued(say);
+          return;
+        }
+        tries += 1;
+        if (tries === 1) queueMicrotask(look);
+        else if (tries === 2) setImmediate(look);
+        else setTimeout(look, tries <= 6 ? 2 : 10);
       };
       look();
     };

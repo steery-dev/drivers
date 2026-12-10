@@ -74,6 +74,8 @@ pub(crate) struct AppServer {
     echo: bool,
     /// The home the app server says it serves.
     home: Option<PathBuf>,
+    /// Set whenever a wire I/O, EOF, or parse failure may have desynchronized the stream.
+    broken: bool,
 }
 
 /// How messages travel: lines on an app server's own standard input and output, or
@@ -143,6 +145,7 @@ impl AppServer {
             pending: VecDeque::new(),
             echo,
             home: None,
+            broken: false,
         };
         let initialized = server
             .call(
@@ -164,6 +167,12 @@ impl AppServer {
     /// The home the app server says it serves, where it said one.
     pub(crate) fn home(&self) -> Option<&Path> {
         self.home.as_deref()
+    }
+
+    /// Whether the child process is still running, the wire stayed synchronized, and no
+    /// unconsumed notifications remain buffered, so this initialized server can be reused.
+    pub(crate) fn is_alive(&mut self) -> bool {
+        !self.broken && matches!(self.child.try_wait(), Ok(None)) && self.pending.is_empty()
     }
 
     /// A request, and its result once the response to it arrives. Notifications that
@@ -243,6 +252,14 @@ impl AppServer {
 
     /// The next message, echoed where asked, a request of the app server's own refused.
     async fn read(&mut self) -> Result<Value, Failed> {
+        let res = self.read_inner().await;
+        if res.is_err() {
+            self.broken = true;
+        }
+        res
+    }
+
+    async fn read_inner(&mut self) -> Result<Value, Failed> {
         let line = match &mut self.wire {
             Wire::Lines { output, .. } => output.next_line().await?.ok_or(Failed::Ended)?,
             Wire::Socket(socket) => loop {
@@ -273,6 +290,14 @@ impl AppServer {
     }
 
     async fn send(&mut self, message: &Value) -> Result<(), Failed> {
+        let res = self.send_inner(message).await;
+        if res.is_err() {
+            self.broken = true;
+        }
+        res
+    }
+
+    async fn send_inner(&mut self, message: &Value) -> Result<(), Failed> {
         match &mut self.wire {
             Wire::Lines { input, .. } => {
                 let mut line =
