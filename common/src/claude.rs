@@ -31,6 +31,9 @@
 //! not answer in time, a failed link, or an answer that says nothing of the key (a `404`, a
 //! `503`) keeps the key, and the line of the `done` says it was not checked: a person whose
 //! gateway is fine but slow is not stopped.
+//!
+//! A harness that must not get `ANTHROPIC_BASE_URL` (omp sends a stored plan login in place of
+//! the key) takes the same checked fields from [`gateway_accepted`] and keeps them its own way.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -255,6 +258,36 @@ pub async fn gateway_given(
     asked.done(&checked, harness, unset)
 }
 
+/// What a person gave by [`gateway_way`], once the gateway has not refused the key: for a
+/// harness that cannot take Claude Code's variables, and keeps the three fields its own way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Accepted {
+    /// The gateway's base address, as [`gateway::address`] reads it.
+    pub address: String,
+    pub key: String,
+    pub header: Header,
+    /// What the `done` says: the harness uses the gateway, and where Steery did not check
+    /// the key, that it did not.
+    pub line: String,
+}
+
+/// Read the fields of `values` as [`gateway_given`] does, and try the key once. A `401` or
+/// `403` refuses in the gateway's own words; nothing else stops the person.
+pub async fn gateway_accepted(
+    values: &BTreeMap<String, String>,
+    harness: &str,
+) -> Result<Accepted, Error> {
+    let asked = Asked::read(values, harness)?;
+    let checked = asked.check().await;
+    let line = asked.line(&checked, harness)?;
+    Ok(Accepted {
+        address: asked.address,
+        key: asked.key,
+        header: asked.header,
+        line,
+    })
+}
+
 /// Whether the harness here sends its turns to a gateway: `ANTHROPIC_BASE_URL` is set.
 pub fn gateway_used() -> bool {
     std::env::var_os(BASE_URL).is_some_and(|url| !url.is_empty())
@@ -262,9 +295,26 @@ pub fn gateway_used() -> bool {
 
 /// How the key goes to the gateway: Claude Desktop's `inferenceGatewayAuthScheme`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Header {
+pub enum Header {
     Bearer,
     XApiKey,
+}
+
+impl Header {
+    /// The header as a driver keeps it for itself, and reads it back with [`Self::named`].
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Bearer => "bearer",
+            Self::XApiKey => "x-api-key",
+        }
+    }
+
+    /// The header that [`Self::name`] named; none for any other word.
+    pub fn named(name: &str) -> Option<Self> {
+        [Self::Bearer, Self::XApiKey]
+            .into_iter()
+            .find(|header| header.name() == name)
+    }
 }
 
 /// What a person typed for the gateway's way, as far as it can be read before the gateway is
@@ -322,11 +372,11 @@ impl Asked {
     }
 
     /// What the gateway's answer to the key makes of the answer: a refusal says the gateway's
-    /// words and gives nothing, and the key is kept nowhere; else the key is given, and where
-    /// the gateway said nothing of it, the line says that it was not checked.
-    fn done(&self, checked: &Checked, harness: &str, unset: Option<&[&str]>) -> Result<Given, Error> {
+    /// words and gives nothing, and the key is kept nowhere; else the line of the `done`,
+    /// which says, where the gateway said nothing of the key, that it was not checked.
+    fn line(&self, checked: &Checked, harness: &str) -> Result<String, Error> {
         let address = &self.address;
-        let line = match checked {
+        Ok(match checked {
             Checked::Refused { status, said } => {
                 return Err(refused(match said {
                     Some(said) => format!(
@@ -342,7 +392,12 @@ impl Asked {
             Checked::Unchecked(why) => format!(
                 "{harness} uses your company's gateway at {address}. Steery did not check the key: {why}."
             ),
-        };
+        })
+    }
+
+    /// The `done` of Claude Code's variables where the gateway did not refuse the key.
+    fn done(&self, checked: &Checked, harness: &str, unset: Option<&[&str]>) -> Result<Given, Error> {
+        let line = self.line(checked, harness)?;
         let (variable, other) = self.variables();
         Ok(Given::Done {
             line,
