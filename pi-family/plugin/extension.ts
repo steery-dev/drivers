@@ -2622,8 +2622,8 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
    * has run to its end. So the door watches: words steered into a running turn are held
    * once its queue holds them (`hasPendingMessages`), answered then with when
    * ([`DoorSaid`]'s `queued_at`), and with when the harness took them into its turn
-   * (`taken_at`, [`took`]) where it did so first; words that start a turn are answered once
-   * it takes them, both stamps in the one answer. Kept by `id` until
+   * (`taken_at`, [`took`]) where it did so first; words that start a turn are held once the
+   * harness reads busy with them (`isIdle`), the same. Kept by `id` until
    * they go in ([`says`]), so the turn they start is known as Steery's; the same say asked
    * again is answered once they are taken, or let go ([`addressed`], [`strand`]).
    *
@@ -2778,20 +2778,23 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
         one.answer({ refused: "refused", error: String(error) });
         return;
       }
-      // Idle, the words start a turn: answered as it takes them, dated as handed and taken
-      // ([`took`]), one answer.
-      if (!running) {
-        say.starting = Date.now();
-        say.queued_at ??= say.starting;
-        return;
-      }
+      // Idle, the words start a turn. omp holds them once its prompt claims the conversation,
+      // a moment after the call, and reads busy from then on; it takes them into the turn
+      // only at `before_agent_start`, after setup of its own that can run for seconds (its
+      // memory recall, its first turn's MCP discovery). So they are held once it reads busy,
+      // and taken as the turn takes them ([`took`]). A harness that does not say whether it
+      // is idle answers once it takes them, both stamps in the one answer.
       // A steer into a running turn is held once the harness's queue holds it, a moment
-      // after the call (omp queues it after an await); taken sooner, it was held too.
-      say.running = true;
+      // after the call (omp queues it after an await). Either way, taken sooner, it was held too.
+      if (running) say.running = true;
+      else say.starting = Date.now();
       let tries = 0;
       const look = () => {
         if (say.queued_at !== undefined || !says.includes(say)) return;
-        if (ctx.hasPendingMessages?.() !== false) {
+        const idleNow = running ? undefined : ctx.isIdle?.();
+        if (!running && idleNow === undefined) return;
+        const held = running ? ctx.hasPendingMessages?.() !== false : idleNow === false;
+        if (held) {
           queued(say);
           return;
         }
