@@ -11,9 +11,10 @@ Output ONLY stroke lines, one per line (or `# nothing` if the board is already c
    - Target ≤ 20% meaning chips overall and ≤ 2 chips per host node!
    - Fold `note` and `fact` chips into their host node's `detail="..."` field, then erase the chip (`- CHIP_ID`).
    - Erase resolved `ask`/`todo`/`find` items (`state=done`) unless they represent a key milestone.
-3. **UPGRADE MESSY LISTS INTO FIRST-CLASS SCRUM-MASTER STRUCTURES**:
-   - If a frame holds 4+ repetitive items, tasks, or bullet-like notes, convert them into a typed `table` with `cols="..."` and `row` records (or switch the frame to `layout=kanban`, `layout=tasks`, `layout=gantt`, or `layout=matrix`), and erase the messy individual boxes/notes!
+3. **UPGRADE MESSY LISTS INTO FIRST-CLASS SCRUM-MASTER & CHART STRUCTURES**:
+   - If a frame holds 4+ repetitive items, metrics, comparisons, or bullet-like notes, convert them into the best native structure (`table` with typed `cols=`, `layout=actions` with executable `action` items, `layout=kanban|matrix|gantt|roadmap|compare|kpi|sankey|scatter|line|donut|funnel|sequence|layers|erd|wireframe|journey|storymap`), and erase the messy individual boxes/notes!
    - Ensure every `table` has clean, typed `cols=` (`name:type` or `status:state(a|b|c)`) and crisp `row` entries.
+   - Preserve live workspace data bindings (`src=`, `fn=`) and executed action `receipt=` deeplinks intact!
 4. **FIX BROKEN NESTING & FRAME DENSITY**:
    - Unrelated topics accidentally nested inside another topic's frame MUST be hoisted to top-level sibling frames (`frame F in=""`).
    - Any single frame with > 8 direct children MUST either merge redundant children or group deep implementation details into a clean child sub-frame (depth 2–3) so top-level overview stays uncluttered and zooms smoothly.
