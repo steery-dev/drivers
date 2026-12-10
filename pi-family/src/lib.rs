@@ -14,6 +14,7 @@ mod harness;
 mod hooks;
 mod mcp;
 mod models;
+mod omp_gateway;
 mod setup;
 mod sign_in;
 mod transcripts;
@@ -122,6 +123,9 @@ impl Program for Driver {
         });
         self.changes.picked(self.place()?.protocol);
         if let Ok(store) = self.store() {
+            // omp lists its models from this file, so the file is first. A file that cannot
+            // take the gateway is said in the plan.
+            let _ = omp_gateway::sync(harness, store.root());
             self.catalog.warm(harness, store.root());
         }
         Ok(wire::Initialized {
@@ -150,6 +154,11 @@ impl Program for Driver {
                 // The person asked to give the sign-in again, at protocol 15 or newer.
                 let asking =
                     steery_driver_common::program::asks(place.protocol, &asked.ask, sign_in::NEED);
+                // The gateway's provider is in omp's file before omp is asked what it lists.
+                let unsynced = self
+                    .store()
+                    .ok()
+                    .and_then(|store| omp_gateway::sync(harness, store.root()).err());
                 // Whether the harness lists no model, asked beside the plan: only where the
                 // protocol has needs and the harness has a folder.
                 let lacking = async {
@@ -166,6 +175,9 @@ impl Program for Driver {
                     lacking,
                 );
                 let mut planned = planned?;
+                planned.notes.extend(unsynced.map(|why| {
+                    format!("Steery could not add your company's gateway to omp: {why}.")
+                }));
                 if planned.found.is_some() {
                     planned
                         .needs
@@ -176,7 +188,11 @@ impl Program for Driver {
             method::NEEDS_GIVE if self.place()?.protocol >= NEEDS => {
                 let given = self
                     .sign_ins
-                    .give(harness, steery_sdk::params(params)?)
+                    .give(
+                        harness,
+                        steery_sdk::params(params)?,
+                        self.place()?.protocol >= steery_sdk::ASK,
+                    )
                     .await?;
                 // The sign-in is done: the next ask with no answer plans no need again.
                 if matches!(given, wire::harness::Given::Done { .. }) {

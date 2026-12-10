@@ -1,25 +1,35 @@
 //! The one need the harness has (PROTOCOL.md §4.1, Needs): a model provider signed in, where
-//! it lists no model. Its person gives it with an Anthropic API key, which the runtime keeps
-//! and sets as `ANTHROPIC_API_KEY` on every host, or, in omp, through omp's own `omp login
-//! <provider>`, run unmodified on a terminal of the driver's
-//! ([`steery_driver_common::login`]); omp keeps what that gives, the driver nothing. pi has no
-//! login command (its `/login` is typed inside it): it has the key alone.
+//! it lists no model. Its person gives it in one of these ways:
 //!
-//! Neither has a company's gateway way. omp sends a stored Anthropic login (OAuth
-//! `sk-ant-oat`) in place of `ANTHROPIC_API_KEY`, and `ANTHROPIC_BASE_URL` would then send
-//! that plan token to the gateway; omp signs the login out when the gateway refuses it. omp
-//! has no command that says, without the secret, whether a login is stored.
+//! - An Anthropic API key, which the runtime keeps and sets as `ANTHROPIC_API_KEY` on every
+//!   host.
+//! - In omp, omp's own `omp login <provider>`, run unmodified on a terminal of the driver's
+//!   ([`steery_driver_common::login`]); omp keeps what that gives, the driver nothing. pi has
+//!   no login command (its `/login` is typed inside it): it has the key alone.
+//! - In omp, a company's Claude gateway: [`claude::gateway_way`], the way canvas and Claude
+//!   Code offer in the same shape, so the runtime asks all of them on one card. The key is
+//!   tried once before the `done`. omp gets the gateway as a provider of its own
+//!   ([`crate::omp_gateway`]), never as `ANTHROPIC_BASE_URL`: omp sends a stored Anthropic
+//!   login (OAuth `sk-ant-oat`) in place of `ANTHROPIC_API_KEY`, so that variable would send
+//!   the plan token to the gateway, and omp signs the login out when the gateway refuses it.
+//!   omp has no command that says, without the secret, whether a login is stored.
+//!
+//! pi has no gateway way: it reads a gateway from its own `models.json`, and nothing has tried
+//! the provider there.
+//!
+//! A key or a gateway replaces the other, so from protocol 15 each `done` unsets the variables
+//! of the way it replaces. A provider sign-in unsets none: omp keeps it beside them.
 //!
 //! omp's and pi's own Claude sign-in is none of its ways: it signs a third-party app in to a
 //! Claude plan, which Anthropic's terms forbid.
 
-use steery_driver_common::anthropic;
 use steery_driver_common::login::{self, Login, Waiting};
 use steery_driver_common::program::helper;
+use steery_driver_common::{anthropic, claude, gateway};
 use steery_sdk::wire::harness::{Field, Give, Given, Need, NeedLink, Way};
 use steery_sdk::{Error, refusal};
 
-use crate::Harness;
+use crate::{Harness, omp_gateway};
 
 /// The need, by its id in every plan.
 pub const NEED: &str = "sign-in";
@@ -145,7 +155,14 @@ pub fn need(harness: Harness) -> Need {
                     fields: Vec::new(),
                     ends_at: None,
                 })
-                .chain([key])
+                .chain([
+                    key,
+                    claude::gateway_way(
+                        "For a company that sends Claude through its own gateway. Every host \
+                         uses this address and key. omp then runs the gateway's models."
+                            .into(),
+                    ),
+                ])
                 .collect(),
         },
     }
@@ -192,8 +209,8 @@ fn signed_in(label: &str) -> Given {
 pub struct SignIns(Waiting);
 
 impl SignIns {
-    /// `needs/give`.
-    pub async fn give(&self, harness: Harness, give: Give) -> Result<Given, Error> {
+    /// `needs/give`. `unsets` is whether the driver picked protocol 15 or newer.
+    pub async fn give(&self, harness: Harness, give: Give, unsets: bool) -> Result<Given, Error> {
         let label = harness.label();
         if give.need != NEED {
             return Err(gone(format!("{label} has no need {} here", give.need)));
@@ -201,7 +218,27 @@ impl SignIns {
         if give.way == anthropic::WAY {
             self.0.end();
             let line = format!("{label} runs Claude with your Anthropic API key");
-            return anthropic::give(&give.values, &line, &[]);
+            // omp's gateway is its own provider, which the key does not outrank: the person
+            // changed how omp signs in, so the gateway goes.
+            let outranked: &[&str] = match (harness, unsets) {
+                (Harness::Omp, true) => &omp_gateway::VARIABLES,
+                _ => &[],
+            };
+            return anthropic::give(&give.values, &line, outranked);
+        }
+        if give.way == gateway::WAY && harness == Harness::Omp {
+            self.0.end();
+            let accepted = claude::gateway_accepted(&give.values, label).await?;
+            return Ok(Given::Done {
+                line: accepted.line.clone(),
+                env: omp_gateway::env(&accepted),
+                // The key that the gateway replaces, which would list Anthropic's models
+                // beside the gateway's.
+                unset: match unsets {
+                    true => vec![anthropic::VARIABLE.to_owned()],
+                    false => Vec::new(),
+                },
+            });
         }
         if harness == Harness::Omp {
             if let Some(provider) = PROVIDERS.iter().find(|provider| provider.id == give.way) {
@@ -340,17 +377,25 @@ mod tests {
         need(harness).ways.into_iter().map(|way| way.id).collect()
     }
 
-    /// omp sends a stored plan sign-in in place of the key, and a gateway address would then
-    /// get that token: neither harness has the gateway way.
+    /// The runtime merges ways of one shape across harnesses into one card: omp's gateway is
+    /// the way that canvas and Claude Code ask, with only its `about` its own. pi has none.
     #[test]
-    fn no_harness_offers_a_gateway() {
-        for harness in [Harness::Omp, Harness::Pi] {
-            assert!(!ids(harness).iter().any(|id| id == "gateway"));
-        }
+    fn omp_offers_the_gateway_in_the_shape_of_canvas_and_claude_code() {
+        let shared = claude::gateway_way(String::new());
+        let way = need(Harness::Omp).ways.pop().expect("a way");
+        assert!(way.about.as_deref().is_some_and(|about| !about.is_empty()));
+        assert_eq!(
+            Way { about: None, ..way },
+            Way {
+                about: None,
+                ..shared
+            }
+        );
         assert_eq!(ids(Harness::Pi), [anthropic::WAY]);
     }
 
     const KEY: &[(&str, &str)] = &[("key", "sk-ant-api03-abc")];
+    const SECRET: &str = "gw-secret-key-0123456789";
 
     fn give_of(way: &str, pairs: &[(&str, &str)]) -> Give {
         Give {
@@ -360,31 +405,124 @@ mod tests {
         }
     }
 
+    /// A gateway on this computer that answers its first request with `reply`, and hands the
+    /// head of that request to the test.
+    fn serving(reply: &'static str) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut buf).unwrap();
+                if read == 0 {
+                    break;
+                }
+                head.extend_from_slice(&buf[..read]);
+            }
+            tx.send(String::from_utf8_lossy(&head).into_owned())
+                .unwrap();
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+        (address, rx)
+    }
+
+    const TAKEN: &str = "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{\"data\":[]}";
+
+    /// omp gets the gateway as variables of the driver's own, never as Anthropic's: the key
+    /// is tried once in the header the person chose, and the key of the other way goes
+    /// (from protocol 15).
     #[tokio::test]
-    async fn the_gateway_way_is_refused_in_both_harnesses() {
-        let give = give_of(
-            "gateway",
-            &[("url", "https://gw.example.com"), ("key", "k")],
-        );
-        for harness in [Harness::Omp, Harness::Pi] {
-            let refused = SignIns::default().give(harness, give.clone()).await;
-            assert!(refused.is_err(), "{}", harness.label());
+    async fn the_gateway_gives_omp_its_own_variables_and_unsets_the_api_key() {
+        for (header, expected) in [("", "authorization: bearer "), ("x-api-key", "x-api-key: ")] {
+            let (address, seen) = serving(TAKEN);
+            let give = give_of(
+                gateway::WAY,
+                &[("url", &address), ("key", SECRET), ("header", header)],
+            );
+            let given = SignIns::default()
+                .give(Harness::Omp, give, true)
+                .await
+                .unwrap();
+            let Given::Done { line, env, unset } = given else {
+                panic!("a next step");
+            };
+            assert_eq!(line, format!("omp uses your company's gateway at {address}"));
+            assert_eq!(
+                env,
+                BTreeMap::from([
+                    (omp_gateway::URL.to_owned(), address.clone()),
+                    (omp_gateway::KEY.to_owned(), SECRET.to_owned()),
+                    (
+                        omp_gateway::HEADER.to_owned(),
+                        if header.is_empty() { "bearer" } else { header }.to_owned()
+                    ),
+                ])
+            );
+            assert_eq!(unset, [anthropic::VARIABLE]);
+            let head = seen.recv().unwrap().to_ascii_lowercase();
+            assert!(head.starts_with("get /v1/models http/1.1"), "{head}");
+            assert!(head.contains(&format!("{expected}{SECRET}")), "{head}");
+            // Protocol 14 and older name no `unset`.
+            let (address, _seen) = serving(TAKEN);
+            let give = give_of(gateway::WAY, &[("url", &address), ("key", SECRET)]);
+            let given = SignIns::default()
+                .give(Harness::Omp, give, false)
+                .await
+                .unwrap();
+            assert!(matches!(given, Given::Done { unset, .. } if unset.is_empty()));
         }
     }
 
-    /// The API key sets its variable and unsets none.
+    /// A gateway that refuses the key gives nothing, and says its own words. pi has no such
+    /// way.
     #[tokio::test]
-    async fn the_api_key_sets_its_variable_and_unsets_none() {
-        for harness in [Harness::Omp, Harness::Pi] {
+    async fn a_refused_gateway_key_gives_nothing_and_pi_has_no_gateway_way() {
+        let (address, _seen) = serving(
+            "HTTP/1.1 401 Unauthorized\r\nconnection: close\r\n\r\n{\"error\":\"Invalid API key\"}",
+        );
+        let give = give_of(gateway::WAY, &[("url", &address), ("key", SECRET)]);
+        let Err(Error::Refused { word, line }) = SignIns::default()
+            .give(Harness::Omp, give.clone(), true)
+            .await
+        else {
+            panic!("a refused key was given");
+        };
+        assert_eq!(word, refusal::REFUSED);
+        let line = line.expect("a line");
+        assert!(line.contains("refused your key (HTTP 401): Invalid API key."), "{line}");
+        assert!(!line.contains(SECRET), "{line}");
+        let Err(Error::Refused { word, .. }) = SignIns::default().give(Harness::Pi, give, true).await
+        else {
+            panic!("pi took a gateway");
+        };
+        assert_eq!(word, refusal::NOT_FOUND);
+    }
+
+    /// The API key sets its variable. In omp, from protocol 15, it unsets the gateway it
+    /// replaces: no variable of it stays for a provider that is no longer asked for.
+    #[tokio::test]
+    async fn the_api_key_sets_its_variable_and_unsets_the_gateway_in_omp() {
+        for (harness, unsets, unset) in [
+            (Harness::Omp, true, omp_gateway::VARIABLES.to_vec()),
+            (Harness::Omp, false, Vec::new()),
+            (Harness::Pi, true, Vec::new()),
+        ] {
             let given = SignIns::default()
-                .give(harness, give_of(anthropic::WAY, KEY))
+                .give(harness, give_of(anthropic::WAY, KEY), unsets)
                 .await
                 .unwrap();
-            assert!(matches!(
-                given,
-                Given::Done { env, unset, .. }
-                    if env[anthropic::VARIABLE] == "sk-ant-api03-abc" && unset.is_empty()
-            ));
+            let Given::Done {
+                env, unset: gone, ..
+            } = given
+            else {
+                panic!("a next step");
+            };
+            assert_eq!(env[anthropic::VARIABLE], "sk-ant-api03-abc");
+            assert_eq!(gone, unset, "{} {unsets}", harness.label());
         }
     }
 

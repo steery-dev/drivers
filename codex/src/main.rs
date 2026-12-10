@@ -83,8 +83,9 @@ const UPDATE: &str = "codex update";
 
 /// The driver: the protocol it picked, Codex's home and conversations, from `initialize`,
 /// the sign-in it started that waits for its person, the runtime's hook line from the last
-/// plan (which hooks are Steery's, for the trust a person gives), and the listings it
-/// answered, to answer the next with only what changed.
+/// plan this process answered (which hooks are Steery's, for the trust a person gives; none
+/// after a restart, and [`trust::give`] then reads it from Codex's hooks), and the listings
+/// it answered, to answer the next with only what changed.
 struct Codex {
     notifier: Notifier,
     protocol: OnceLock<u32>,

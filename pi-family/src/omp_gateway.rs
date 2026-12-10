@@ -1,0 +1,402 @@
+//! A company's Claude gateway for omp: the provider that omp reads from its `models.yml`.
+//!
+//! The gateway is never `ANTHROPIC_BASE_URL`. omp sends a stored Anthropic login (OAuth
+//! `sk-ant-oat`) in place of `ANTHROPIC_API_KEY`, so that variable would send the plan
+//! token to the gateway, and omp signs the login out when the gateway refuses it. A provider
+//! of its own in `models.yml` is no such route: omp 18.22.2 lists its models from
+//! `GET <address>/v1/models`, sends the turns to `<address>/v1/messages`, and sends the
+//! gateway's key and nothing else, also where a login is stored.
+//!
+//! The runtime keeps three variables for omp ([`URL`], [`KEY`], [`HEADER`]) and gives them
+//! to the driver and to every turn on every host. The driver writes the provider from the
+//! address and the header; the key stays in its variable, which the provider names and omp
+//! reads. [`sync`] runs before the driver lists omp's models, so the list of the plan that
+//! follows a `done` holds the gateway's models, and no sign-in is asked again.
+//!
+//! omp reads a variable named in `apiKey` or a header as a variable only where it is set,
+//! and else sends the name itself as the key. The provider so names the variable as
+//! `!printenv NAME`: in an omp that Steery did not start, no variable is set, the command
+//! prints nothing, and omp sends no key and offers no gateway model.
+//!
+//! The provider sits between two comment lines in the person's own `models.yml`. A
+//! `models.yml` that the person wrote keeps every other byte; the block goes with the
+//! variables.
+
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use steery_driver_common::claude::{Accepted, Header};
+use steery_driver_common::gateway;
+
+use crate::Harness;
+
+/// The variable that holds the gateway's address.
+pub const URL: &str = "STEERY_OMP_GATEWAY_URL";
+/// The variable that holds the gateway's key. Only omp's process reads it.
+pub const KEY: &str = "STEERY_OMP_GATEWAY_KEY";
+/// The variable that holds the header of the key, by [`Header::name`].
+pub const HEADER: &str = "STEERY_OMP_GATEWAY_HEADER";
+/// The three, for an `unset`.
+pub const VARIABLES: [&str; 3] = [URL, KEY, HEADER];
+
+/// The provider's name in `models.yml`: omp names its models `claude-gateway/<id>`.
+const PROVIDER: &str = "claude-gateway";
+
+/// The comment lines around the block that this driver writes and removes.
+const BEGIN: &str = "# Steery: your company's Claude gateway. Steery writes and removes the lines up to the end mark.";
+const END: &str = "# Steery: end of your company's Claude gateway.";
+
+/// The variables of a `done` for what the gateway took.
+pub fn env(accepted: &Accepted) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        (URL.to_owned(), accepted.address.clone()),
+        (KEY.to_owned(), accepted.key.clone()),
+        (HEADER.to_owned(), accepted.header.name().to_owned()),
+    ])
+}
+
+/// The gateway that the driver's own environment names: its address and its header, where
+/// the key is set too.
+fn named() -> Option<(String, Header)> {
+    let value = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    value(KEY)?;
+    // The address that the person gave passed this check already; a variable that was set
+    // by hand may not, and is no gateway.
+    let url = gateway::address(&value(URL)?, "omp").ok()?;
+    Some((url, Header::named(&value(HEADER)?)?))
+}
+
+/// Make `models.yml` in omp's agent folder `root` say what the driver's environment says:
+/// the gateway's provider where the variables name one, else none. Nothing is done for pi,
+/// nor where omp is not installed. Why the file cannot take it, in one line, else.
+pub fn sync(harness: Harness, root: &Path) -> Result<(), String> {
+    if harness != Harness::Omp || harness.binary().is_none() {
+        return Ok(());
+    }
+    sync_with(
+        root,
+        named()
+            .as_ref()
+            .map(|(url, header)| (url.as_str(), *header)),
+    )
+}
+
+fn sync_with(root: &Path, wanted: Option<(&str, Header)>) -> Result<(), String> {
+    let block = wanted.map(|(url, header)| provider(url, header));
+    let (path, text) = file(root, block.is_some())?;
+    let Some(merged) = merged(text.as_deref().unwrap_or(""), block.as_deref())
+        .map_err(|why| format!("{} {why}", path.display()))?
+    else {
+        return Ok(());
+    };
+    let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+    match merged {
+        Merged::Remove => std::fs::remove_file(&path).map_err(fail),
+        Merged::Write(text) => {
+            std::fs::create_dir_all(root).map_err(fail)?;
+            write(&path, &text).map_err(fail)
+        }
+    }
+}
+
+/// The file omp reads its providers from, as omp finds it (`models.yml`, else
+/// `models.yaml`), and what it holds; none where there is none. omp makes a `models.yml`
+/// of a `models.json` only where it finds no `.yml`, so a new one would hide the person's
+/// own models: where only `models.json` stands, it is left alone.
+fn file(root: &Path, wanted: bool) -> Result<(PathBuf, Option<String>), String> {
+    for name in ["models.yml", "models.yaml"] {
+        let path = root.join(name);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => return Ok((path, Some(text))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    let yml = root.join("models.yml");
+    if wanted && root.join("models.json").exists() {
+        return Err(format!(
+            "{} holds your models and omp reads no other file then; move them to models.yml",
+            root.join("models.json").display()
+        ));
+    }
+    Ok((yml, None))
+}
+
+/// `text` in place of the file: the whole of it in one write that omp never reads half of,
+/// through the file that a link names. A new file is the owner's alone, as omp makes its own.
+fn write(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let temp = target.with_extension(format!("steery-{}", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)?;
+    let sent = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| match std::fs::metadata(&target) {
+            Ok(old) => std::fs::set_permissions(&temp, old.permissions()),
+            Err(_) => Ok(()),
+        })
+        .and_then(|()| std::fs::rename(&temp, &target));
+    if sent.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    sent
+}
+
+/// The provider's lines, from column 0. The key is not among them: it is a command that
+/// prints [`KEY`] where the variable is set, in the process that reads it.
+///
+/// A `bearer` key is the provider's `apiKey`, which omp sends as `Authorization: Bearer`. An
+/// `x-api-key` goes in that header alone: `auth: none` keeps omp from adding the bearer
+/// that it would send for an `apiKey`.
+fn provider(url: &str, header: Header) -> String {
+    let reference = format!("\"!printenv {KEY}\"");
+    let key = match header {
+        Header::Bearer => format!("  apiKey: {reference}\n"),
+        Header::XApiKey => format!("  auth: none\n  headers:\n    X-Api-Key: {reference}\n"),
+    };
+    format!(
+        "{PROVIDER}:\n  baseUrl: {}\n  api: anthropic-messages\n{key}  discovery:\n    type: openai-models-list\n",
+        // A JSON string is a YAML double-quoted one.
+        serde_json::to_string(url).unwrap_or_default(),
+    )
+}
+
+/// What the file is to become.
+#[derive(Debug, PartialEq, Eq)]
+enum Merged {
+    Write(String),
+    /// The file held nothing but the block.
+    Remove,
+}
+
+/// `text` with the block `provider` (none: no block), or none where it is as it should be.
+/// An error says, as the end of a line, why the file cannot take the block: the person's
+/// own file is then left as it is.
+fn merged(text: &str, provider: Option<&str>) -> Result<Option<Merged>, String> {
+    let mut lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let at = |mark: &str| lines.iter().position(|line| line.trim() == mark);
+    let had = match (at(BEGIN), at(END)) {
+        (Some(begin), Some(end)) if begin < end => {
+            lines.drain(begin..=end);
+            true
+        }
+        (None, None) => false,
+        _ => return Err("has half of Steery's gateway block; remove its comment lines".into()),
+    };
+    let Some(provider) = provider else {
+        return Ok(match (had, lines.iter().all(|line| bare(line))) {
+            (false, _) => None,
+            (true, true) => Some(Merged::Remove),
+            (true, false) => Some(Merged::Write(lines.concat())),
+        });
+    };
+    // The provider's lines `indent` columns in.
+    let indented = |indent: usize| -> String {
+        provider
+            .lines()
+            .map(|line| format!("{}{line}\n", " ".repeat(indent)))
+            .collect()
+    };
+    let mut out: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
+    let flow = |line: &str| line.starts_with(['{', '[']);
+    if lines.iter().any(|line| flow(line)) {
+        return Err("is not a block of keys; Steery cannot add to it".into());
+    }
+    match lines.iter().position(|line| line.starts_with("providers:")) {
+        Some(at) => {
+            let rest = lines[at]["providers:".len()..].trim();
+            if !rest.is_empty() && !rest.starts_with('#') {
+                return Err("has `providers` in a form that Steery cannot add to".into());
+            }
+            let children = lines[at + 1..]
+                .iter()
+                .take_while(|line| bare(line) || line.starts_with([' ', '\t']))
+                .filter(|line| !bare(line));
+            let indent = children
+                .clone()
+                .next()
+                .map_or(2, |line| line.len() - line.trim_start().len());
+            let mine = format!("{}{PROVIDER}:", " ".repeat(indent));
+            if children.clone().any(|line| line.trim_end() == mine) {
+                return Err(format!("has a provider named {PROVIDER} of its own"));
+            }
+            if !out[at].ends_with('\n') {
+                out[at].push('\n');
+            }
+            let pad = " ".repeat(indent);
+            out.insert(
+                at + 1,
+                format!("{pad}{BEGIN}\n{}{pad}{END}\n", indented(indent)),
+            );
+        }
+        None => {
+            if lines
+                .iter()
+                .any(|line| line.starts_with(&format!("{PROVIDER}:")))
+            {
+                return Err(format!("has a key named {PROVIDER} of its own"));
+            }
+            if let Some(last) = out.last_mut()
+                && !last.ends_with('\n')
+            {
+                last.push('\n');
+            }
+            out.push(format!("{BEGIN}\nproviders:\n{}{END}\n", indented(2)));
+        }
+    }
+    let merged = out.concat();
+    Ok((merged != text).then_some(Merged::Write(merged)))
+}
+
+/// Whether `line` says nothing to YAML: blank, or a comment.
+fn bare(line: &str) -> bool {
+    let line = line.trim();
+    line.is_empty() || line.starts_with('#')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const URL_GIVEN: &str = "https://gw.example.com/anthropic";
+
+    fn merge(text: &str, header: Header) -> String {
+        match merged(text, Some(&provider(URL_GIVEN, header))).unwrap() {
+            Some(Merged::Write(merged)) => merged,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The `done` gives omp's variables, and the provider names the key's variable: the
+    /// key itself is in no line that is written.
+    #[test]
+    fn the_key_is_in_the_variable_and_never_in_the_file() {
+        let accepted = Accepted {
+            address: URL_GIVEN.into(),
+            key: "gw-secret-key-0123".into(),
+            header: Header::XApiKey,
+            line: String::new(),
+        };
+        let env = env(&accepted);
+        assert_eq!(env[KEY], "gw-secret-key-0123");
+        assert_eq!(env[URL], URL_GIVEN);
+        assert_eq!(env[HEADER], "x-api-key");
+        assert!(!env.contains_key("ANTHROPIC_BASE_URL"));
+        assert!(!env.contains_key("ANTHROPIC_AUTH_TOKEN"));
+        for header in [Header::Bearer, Header::XApiKey] {
+            let file = merge("", header);
+            assert!(!file.contains("gw-secret"), "{file}");
+            assert!(file.contains(&format!("!printenv {KEY}")), "{file}");
+            assert!(
+                file.contains(&format!("baseUrl: \"{URL_GIVEN}\"")),
+                "{file}"
+            );
+        }
+    }
+
+    /// A bearer key is omp's `apiKey`; an `x-api-key` is its own header with no bearer
+    /// beside it.
+    #[test]
+    fn the_header_of_the_key_is_the_header_omp_sends() {
+        let bearer = merge("", Header::Bearer);
+        assert!(bearer.contains("  apiKey:"), "{bearer}");
+        assert!(!bearer.contains("X-Api-Key"), "{bearer}");
+        let x = merge("", Header::XApiKey);
+        assert!(x.contains("auth: none"), "{x}");
+        assert!(x.contains("X-Api-Key:"), "{x}");
+        assert!(!x.contains("apiKey"), "{x}");
+    }
+
+    /// The person's own file keeps every byte, under the indent it uses, and is as it was
+    /// once the block goes.
+    #[test]
+    fn a_models_yml_of_the_person_is_kept_byte_for_byte() {
+        let own = "# my models\nproviders:\n    local:\n        baseUrl: http://localhost:11434\n\n# more\nother: 1\n";
+        let with = merge(own, Header::Bearer);
+        assert!(
+            with.contains("providers:\n    "),
+            "the block follows `providers:`: {with}"
+        );
+        assert!(
+            with.contains("    claude-gateway:\n      baseUrl"),
+            "{with}"
+        );
+        assert_eq!(
+            merged(&with, Some(&provider(URL_GIVEN, Header::Bearer))).unwrap(),
+            None,
+            "a second sync changes nothing"
+        );
+        assert_eq!(
+            merged(&with, None).unwrap(),
+            Some(Merged::Write(own.to_owned()))
+        );
+        // Another header takes the block's place.
+        let other = merge(&with, Header::XApiKey);
+        assert_eq!(other.matches("claude-gateway:").count(), 1, "{other}");
+        assert!(other.contains("X-Api-Key"), "{other}");
+    }
+
+    /// A file that has no `providers` gets them at its end; one that held only the block is
+    /// removed with it.
+    #[test]
+    fn a_file_made_for_the_block_goes_with_it() {
+        let with = merge("other: 1", Header::Bearer);
+        assert!(with.starts_with("other: 1\n# Steery"), "{with}");
+        assert!(with.contains("\nproviders:\n  claude-gateway:\n"), "{with}");
+        let without = merged(&with, None).unwrap();
+        assert_eq!(without, Some(Merged::Write("other: 1\n".to_owned())));
+        let alone = merge("", Header::Bearer);
+        assert_eq!(merged(&alone, None).unwrap(), Some(Merged::Remove));
+        assert_eq!(merged("other: 1\n", None).unwrap(), None);
+    }
+
+    /// A file that Steery cannot add to is refused in one line, and not changed.
+    #[test]
+    fn a_file_that_cannot_take_the_block_is_refused() {
+        let own = format!("providers:\n  {PROVIDER}:\n    baseUrl: http://x\n");
+        for text in [
+            "providers: {}\n",
+            "{\"providers\": {}}",
+            own.as_str(),
+            format!("{BEGIN}\nproviders:\n").as_str(),
+        ] {
+            assert!(
+                merged(text, Some(&provider(URL_GIVEN, Header::Bearer))).is_err(),
+                "{text}"
+            );
+        }
+    }
+
+    /// On disk: a new file is the owner's alone, and what a link names is written through.
+    #[test]
+    fn the_file_is_written_whole_and_removed_with_the_variables() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("omp-gateway-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        sync_with(&root, Some((URL_GIVEN, Header::Bearer))).unwrap();
+        let path = root.join("models.yml");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("openai-models-list")
+        );
+        sync_with(&root, None).unwrap();
+        assert!(!path.exists());
+        // Only `models.json` stands: omp would not read the file that a sync made.
+        std::fs::write(root.join("models.json"), "{}").unwrap();
+        assert!(sync_with(&root, Some((URL_GIVEN, Header::Bearer))).is_err());
+        assert!(!path.exists());
+        assert!(sync_with(&root, None).is_ok());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

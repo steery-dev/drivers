@@ -271,7 +271,7 @@ async fn release(binary: &Path) -> Option<String> {
 /// One hook as `hooks/list` names it.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Listed {
+pub(crate) struct Listed {
     key: String,
     #[serde(default)]
     command: Option<String>,
@@ -291,16 +291,17 @@ pub(crate) struct SteeryHooks {
     pub untrusted: Vec<(String, String)>,
 }
 
+/// Steery's hooks, where `hook` is the runtime's hook line of the plan.
 pub(crate) async fn steery_hooks(
     binary: &Path,
     root: &Path,
     hook: &str,
 ) -> Result<SteeryHooks, String> {
-    let trusted = match std::fs::read(root.join("config.toml")) {
-        Ok(bytes) => trusted(&bytes)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-        Err(e) => return Err(e.to_string()),
-    };
+    steery_hooks_in(&listed_hooks(binary, root).await?, root, hook)
+}
+
+/// Every hook that Codex's own app server in Codex's home `root` lists.
+pub(crate) async fn listed_hooks(binary: &Path, root: &Path) -> Result<Vec<Listed>, String> {
     let cwd = root.parent().unwrap_or(root).to_owned();
     let listed = tokio::time::timeout(LIST_WITHIN, async {
         let mut command = steery_driver_common::program::helper(binary);
@@ -326,9 +327,45 @@ pub(crate) async fn steery_hooks(
             .unwrap_or_default(),
         );
     }
-    let carried = carried(&hooks, &trusted, hook);
-    let untrusted = untrusted(&hooks, &carried, hook);
+    Ok(hooks)
+}
+
+/// Steery's hooks among `hooks`, which Codex listed: those that run `hook`.
+pub(crate) fn steery_hooks_in(
+    hooks: &[Listed],
+    root: &Path,
+    hook: &str,
+) -> Result<SteeryHooks, String> {
+    let trusted = match std::fs::read(root.join("config.toml")) {
+        Ok(bytes) => trusted(&bytes)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(e) => return Err(e.to_string()),
+    };
+    let carried = carried(hooks, &trusted, hook);
+    let untrusted = untrusted(hooks, &carried, hook);
     Ok(SteeryHooks { carried, untrusted })
+}
+
+/// The runtime's hook line, read back from the hooks that Codex lists: the one command that
+/// every hook of Steery's runs (`<steery> hook codex <event> || true`, as [`command`] writes
+/// it). A driver that started after the plan that wrote them was not given the line again.
+/// None where Codex lists no such hook; an error where they run more than one line, and the
+/// driver cannot tell which the runtime means now.
+pub(crate) fn written_hook(hooks: &[Listed]) -> Result<Option<String>, String> {
+    let mut lines = std::collections::BTreeSet::new();
+    for command in hooks.iter().filter_map(|listed| listed.command.as_deref()) {
+        let Some(rest) = command.strip_suffix(" || true") else {
+            continue;
+        };
+        lines.extend(hooks::events().filter_map(|event| {
+            let line = rest.strip_suffix(event)?.strip_suffix(' ')?;
+            line.ends_with(" hook codex").then(|| line.to_owned())
+        }));
+    }
+    match lines.len() {
+        0 | 1 => Ok(lines.pop_first()),
+        _ => Err("Steery's hooks in Codex run `steery` from more than one place".into()),
+    }
 }
 
 fn result_places(listed: &Value) -> impl Iterator<Item = &Value> {
@@ -589,5 +626,67 @@ mod tests {
             "/usr/local/bin/notify hook codex Stop || true",
             HOOK
         ));
+    }
+
+    /// 2026-12-10 18:57: a driver that restarted after its plan had no hook line, so the
+    /// person's answer to the hooks card was refused. The line that the hooks Codex lists
+    /// carry names the same hooks as the plan's line does, and no other tool's.
+    #[test]
+    fn the_hook_line_is_read_back_from_the_hooks_codex_lists() {
+        let listed = [
+            hook("pre_tool_use:0:0", "/usr/local/bin/dcg", "sha256:c", "trusted"),
+            hook(
+                "pre_tool_use:1:0",
+                &format!("{HOOK} PreToolUse || true"),
+                "sha256:a",
+                "untrusted",
+            ),
+            hook(
+                "stop:0:0",
+                &format!("{HOOK} Stop || true"),
+                "sha256:b",
+                "modified",
+            ),
+            hook(
+                "stop:1:0",
+                "/usr/local/bin/notify hook other Stop || true",
+                "sha256:d",
+                "untrusted",
+            ),
+        ];
+        let read = written_hook(&listed).unwrap().expect("a line");
+        assert_eq!(read, HOOK);
+        let by_plan = untrusted(&listed, &[], HOOK);
+        assert_eq!(untrusted(&listed, &[], &read), by_plan);
+        assert_eq!(by_plan.len(), 2, "{by_plan:?}");
+        // An event is read whole: `Stop` is not read out of `SubagentStop`.
+        let sub = [hook(
+            "x:0:0",
+            &format!("{HOOK} SubagentStop || true"),
+            "sha256:e",
+            "untrusted",
+        )];
+        assert_eq!(written_hook(&sub).unwrap(), None);
+        assert_eq!(written_hook(&listed[..1]).unwrap(), None);
+    }
+
+    /// Hooks of Steery from two places: the driver cannot tell which is current.
+    #[test]
+    fn hooks_from_two_steery_commands_are_no_one_line() {
+        let listed = [
+            hook(
+                "stop:0:0",
+                &format!("{HOOK} Stop || true"),
+                "sha256:a",
+                "untrusted",
+            ),
+            hook(
+                "stop:1:0",
+                "/opt/old/steery hook codex Stop || true",
+                "sha256:b",
+                "untrusted",
+            ),
+        ];
+        assert!(written_hook(&listed).is_err());
     }
 }
