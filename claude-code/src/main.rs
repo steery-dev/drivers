@@ -16,6 +16,7 @@ mod events;
 mod hooks;
 mod live;
 mod mcp;
+mod quota;
 mod registry;
 mod says;
 mod setup;
@@ -81,8 +82,9 @@ const TRANSCRIPT: &str = "One JSON record on each line. `user` and `assistant` r
 
 /// The driver: where Claude Code is, from `initialize`, the last listing of its background
 /// sessions, the sign-ins it started that wait for their code, the says it gave live
-/// sessions, where it says how live sessions stand ([`state`]), and the listings of its
-/// conversations it answered, to answer the next with only what changed.
+/// sessions, where it says how live sessions stand ([`state`]), the listings of its
+/// conversations it answered, to answer the next with only what changed, and the newest
+/// refusal for quota that it read in a conversation ([`quota`]).
 struct ClaudeCode {
     place: OnceLock<Place>,
     listing: drive::Listing,
@@ -90,6 +92,7 @@ struct ClaudeCode {
     says: Arc<says::Says>,
     notifier: Notifier,
     changes: steery_sdk::listing::Changes,
+    refusals: steery_driver_common::quota::Refusals,
 }
 
 /// The protocol the driver picked, the person's home, the runtime's config folder, and
@@ -110,6 +113,7 @@ impl ClaudeCode {
             says: Arc::default(),
             notifier,
             changes: steery_sdk::listing::Changes::default(),
+            refusals: steery_driver_common::quota::Refusals::default(),
         }
     }
 
@@ -152,15 +156,14 @@ pub(crate) async fn blocking<T: Send + 'static>(
 
 impl Program for ClaudeCode {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_driver_common::program::protocol_track_external(
-            &params.protocol,
-            |offered| {
+        let protocol = steery_driver_common::program::protocol_quota(&params.protocol, |offered| {
+            steery_driver_common::program::protocol_track_external(offered, |offered| {
                 steery_driver_common::program::protocol_call_error(
                     offered,
                     steery_driver_common::program::protocol_signed_in_at,
                 )
-            },
-        )
+            })
+        })
         .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
         let store = root(&params.home).map(|root| Arc::new(transcripts::Store::new(root)));
         let place = Place {
@@ -238,6 +241,7 @@ impl Program for ClaudeCode {
             method::SESSIONS_LOCATE => result(steery_driver_common::wire::sanitize_located(self.store()?.locate(given(params)?)?)),
             method::SESSIONS_READ => {
                 let mut read = self.store()?.read(given(params)?)?;
+                self.refusals.note(&read.events, quota::counts);
                 // A runtime on an older protocol rejects a field it does not know.
                 let protocol = self.place()?.protocol;
                 for event in &mut read.events {
@@ -278,6 +282,10 @@ impl Program for ClaudeCode {
                 let _: wire::Empty = given(params)?;
                 let place = self.place()?;
                 result(drive::models(&place.home, self.root()?, place.protocol).await)
+            }
+            method::QUOTA if steery_driver_common::program::quota(self.place()?.protocol) => {
+                let _: wire::Empty = given(params)?;
+                result(quota::read(self.root()?, &self.refusals).await?)
             }
             method::START => result(drive::start(
                 self.store()?,

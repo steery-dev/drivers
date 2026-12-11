@@ -14,6 +14,8 @@ mod harness;
 mod hooks;
 mod mcp;
 mod models;
+mod omp_gateway;
+mod quota;
 mod setup;
 mod sign_in;
 mod transcripts;
@@ -37,7 +39,8 @@ pub async fn serve(harness: Harness) -> std::io::Result<()> {
 
 /// The driver: the harness it speaks for, where that keeps everything, from
 /// `initialize`, the models it listed last, the sign-in it started that waits for its
-/// person, and the listings it answered, to answer the next with only what changed.
+/// person, the listings it answered, to answer the next with only what changed, and the
+/// newest refusal for quota that it read in a conversation ([`quota`]).
 struct Driver {
     harness: Harness,
     place: OnceLock<Place>,
@@ -46,6 +49,7 @@ struct Driver {
     listed_none: Known,
     sign_ins: sign_in::SignIns,
     changes: steery_sdk::listing::Changes,
+    refusals: steery_driver_common::quota::Refusals,
 }
 
 /// The protocol the driver picked, the person's home, the runtime's config folder, and the
@@ -66,6 +70,7 @@ impl Driver {
             listed_none: Known::new(),
             sign_ins: sign_in::SignIns::default(),
             changes: steery_sdk::listing::Changes::default(),
+            refusals: steery_driver_common::quota::Refusals::default(),
         }
     }
 
@@ -98,15 +103,14 @@ impl Driver {
 
 impl Program for Driver {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_driver_common::program::protocol_track_external(
-            &params.protocol,
-            |offered| {
+        let protocol = steery_driver_common::program::protocol_quota(&params.protocol, |offered| {
+            steery_driver_common::program::protocol_track_external(offered, |offered| {
                 steery_driver_common::program::protocol_call_error(
                     offered,
                     steery_driver_common::program::protocol_words,
                 )
-            },
-        )
+            })
+        })
         .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
         let harness = self.harness;
         let _ = self.place.set(Place {
@@ -122,6 +126,9 @@ impl Program for Driver {
         });
         self.changes.picked(self.place()?.protocol);
         if let Ok(store) = self.store() {
+            // omp lists its models from this file, so the file is first. A file that cannot
+            // take the gateway is said in the plan.
+            let _ = omp_gateway::sync(harness, store.root());
             self.catalog.warm(harness, store.root());
         }
         Ok(wire::Initialized {
@@ -150,6 +157,11 @@ impl Program for Driver {
                 // The person asked to give the sign-in again, at protocol 15 or newer.
                 let asking =
                     steery_driver_common::program::asks(place.protocol, &asked.ask, sign_in::NEED);
+                // The gateway's provider is in omp's file before omp is asked what it lists.
+                let unsynced = self
+                    .store()
+                    .ok()
+                    .and_then(|store| omp_gateway::sync(harness, store.root()).err());
                 // Whether the harness lists no model, asked beside the plan: only where the
                 // protocol has needs and the harness has a folder.
                 let lacking = async {
@@ -166,6 +178,9 @@ impl Program for Driver {
                     lacking,
                 );
                 let mut planned = planned?;
+                planned.notes.extend(unsynced.map(|why| {
+                    format!("Steery could not add your company's gateway to omp: {why}.")
+                }));
                 if planned.found.is_some() {
                     planned
                         .needs
@@ -176,7 +191,11 @@ impl Program for Driver {
             method::NEEDS_GIVE if self.place()?.protocol >= NEEDS => {
                 let given = self
                     .sign_ins
-                    .give(harness, steery_sdk::params(params)?)
+                    .give(
+                        harness,
+                        steery_sdk::params(params)?,
+                        self.place()?.protocol >= steery_sdk::ASK,
+                    )
                     .await?;
                 // The sign-in is done: the next ask with no answer plans no need again.
                 if matches!(given, wire::harness::Given::Done { .. }) {
@@ -197,11 +216,13 @@ impl Program for Driver {
             method::SESSIONS_LOCATE => result(steery_driver_common::wire::sanitize_located(self.store()?.locate(steery_sdk::params(params)?)?)),
             method::SESSIONS_READ => {
                 let mut read = self.store()?.read(steery_sdk::params(params)?)?;
+                self.refusals.note(&read.events, steery_driver_common::quota::is_quota);
                 self.older(&mut read.events)?;
                 result(read)
             }
             method::SESSIONS_FOLD => {
                 let mut fold = self.store()?.fold(steery_sdk::params(params)?)?;
+                self.refusals.note(&fold.events, steery_driver_common::quota::is_quota);
                 self.older(&mut fold.events)?;
                 result(fold)
             }
@@ -223,6 +244,13 @@ impl Program for Driver {
                 result(
                     self.catalog
                         .list(harness, &place.home, self.store()?.root())
+                        .await?,
+                )
+            }
+            method::QUOTA if steery_driver_common::program::quota(self.place()?.protocol) => {
+                let _: wire::Empty = steery_sdk::params(params)?;
+                result(
+                    quota::read(harness, self.store()?.root(), &self.catalog, &self.refusals)
                         .await?,
                 )
             }
