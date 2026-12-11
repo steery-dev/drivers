@@ -49,7 +49,8 @@ pub async fn models() -> Models {
     Models {
         models: vec![Model {
             provider: Some(PROVIDER.into()),
-            label: Some(format!("{model} (plots & simplifies; {} sketches)", SKETCHER.model())),
+            // Steery keeps a model's label to 64 characters: the defaults read 45.
+            label: Some(format!("{model} ({} sketches)", SKETCHER.model())),
             model,
             thinking: Vec::new(),
             cost: None,
