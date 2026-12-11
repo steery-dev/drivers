@@ -28,8 +28,10 @@
 //! the options it saved and starts a copy for any flag beside it, so the job goes on with
 //! the settings, hooks and variables its first launch gave it, and a pick it would not run
 //! is refused first. A `continue` never starts beside a session that is in the
-//! conversation: Claude Code would start a copy. One already there is refused before
-//! anything starts, and a copy Claude Code started anyway, for any reason it has for one
+//! conversation: Claude Code would start a copy. One whose process holds it is refused
+//! before anything starts; a background job Claude Code itself still lists running with no
+//! process behind it is ended through `claude stop` first ([`Kept::of`]), and the
+//! conversation goes on. A copy Claude Code started anyway, for any reason it has for one
 //! ([`agents::COPIED`]), is stopped and removed at once, and the turn refused in Claude
 //! Code's own words. Claude refuses a background session in a folder the person has not
 //! trusted in Claude, as it would at their own terminal.
@@ -760,20 +762,28 @@ impl Kept {
     /// process in the conversation now holds it, and is refused: the registry names a live
     /// one, or `claude agents` lists a session in it with a process behind it (one stopped
     /// keeps its row with no process, and holds nothing), and Claude Code would start a
-    /// copy beside it.
+    /// copy beside it. A background job Claude Code itself counts as running with no
+    /// process behind its row ([`agents::processless_job`]) holds nothing this driver can
+    /// see or stop otherwise, and Claude Code would start a copy beside it too: it is ended
+    /// through `claude stop` first, and the conversation goes on once Claude Code no longer
+    /// lists it running; where it still does after [`STOPPED_WITHIN`], the turn is refused.
     async fn of(
         binary: &Path,
         root: &Path,
         registry: &Path,
         id: &str,
     ) -> Result<Option<Self>, String> {
-        let running = crate::registry::live(registry, id).is_some()
-            || agents::agents(binary).await?.iter().any(|entry| {
+        let listed = agents::agents(binary).await?;
+        let held = crate::registry::live(registry, id).is_some()
+            || listed.iter().any(|entry| {
                 entry.get("sessionId").and_then(Value::as_str) == Some(id)
                     && entry.get("pid").and_then(Value::as_u64).is_some()
             });
-        if running {
+        if held {
             return Err(format!("session {id} {}", RUNNING[0]));
+        }
+        if let Some(stuck) = agents::processless_job(&listed, id) {
+            stop_processless(binary, id, stuck).await?;
         }
         let job = id.get(..8).unwrap_or(id);
         let Some(state) = std::fs::read(root.join("jobs").join(job).join("state.json"))
@@ -890,9 +900,39 @@ impl Kept {
     }
 }
 
-/// Remove an already-stopped background job (`claude rm <job>`) so the same conversation
-/// can be resumed with fresh `--model`, `--effort`, or `--add-dir` flags. Fails if `claude
-/// rm` refuses (for instance if a process started in the job concurrently).
+/// How long a background job Claude Code counts as running with no process behind it has
+/// to leave the listing's running rows after `claude stop` ([`Kept::of`]). Each listing
+/// takes Claude Code about a second.
+const STOPPED_WITHIN: Duration = Duration::from_secs(10);
+
+/// End job `stuck`, which Claude Code lists running conversation `id` with no process
+/// behind it, through `claude stop`, and wait until Claude Code no longer lists a turn
+/// running in `id`. Refused in Claude Code's own words for a running session
+/// (`harness-busy`) where it does not end.
+async fn stop_processless(binary: &Path, id: &str, stuck: &str) -> Result<(), String> {
+    let busy = |why: String| format!("session {id} {} (job {stuck}): {why}", RUNNING[0]);
+    agents::stop(binary, stuck, agents::ASKED_WITHIN)
+        .await
+        .map_err(busy)?;
+    let by = tokio::time::Instant::now() + STOPPED_WITHIN;
+    loop {
+        if !agents::active(&agents::agents(binary).await?, id) {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= by {
+            return Err(busy(format!(
+                "Claude Code still lists it running {} s after `claude stop {stuck}`",
+                STOPPED_WITHIN.as_secs()
+            )));
+        }
+        tokio::time::sleep(FOLLOW_EVERY).await;
+    }
+}
+
+/// Remove a stopped background job (`claude rm <job>`): a kept job, so the same
+/// conversation can be resumed with fresh `--model`, `--effort`, or `--add-dir` flags, or
+/// a copy nobody asked for ([`discard`]). Fails if `claude rm` refuses (for instance if a
+/// process started in the job concurrently).
 async fn remove(binary: &Path, job: &str) -> Result<(), String> {
     let out = agents::said(binary, &["rm", job], agents::ASKED_WITHIN).await?;
     if out.status.success() {
@@ -905,15 +945,11 @@ async fn remove(binary: &Path, job: &str) -> Result<(), String> {
 /// Stop and remove a background session nobody asked for: `claude stop`, then `claude
 /// rm`. What it could not do goes to standard error.
 async fn discard(binary: &Path, job: &str) {
-    for verb in ["stop", "rm"] {
-        match agents::said(binary, &[verb, job], agents::ASKED_WITHIN).await {
-            Ok(out) if out.status.success() => {}
-            Ok(out) => eprintln!(
-                "`claude {verb} {job}` did not discard the copy: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
-            Err(error) => eprintln!("`claude {verb} {job}` did not discard the copy: {error}"),
-        }
+    if let Err(why) = agents::stop(binary, job, agents::ASKED_WITHIN).await {
+        eprintln!("{why}: the copy {job} may still run");
+    }
+    if let Err(why) = remove(binary, job).await {
+        eprintln!("{why}: the copy {job} is still listed");
     }
 }
 
@@ -936,22 +972,16 @@ async fn halt(binary: &Path, root: &Path, job: Option<&String>, signal: &str) ->
         .and_then(|session| u32::try_from(session.pid).ok())
         .map(steery_driver_common::kernel::descendants)
         .unwrap_or_default();
-    match agents::said(binary, &["stop", job], HALT_WITHIN).await {
-        Ok(out) if out.status.success() => {
+    match agents::stop(binary, job, HALT_WITHIN).await {
+        Ok(()) => {
             let ended = crate::drive::end_left(&running, deadline).await;
             format!(
                 "{signal} stopped the turn. `claude stop {job}` ended its background \
                  session{ended}"
             )
         }
-        Ok(out) => format!(
-            "{signal} stopped the turn. `claude stop {job}` did not end its background session: \
-             {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ),
-        Err(error) => format!(
-            "{signal} stopped the turn. `claude stop {job}` did not end its background session: \
-             {error}"
+        Err(why) => format!(
+            "{signal} stopped the turn. Its background session {job} did not end: {why}"
         ),
     }
 }
@@ -1722,6 +1752,42 @@ mod tests {
         let last: Value =
             serde_json::from_str(String::from_utf8(out).unwrap().lines().last().unwrap()).unwrap();
         assert_eq!(last["settled"]["state"], "done", "{last}");
+
+        // A job Claude Code still lists running with no process behind it (2.1.317, a
+        // turn into `12fd613a` started a copy 17 times) is ended through `claude stop`
+        // first, and the conversation goes on in it.
+        let stuck = format!(
+            r#"[{{"id":"0199a1b2","kind":"background","sessionId":"{session}","state":"working","status":"busy"}}]"#
+        );
+        crate::tests::stand_in(
+            &binary,
+            &format!(
+                "#!/bin/sh\ncase \"$1\" in\n  agents) if grep -qx 'stop 0199a1b2' '{d}/discarded'; then printf '%s\\n' '{woken}'; else printf '%s\\n' '{stuck}'; fi ;;\n  --bg) echo \"$*\" >> '{d}/launched'; printf '%s\\n' 'backgrounded · 0199a1b2' ;;\n  stop|rm) echo \"$1 $2\" >> '{d}/discarded' ;;\nesac\n",
+                d = dir.path().display()
+            ),
+        );
+        let mut out = Vec::new();
+        follow(
+            &same,
+            dir.path(),
+            dir.path(),
+            false,
+            "go",
+            &Default::default(),
+            &mut out,
+        )
+        .await
+        .expect("the stuck job is stopped, then woken");
+        assert_eq!(discarded().lines().last(), Some("stop 0199a1b2"));
+        assert_eq!(
+            launches().lines().last(),
+            Some(format!("--bg --resume {session} -- go").as_str()),
+            "the conversation goes on, no copy"
+        );
+        let last: Value =
+            serde_json::from_str(String::from_utf8(out).unwrap().lines().last().unwrap()).unwrap();
+        assert_eq!(last["settled"]["state"], "done", "{last}");
+        crate::tests::stand_in(&binary, &script(&woken, "backgrounded · 0199a1b2"));
 
         // On a non-worktree stopped job, picking another model, effort, default effort,
         // thinking-only change, or `--reads` discards the stopped job (`claude rm`) and

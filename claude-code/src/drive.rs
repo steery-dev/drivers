@@ -375,16 +375,9 @@ pub async fn stop(root: &Path, store: &Store, says: &Says, stop: Stop) -> Result
         .ok_or_else(|| Error::refused(refusal::NO_BINARY, "claude is not installed here"))?;
     let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
     let running = steery_driver_common::kernel::descendants(job.pid);
-    let out = agents::said(&binary, &["stop", &job.job], left())
+    agents::stop(&binary, &job.job, left())
         .await
         .map_err(refused)?;
-    if !out.status.success() {
-        return Err(refused(format!(
-            "`claude stop {}`: {}",
-            job.job,
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
     loop {
         let registered = registry::strict_one(&dir, &job.session).map_err(refused)?;
         let listed = tokio::time::timeout(left(), agents::agents(&binary))
