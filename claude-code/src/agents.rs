@@ -243,15 +243,48 @@ pub fn refusal_of(said: &str) -> &'static str {
     }
 }
 
-/// Whether a listing names a session in `session` that runs a turn: `working`, or
-/// `blocked` on a dialog mid-turn.
+/// Whether Claude Code counts a background session's row as running a turn: `working`,
+/// or `blocked` on a dialog mid-turn. Its own word, whether or not a process stands
+/// behind the row.
+fn runs(entry: &Value) -> bool {
+    match entry.get("state").and_then(Value::as_str) {
+        Some("working") => true,
+        Some("blocked") => entry.get("status").and_then(Value::as_str) == Some("waiting"),
+        _ => false,
+    }
+}
+
+/// Whether a listing names a session in `session` that runs a turn ([`runs`]).
 pub fn active(listed: &[Value], session: &str) -> bool {
     listed.iter().any(|entry| {
-        entry.get("sessionId").and_then(Value::as_str) == Some(session)
-            && (entry.get("state").and_then(Value::as_str) == Some("working")
-                || entry.get("state").and_then(Value::as_str) == Some("blocked")
-                    && entry.get("status").and_then(Value::as_str) == Some("waiting"))
+        entry.get("sessionId").and_then(Value::as_str) == Some(session) && runs(entry)
     })
+}
+
+/// The job of the background session a listing names in `session` that Claude Code
+/// counts as running a turn ([`runs`]), with no process behind its row: Claude Code
+/// 2.1.317 kept such a row running after its process was gone, and started a copy for
+/// every `--bg --resume` of the conversation beside it. Only a background job of this
+/// conversation (`kind: background`, its short `id`) is named.
+pub fn processless_job<'a>(listed: &'a [Value], session: &str) -> Option<&'a str> {
+    listed
+        .iter()
+        .filter(|entry| named(entry).as_deref() == Some(session))
+        .filter(|entry| entry.get("pid").and_then(Value::as_u64).is_none() && runs(entry))
+        .find_map(|entry| entry.get("id").and_then(Value::as_str))
+}
+
+/// `claude stop <job>` within `within`: ends background session `job` and keeps its
+/// conversation. The one way this driver stops a background session.
+pub async fn stop(binary: &Path, job: &str, within: Duration) -> Result<(), String> {
+    let out = said(binary, &["stop", job], within).await?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "`claude stop {job}` failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    ))
 }
 
 /// What a listing and the registry say `session` is doing: `Some(true)` a turn runs,
@@ -291,11 +324,10 @@ pub fn execution(
     // cannot honestly say, and which stays uncertain.
     let processless =
         first.get("pid").and_then(Value::as_u64).is_none() && owner.is_none() && unheld;
+    if runs(first) {
+        return Some(true);
+    }
     match first.get("state").and_then(Value::as_str) {
-        Some("working") => Some(true),
-        Some("blocked") if first.get("status").and_then(Value::as_str) == Some("waiting") => {
-            Some(true)
-        }
         Some("blocked" | "done" | "failed") if exact_owner || processless => Some(false),
         _ => None,
     }
