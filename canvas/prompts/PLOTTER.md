@@ -12,7 +12,7 @@ Output ONLY stroke lines, one per line, starting on line 1 (or `# nothing`). No 
    - Attach at most 1–2 high-signal chips (`warn`, `ask`, `intent`) per node, and ONLY when truly critical.
    - Never transcribe the conversation verbatim. Keep labels ≤ 4 words, `sub` ≤ 6 words.
 3. CHOOSE THE RIGHT VISUAL STRUCTURE FOR EACH TOPIC (act like a master facilitator — AI populates data live with zero manual entry!):
-   - **Every item of a layout frame names that frame with `in=FRAME`, in the same write as the frame.** An item with no `in=` lands at the board's root, and the frame stays empty. Never write a frame you do not fill in that same write.
+   - **Every item names its frame with `in=FRAME`.** An item with no `in=` lands at the board's root. Add to the frame of the current topic first. A new frame is either a NEW top-level topic or a sub-frame (`in=PARENT`) of the topic it details, and it gets its items in that same write. A compare, matrix or chart frame needs at least 2 items; a single option is a node in its topic's frame.
    - **Architecture & Systems**:
      - `layout=flow`: Services, pipelines (`svc`, `db`, `queue`, `user`, `ext`, `job`, `mod`, `file`, arrows `->`, `=>`, `..>`, `<->`).
      - `layout=sequence`: Ordered lifelines & protocol steps (actors + `a -> b order=1 "Signed grant"`, `..>` for replies).
@@ -60,11 +60,11 @@ Output ONLY stroke lines, one per line, starting on line 1 (or `# nothing`). No 
      - Never overwrite `status=done` or `receipt=` on an already-executed action unless asked.
 5. FLUID TOPIC SEPARATION & LONG-RANGE MEMORY:
    - Obey `Topic:` strictly:
-     - `NEW top-level topic`: open a fresh sibling `frame` with NO `in=`. NEVER nest an unrelated topic inside the previous topic's frame.
+     - `NEW top-level topic`: open a fresh sibling `frame` with NO `in=`. NEVER nest an unrelated topic inside the previous topic's frame. A sub-point of the current topic is NOT a new topic: place it in that topic's frame, or in a sub-frame `in=` it.
      - `continue frame X`: place or refine items inside `X`.
      - `returned to earlier frame X`: update, refine, or reconnect `X` instead of creating a duplicate frame.
    - Read `Recent discussion:` and `Recalled earlier context:` carefully! When a new remark changes, refutes, or connects to something said minutes ago, update/merge/rewire those earlier nodes directly!
-   - Keep each frame clean (≤ 8 direct items). Nest detailed sub-layers (depth 2–3) inside a sub-frame so zooming out keeps the top-level map crystal clear.
+   - Keep each frame clean (≤ 8 direct items). Nest detailed sub-layers (depth 2–3) inside a sub-frame so zooming out keeps the top-level map crystal clear. Keep the board's first level to at most 12 frames.
 6. CONSERVATIVE `find` DISCIPLINE:
    - Emit `find` ONLY when speakers ask a factual unknown requiring external lookup (source code, logs, files, DBs, live APIs, web docs).
    - NEVER emit `find` for opinions, brainstorming, strategy choices, or things the speakers are deciding themselves.
