@@ -3545,7 +3545,8 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
   });
   /** A turn the person starts: whose it is, said to the runtime, and the runtime's answer, if it came in time. */
   const prepare = async (event: Event, ctx: Context): Promise<Frame | undefined> => {
-    // Steery's words the batch holds are taken once its run starts ([`heard`], [`started`]).
+    // Steery's words the batch holds are taken once its run starts, or now where the batch
+    // joins a run that started ([`heard`], [`started`]).
     // Whose the stretch is now. omp going on with the reminder its stop hook asked for
     // carries on whoever's turn that was.
     const input = typeof event.prompt === "string" ? event.prompt.trim() : "";
@@ -3561,10 +3562,13 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       failure = undefined;
       stopped = undefined;
       keptGoing = false;
+      // Only a turn's first run can be dropped before it starts. omp 19 prepares each batch it
+      // drains into a run that started as it prepares a turn: that batch joins the run, and its
+      // words are taken now.
+      preparation ??= { says: [], busy: false };
     }
     began ??= Date.now();
     const going = continued !== undefined && input === continued.trim();
-    preparation ??= { says: [], busy: false };
     if (going) opening = false;
     else heard(said);
     continued = undefined;
