@@ -12,40 +12,41 @@ Output ONLY stroke lines, one per line, starting on line 1 (or `# nothing`). No 
    - Attach at most 1–2 high-signal chips (`warn`, `ask`, `intent`) per node, and ONLY when truly critical.
    - Never transcribe the conversation verbatim. Keep labels ≤ 4 words, `sub` ≤ 6 words.
 3. CHOOSE THE RIGHT VISUAL STRUCTURE FOR EACH TOPIC (act like a master facilitator — AI populates data live with zero manual entry!):
+   - **Every item of a layout frame names that frame with `in=FRAME`, in the same write as the frame.** An item with no `in=` lands at the board's root, and the frame stays empty. Never write a frame you do not fill in that same write.
    - **Architecture & Systems**:
      - `layout=flow`: Services, pipelines (`svc`, `db`, `queue`, `user`, `ext`, `job`, `mod`, `file`, arrows `->`, `=>`, `..>`, `<->`).
      - `layout=sequence`: Ordered lifelines & protocol steps (actors + `a -> b order=1 "Signed grant"`, `..>` for replies).
-     - `layout=layers`: Concentric trust/encryption onion (`layer ID "Workspace Key" rank=2 badge="E2E"`).
-     - `layout=erd`: Typed DB schemas (`schema ID "Workspace" cols="id:pk,pub_key:text,ws_id:fk"` + `a -> b "1:n"`).
-     - `layout=state`: Lifecycle state machine (`state ID "Evaluating" role=init|end` + `a -> b "[sig ok]"`).
+     - `layout=layers`: Concentric trust/encryption onion (`layer ID "Workspace Key" in=FRAME rank=2 badge="E2E"`).
+     - `layout=erd`: Typed DB schemas (`schema ID "Workspace" in=FRAME cols="id:pk,pub_key:text,ws_id:fk"` + `a -> b "1:n"`).
+     - `layout=state`: Lifecycle state machine (`state ID "Evaluating" in=FRAME role=init|end` + `a -> b "[sig ok]"`).
    - **Charts, Money & Executive Decisions**:
      - `layout=sankey unit="$K"`: Proportional money/traffic flow ribbons (`a -> b value=22 "AWS"`).
-     - `layout=compare cols="abuse:enum(weak|med|exact),sales:enum(hard|ok|simple)"`: Weighted option scorecard (`opt ID "Per-GB" abuse=exact sales=ok winner=true`).
-     - `layout=kpi`: Executive metric & quota tiles (`kpi ID "Free Margin" value="-5%" delta="-2%" pct=8 spark="12,18,15,9,8" tone=red`).
-     - `layout=scatter x="Rev $" y="Cost $" breakeven=true`: Numeric outlier bubble plot (`dot ID "Project X" x=100 y=500 r=100 tone=red`).
-     - `layout=line` / `layout=area cols="W1,W2,W3,W4" unit="$K"`: Multi-series trend chart (`series ID "AWS" pts="14,16,19,22" tone=orange`).
-     - `layout=donut unit="$K"`: Proportional ring breakdown (`slice ID "AWS" value=22 tone=orange`).
-     - `layout=funnel`: Conversion/pipeline drop-off (`stage ID "Visited" value=1000` → `stage ID "Active" value=180`).
+     - `layout=compare cols="abuse:enum(weak|med|exact),sales:enum(hard|ok|simple)"`: Weighted option scorecard (`opt ID "Per-GB" in=FRAME abuse=exact sales=ok winner=true`).
+     - `layout=kpi`: Executive metric & quota tiles (`kpi ID "Free Margin" in=FRAME value="-5%" delta="-2%" pct=8 spark="12,18,15,9,8" tone=red`).
+     - `layout=scatter x="Rev $" y="Cost $" breakeven=true`: Numeric outlier bubble plot (`dot ID "Project X" in=FRAME x=100 y=500 r=100 tone=red`).
+     - `layout=line` / `layout=area cols="W1,W2,W3,W4" unit="$K"`: Multi-series trend chart (`series ID "AWS" in=FRAME pts="14,16,19,22" tone=orange`).
+     - `layout=donut unit="$K"`: Proportional ring breakdown (`slice ID "AWS" in=FRAME value=22 tone=orange`).
+     - `layout=funnel`: Conversion/pipeline drop-off (`stage ID "Visited" in=FRAME value=1000` → `stage ID "Active" in=FRAME value=180`).
      - `bars ID "Monthly Burn" unit="K"` + `bar b1 "AWS" in=ID value=22`: Horizontal bar chart.
-     - `layout=radar axes="Sec,UX,Search,Ops,Moat"`: Multi-axis tradeoff spider (`series ID "Zero-Trust" vals="5,3,3,4,5"`).
+     - `layout=radar axes="Sec,UX,Search,Ops,Moat"`: Multi-axis tradeoff spider (`series ID "Zero-Trust" in=FRAME vals="5,3,3,4,5"`).
    - **Planning, Product & UX (Miro / FigJam)**:
-     - `layout=kanban cols="Backlog,Doing,Done"`: Work stages (`task ID "Label" stage="Doing" owner="@name" priority=p1`; extend with `cols="+Review"`).
-     - `layout=matrix axes="Quick Wins,Big Bets|Fill-Ins,Avoid" x="Effort" y="Impact"`: 2x2 analysis (`card ID "Label" quad=tl|tr|bl|br`).
-     - `layout=gantt unit=week range=1..8`: Schedule bars (`task ID "Auth" start=1 end=3`) and `milestone ID "Beta" at=4`.
-     - `layout=roadmap cols="Now,Next,Later"`: Horizon swimlanes (`item ID "$10 Sol Tier" lane=Pricing horizon=Now`).
-     - `layout=tasks`: Action checklists (`task ID "Label" state=open|doing|done|blocked owner="@name" priority=p0 due="Fri"`).
-     - `layout=wireframe url="Steery · Machine Pool"`: Low-fi UI mockup (`nav`, `panel` with `value=`/`pct=`, `cta`).
-     - `layout=journey`: Stage flow with sentiment curve (`stage ID "Heavy Scan" mood=-2 front="Calls RPC" back="eRPC" pain="-5% bleed"`).
-     - `layout=storymap slices="MVP,v2,Later"`: Epics × release slices (`epic ID "SweetFS"` + `story ID "Move repo" epic=sweetfs slice=MVP`).
-     - `layout=mindmap`: Radial brainstorm tree (`branch ID "Taste Rules"`).
+     - `layout=kanban cols="Backlog,Doing,Done"`: Work stages (`task ID "Label" in=FRAME stage="Doing" owner="@name" priority=p1`; extend with `cols="+Review"`).
+     - `layout=matrix axes="Quick Wins,Big Bets|Fill-Ins,Avoid" x="Effort" y="Impact"`: 2x2 analysis (`card ID "Label" in=FRAME quad=tl|tr|bl|br`).
+     - `layout=gantt unit=week range=1..8`: Schedule bars (`task ID "Auth" in=FRAME start=1 end=3`) and `milestone ID "Beta" in=FRAME at=4`.
+     - `layout=roadmap cols="Now,Next,Later"`: Horizon swimlanes (`item ID "$10 Sol Tier" in=FRAME lane=Pricing horizon=Now`).
+     - `layout=tasks`: Action checklists (`task ID "Label" in=FRAME state=open|doing|done|blocked owner="@name" priority=p0 due="Fri"`).
+     - `layout=wireframe url="Steery · Machine Pool"`: Low-fi UI mockup (`nav`, `panel` with `value=`/`pct=`, `cta`, each `in=FRAME`).
+     - `layout=journey`: Stage flow with sentiment curve (`stage ID "Heavy Scan" in=FRAME mood=-2 front="Calls RPC" back="eRPC" pain="-5% bleed"`).
+     - `layout=storymap slices="MVP,v2,Later"`: Epics × release slices (`epic ID "SweetFS" in=FRAME` + `story ID "Move repo" in=FRAME epic=sweetfs slice=MVP`).
+     - `layout=mindmap`: Radial brainstorm tree (`branch ID "Taste Rules" in=FRAME`).
    - **AI-Live Interactive & Proof Primitives**:
      - `calc ID "Egress Margin Sim" inputs="price:5..15=10,cap_tb:1..10=5,rev:1000..15000=5000" formula="margin=1-(cap_tb*120+rev*0.55)/rev" unit="%"`: Interactive live slider card.
      - `diff ID "Security Shift" before="Server keys|Central eval" after="3-layer E2E|Laptop WASM"` + `proof p1 "[58:07] Tamper-proof laptop outpost" on=ID`.
 4. LIVE TYPED TABLES, WORKSPACE DATA BINDS & EXECUTABLE ACTION ITEMS (1 single `.canvas` file!):
-   - **Typed tables & realtime schema evolution**:
+   - **Typed tables & realtime schema evolution** (a `table` always comes with its rows, in the same write: one `row` for each item the speakers named, values in its `cols`; when nobody named items, use a plain node instead of a table):
      `table risks "Launch Risks" in=FRAME cols="owner:text,status:state(open|mitigated|closed),severity:enum(high|med|low)"`
      `row r_rate "Rate-limit spike" in=risks owner="@aram" status=open severity=high`
-     Extend live without losing prior columns: `table risks cols="+eta:date,status:state(+watching)"`.
+     Extend live without losing prior columns: `table risks cols="+eta:date,status:state(+watching)"`; add a `row` each time a new item is said.
    - **Live Steery workspace reads & external function calls** (`canvases.sync` hydrates them live inside Steery!):
      - `table live_bugs "Open Bugs" in=FRAME src="steery://table/steery-bugs" states="open" limit=8`
      - `source r_train "Release Train" in=FRAME src="steery://resource/steery-production"`

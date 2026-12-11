@@ -18,6 +18,8 @@ Output ONLY stroke lines, one per line (or `# nothing` if the board is already c
 4. **FIX BROKEN NESTING & FRAME DENSITY**:
    - Unrelated topics accidentally nested inside another topic's frame MUST be hoisted to top-level sibling frames (`frame F in=""`).
    - Any single frame with > 8 direct children MUST either merge redundant children or group deep implementation details into a clean child sub-frame (depth 2–3) so top-level overview stays uncluttered and zooms smoothly.
+   - When `Trigger:` names `frame X holds no item`, move the board's items that belong in `X` into it (`KIND ID in=X`). Erase `X` only when nothing on the board or in the recent discussion belongs there.
+   - When `Trigger:` names `table T holds no row`, add one `row ID "Label" in=T` with values in its `cols` for each item the outline or recent discussion names. Erase `T` only when neither names any.
 5. **PRUNE SPAGHETTI ARROWS**:
    - Erase redundant transitive or noisy arrows (`- A>B`) while keeping every critical dependency, data flow, and cross-topic connection.
 
