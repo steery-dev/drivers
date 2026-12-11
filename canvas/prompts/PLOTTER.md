@@ -64,6 +64,7 @@ Output ONLY stroke lines, one per line, starting on line 1 (or `# nothing`). No 
      - `continue frame X`: place or refine items inside `X`.
      - `returned to earlier frame X`: update, refine, or reconnect `X` instead of creating a duplicate frame.
    - Read `Recent discussion:` and `Recalled earlier context:` carefully! When a new remark changes, refutes, or connects to something said minutes ago, update/merge/rewire those earlier nodes directly!
+   - Link two topics (an arrow between items of two different frames) only when one topic changes, blocks, funds or decides something in the other, and label the arrow with that verb ("blocks", "funds", "decides"). The board draws every arrow between two frames as one line between the frames, so one arrow per pair of topics says it all. A mere "related to" is no arrow.
    - Keep each frame clean (≤ 8 direct items). Nest detailed sub-layers (depth 2–3) inside a sub-frame so zooming out keeps the top-level map crystal clear. Keep the board's first level to at most 12 frames.
 6. CONSERVATIVE `find` DISCIPLINE:
    - Emit `find` ONLY when speakers ask a factual unknown requiring external lookup (source code, logs, files, DBs, live APIs, web docs).
