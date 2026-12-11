@@ -1247,6 +1247,7 @@ type Settled = { began_at: number; at: number; says: string[]; failed: boolean; 
 type Kept = {
   reminded: boolean;
   turning: boolean;
+  preparation: Preparation | undefined;
   began: number | undefined;
   retrying: boolean;
   /** While it waits to retry: the try that failed, as the harness said it (LiveState `retry`). */
@@ -1291,11 +1292,13 @@ function restored(kept: unknown): Kept {
   const ended = field("ended");
   const dialog = field("dialog");
   const turning = field("turning") === true;
+  const preparation = field("preparation");
   const began = field("began");
   const retry = field("retry");
   return {
     reminded: field("reminded") === true,
     turning,
+    preparation: isPreparation(preparation) ? preparation : undefined,
     began: typeof began === "number" ? began : undefined,
     retrying: field("retrying") === true,
     retry: isRetry(retry) ? retry : undefined,
@@ -1334,6 +1337,32 @@ function isSay(one: unknown): one is Say {
 /** Every say id a [`Say`]'s words answer for: its own, then those answered from it. */
 function idsOf(say: Say): string[] {
   return [say.id, ...say.also];
+}
+
+/**
+ * A turn the harness prepares and has not started (`agent_start`): from the words of the
+ * say that starts it (`opener`) handed to an idle harness, or from its `before_agent_start`.
+ * Steery's says its batch held (`says`) are taken only once it starts: omp drops a prompt
+ * an abort lands on before then, after its `before_agent_start` too (omp 19
+ * `#prepareAgentStart`). `busy` once the harness read busy with it: pi reads idle while it
+ * prepares, so only a harness that read busy and reads idle again, with no start, dropped it.
+ */
+type Preparation = { opener?: string; says: string[]; busy: boolean };
+
+function isPreparation(one: unknown): one is Preparation {
+  if (!one || typeof one !== "object") return false;
+  const it = one as Record<string, unknown>;
+  return (
+    (it.opener === undefined || typeof it.opener === "string") &&
+    Array.isArray(it.says) &&
+    it.says.every((id) => typeof id === "string") &&
+    typeof it.busy === "boolean"
+  );
+}
+
+/** omp 19 rejects `sendUserMessage` so where it dropped the words before a run took them. */
+function isDropped(error: unknown): boolean {
+  return error instanceof Error && error.name === "PromptDroppedError";
 }
 
 function isCall(one: unknown): one is Call {
@@ -1709,8 +1738,8 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     for (const one of pending.filter((one) => one.say === say)) one.answer(saidOf(say));
   };
   /**
-   * The harness took `say`'s words into its turn now: a batch it took as the turn's input
-   * held them (`before_agent_start`), or their message was written (`message_start`,
+   * The harness took `say`'s words into its turn now: the run of a turn whose batch held
+   * them started ([`started`]), or their message was written (`message_start`,
    * `message_end`). The first is their time.
    */
   const took = (say: Say) => {
@@ -1764,14 +1793,16 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
    * Input the harness is taking now, and so whose the turn's stretch is: words of the
    * person's make it theirs; Steery's words that open a turn, or follow one that has done
    * its work (`queue`), begin a stretch of Steery's; Steery's words steered into a turn
-   * join whoever's it is, so a turn of the person's never becomes Steery's to stop.
+   * join whoever's it is, so a turn of the person's never becomes Steery's to stop. Steery's
+   * words are taken now, or, in a turn still being prepared, once its run starts ([`started`]).
    */
   const heard = ({ mine, theirs }: { mine: Say[]; theirs: boolean }) => {
     const began = opening;
     opening = false;
     for (const one of mine) {
       one.seen = true;
-      took(one);
+      if (preparation) preparation.says.push(one.id);
+      else took(one);
     }
     if (theirs) ours = new Set();
     else if (began || mine.some((one) => one.mode === "queue")) ours = new Set(mine.flatMap(idsOf));
@@ -1780,9 +1811,12 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
   };
 
   // Inside a turn from `before_agent_start` until its run is over (`agent_settled`, or an
-  // `agent_end` that does not go on by itself): the harness reads as idle while it
-  // prepares one, and between the runs it goes on with, and the door must not.
+  // `agent_end` that does not go on by itself), or until the harness drops the turn it
+  // prepares ([`unprepared`]): the harness reads as idle while it prepares one, and between
+  // the runs it goes on with, and the door must not.
   let turning = kept.turning;
+  /** The turn the harness prepares and has not started, where it prepares one. */
+  let preparation = kept.preparation;
   /** When the turn running now began. */
   let began = kept.began;
   /**
@@ -2031,11 +2065,62 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     }
   };
 
+  /**
+   * The turn being prepared reads busy, or, read busy before, reads idle again with no run
+   * started: the harness dropped it ([`unprepared`]). A harness that never read busy while
+   * it prepared — pi — is never read as dropping one.
+   */
+  const dropping = (ctx: Context) => {
+    if (!preparation) return;
+    const reads = ctx.isIdle?.();
+    if (reads === false) preparation.busy = true;
+    else if (reads === true && preparation.busy) unprepared(ctx);
+  };
+  /**
+   * The harness dropped the turn it prepared before its run started: the turn is over as
+   * one that ran is ([`turnOver`]), stopped, with none of its batch's words in. Only the
+   * say whose own words started it is let go, so the runtime hands them again; Steery's
+   * words given to the harness's queue are not, while it may still hold them ([`strand`]).
+   */
+  const unprepared = (ctx: Context) => {
+    const dropped = preparation;
+    if (!dropped) return;
+    preparation = undefined;
+    preparing = undefined;
+    for (const one of says.filter((one) => dropped.says.includes(one.id))) {
+      one.seen = false;
+      for (const id of idsOf(one)) turnSays.delete(id);
+    }
+    const opener = says.find((one) => one.id === dropped.opener && one.taken_at === undefined);
+    if (opener) lost(opener, "not-taken", "the harness dropped its turn before it started");
+    if (turning) {
+      stopped ??= { stop_reason: "aborted" };
+      turnOver(ctx);
+    } else {
+      begun();
+      noteState();
+    }
+  };
+  /**
+   * omp rejected the words of `say` it was given with `error`: where it dropped them before
+   * a run took them, they are let go `not-taken`, with the turn they would have started
+   * ([`unprepared`]). Whether it did. omp says so only once that turn's setup is over, maybe
+   * after the drop was read and the say handed again: words already let go are not these.
+   */
+  const droppedWith = (ctx: Context, say: Say, error: unknown): boolean => {
+    if (!isDropped(error)) return false;
+    if (say.taken_at !== undefined || !says.includes(say)) return true;
+    if (preparation?.opener === say.id) unprepared(ctx);
+    else lost(say, "not-taken", "the harness dropped its words before a turn took them");
+    return true;
+  };
+
   /** Send what the conversation is doing, where it changed since it was last sent. */
   const sendState = () => {
     stateTimer = undefined;
     const ctx = live;
     if (!welcomed || !ctx) return;
+    dropping(ctx);
     strand(ctx);
     let state: string;
     try {
@@ -2749,6 +2834,8 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       one.say = say;
       says.push(say);
       if (says.length > SAYS_KEPT) says.shift();
+      // Idle, the words open a turn the harness prepares until its run starts.
+      if (!running) preparation = { opener: id, says: [], busy: false };
       try {
         // pi reads `deliverAs` only while a turn runs, and refuses words without it then;
         // idle, the same call starts a turn. omp queues words given `deliverAs` even when
@@ -2759,8 +2846,9 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
         if (sent instanceof Promise) {
           // omp's call settles once the turn its words started ends. Idle, it throws before
           // it takes them where it finds no model or credentials after all: nothing went in.
+          // It throws too where it dropped them before a run took them ([`droppedWith`]).
           sent.catch(async (error: unknown) => {
-            if (say.taken_at !== undefined) return;
+            if (droppedWith(ctx, say, error) || say.taken_at !== undefined) return;
             if (running) {
               if (pending.includes(one)) one.answer({ refused: "no-answer", error: String(error) });
               return;
@@ -2774,13 +2862,14 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
         }
       } catch (error) {
         one.handed = false;
+        if (preparation?.opener === id) preparation = undefined;
         if (says.includes(say)) says.splice(says.indexOf(say), 1);
         one.answer({ refused: "refused", error: String(error) });
         return;
       }
       // Idle, the words start a turn. omp holds them once its prompt claims the conversation,
       // a moment after the call, and reads busy from then on; it takes them into the turn
-      // only at `before_agent_start`, after setup of its own that can run for seconds (its
+      // only as its run starts, after setup of its own that can run for seconds (its
       // memory recall, its first turn's MCP discovery). So they are held once it reads busy,
       // and taken as the turn takes them ([`took`]). A harness that does not say whether it
       // is idle answers once it takes them, both stamps in the one answer.
@@ -2795,6 +2884,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
         if (!running && idleNow === undefined) return;
         const held = running ? ctx.hasPendingMessages?.() !== false : idleNow === false;
         if (held) {
+          if (!running && preparation?.opener === id) preparation.busy = true;
           queued(say);
           return;
         }
@@ -2964,7 +3054,12 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     }
     ctx.abort();
     const deadline = Date.now() + STOPPED_WITHIN_MS;
-    while (inSession(session) && running() && Date.now() < deadline) {
+    // A turn still being prepared is dropped by the abort, maybe silently ([`dropping`]).
+    const stopping = () => {
+      dropping(ctx);
+      return running();
+    };
+    while (inSession(session) && stopping() && Date.now() < deadline) {
       const { promise, resolve } = Promise.withResolvers<void>();
       setTimeout(resolve, 50);
       await promise;
@@ -2982,7 +3077,9 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
    * drains words left queued at an abort into a turn of their own. Never parks: it is no
    * pause. Where the harness let them go with the abort — idle, nothing waiting, nothing
    * took them — they are handed again, once a say ([`Say`]'s `again`). Answered once they
-   * are taken or nothing runs, within [`STOPPED_WITHIN_MS`].
+   * are taken or nothing runs, within [`STOPPED_WITHIN_MS`]. A turn still being prepared
+   * ([`preparation`]) is never aborted: an abort drops it with the words that started it,
+   * and the words forced, queued meanwhile, go into its run as it starts.
    */
   const force = async (ctx: Context, say: unknown): Promise<Said> => {
     const session = sessionId;
@@ -2995,7 +3092,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
         : { refused: "refused", error: "no words of that say wait here" };
     }
     const running = () => turning || ctx.isIdle?.() === false;
-    if (one.taken_at !== undefined || !running()) return { ok: { stopped: false, running: background(ctx) } };
+    if (one.taken_at !== undefined || !running() || preparation) return { ok: { stopped: false, running: background(ctx) } };
     let forced = forcing.get(one);
     if (!forced) {
       forced = abortFor(ctx, one, session, running).finally(() => forcing.delete(one));
@@ -3018,16 +3115,18 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       one.again = true;
       one.running = false;
       one.starting = Date.now();
+      preparation = { opener: one.id, says: [], busy: false };
       try {
         const sent = pi.sendUserMessage(one.words);
         if (sent instanceof Promise) {
           sent.catch(async (error: unknown) => {
-            if (one.taken_at !== undefined) return;
+            if (droppedWith(ctx, one, error) || one.taken_at !== undefined) return;
             const why = await unstarted(ctx, error);
             if (one.taken_at === undefined) lost(one, why.word, why.error);
           });
         }
       } catch (error) {
+        if (preparation?.opener === one.id) preparation = undefined;
         const why = await unstarted(ctx, error);
         lost(one, why.word, why.error);
       }
@@ -3446,10 +3545,15 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
   });
   /** A turn the person starts: whose it is, said to the runtime, and the runtime's answer, if it came in time. */
   const prepare = async (event: Event, ctx: Context): Promise<Frame | undefined> => {
-    // Steery's words the batch holds are taken now ([`heard`], [`took`]).
+    // Steery's words the batch holds are taken once its run starts ([`heard`], [`started`]).
     // Whose the stretch is now. omp going on with the reminder its stop hook asked for
     // carries on whoever's turn that was.
     const input = typeof event.prompt === "string" ? event.prompt.trim() : "";
+    const said = whose(input);
+    // omp prepares another turn only once it let go of the one a say's words opened, which
+    // it says only once that turn's setup is over ([`droppedWith`]).
+    const opener = preparation?.opener;
+    if (opener !== undefined && !said.mine.some((one) => one.id === opener)) unprepared(ctx);
     if (!turning) {
       opening = true;
       began = Date.now();
@@ -3460,7 +3564,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     }
     began ??= Date.now();
     const going = continued !== undefined && input === continued.trim();
-    const said = whose(input);
+    preparation ??= { says: [], busy: false };
     if (going) opening = false;
     else heard(said);
     continued = undefined;
@@ -3473,9 +3577,16 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     const prompt = typeof event.prompt === "string" ? { prompt: event.prompt } : {};
     return awaited(moment("UserPromptSubmit", document(ctx, prompt)), PROMPT_MS);
   };
+  /** The run of the turn being prepared started: the words its batch held are taken. */
+  const started = () => {
+    const run = preparation;
+    preparation = undefined;
+    for (const one of says.filter((one) => run?.says.includes(one.id))) took(one);
+  };
   pi.on("agent_start", (_event, ctx) => {
     live = ctx;
     preparing = undefined;
+    started();
     begun();
     turning = true;
     // A run starts only once omp's asked compaction is over, failed or not ([`askedCompaction`]).
@@ -3840,6 +3951,13 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
         return;
       }
     }
+    turnOver(ctx);
+  });
+  /**
+   * The turn is over: it ran to its end, or the harness dropped it before its run started
+   * ([`unprepared`]). Said to the runtime as its `Stop`.
+   */
+  const turnOver = (ctx: Context) => {
     begun();
     compacted();
     // A turn Steery's words began says how it ended, for the run its say's aim reports.
@@ -3865,7 +3983,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     if (oneShot(ctx)) refuseWaiting(true);
     noteState();
     moment("Stop", document(ctx, { ...how, continued: carried }));
-  });
+  };
   /** Let go of all this session holds here: its door and the lead. */
   const letGo = async () => {
     await release();
@@ -3893,6 +4011,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       return {
         reminded,
         turning,
+        preparation,
         began,
         retrying,
         retry,
