@@ -156,15 +156,15 @@ pub(crate) async fn blocking<T: Send + 'static>(
 
 impl Program for ClaudeCode {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_driver_common::program::protocol_quota(&params.protocol, |offered| {
-            steery_driver_common::program::protocol_track_external(offered, |offered| {
-                steery_driver_common::program::protocol_call_error(
-                    offered,
-                    steery_driver_common::program::protocol_signed_in_at,
-                )
+        use steery_driver_common::program as picks;
+        let protocol = picks::protocol_model_runs(&params.protocol, |offered| {
+            picks::protocol_quota(offered, |offered| {
+                picks::protocol_track_external(offered, |offered| {
+                    picks::protocol_call_error(offered, picks::protocol_signed_in_at)
+                })
             })
         })
-        .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
+        .ok_or_else(|| Error::invalid(picks::unspoken()))?;
         let store = root(&params.home).map(|root| Arc::new(transcripts::Store::new(root)));
         let place = Place {
             protocol,

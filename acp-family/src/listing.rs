@@ -60,6 +60,7 @@ impl Opened {
                 provider: None,
                 label,
                 cost: None,
+                runs: Vec::new(),
             })
             .collect();
         if let Some(at) = current.and_then(|current| models.iter().position(|m| m.model == current))

@@ -53,6 +53,7 @@ pub async fn models() -> Models {
             model,
             thinking: Vec::new(),
             cost: None,
+            runs: Vec::new(),
         }],
         unlisted: None,
         watch: Vec::new(),

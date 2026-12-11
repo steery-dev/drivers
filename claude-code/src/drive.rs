@@ -751,9 +751,16 @@ pub(crate) async fn signed_in(key: bool) -> Option<bool> {
 /// 2026-10-19), and watches the files a login, a model choice and a policy change rewrite.
 /// Signed in, under the protocol `picked` 18 or newer, it also says when ([`signed_in_at`]):
 /// a login while `claude auth status` said yes all along (a revoked token) lifts it too.
+/// Under 23 or newer each alias also says the families it runs ([`ALIASES`]), so the server
+/// reads `opusplan` as no Opus and `opus[1m]` as the same Opus as `opus`.
 pub async fn models(home: &Path, root: &Path, picked: u32) -> Models {
     let managed = managed_files();
-    let models = listed(root, &managed);
+    let mut models = listed(root, &managed);
+    if !steery_driver_common::program::model_runs(picked) {
+        for model in &mut models {
+            model.runs.clear();
+        }
+    }
     let mut watch = vec![
         root.join("settings.json"),
         crate::state_file(home, root),
@@ -822,7 +829,8 @@ pub(crate) fn model_ids(root: &Path) -> Vec<String> {
 }
 
 /// The models [`models`] lists, read from the configuration folder `root` and the
-/// `managed` settings files.
+/// `managed` settings files. An alias says the families it runs; a chosen concrete id
+/// (`claude-opus-5-5`) runs itself.
 fn listed(root: &Path, managed: &[PathBuf]) -> Vec<Model> {
     let thinking = |model: &str| -> Vec<String> {
         turn::efforts(model)
@@ -838,12 +846,13 @@ fn listed(root: &Path, managed: &[PathBuf]) -> Vec<Model> {
     let allowed = allowed(managed, root);
     let mut models: Vec<Model> = ALIASES
         .iter()
-        .map(|(alias, label, _)| Model {
+        .map(|(alias, label, families)| Model {
             provider: None,
             model: (*alias).to_owned(),
             label: Some((*label).to_owned()),
             thinking: thinking(alias),
             cost: None,
+            runs: families.iter().map(|&family| family.to_owned()).collect(),
         })
         .collect();
     if let Some(chosen) = chosen {
@@ -855,6 +864,7 @@ fn listed(root: &Path, managed: &[PathBuf]) -> Vec<Model> {
                 model: chosen,
                 label: None,
                 cost: None,
+                runs: Vec::new(),
             },
         };
         models.insert(0, first);
@@ -1253,7 +1263,8 @@ mod tests {
     /// A machine lists what `availableModels` allows: the user's own list where no managed
     /// file sets one, the managed list alone where one does. An alias goes when a model it
     /// may run is blocked (`best` with Fable out), `haiku` takes every effort, and a version
-    /// entry turns its family's own entry off for the ids a turn may name.
+    /// entry turns its family's own entry off for the ids a turn may name. Each alias says the
+    /// families it runs (`opusplan` both Opus and Sonnet), and a chosen concrete id none.
     #[test]
     fn the_allowlist_decides_what_is_listed_and_run() {
         let bench = crate::registry::tests::Scratch::new("allowlist");
@@ -1278,6 +1289,12 @@ mod tests {
         );
         let haiku = users.iter().find(|m| m.model == "haiku").unwrap();
         assert_eq!(haiku.thinking, EFFORT, "Haiku 5.5 takes up to max");
+        let runs_of = |models: &[Model], name: &str| {
+            models.iter().find(|m| m.model == name).unwrap().runs.clone()
+        };
+        assert_eq!(runs_of(&users, "opusplan"), ["opus", "sonnet"]);
+        assert_eq!(runs_of(&users, "opus[1m]"), ["opus"]);
+        assert_eq!(runs_of(&users, "opus"), ["opus"]);
         let managed = root.join("managed-settings.json");
         std::fs::write(
             &managed,
@@ -1300,6 +1317,10 @@ mod tests {
             "a version entry turns its family's entry off"
         );
         assert!(allows(None, "claude-fable-5-1"), "no list, no limit");
+        std::fs::write(root.join("settings.json"), r#"{"model": "claude-opus-5-5"}"#).unwrap();
+        let chosen = listed(root, &[]);
+        assert_eq!(chosen[0].model, "claude-opus-5-5", "the chosen id comes first");
+        assert!(chosen[0].runs.is_empty(), "a concrete id runs itself");
     }
 
     /// Only one person's input carrying the whole marker is a receipt; a marker quoted in

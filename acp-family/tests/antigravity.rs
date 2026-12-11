@@ -104,6 +104,7 @@ async fn hook_read_uses_disk_model_cache_without_spawning_agy() {
             label: Some("Gemini 4 Neon".into()),
             thinking: vec!["low".into(), "high".into()],
             cost: None,
+            runs: Vec::new(),
         }])
         .unwrap(),
     )

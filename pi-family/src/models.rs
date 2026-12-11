@@ -273,6 +273,7 @@ fn omp_offers(printed: &[u8]) -> Result<Vec<Model>, String> {
                 label: label.map(str::to_owned),
                 thinking,
                 cost: price(row),
+                runs: Vec::new(),
             })
         })
         .collect()
@@ -581,6 +582,7 @@ fn pi_joined(rows: Option<Vec<Row>>, defined: Vec<Value>) -> Result<Vec<Model>, 
         label: None,
         thinking,
         cost,
+        runs: Vec::new(),
     };
     let mut models: Vec<Model> = rows
         .into_iter()
