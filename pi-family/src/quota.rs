@@ -397,6 +397,7 @@ mod tests {
             label: None,
             thinking: Vec::new(),
             cost: None,
+            runs: Vec::new(),
         }
     }
 

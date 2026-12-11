@@ -182,6 +182,7 @@ mod tests {
             label: Some(label.into()),
             thinking: Vec::new(),
             cost: None,
+            runs: Vec::new(),
         }
     }
 

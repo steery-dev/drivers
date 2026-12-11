@@ -162,6 +162,25 @@ pub fn quota(picked: u32) -> bool {
     picked >= steery_sdk::QUOTA
 }
 
+/// Like `otherwise`, for a driver that says what each alias it lists runs
+/// (`steery_sdk::MODEL_RUNS`, protocol 23: a model's `runs`): 23 where the runtime offered it,
+/// else what `otherwise` gives.
+pub fn protocol_model_runs(
+    offered: &[u32],
+    otherwise: impl FnOnce(&[u32]) -> Option<u32>,
+) -> Option<u32> {
+    offered
+        .contains(&steery_sdk::MODEL_RUNS)
+        .then_some(steery_sdk::MODEL_RUNS)
+        .or_else(|| otherwise(offered))
+}
+
+/// Whether the protocol `picked` has a model's `runs`: 23 or newer. A driver says none to an
+/// older one, whose `Model` rejects the whole list for it.
+pub fn model_runs(picked: u32) -> bool {
+    picked >= steery_sdk::MODEL_RUNS
+}
+
 /// Whether the protocol `picked` has `setup/plan`'s `track_external`: 20 or newer.
 pub fn track_external(picked: u32) -> bool {
     picked >= steery_sdk::TRACK_EXTERNAL
@@ -414,6 +433,15 @@ mod tests {
         );
         assert_eq!(protocol_quota(&[3], protocol), None);
         assert!(quota(22) && !quota(21));
+        assert_eq!(
+            protocol_model_runs(&[4, 14, 22, 23], |o| protocol_quota(o, protocol)),
+            Some(23)
+        );
+        assert_eq!(
+            protocol_model_runs(&[4, 14, 22], |o| protocol_quota(o, protocol)),
+            Some(22)
+        );
+        assert!(model_runs(23) && !model_runs(22));
     }
 
     #[test]

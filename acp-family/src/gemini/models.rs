@@ -109,6 +109,7 @@ fn models(out: &str) -> Result<Vec<Model>, String> {
                     .map(str::to_owned),
                 thinking: Vec::new(),
                 cost: None,
+                runs: Vec::new(),
             })
         })
         .collect())
