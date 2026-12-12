@@ -31,16 +31,16 @@ pub fn busy(holder: BusyHolder, line: impl Into<String>) -> Error {
     Error::outcome(outcome)
 }
 
-/// The word of protocol 24 that a driver's word of 23, `said`, means: `not-found` is `gone`,
-/// `harness-busy` and `held` are `busy`, and `refused` and `no-session` (the harness named no
-/// conversation, which 24 has no word for) are `unclassified`. Any other word that 24 does not
-/// have is kept verbatim, as an unknown word at layer `unknown`: it is never folded into
-/// another word.
+/// The word of protocol 24 that a word a driver's classifier said, `said`, means. A driver
+/// says `gone` itself, and only where the harness's own store has no such conversation; a
+/// `not-found` that no lookup made is no `gone`. So `not-found`, `refused` and `no-session`
+/// (the harness named no conversation, which 24 has no word for) are `unclassified`, and
+/// `harness-busy` and `held` are `busy`. Any other word that 24 does not have is kept
+/// verbatim, as an unknown word at layer `unknown`: it is never folded into another word.
 pub fn word(said: &str) -> Word {
     match said {
-        refusal::NOT_FOUND => Word::Gone,
         refusal::HARNESS_BUSY | refusal::HELD => Word::Busy,
-        refusal::REFUSED | refusal::NO_SESSION => Word::Unclassified,
+        refusal::NOT_FOUND | refusal::REFUSED | refusal::NO_SESSION => Word::Unclassified,
         other => Word::read(other, steery_sdk::OUTCOMES),
     }
 }
@@ -86,14 +86,22 @@ pub fn of(word: Word, line: &str, failure: Option<&Failure>) -> Outcome {
     outcome
 }
 
-/// `turn` as the protocol `picked` says it, the line `raw` read. Before 24 it is as the driver
-/// made it. From 24, its `refused` becomes `outcome`, `ended.error` becomes `ended.outcome`
-/// (the word that the line or the harness's recorded failure says, else `unclassified`), and
-/// a line that names the conversation or shows the words taken says that `stage`. An end
-/// with no line and no recorded failure says no outcome: the driver does not know one.
-/// `failure` is the one the driver read in the line itself, where its events do not carry it.
+/// `turn` as the protocol `picked` says it, the line `raw` read. Before 24, a word of 24 that
+/// a classifier said (`gone`) is said as the word of 23 that stands for it (`not-found`), and
+/// the rest is as the driver made it. From 24, its `refused` becomes `outcome`, `ended.error`
+/// becomes `ended.outcome` (the word that the line or the harness's recorded failure says,
+/// else `unclassified`), and a line that names the conversation or shows the words taken
+/// says that `stage`. An end with no line and no recorded failure says no outcome: the driver
+/// does not know one. `failure` is the one the driver read in the line itself, where its
+/// events do not carry it.
 pub fn turn_line(picked: u32, raw: &str, mut turn: TurnLine, failure: Option<Failure>) -> TurnLine {
     if picked < steery_sdk::OUTCOMES {
+        if let Some(said) = turn.refused.as_mut()
+            && !refusal::ONLY_23.contains(&said.as_str())
+            && let word @ Word::Gone = Word::read(said, steery_sdk::OUTCOMES)
+        {
+            *said = word.said_in_23(None).to_owned();
+        }
         return turn;
     }
     let failure = failure.or_else(|| {

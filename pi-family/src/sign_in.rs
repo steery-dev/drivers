@@ -213,7 +213,7 @@ impl SignIns {
     pub async fn give(&self, harness: Harness, give: Give, unsets: bool) -> Result<Given, Error> {
         let label = harness.label();
         if give.need != NEED {
-            return Err(gone(format!("{label} has no need {} here", give.need)));
+            return Err(no_way(format!("{label} has no need {} here", give.need)));
         }
         if give.way == anthropic::WAY {
             self.0.end();
@@ -250,7 +250,7 @@ impl SignIns {
                 return Ok(signed_in(label));
             }
         }
-        Err(gone(format!(
+        Err(no_way(format!(
             "{label} has no need {} with the way {} here",
             give.need, give.way
         )))
@@ -262,7 +262,7 @@ impl SignIns {
         self.0.end();
         let binary = Harness::Omp
             .binary()
-            .ok_or_else(|| gone("omp is not installed here"))?;
+            .ok_or_else(|| Error::refused(steery_sdk::refusal::Word::NoBinary, "omp is not installed here"))?;
         let mut command = terminal_helper(&binary);
         command.args(["login", provider.id]);
         let address = provider.returns == Returns::Address;
@@ -351,8 +351,9 @@ fn unprinted(running: &Login) -> Error {
     }))
 }
 
-fn gone(line: impl Into<String>) -> Error {
-    Error::refused(steery_sdk::refusal::Word::Gone, line)
+/// A need or way that the harness does not offer here: the person picked what it cannot do.
+fn no_way(line: impl Into<String>) -> Error {
+    Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, line)
 }
 
 fn refused(line: impl Into<String>) -> Error {
@@ -499,7 +500,7 @@ mod tests {
         else {
             panic!("pi took a gateway");
         };
-        assert_eq!(outcome.word, steery_sdk::refusal::Word::Gone);
+        assert_eq!(outcome.word, steery_sdk::refusal::Word::SelectionUnsupported);
     }
 
     /// The API key sets its variable. In omp, from protocol 15, it unsets the gateway it

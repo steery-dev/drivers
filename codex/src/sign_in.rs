@@ -110,7 +110,7 @@ impl SignIns {
     /// `needs/give`, for Codex in its home `root`.
     pub async fn give(&self, root: &Path, give: Give) -> Result<Given, Error> {
         if give.need != NEED {
-            return Err(gone(format!("Codex has no need {} here", give.need)));
+            return Err(no_way(format!("Codex has no need {} here", give.need)));
         }
         let value = |name: &str| give.values.get(name).map_or("", |value| value.trim());
         match give.way.as_str() {
@@ -125,7 +125,7 @@ impl SignIns {
                 self.0.give(way, value(ADDRESS), "Codex").await?;
                 Ok(done("Codex is signed in on this host"))
             }
-            way => Err(gone(format!("Codex has no sign-in way {way}"))),
+            way => Err(no_way(format!("Codex has no sign-in way {way}"))),
         }
     }
 
@@ -280,8 +280,9 @@ fn done(line: &str) -> Given {
     }
 }
 
-fn gone(line: impl Into<String>) -> Error {
-    Error::refused(steery_sdk::refusal::Word::Gone, line)
+/// A need or way that the harness does not offer here: the person picked what it cannot do.
+fn no_way(line: impl Into<String>) -> Error {
+    Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, line)
 }
 
 fn refused(line: impl Into<String>) -> Error {

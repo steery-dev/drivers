@@ -202,7 +202,7 @@ impl Waiting {
             .held()
             .take_if(|login| login.way == way)
             .ok_or_else(|| {
-                gone(format!(
+                refused(format!(
                     "No {label} sign-in waits on this host now. Start the sign-in again."
                 ))
             })?;
@@ -551,10 +551,6 @@ unsafe extern "C" {
 }
 #[cfg(not(target_vendor = "apple"))]
 use libc::ptsname_r;
-
-fn gone(line: impl Into<String>) -> Error {
-    Error::refused(steery_sdk::refusal::Word::Gone, line)
-}
 
 fn refused(line: impl Into<String>) -> Error {
     crate::outcome::unclassified(line)

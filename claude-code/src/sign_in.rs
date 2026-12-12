@@ -131,7 +131,7 @@ impl SignIns {
 
     async fn step(&self, give: Give, unsets: bool) -> Result<Given, Error> {
         if give.need != NEED {
-            return Err(gone(format!("Claude Code has no need {} here", give.need)));
+            return Err(no_way(format!("Claude Code has no need {} here", give.need)));
         }
         match give.way.as_str() {
             anthropic::WAY => {
@@ -146,20 +146,21 @@ impl SignIns {
             claude::PLAN_WAY => {
                 self.0.end();
                 let binary =
-                    crate::binary().ok_or_else(|| gone("Claude Code is not installed here"))?;
+                    crate::binary().ok_or_else(|| Error::refused(steery_sdk::refusal::Word::NoBinary, "Claude Code is not installed here"))?;
                 claude::start(&binary, &self.0).await
             }
             claude::PLAN_RETURN => {
                 claude::returned(&self.0, &give.values).await?;
                 Ok(signed_in(unsets))
             }
-            way => Err(gone(format!("Claude Code has no sign-in way {way}"))),
+            way => Err(no_way(format!("Claude Code has no sign-in way {way}"))),
         }
     }
 }
 
-fn gone(line: impl Into<String>) -> Error {
-    Error::refused(steery_sdk::refusal::Word::Gone, line)
+/// A need or way that the harness does not offer here: the person picked what it cannot do.
+fn no_way(line: impl Into<String>) -> Error {
+    Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, line)
 }
 
 #[cfg(test)]

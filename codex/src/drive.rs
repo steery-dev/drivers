@@ -53,7 +53,9 @@ pub(crate) fn binary() -> Result<PathBuf, Error> {
 fn uuid(id: &str) -> Result<(), Error> {
     uuid::Uuid::parse_str(id)
         .map(|_| ())
-        .map_err(|_| Error::refused(steery_sdk::refusal::Word::Gone, format!("{id} is not a Codex thread")))
+        .map_err(|_| {
+            steery_driver_common::outcome::unclassified(format!("{id} is not a Codex thread"))
+        })
 }
 
 /// The native owner of a thread now, and the turn it runs.
@@ -1199,7 +1201,7 @@ fn refused(said: &str) -> &'static str {
     if said.contains("active writer") {
         refusal::HARNESS_BUSY
     } else if said.contains("not found") || said.contains("no rollout") {
-        refusal::NOT_FOUND
+        refusal::GONE
     } else {
         refusal::REFUSED
     }
@@ -1575,7 +1577,7 @@ mod tests {
             line(Stream::Stderr, "thread/resume: no rollout found", None)
                 .refused
                 .as_deref(),
-            Some(refusal::NOT_FOUND)
+            Some(refusal::GONE)
         );
         assert_eq!(line(Stream::Stdout, "not json", None), TurnLine::default());
 

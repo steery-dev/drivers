@@ -18,7 +18,7 @@ use crate::{home, transcript};
 /// folds the same lines. The canvas runs no sub-agents.
 pub fn fold(root: &Path, fold: Fold) -> Result<Folded, Error> {
     if let Some(sub) = fold.sub_agent {
-        return Err(Error::refused(steery_sdk::refusal::Word::Gone, format!("the canvas runs no sub-agents, so {sub} is not here")));
+        return Err(Error::refused(steery_sdk::refusal::Word::ActUnsupported, format!("the canvas runs no sub-agents, so {sub} is not here")));
     }
     let path = home::transcript_to_be(root, &fold.external_id)?;
     transcript::fold(&path, fold.cursor.as_deref(), fold.records)
@@ -76,7 +76,7 @@ pub fn locate(root: &Path, locate: Locate) -> Result<Located, Error> {
 /// `sessions/read`. The canvas runs no sub-agents.
 pub fn read(root: &Path, read: Read) -> Result<Events, Error> {
     if let Some(sub) = read.sub_agent {
-        return Err(Error::refused(steery_sdk::refusal::Word::Gone, format!("the canvas runs no sub-agents, so {sub} is not here")));
+        return Err(Error::refused(steery_sdk::refusal::Word::ActUnsupported, format!("the canvas runs no sub-agents, so {sub} is not here")));
     }
     let path = home::transcript(root, &read.external_id)?;
     transcript::read(&path, read.cursor.as_deref(), read.tail).map_err(|e| unreadable(&path, &e))

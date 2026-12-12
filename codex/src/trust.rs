@@ -61,7 +61,7 @@ pub async fn give(
     give: Give,
 ) -> Result<Given, Error> {
     if give.way != TRUST {
-        return Err(gone(format!(
+        return Err(no_way(format!(
             "Codex has no way {} to trust its hooks",
             give.way
         )));
@@ -77,13 +77,13 @@ pub async fn give(
             .map_err(|why| {
                 steery_driver_common::outcome::unclassified(format!("{why}. Ask again after the next plan."))
             })?
-            .ok_or_else(|| gone("Codex lists no hook of Steery's here"))?,
+            .ok_or_else(|| steery_driver_common::outcome::unclassified("Codex lists no hook of Steery's here"))?,
     };
     let hooks = crate::setup::steery_hooks_in(&listed, root, &hook).map_err(|why| {
         steery_driver_common::outcome::unclassified(format!("Codex did not list its hooks: {why}"))
     })?;
     if hooks.untrusted.is_empty() {
-        return Err(gone("Codex runs every Steery hook already"));
+        return Err(steery_driver_common::outcome::unclassified("Codex runs every Steery hook already"));
     }
     let state: Map<String, Value> = hooks
         .untrusted
@@ -118,6 +118,7 @@ pub async fn give(
     })
 }
 
-fn gone(line: impl Into<String>) -> Error {
-    Error::refused(steery_sdk::refusal::Word::Gone, line)
+/// A need or way that the harness does not offer here: the person picked what it cannot do.
+fn no_way(line: impl Into<String>) -> Error {
+    Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, line)
 }

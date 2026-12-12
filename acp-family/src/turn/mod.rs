@@ -1078,7 +1078,7 @@ pub(super) fn word(error: &Value) -> &'static str {
     let data = error.get("data");
     let names = |key: &str| data.and_then(|data| data.get(key)).is_some();
     if names("sessionId") {
-        refusal::NOT_FOUND
+        refusal::GONE
     } else if names("modelId") {
         refusal::MODEL_MISSING
     } else if names("effort") || names("configId") {
@@ -1154,7 +1154,7 @@ mod tests {
         let error = |data: Value| json!({"code": -32602, "message": "x", "data": data});
         assert_eq!(
             word(&error(json!({"sessionId": "ses_x"}))),
-            refusal::NOT_FOUND
+            refusal::GONE
         );
         assert_eq!(
             word(&error(json!({"providerId": "google", "modelId": "nope"}))),

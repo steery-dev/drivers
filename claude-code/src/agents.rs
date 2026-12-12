@@ -230,7 +230,7 @@ pub fn refusal_of_settled(entry: &Value) -> Option<&'static str> {
 /// The refusal word Claude Code's own words for what it would not start mean.
 pub fn refusal_of(said: &str) -> &'static str {
     if said.contains("No conversation found") {
-        refusal::NOT_FOUND
+        refusal::GONE
     } else if said.contains("not trusted") {
         refusal::UNTRUSTED
     } else if said.contains(OWN_OPTIONS) {
@@ -491,7 +491,7 @@ mod tests {
         );
         assert_eq!(
             refusal_of("No conversation found with session ID"),
-            refusal::NOT_FOUND
+            refusal::GONE
         );
         for sign_in in [
             "Login expired · Please run /login",

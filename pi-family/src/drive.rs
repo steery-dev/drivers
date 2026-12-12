@@ -510,7 +510,7 @@ fn steery_refused(said: &str) -> Option<&'static str> {
         SIGNED_OUT => SIGNED_OUT,
         LIMITED => LIMITED,
         refusal::NO_PLACE => refusal::NO_PLACE,
-        refusal::NOT_FOUND => refusal::NOT_FOUND,
+        refusal::NOT_FOUND | refusal::GONE => refusal::GONE,
         _ => refusal::SELECTION_UNSUPPORTED,
     })
 }
@@ -542,7 +542,7 @@ fn omp_refused(said: &str) -> Option<&'static str> {
     } else if says(MODEL) || NO_MODEL.iter().any(|line| said.contains(line)) {
         Some(refusal::MODEL_MISSING)
     } else if says(SESSION) {
-        Some(refusal::NOT_FOUND)
+        Some(refusal::GONE)
     } else {
         None
     }
@@ -562,7 +562,7 @@ fn pi_refused(said: &str) -> Option<&'static str> {
     } else if NO_SIGN_IN.iter().any(|line| said.contains(line)) {
         Some(SIGNED_OUT)
     } else if said.contains("Cannot fork: source session ") {
-        Some(refusal::NOT_FOUND)
+        Some(refusal::GONE)
     } else if said.contains("\" not found. Use --list-models")
         || said.contains("\" is ambiguous across providers: ")
     {
@@ -860,11 +860,11 @@ mod tests {
         );
         assert_eq!(
             refused_by(Harness::Pi, "Cannot fork: source session /x.jsonl"),
-            Some(refusal::NOT_FOUND)
+            Some(refusal::GONE)
         );
         assert_eq!(
             refused_by(Harness::Omp, "Session \"abc\" not found."),
-            Some(refusal::NOT_FOUND)
+            Some(refusal::GONE)
         );
         assert_eq!(
             refused_by(Harness::Omp, "Cannot fork: source session"),
