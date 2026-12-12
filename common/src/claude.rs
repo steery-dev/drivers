@@ -93,7 +93,7 @@ pub async fn start(binary: &Path, waiting: &Waiting) -> Result<Given, Error> {
     waiting.end();
     let browser = Browser::new()
         .map_err(|e| refused(format!("cannot make a $BROWSER for Claude Code: {e}")))?;
-    let mut command = program::helper(binary);
+    let mut command = program::terminal_helper(binary);
     command
         .args(["auth", "login"])
         .env("BROWSER", browser.program());

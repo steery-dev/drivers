@@ -72,8 +72,8 @@ pub async fn listed(
             .args(off.iter().flat_map(|feature| ["--disable", *feature]))
             .args(["mcp", "list", "--json"])
             .current_dir(cwd)
-            .stdout(std::process::Stdio::piped())
-            .output(),
+            .stdout(steery_sdk::start::Stdio::piped())
+            .output_async(),
     )
     .await
     .map_err(|_| {

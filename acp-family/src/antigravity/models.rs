@@ -156,9 +156,9 @@ async fn signed_in(binary: &Path, home: &Path) -> Result<bool, String> {
     command
         .arg("models")
         .env("HOME", home)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped());
-    let output = tokio::time::timeout(PROBE, command.output())
+        .stdout(steery_sdk::start::Stdio::null())
+        .stderr(steery_sdk::start::Stdio::piped());
+    let output = tokio::time::timeout(PROBE, command.output_async())
         .await
         .map_err(|_| format!("agy models did not answer within {} s", PROBE.as_secs()))?
         .map_err(|e| format!("agy models did not start: {e}"))?;

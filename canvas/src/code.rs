@@ -9,13 +9,13 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::{Value, json};
 use steery_driver_common::program;
+use steery_sdk::start::{AsyncChild, Command, Stdio};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::net::unix::pipe::{Receiver, Sender};
 
 use crate::access::{CHECK, CLAUDE, FIRST_BYTE, Failure, Reading, Usage, kind_of};
 
@@ -27,7 +27,7 @@ const SAID: usize = 3;
 pub async fn signed_in(claude: &Path) -> bool {
     let mut command = program::helper(claude);
     command.args(["auth", "status"]).stdout(Stdio::piped());
-    let Ok(Ok(output)) = tokio::time::timeout(CHECK, command.output()).await else {
+    let Ok(Ok(output)) = tokio::time::timeout(CHECK, command.output_async()).await else {
         return false;
     };
     serde_json::from_slice::<Value>(&output.stdout).is_ok_and(|status| status["loggedIn"] == true)
@@ -35,9 +35,9 @@ pub async fn signed_in(claude: &Path) -> bool {
 
 /// One drawer's `claude`.
 pub struct Code {
-    child: Child,
-    stdin: ChildStdin,
-    out: Lines<BufReader<ChildStdout>>,
+    child: AsyncChild,
+    stdin: Sender,
+    out: Lines<BufReader<Receiver>>,
     err: Arc<Mutex<VecDeque<String>>>,
 }
 
@@ -79,7 +79,7 @@ impl Code {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         let mut child = command
-            .spawn()
+            .spawn_async()
             .map_err(|e| Failure::other(CLAUDE, format!("Claude Code did not start: {e}")))?;
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())

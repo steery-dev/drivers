@@ -29,19 +29,18 @@ pub mod drive;
 pub mod hooks;
 
 use std::collections::{HashMap, VecDeque};
-use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use steery_driver_common::kernel;
 use steery_sdk::refusal;
+use steery_sdk::start::{AsyncChild as Child, Command, Stdio};
 use steery_sdk::wire::harness::HEARD;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::net::unix::pipe::{Receiver as ChildStdout, Sender as ChildStdin};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
 
@@ -664,14 +663,14 @@ async fn go_on(
 /// Run `<hook> <event>` with the document on its standard input; its standard output, where
 /// it ends well within `waits`.
 async fn hooked(hook: &str, event: &str, document: &Value, waits: Duration) -> Option<Vec<u8>> {
-    let mut child = tokio::process::Command::new("/bin/sh")
+    let mut child = Command::new("/bin/sh")
         .arg("-c")
         .arg(format!("{hook} {event}"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
-        .spawn()
+        .spawn_async()
         .ok()?;
     let mut stdin = child.stdin.take()?;
     stdin
@@ -773,7 +772,7 @@ impl Acp {
         reads: &[PathBuf],
     ) -> std::io::Result<Self> {
         let label = host.harness().label();
-        let mut command = std::process::Command::new(binary);
+        let mut command = Command::new(binary);
         command.args(host.serves());
         if let Some(flag) = host.read_flag() {
             for folder in reads {
@@ -791,9 +790,7 @@ impl Acp {
             Some(what) => command.env("STEERY_STARTED", format!("{}:{what}", std::process::id())),
             None => command.env_remove("STEERY_STARTED"),
         };
-        let mut child = tokio::process::Command::from(command)
-            .kill_on_drop(true)
-            .spawn()?;
+        let mut child = command.kill_on_drop(true).spawn_async()?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or_else(|| {
             std::io::Error::other(format!("{label}'s acp has no standard output"))

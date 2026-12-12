@@ -1362,8 +1362,8 @@ async fn features(codex: &Path) -> Result<Vec<String>, Error> {
         std::time::Duration::from_secs(5),
         steery_driver_common::program::helper(codex)
             .args(["features", "list"])
-            .stdout(std::process::Stdio::piped())
-            .output(),
+            .stdout(steery_sdk::start::Stdio::piped())
+            .output_async(),
     )
     .await
     .map_err(|_| {
