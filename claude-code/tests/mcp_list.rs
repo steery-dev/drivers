@@ -42,6 +42,7 @@ fn offer(protocol: Vec<u32>, home: &Path) -> wire::InitializeParams {
         home: home.to_owned(),
         config: home.join(".config/steery"),
         settings: Default::default(),
+        methods: None,
     }
 }
 
@@ -114,8 +115,12 @@ async fn claude_code_lists_the_servers_a_conversation_loads_and_no_secret() {
     );
 
     let driver = start(&home).await;
-    let initialized = driver.initialize(&offer(vec![3, 4], &home)).await.unwrap();
-    assert_eq!(initialized.protocol, 4);
+    let initialized = driver.initialize(&offer(vec![23, 24], &home)).await.unwrap();
+    assert_eq!(initialized.protocol, 24);
+    let methods = &initialized.harness.as_ref().unwrap().methods;
+    assert_eq!(methods.get(method::CAPACITY), Some(&1), "{methods:?}");
+    assert!(!methods.contains_key(method::MODELS) && !methods.contains_key(method::QUOTA));
+    assert!(!initialized.harness.as_ref().unwrap().preset);
     let everywhere = list(&driver, json!({})).await;
     let user = json!([
         {"server": "files"},
@@ -260,7 +265,7 @@ async fn claude_code_lists_the_servers_a_conversation_loads_and_no_secret() {
     assert!(old.initialize(&offer(vec![3], &home)).await.is_err());
     old.shutdown().await.unwrap();
     let plugged = start(&home).await;
-    plugged.initialize(&offer(vec![3, 4], &home)).await.unwrap();
+    plugged.initialize(&offer(vec![23], &home)).await.unwrap();
     assert_eq!(list(&plugged, json!({})).await["complete"], false);
     plugged.shutdown().await.unwrap();
 

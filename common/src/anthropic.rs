@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use steery_sdk::wire::harness::{Field, Given, NeedLink, Way};
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 
 /// The way's id in every plan.
 pub const WAY: &str = "api-key";
@@ -47,16 +47,10 @@ pub fn way(about: String) -> Way {
 pub fn give(values: &BTreeMap<String, String>, line: &str, unset: &[&str]) -> Result<Given, Error> {
     let key = values.get(KEY).map_or("", |key| key.trim());
     if key.is_empty() {
-        return Err(Error::refused(
-            refusal::REFUSED,
-            "Paste your Anthropic API key",
-        ));
+        return Err(crate::outcome::unclassified("Paste your Anthropic API key"));
     }
     if !key.starts_with(STARTS) {
-        return Err(Error::refused(
-            refusal::REFUSED,
-            format!("An Anthropic API key starts with {STARTS}"),
-        ));
+        return Err(crate::outcome::unclassified(format!("An Anthropic API key starts with {STARTS}")));
     }
     Ok(Given::Done {
         line: line.into(),

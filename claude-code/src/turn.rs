@@ -42,7 +42,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use steery_driver_common::{anthropic, receipt};
-use steery_sdk::wire::harness::{Act, Ended, FailureKind, Stream, TurnLine, TurnRead, TurnState};
+use steery_sdk::wire::harness::{Act, FailureKind, Stream, TurnLine, TurnRead, TurnState};
 
 use crate::agents::{self, Follow, RUNNING};
 
@@ -1311,10 +1311,7 @@ pub fn read(read: TurnRead) -> TurnLine {
     TurnLine {
         named,
         took,
-        ended: Some(agents::end(entry).unwrap_or(Ended {
-            state: TurnState::Interrupted,
-            error: None,
-        })),
+        ended: Some(agents::end(entry).unwrap_or(steery_driver_common::outcome::ended(TurnState::Interrupted, None))),
         refused,
         ..TurnLine::default()
     }
@@ -1551,10 +1548,10 @@ mod tests {
         ));
         assert_eq!(
             failed.ended,
-            Some(Ended {
-                state: TurnState::Failed,
-                error: Some("Credit balance is too low".into()),
-            })
+            Some(steery_driver_common::outcome::ended(
+                TurnState::Failed,
+                Some("Credit balance is too low".into()),
+            ))
         );
         let stopped = read(line(
             json!({"settled": {"kind": "background", "sessionId": "s-1", "state": "stopped"}}),
@@ -2044,10 +2041,10 @@ mod tests {
         assert_eq!(parsed.took, Some(false));
         assert_eq!(
             parsed.ended,
-            Some(Ended {
-                state: TurnState::Failed,
-                error: Some("Login expired · Please run /login".into()),
-            })
+            Some(steery_driver_common::outcome::ended(
+                TurnState::Failed,
+                Some("Login expired · Please run /login".into()),
+            ))
         );
         assert_eq!(
             std::fs::read_to_string(dir.path().join("discarded")).unwrap(),

@@ -21,7 +21,7 @@ use steery_sdk::wire::harness::{
     Marked, Model, Receipt, ReceiptFind, ReceiptMark, Sample, Sampled, Start, Terminal,
     TerminalCommand, TurnState,
 };
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 
 use super::store::Store;
 use crate::turn::drive::{self as shared, now};
@@ -145,6 +145,8 @@ pub fn idle(store: &Store, held: &Held) -> Sampled {
             model: stands.model,
             thinking: None,
             error: None,
+            account: None,
+            vendor_model: None,
             vacant: true,
             if_unheld: true,
         });
@@ -164,16 +166,10 @@ pub fn start(
     start: Start,
 ) -> Result<Launch, Error> {
     if matches!(start.act, Act::Fork | Act::Hand) {
-        return Err(Error::refused(
-            refusal::SELECTION_UNSUPPORTED,
-            "Gemini CLI continues a conversation or starts one; it has no fork or hand-over",
-        ));
+        return Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "Gemini CLI continues a conversation or starts one; it has no fork or hand-over"));
     }
     if start.thinking.is_some() {
-        return Err(Error::refused(
-            refusal::SELECTION_UNSUPPORTED,
-            "Gemini CLI takes no thinking level from its ACP client",
-        ));
+        return Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "Gemini CLI takes no thinking level from its ACP client"));
     }
     shared::offered("Gemini CLI", listed, start.model.as_deref(), None)?;
     let staged_door = super::setup::staged_door_file(config);
@@ -181,13 +177,10 @@ pub fn start(
     let door = shared::hook(&staged_door)
         .or_else(|| shared::hook(&global_door))
         .ok_or_else(|| {
-            Error::refused(
-                refusal::NO_DOOR,
-                format!(
-                    "{} names no door: Steery's setup has not run for Gemini CLI",
-                    staged_door.display()
-                ),
-            )
+            Error::refused(steery_sdk::refusal::Word::NoDoor, format!(
+                "{} names no door: Steery's setup has not run for Gemini CLI",
+                staged_door.display()
+            ))
         })?;
     let hook = shared::hook(&super::setup::staged_hook_file(config))
         .or_else(|| shared::hook(&super::setup::hook_file(root)));
@@ -299,10 +292,7 @@ pub fn mark(store: &Store, mark: &ReceiptMark) -> Result<Marked, Error> {
     let (files, _) = store.files(&mark.external_id)?;
     let path = files.last().ok_or_else(|| Error::invalid("no chat file"))?;
     let end = receipt::end(path).map_err(|e| {
-        Error::refused(
-            refusal::SELECTION_UNSUPPORTED,
-            format!("{}: {e}", path.display()),
-        )
+        Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, format!("{}: {e}", path.display()))
     })?;
     let mark = Mark {
         dev: end.dev,
@@ -325,7 +315,7 @@ pub fn find(store: &Store, find: &ReceiptFind) -> Result<Receipt, Error> {
     let (files, _) = store.files(&find.external_id)?;
     let path = files.last().ok_or_else(|| Error::invalid("no chat file"))?;
     let unread =
-        |e: std::io::Error| Error::refused(refusal::REFUSED, format!("{}: {e}", path.display()));
+        |e: std::io::Error| steery_driver_common::outcome::unclassified(format!("{}: {e}", path.display()));
     let mut file = File::open(path).map_err(unread)?;
     let meta = file.metadata().map_err(unread)?;
     let same = meta.dev() == mark.dev && meta.ino() == mark.ino && meta.len() >= mark.bytes;
@@ -354,10 +344,7 @@ pub fn find(store: &Store, find: &ReceiptFind) -> Result<Receipt, Error> {
         }
     }
     if carrying.len() > 1 {
-        return Err(Error::refused(
-            refusal::REFUSED,
-            "two inputs carry the delivery marker",
-        ));
+        return Err(steery_driver_common::outcome::unclassified("two inputs carry the delivery marker"));
     }
     Ok(Receipt {
         found: carrying.len() == 1,

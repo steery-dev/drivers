@@ -38,7 +38,7 @@ use steery_driver_common::lines::{self, BATCH, Line, RECORD};
 use steery_sdk::wire::harness::{
     Call, Count, Event, Events, Failure, FailureKind, Group, TurnState, Voice,
 };
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 
 /// How long the file stands still after an answer, in a conversation Antigravity still
 /// runs, before that answer is its turn's end.
@@ -145,10 +145,7 @@ pub fn read(
     settle: Settle,
 ) -> Result<Events, Error> {
     let unreadable = |e: std::io::Error| {
-        Error::refused(
-            refusal::REFUSED,
-            format!("cannot read {}: {e}", path.display()),
-        )
+        steery_driver_common::outcome::unclassified(format!("cannot read {}: {e}", path.display()))
     };
     let open = File::open(path).map_err(unreadable)?;
     let meta = open.metadata().map_err(unreadable)?;

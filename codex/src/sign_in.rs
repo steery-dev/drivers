@@ -17,7 +17,7 @@ use steery_driver_common::login::{self, Login, Waiting};
 use steery_driver_common::program::{helper, terminal_helper};
 use steery_sdk::start::Stdio;
 use steery_sdk::wire::harness::{Field, Give, Given, Need, NeedLink, Way};
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 use tokio::io::AsyncWriteExt as _;
 
 /// The need, by its id in every plan.
@@ -281,11 +281,11 @@ fn done(line: &str) -> Given {
 }
 
 fn gone(line: impl Into<String>) -> Error {
-    Error::refused(refusal::NOT_FOUND, line)
+    Error::refused(steery_sdk::refusal::Word::Gone, line)
 }
 
 fn refused(line: impl Into<String>) -> Error {
-    Error::refused(refusal::REFUSED, line)
+    steery_driver_common::outcome::unclassified(line)
 }
 
 #[cfg(test)]

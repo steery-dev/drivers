@@ -17,8 +17,9 @@ use chrono::DateTime;
 use serde_json::Value;
 use steery_driver_common::program::{ask_within, helper};
 use steery_driver_common::quota::{self, WITHIN};
+use steery_sdk::Error;
+use steery_sdk::wire::capacity::Bucket;
 use steery_sdk::wire::harness::{Model, Quota, QuotaGroup, QuotaState, QuotaWindow};
-use steery_sdk::{Error, refusal};
 
 /// What `agy usage` says on standard error where Antigravity is not signed in.
 const SIGNED_OUT: &str = "Please sign in";
@@ -33,17 +34,7 @@ const GROUP: &str = "antigravity";
 /// refused with why where `agy usage` gave neither a count nor a sign-in answer. `listed` is
 /// what `models` lists, to name each group's models by their ids.
 pub async fn read(home: &Path, listed: &[Model]) -> Result<Quota, Error> {
-    let binary = super::binary(home)
-        .ok_or_else(|| Error::refused(refusal::NO_BINARY, "agy is not installed here"))?;
-    let mut command = helper(&binary);
-    command.args(["usage", "--json"]).env("HOME", home);
-    let answer = ask_within(command, WITHIN)
-        .await
-        .map_err(|why| Error::refused(refusal::REFUSED, format!("agy usage {why}")))?;
-    if answer.code == Some(0) {
-        return groups(&answer.stdout, listed);
-    }
-    if answer.said.contains(SIGNED_OUT) {
+    let Some(stdout) = usage(home).await? else {
         return Ok(Quota {
             groups: vec![QuotaGroup {
                 group: GROUP.into(),
@@ -54,37 +45,90 @@ pub async fn read(home: &Path, listed: &[Model]) -> Result<Quota, Error> {
                 retry_at: None,
             }],
         });
-    }
-    Err(Error::refused(
-        refusal::REFUSED,
-        format!(
-            "agy usage exited with {}: {}",
-            answer
-                .code
-                .map_or("a signal".to_owned(), |code| code.to_string()),
-            answer.said
-        ),
+    };
+    groups(&stdout, listed)
+}
+
+/// The buckets of `capacity` (protocol 24): each bucket of `agy usage --json` that applies
+/// now, as `google:<its id>` (`google:gemini-weekly`), with its one counted window, spent by
+/// the models of its group that `listed` names. None where Antigravity is not signed in.
+pub async fn buckets(home: &Path, listed: &[Model]) -> Result<Option<Vec<Bucket>>, Error> {
+    let Some(stdout) = usage(home).await? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        named(&stdout)?
+            .iter()
+            .flat_map(|group| {
+                let models: Vec<String> = group
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(|said| models(said, listed))
+                    .unwrap_or_default();
+                group
+                    .get("buckets")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(move |bucket| {
+                        let id = bucket.get("id")?.as_str()?;
+                        let counted = window(bucket)?;
+                        Some(steery_driver_common::capacity::bucket(
+                            format!("google:{id}"),
+                            steery_driver_common::capacity::spent_by(models.clone())?,
+                            vec![steery_driver_common::capacity::window(counted)],
+                        ))
+                    })
+            })
+            .collect(),
     ))
+}
+
+/// What `agy usage --json` printed, from `home`; none where Antigravity is not signed in.
+/// `no-binary` where `agy` is not here, refused with why where it said neither.
+async fn usage(home: &Path) -> Result<Option<Vec<u8>>, Error> {
+    let binary = super::binary(home)
+        .ok_or_else(|| Error::refused(steery_sdk::refusal::Word::NoBinary, "agy is not installed here"))?;
+    let mut command = helper(&binary);
+    command.args(["usage", "--json"]).env("HOME", home);
+    let answer = ask_within(command, WITHIN)
+        .await
+        .map_err(|why| steery_driver_common::outcome::unclassified(format!("agy usage {why}")))?;
+    if answer.code == Some(0) {
+        return Ok(Some(answer.stdout));
+    }
+    if answer.said.contains(SIGNED_OUT) {
+        return Ok(None);
+    }
+    Err(steery_driver_common::outcome::unclassified(format!(
+        "agy usage exited with {}: {}",
+        answer
+            .code
+            .map_or("a signal".to_owned(), |code| code.to_string()),
+        answer.said
+    )))
 }
 
 /// The groups that the output `stdout` of `agy usage --json` names.
 fn groups(stdout: &[u8], listed: &[Model]) -> Result<Quota, Error> {
-    let report: Value = serde_json::from_slice(stdout).map_err(|why| {
-        Error::refused(
-            refusal::REFUSED,
-            format!("agy usage printed no JSON: {why}"),
-        )
-    })?;
-    let named = report
-        .pointer("/command/data/groups")
-        .and_then(Value::as_array)
-        .ok_or_else(|| Error::refused(refusal::REFUSED, "agy usage named no groups"))?;
     Ok(Quota {
-        groups: named
+        groups: named(stdout)?
             .iter()
             .filter_map(|group| one(group, listed))
             .collect(),
     })
+}
+
+/// The groups of the output `stdout` of `agy usage --json`, as it printed them.
+fn named(stdout: &[u8]) -> Result<Vec<Value>, Error> {
+    let report: Value = serde_json::from_slice(stdout).map_err(|why| {
+        steery_driver_common::outcome::unclassified(format!("agy usage printed no JSON: {why}"))
+    })?;
+    report
+        .pointer("/command/data/groups")
+        .and_then(Value::as_array)
+        .cloned()
+        .ok_or_else(|| steery_driver_common::outcome::unclassified("agy usage named no groups"))
 }
 
 /// One group of the output: none where it has no bucket that names it.

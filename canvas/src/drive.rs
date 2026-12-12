@@ -17,7 +17,7 @@ use steery_sdk::wire::harness::{
     Sampled, Start, Stdin, Stop, Stopped, Stream, Terminal, TerminalCommand, TurnLine, TurnRead,
     TurnState,
 };
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 
 use crate::access::Access;
 use crate::sessions::unreadable;
@@ -29,10 +29,7 @@ const STOP_WITHIN: Duration = Duration::from_millis(2500);
 /// This driver's executable, which runs the turns.
 fn me() -> Result<PathBuf, Error> {
     std::env::current_exe().map_err(|e| {
-        Error::refused(
-            refusal::START_FAILED,
-            format!("cannot find this driver: {e}"),
-        )
+        Error::refused(steery_sdk::refusal::Word::StartFailed, format!("cannot find this driver: {e}"))
     })
 }
 
@@ -43,28 +40,27 @@ pub fn start(root: &Path, start: Start) -> Result<Launch, Error> {
         return Err(Error::invalid("the folder is not an absolute path"));
     }
     if start.worktree {
-        return Err(Error::refused(
-            refusal::SELECTION_UNSUPPORTED,
-            "Steery does not start the canvas in a worktree of its own",
-        ));
+        return Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "Steery does not start the canvas in a worktree of its own"));
     }
     let listed = crate::models::PLOTTER.model(&Access::read());
     let unlisted = start.model.as_deref().filter(|model| *model != listed);
     if let Some(picked) = unlisted.or(start.thinking.as_deref()) {
-        return Err(Error::refused(
-            refusal::SELECTION_UNSUPPORTED,
-            format!("the canvas runs {listed} by its role and takes no {picked}"),
-        ));
+        return Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, format!("the canvas runs {listed} by its role and takes no {picked}")));
     }
     if !start.cwd.is_dir() {
-        return Err(Error::refused(
-            refusal::NO_PLACE,
-            format!("{} is not a folder here", start.cwd.display()),
-        ));
+        return Err(Error::refused(steery_sdk::refusal::Word::NoPlace, format!("{} is not a folder here", start.cwd.display())));
     }
     let mut run = vec![turn::MODE.to_owned()];
     match start.act {
-        Act::New => {}
+        // The canvas names a new session by the id it is given (`preset`): `session_key`,
+        // which a second start with the same key finds again.
+        Act::New => {
+            if let Some(key) = start.session_key {
+                home::transcript_to_be(root, &key)
+                    .map_err(|_| Error::invalid("`session_key` cannot name a canvas session"))?;
+                run.extend(["--session".into(), key]);
+            }
+        }
         Act::Continue => {
             let id = start
                 .external_id
@@ -73,10 +69,7 @@ pub fn start(root: &Path, start: Start) -> Result<Launch, Error> {
             run.extend(["--session".into(), id]);
         }
         Act::Fork | Act::Hand => {
-            return Err(Error::refused(
-                refusal::SELECTION_UNSUPPORTED,
-                "Steery starts only new and continued canvas sessions",
-            ));
+            return Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "Steery starts only new and continued canvas sessions"));
         }
     }
     run.extend(["--cwd".into(), text_of(start.cwd.clone())?]);
@@ -140,15 +133,13 @@ struct Ending {
 
 impl Ending {
     fn ended(self) -> Ended {
-        Ended {
-            state: self.state,
-            error: self.failure.map(|failure| failure.line),
-        }
+        steery_driver_common::outcome::ended(self.state, self.failure.map(|failure| failure.line))
     }
 }
 
-/// `turn/read`: one line of the turn mode, each event at its record's time.
-pub fn read(read: &TurnRead) -> TurnLine {
+/// `turn/read`: one line of the turn mode, each event at its record's time, and the failure
+/// its `ended` names, which types the end's outcome under protocol 24.
+pub fn read(read: &TurnRead) -> (TurnLine, Option<steery_sdk::wire::harness::Failure>) {
     let said = match read.stream {
         Stream::Stdout => serde_json::from_str::<Said>(&read.line).unwrap_or_default(),
         Stream::Stderr => Said::default(),
@@ -168,12 +159,21 @@ pub fn read(read: &TurnRead) -> TurnLine {
             spent.out,
         ));
     }
-    TurnLine {
+    let failure = said
+        .ended
+        .as_ref()
+        .and_then(|ending| ending.failure.clone())
+        .map(|fault| {
+            let model = fault.model.clone();
+            transcript::failure(fault, model)
+        });
+    let line = TurnLine {
         named: said.named,
         ended: said.ended.map(Ending::ended),
         events,
         ..TurnLine::default()
-    }
+    };
+    (line, failure)
 }
 
 /// Who holds a session, by its `.pid` file.
@@ -287,6 +287,8 @@ pub fn idle(root: &Path, held: Held) -> Result<Sampled, Error> {
                 .ended
                 .filter(|_| closed)
                 .and_then(|(_, _, error)| error),
+            account: None,
+            vendor_model: None,
             vacant: false,
             if_unheld: false,
         }),
@@ -329,10 +331,7 @@ fn last(events: &[Event]) -> Last {
 /// `interrupted`, and a wait for it to end.
 pub async fn stop(stop: &Stop) -> Result<Stopped, Error> {
     if stop.say.is_some() {
-        return Err(Error::refused(
-            refusal::OTHER_TURN,
-            "the canvas's driver cannot tell which words began the running turn",
-        ));
+        return Err(Error::refused(steery_sdk::refusal::Word::OtherTurn, "the canvas's driver cannot tell which words began the running turn"));
     }
     let Holder::Person {
         stop: HolderStop::Process {

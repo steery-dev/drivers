@@ -35,16 +35,10 @@ pub fn offered(
         return Ok(());
     };
     let Some(entry) = listed.iter().find(|entry| entry.model == model) else {
-        return Err(Error::refused(
-            refusal::MODEL_MISSING,
-            format!("{label} lists no model {model}"),
-        ));
+        return Err(Error::refused(steery_sdk::refusal::Word::ModelMissing, format!("{label} lists no model {model}")));
     };
     match thinking {
-        Some(level) if !entry.thinking.iter().any(|known| known == level) => Err(Error::refused(
-            refusal::SELECTION_UNSUPPORTED,
-            format!("{label}'s {model} has no thinking level {level}"),
-        )),
+        Some(level) if !entry.thinking.iter().any(|known| known == level) => Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, format!("{label}'s {model} has no thinking level {level}"))),
         _ => Ok(()),
     }
 }
@@ -72,16 +66,13 @@ pub fn launch(
     env: BTreeMap<String, String>,
 ) -> Result<Launch, Error> {
     let binary = binary
-        .ok_or_else(|| Error::refused(refusal::NO_BINARY, format!("{label} is not installed")))?;
+        .ok_or_else(|| Error::refused(steery_sdk::refusal::Word::NoBinary, format!("{label} is not installed")))?;
     let act = match start.act {
         Act::Continue => "continue",
         Act::Fork => "fork",
         Act::New => "new",
         Act::Hand => {
-            return Err(Error::refused(
-                refusal::SELECTION_UNSUPPORTED,
-                format!("{label} has no hand-over"),
-            ));
+            return Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, format!("{label} has no hand-over")));
         }
     };
     if !start.cwd.is_absolute() || !start.folder.is_absolute() {
@@ -98,22 +89,16 @@ pub fn launch(
                 && let Some(directory) = directory
                 && !directory.is_dir()
             {
-                return Err(Error::refused(
-                    refusal::NO_PLACE,
-                    format!(
-                        "{} is gone, and {label} resumes the conversation only there",
-                        directory.display()
-                    ),
-                ));
+                return Err(Error::refused(steery_sdk::refusal::Word::NoPlace, format!(
+                    "{} is gone, and {label} resumes the conversation only there",
+                    directory.display()
+                )));
             }
             Some(id)
         }
     };
     let program = std::env::current_exe().map_err(|e| {
-        Error::refused(
-            refusal::START_FAILED,
-            format!("cannot find this driver's own path: {e}"),
-        )
+        Error::refused(steery_sdk::refusal::Word::StartFailed, format!("cannot find this driver's own path: {e}"))
     })?;
     let held = door.is_some();
     let asked = Asked {
@@ -142,10 +127,7 @@ pub fn launch(
 /// turn of this driver's ends on the runtime's signal, which it passes on as a cancel.
 pub fn stop(label: &str, stop: &Stop) -> Result<Stopped, Error> {
     if stop.say.is_some() {
-        return Err(Error::refused(
-            refusal::OTHER_TURN,
-            format!("{label}'s driver cannot tell which words began the running turn"),
-        ));
+        return Err(Error::refused(steery_sdk::refusal::Word::OtherTurn, format!("{label}'s driver cannot tell which words began the running turn")));
     }
     Ok(Stopped {
         stopped: false,
@@ -161,10 +143,7 @@ pub fn find(said: &[String], delivery: &str) -> Result<Receipt, Error> {
     let marker = format!("{DELIVERED}{delivery}");
     let found = said.iter().filter(|words| marked(words, &marker)).count();
     if found > 1 {
-        return Err(Error::refused(
-            refusal::REFUSED,
-            "two inputs carry the delivery marker",
-        ));
+        return Err(steery_driver_common::outcome::unclassified("two inputs carry the delivery marker"));
     }
     Ok(Receipt {
         found: found == 1,
@@ -185,7 +164,9 @@ pub fn turn_line(label: &str, read: TurnRead) -> TurnLine {
                 .split_once(':')
                 .map(|(word, _)| word.trim())
                 .filter(|word| {
-                    refusal::ALL.contains(word) || matches!(*word, super::SIGNED_OUT | super::LIMITED)
+                    refusal::ALL.contains(word)
+                        || refusal::ONLY_23.contains(word)
+                        || matches!(*word, super::SIGNED_OUT | super::LIMITED)
                 })
                 .map(str::to_owned)
                 .or_else(|| (!read.line.trim().is_empty()).then(|| refusal::REFUSED.to_owned())),
@@ -218,10 +199,7 @@ pub fn turn_line(label: &str, read: TurnRead) -> TurnLine {
             let ended = if answer {
                 ended(label, &line)
             } else {
-                failed_line.map(|error| Ended {
-                    state: TurnState::Failed,
-                    error: Some(error.to_owned()),
-                })
+                failed_line.map(|error| steery_driver_common::outcome::ended(TurnState::Failed, Some(error.to_owned())))
             };
             let took = read.delivery.as_ref().and_then(|_| {
                 if kind.is_some_and(|kind| ANSWERING.contains(&kind))
@@ -248,6 +226,7 @@ pub fn turn_line(label: &str, read: TurnRead) -> TurnLine {
                 title: (kind == Some("session_info_update"))
                     .then(|| update?.get("title")?.as_str().map(str::to_owned))
                     .flatten(),
+                ..TurnLine::default()
             }
         }
     }
@@ -256,28 +235,16 @@ pub fn turn_line(label: &str, read: TurnRead) -> TurnLine {
 /// How the harness's answer ends the turn: a prompt's `stopReason`, or any refusal.
 fn ended(label: &str, answer: &Value) -> Option<Ended> {
     if let Some(error) = answer.get("error") {
-        return Some(Ended {
-            state: TurnState::Failed,
-            error: error
-                .get("message")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-        });
+        return Some(steery_driver_common::outcome::ended(TurnState::Failed, error
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_owned)));
     }
     let reason = answer.pointer("/result/stopReason")?.as_str()?;
     Some(match reason {
-        "end_turn" => Ended {
-            state: TurnState::Finished,
-            error: None,
-        },
-        "cancelled" => Ended {
-            state: TurnState::Interrupted,
-            error: None,
-        },
-        other => Ended {
-            state: TurnState::Failed,
-            error: Some(format!("{label} stopped the turn: {other}")),
-        },
+        "end_turn" => steery_driver_common::outcome::ended(TurnState::Finished, None),
+        "cancelled" => steery_driver_common::outcome::ended(TurnState::Interrupted, None),
+        other => steery_driver_common::outcome::ended(TurnState::Failed, Some(format!("{label} stopped the turn: {other}"))),
     })
 }
 

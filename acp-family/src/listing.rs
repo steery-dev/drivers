@@ -12,7 +12,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use steery_sdk::wire::harness::Model;
 use steery_sdk::start::{Command, Stdio};
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::unix::pipe::{Receiver as ChildStdout, Sender as ChildStdin};
 
@@ -78,23 +78,17 @@ pub async fn open(server: &Server<'_>) -> Result<Opened, Error> {
     tokio::time::timeout(WITHIN, opened(server))
         .await
         .map_err(|_| {
-            Error::refused(
-                refusal::REFUSED,
-                format!(
-                    "{} opened no session within {} s",
-                    server.named,
-                    WITHIN.as_secs()
-                ),
-            )
+            steery_driver_common::outcome::unclassified(format!(
+                "{} opened no session within {} s",
+                server.named,
+                WITHIN.as_secs()
+            ))
         })?
 }
 
 async fn opened(server: &Server<'_>) -> Result<Opened, Error> {
     let failed = |e: std::io::Error| {
-        Error::refused(
-            refusal::REFUSED,
-            format!("{} did not run: {e}", server.named),
-        )
+        steery_driver_common::outcome::unclassified(format!("{} did not run: {e}", server.named))
     };
     let stem = server.binary.file_stem().unwrap_or(OsStr::new("acp"));
     let cwd = std::env::temp_dir().join(format!(
@@ -169,13 +163,10 @@ async fn opened(server: &Server<'_>) -> Result<Opened, Error> {
             .ask(0, server.end, json!({"sessionId": session}))
             .await?;
         if let Some(error) = ended.get("error") {
-            return Err(Error::refused(
-                refusal::REFUSED,
-                format!(
-                    "{} kept the session it listed models in: {error}",
-                    server.named
-                ),
-            ));
+            return Err(steery_driver_common::outcome::unclassified(format!(
+                "{} kept the session it listed models in: {error}",
+                server.named
+            )));
         }
     }
     drop(acp);
@@ -197,7 +188,7 @@ impl Acp<'_> {
     async fn ask(&mut self, id: u64, method: &str, params: Value) -> Result<Value, Error> {
         let named = self.named;
         let failed = |e: std::io::Error| {
-            Error::refused(refusal::REFUSED, format!("{named} did not run: {e}"))
+            steery_driver_common::outcome::unclassified(format!("{named} did not run: {e}"))
         };
         let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         self.stdin
@@ -206,10 +197,7 @@ impl Acp<'_> {
             .map_err(failed)?;
         loop {
             let Some(line) = self.lines.next_line().await.map_err(failed)? else {
-                return Err(Error::refused(
-                    refusal::REFUSED,
-                    format!("{named} closed before it answered"),
-                ));
+                return Err(steery_driver_common::outcome::unclassified(format!("{named} closed before it answered")));
             };
             let Ok(message) = serde_json::from_str::<Value>(&line) else {
                 continue;

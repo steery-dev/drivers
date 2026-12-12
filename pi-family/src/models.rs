@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde_json::Value;
 use steery_driver_common::program::helper;
 use steery_sdk::wire::harness::{Model, Models};
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 use tokio::sync::watch;
 
@@ -66,7 +66,7 @@ impl Catalog {
         harness.need_binary()?;
         let models = answer(self.asking(harness, root, true))
             .await
-            .map_err(|why| Error::refused(refusal::REFUSED, why))?;
+            .map_err(|why| steery_driver_common::outcome::unclassified(why))?;
         Ok(Models {
             models,
             unlisted: None,

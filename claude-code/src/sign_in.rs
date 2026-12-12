@@ -8,7 +8,7 @@
 use steery_driver_common::login::Waiting;
 use steery_driver_common::{anthropic, claude, gateway};
 use steery_sdk::wire::harness::{Give, Given, Need};
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 
 /// The need, by its id in every plan.
 pub const NEED: &str = "sign-in";
@@ -159,7 +159,7 @@ impl SignIns {
 }
 
 fn gone(line: impl Into<String>) -> Error {
-    Error::refused(refusal::NOT_FOUND, line)
+    Error::refused(steery_sdk::refusal::Word::Gone, line)
 }
 
 #[cfg(test)]

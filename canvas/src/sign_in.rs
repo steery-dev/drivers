@@ -21,7 +21,7 @@ use std::path::Path;
 use steery_driver_common::login::Waiting;
 use steery_driver_common::{anthropic, claude, gateway};
 use steery_sdk::wire::harness::{Field, Give, Given, Need, NeedLink, Way};
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 
 use crate::access::{GOOGLE_KEYS, Google};
 use crate::gemini::Checked;
@@ -191,9 +191,9 @@ impl SignIns {
 }
 
 fn gone(line: impl Into<String>) -> Error {
-    Error::refused(refusal::NOT_FOUND, line)
+    Error::refused(steery_sdk::refusal::Word::Gone, line)
 }
 
 fn refused(line: impl Into<String>) -> Error {
-    Error::refused(refusal::REFUSED, line)
+    steery_driver_common::outcome::unclassified(line)
 }

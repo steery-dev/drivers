@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use steery_sdk::client::{CallError, Client};
+use steery_sdk::refusal::{Layer, Word};
 use steery_sdk::{method, wire};
 
 const FIXTURE: &str = "019ac4a0-1000-7000-8000-000000000001";
@@ -56,7 +57,7 @@ async fn start(home: &Path, claude: &[(String, String)]) -> Client {
         .await
         .unwrap();
     let offered = wire::InitializeParams {
-        protocol: vec![14, 15, 19],
+        protocol: vec![23, 24],
         runtime: wire::Runtime {
             release: "7.0.0".into(),
             os: std::env::consts::OS.into(),
@@ -65,9 +66,10 @@ async fn start(home: &Path, claude: &[(String, String)]) -> Client {
         home: home.to_owned(),
         config: home.join(".config/steery"),
         settings: Default::default(),
+        methods: None,
     };
     let initialized = client.initialize(&offered).await.unwrap();
-    assert_eq!(initialized.protocol, 19);
+    assert_eq!(initialized.protocol, 24);
     let harness = initialized.harness.unwrap();
     assert_eq!(harness.levels.last(), Some(&wire::Level::Live));
     assert_eq!(harness.facts.door, Some(wire::harness::LiveDoor::Plugin));
@@ -241,7 +243,7 @@ async fn canvas_lists_reads_and_holds_its_sessions() {
 
     let gone = call(&driver, method::SESSIONS_READ, json!({"external_id": "nope"})).await;
     assert!(
-        matches!(&gone, Err(CallError::Refused { word, .. }) if word == "not-found"),
+        matches!(&gone, Err(CallError::Refused(outcome)) if outcome.word == Word::Gone),
         "{gone:?}"
     );
 }
@@ -266,15 +268,22 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
     let cwd = home.join("project");
     std::fs::create_dir_all(&cwd).unwrap();
 
-    let models = call(&driver, method::MODELS, json!({})).await.unwrap();
-    let listed: Vec<&str> = models["models"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|model| model["model"].as_str().unwrap())
-        .collect();
-    assert_eq!(listed, ["claude-sonnet-5-5"], "{models}");
-    assert_eq!(models["signed_in"], true, "{models}");
+    // Capacity: the plotter's model, Anthropic's by its own id, and one identity, signed in,
+    // that counts nothing: no account, no bucket, so nothing reads `ok`.
+    let capacity = call(&driver, method::CAPACITY, json!({})).await.unwrap();
+    assert_eq!(
+        capacity["models"],
+        json!([{"model": "claude-sonnet-5-5", "vendor": "anthropic",
+                "vendor_model": "claude-sonnet-5-5", "levels": []}]),
+        "{capacity}"
+    );
+    assert_eq!(
+        capacity["identities"],
+        json!([{"vendor": "anthropic", "account": null, "signed_in": "yes", "buckets": []}]),
+        "{capacity}"
+    );
+    let models = call(&driver, method::MODELS, json!({})).await;
+    assert!(matches!(&models, Err(CallError::Unknown)), "{models:?}");
     let setup = json!({"mcp_url": "http://127.0.0.1:7777/mcp", "skill": "",
         "hook": "steery hook canvas", "door": "ws://127.0.0.1:7777/door", "release": "7.0.0",
         "timeout": 120});
@@ -293,23 +302,28 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
     picked["model"] = json!("claude-opus-5-5");
     let refused = call(&driver, method::START, picked).await;
     assert!(
-        matches!(&refused, Err(CallError::Refused { word, .. }) if word == "selection-unsupported"),
+        matches!(&refused, Err(CallError::Refused(outcome))
+            if outcome.word == Word::SelectionUnsupported),
         "{refused:?}"
     );
+    // The canvas names a new session by `start`'s `session_key` (`preset`).
+    let key = "019ac4a0-2000-7000-8000-000000000002";
     let mut listed = new.clone();
     listed["model"] = json!("claude-sonnet-5-5");
+    listed["session_key"] = json!(key);
     let launch = call(&driver, method::START, listed).await.unwrap();
     let argv: Vec<String> = serde_json::from_value(launch["argv"].clone()).unwrap();
     assert_eq!(
         argv,
-        [env!("CARGO_BIN_EXE_steery-driver-canvas").to_owned(), "turn".into(), "--cwd".into(),
-            cwd.display().to_string()]
+        [env!("CARGO_BIN_EXE_steery-driver-canvas").to_owned(), "turn".into(),
+            "--session".into(), key.into(), "--cwd".into(), cwd.display().to_string()]
     );
 
     // 1. Settled utterance runs single-pass Sonnet plotter only (`<turn>/plotter`).
     let (said, ok) = run(&home, &launch, &signed, "Sketch the login flow");
     assert!(ok, "{said:?}");
     let id = said[0]["named"].as_str().unwrap().to_owned();
+    assert_eq!(id, key);
     let voices: Vec<(&str, &str)> = said
         .iter()
         .filter_map(|line| Some((line["line"]["voice"].as_str()?, line["line"]["text"].as_str()?)))
@@ -452,6 +466,23 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
                "line": format!("Your Claude gateway at {} answered HTTP 401: invalid x-api-key.",
                    mock.base)})
     );
+    // `turn/read` at 24 types that end once: `signed-out`, the harness's layer, its own line.
+    let read = call(
+        &driver,
+        method::TURN_READ,
+        json!({"turn": "t2", "line": failed[1].to_string(), "stream": "stdout"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read["ended"]["state"], "failed", "{read}");
+    assert!(read["ended"].get("error").is_none(), "{read}");
+    assert_eq!(read["ended"]["outcome"]["word"], "signed-out", "{read}");
+    assert_eq!(read["ended"]["outcome"]["layer"], "harness", "{read}");
+    assert_eq!(
+        read["ended"]["outcome"]["evidence"]["line"],
+        format!("Your Claude gateway at {} answered HTTP 401: invalid x-api-key.", mock.base),
+        "{read}"
+    );
     let read = call(&driver, method::SESSIONS_READ, json!({"external_id": id}))
         .await
         .unwrap();
@@ -459,8 +490,8 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
     assert_eq!(last["failure"]["kind"], "sign_in", "{read}");
 
     let signed_out = start(&home, &refused).await;
-    let models = call(&signed_out, method::MODELS, json!({})).await.unwrap();
-    assert_eq!(models["signed_in"], false);
+    let capacity = call(&signed_out, method::CAPACITY, json!({})).await.unwrap();
+    assert_eq!(capacity["identities"][0]["signed_in"], "no", "{capacity}");
     let plan = call(&signed_out, method::SETUP_PLAN, setup).await.unwrap();
     let need = &plan["needs"][0];
     assert_eq!(
@@ -502,20 +533,22 @@ async fn canvas_draws_a_turn_on_gemini_with_a_google_key() {
     let cwd = home.join("project");
     std::fs::create_dir_all(&cwd).unwrap();
 
-    let models = call(&driver, method::MODELS, json!({})).await.unwrap();
-    assert_eq!(models["models"].as_array().unwrap().len(), 1, "{models}");
-    let listed = &models["models"][0];
-    assert_eq!(listed["model"], "gemini-4-neon", "{models}");
-    assert_eq!(listed["provider"], "google");
-    assert_eq!(listed["label"], "gemini-4-neon (gemini-4-hydrogen sketches)");
-    assert_eq!(models["signed_in"], true, "{models}");
+    let capacity = call(&driver, method::CAPACITY, json!({})).await.unwrap();
+    assert_eq!(capacity["models"].as_array().unwrap().len(), 1, "{capacity}");
+    let listed = &capacity["models"][0];
+    assert_eq!(listed["model"], "gemini-4-neon", "{capacity}");
+    assert_eq!(listed["vendor"], "google");
+    assert_eq!(listed["vendor_model"], "gemini-4-neon");
+    assert_eq!(capacity["identities"][0]["vendor"], "google", "{capacity}");
+    assert_eq!(capacity["identities"][0]["signed_in"], "yes", "{capacity}");
 
     let new = json!({"act": "new", "cwd": cwd, "folder": home.join("turn"), "worktree": false});
     let mut picked = new.clone();
     picked["model"] = json!("claude-sonnet-5-5");
     let refused = call(&driver, method::START, picked).await;
     assert!(
-        matches!(&refused, Err(CallError::Refused { word, .. }) if word == "selection-unsupported"),
+        matches!(&refused, Err(CallError::Refused(outcome))
+            if outcome.word == Word::SelectionUnsupported),
         "{refused:?}"
     );
     let mut named = new.clone();
@@ -637,9 +670,9 @@ async fn canvas_draws_a_turn_on_gemini_with_a_google_key() {
     assert_eq!(last["failure"]["provider"], "google", "{read}");
 
     let signed_out = start(&home, &refused).await;
-    let models = call(&signed_out, method::MODELS, json!({})).await.unwrap();
-    assert_eq!(models["signed_in"], false);
-    assert_eq!(models["models"][0]["provider"], "google");
+    let capacity = call(&signed_out, method::CAPACITY, json!({})).await.unwrap();
+    assert_eq!(capacity["identities"][0]["signed_in"], "no", "{capacity}");
+    assert_eq!(capacity["identities"][0]["vendor"], "google", "{capacity}");
     let setup = json!({"mcp_url": "http://127.0.0.1:7777/mcp", "skill": "",
         "hook": "steery hook canvas", "door": "ws://127.0.0.1:7777/door", "release": "7.0.0",
         "timeout": 120});
@@ -666,7 +699,8 @@ async fn canvas_draws_a_turn_on_gemini_with_a_google_key() {
     assert_eq!(done["done"]["line"], "The canvas uses your Google API key for Gemini");
     let bad = call(&signed_out, method::NEEDS_GIVE, give("bad")).await;
     assert!(
-        matches!(&bad, Err(CallError::Refused { word, .. }) if word == "refused"),
+        matches!(&bad, Err(CallError::Refused(outcome))
+            if outcome.word == Word::Unclassified && outcome.layer == Layer::Unknown),
         "{bad:?}"
     );
     let none = call(&signed_out, method::NEEDS_GIVE, give(" ")).await;

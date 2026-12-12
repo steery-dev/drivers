@@ -182,6 +182,30 @@ pub fn model_runs(picked: u32) -> bool {
     picked >= steery_sdk::MODEL_RUNS
 }
 
+/// The pick of a driver on protocol 24 (`steery_sdk::CAPACITY`: outcomes, `capacity`, its
+/// declared methods): 24 where the runtime offered it, else what `otherwise` gives (the
+/// driver's pick of 23 or older, as before), else 23 where the runtime offers only that.
+pub fn protocol_capacity(
+    offered: &[u32],
+    otherwise: impl FnOnce(&[u32]) -> Option<u32>,
+) -> Option<u32> {
+    offered
+        .contains(&steery_sdk::CAPACITY)
+        .then_some(steery_sdk::CAPACITY)
+        .or_else(|| otherwise(offered))
+        .or_else(|| {
+            offered
+                .contains(&steery_sdk::MODEL_RUNS)
+                .then_some(steery_sdk::MODEL_RUNS)
+        })
+}
+
+/// Whether the protocol `picked` has `capacity` in place of `models` and `quota`, outcomes,
+/// and the methods a driver declares: 24 or newer.
+pub fn capacity(picked: u32) -> bool {
+    picked >= steery_sdk::CAPACITY
+}
+
 /// Whether the protocol `picked` has `setup/plan`'s `track_external`: 20 or newer.
 pub fn track_external(picked: u32) -> bool {
     picked >= steery_sdk::TRACK_EXTERNAL
