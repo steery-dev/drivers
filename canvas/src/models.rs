@@ -3,8 +3,9 @@
 //! [`crate::access::Access::check`].
 //!
 //! A role's variable names its model, and the model's name picks its family
-//! ([`crate::access::Family`]). Without one, the access that is here picks the default: any
-//! Anthropic access runs Claude; no Anthropic access but a Google key runs Gemini.
+//! ([`crate::access::Family`]). Without one, the access that is here picks the default, in
+//! this order: an Anthropic gateway or key runs Claude; else a Google key runs Gemini; else
+//! a plan (`claude` on `PATH`) runs Claude; else none, and Claude's names the notice.
 
 use steery_sdk::wire::harness::{Model, Models};
 
@@ -29,9 +30,10 @@ impl Role {
             .unwrap_or_else(|| self.default(access).to_owned())
     }
 
-    /// Its default: Claude's where Anthropic access is here or no Google key is, else Gemini's.
+    /// Its default: Claude's where an Anthropic gateway or key is here, else Gemini's where a
+    /// Google key is, else Claude's (a plan, or none).
     fn default(&self, access: &Access) -> &'static str {
-        match access.anthropic() || access.google.is_none() {
+        match access.direct() || access.google.is_none() {
             true => self.claude,
             false => self.gemini,
         }
@@ -94,29 +96,32 @@ fn label(plotter: &str, sketcher: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::access::{Google, Source};
+    use crate::access::{Direct, Google, Source};
 
-    fn access(claude: bool, google: bool) -> Access {
+    fn access(claude: Source, google: bool) -> Access {
         Access {
-            claude: match claude {
-                true => Source::Plan("claude".into()),
-                false => Source::None,
-            },
+            claude,
             google: google.then(|| Google::new("key".into())),
         }
     }
 
-    /// Anthropic access of any kind keeps Claude's defaults, even beside a Google key; a
-    /// Google key alone runs Gemini; no access names Claude's, for its notice.
+    /// An Anthropic key outranks a Google key; a Google key outranks a plan on `PATH`; a plan
+    /// alone runs Claude; no access names Claude's, for its notice.
     #[test]
     fn the_access_here_picks_the_defaults() {
-        for (claude, google, plotter, sketcher) in [
-            (true, false, "claude-sonnet-5-5", "claude-haiku-5-5"),
-            (true, true, "claude-sonnet-5-5", "claude-haiku-5-5"),
-            (false, true, "gemini-4-neon", "gemini-4-hydrogen"),
-            (false, false, "claude-sonnet-5-5", "claude-haiku-5-5"),
+        let key = || Source::Direct(Direct::key("k".into()));
+        let plan = || Source::Plan("claude".into());
+        let claude = ("claude-sonnet-5-5", "claude-haiku-5-5");
+        let gemini = ("gemini-4-neon", "gemini-4-hydrogen");
+        for (source, google, (plotter, sketcher)) in [
+            (key(), false, claude),
+            (key(), true, claude),
+            (plan(), true, gemini),
+            (plan(), false, claude),
+            (Source::None, true, gemini),
+            (Source::None, false, claude),
         ] {
-            let access = access(claude, google);
+            let access = access(source, google);
             assert_eq!(PLOTTER.default(&access), plotter);
             assert_eq!(SIMPLIFIER.default(&access), plotter);
             assert_eq!(SKETCHER.default(&access), sketcher);

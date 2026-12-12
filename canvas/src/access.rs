@@ -15,6 +15,12 @@
 //! names another address for that API, as `ANTHROPIC_BASE_URL` does for Claude: the canvas's
 //! tests stand a vendor in on loopback with it.
 //!
+//! The defaults of the roles ([`crate::models`]) follow the access here, in this order: an
+//! Anthropic gateway or key runs Claude; else a Google key runs Gemini; else `claude` on
+//! `PATH` (a plan) runs Claude; else none, and the sign-in notice. A key is given on purpose,
+//! while `claude` on `PATH` is often only Claude Code, perhaps logged out, so a key outranks
+//! it. A role's model variable still overrides, and its name picks the family.
+//!
 //! A gateway or a key streams one Messages call per message ([`crate::messages`]); a plan
 //! runs one warm `claude` per drawer ([`crate::code`]); a Google key streams one
 //! `streamGenerateContent` call per message ([`crate::gemini`]). Every way reads its stream
@@ -141,9 +147,9 @@ impl Access {
         }
     }
 
-    /// Whether any Anthropic way is here: it picks the defaults of the roles.
-    pub fn anthropic(&self) -> bool {
-        !matches!(self.claude, Source::None)
+    /// Whether an Anthropic gateway or key is here: it outranks a Google key for the defaults.
+    pub fn direct(&self) -> bool {
+        matches!(self.claude, Source::Direct(_))
     }
 
     /// Where calls of `model` go, as a failure names it.
@@ -238,6 +244,17 @@ impl Source {
 }
 
 impl Direct {
+    /// An Anthropic key to the Claude API, for the tests of the defaults.
+    #[cfg(test)]
+    pub fn key(key: String) -> Self {
+        Self {
+            gateway: false,
+            base: API.to_owned(),
+            bearer: false,
+            key,
+        }
+    }
+
     /// How a line names it.
     pub fn place(&self) -> String {
         match self.gateway {
