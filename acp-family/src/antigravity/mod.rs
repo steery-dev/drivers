@@ -39,13 +39,15 @@ pub(crate) const SESSION_VARIABLE: &str = "ANTIGRAVITY_CONVERSATION_ID";
 
 /// The driver: what `initialize` said, the listings it answered, Antigravity's models as
 /// `models` last listed them, which `start` checks a pick against, whether that listing
-/// found Antigravity signed out, and the Antigravity windows whose own door it follows.
+/// found Antigravity signed out, the buckets its last `capacity` counted, which name the
+/// bucket a limited turn spends, and the Antigravity windows whose own door it follows.
 pub struct Driver {
     place: OnceLock<Place>,
     changes: steery_sdk::listing::Changes,
     listed: Arc<Mutex<Vec<harness::Model>>>,
     refreshed: AtomicBool,
     signed_out: AtomicBool,
+    buckets: Mutex<Vec<steery_sdk::wire::capacity::Bucket>>,
     live: Arc<live::Live>,
 }
 
@@ -87,6 +89,7 @@ impl Driver {
             listed,
             refreshed: AtomicBool::new(false),
             signed_out: AtomicBool::new(false),
+            buckets: Mutex::default(),
         }
     }
 
@@ -138,10 +141,9 @@ impl Driver {
     }
 
     /// `capacity` (protocol 24): the models of [`Self::list`], each with the vendor its id
-    /// names (`gemini-*` Google's, `claude-*` Anthropic's, `gpt-*` OpenAI's) and that id as
-    /// the vendor's; and one Google identity, whose account `agy` never names, with the
-    /// buckets `agy usage` counted ([`quota::buckets`]). Signed out where `agy usage` or
-    /// `agy models` says so.
+    /// names ([`vendor`]) and that id as the vendor's; and one Google identity, whose account
+    /// `agy` never names, with the buckets `agy usage` counted ([`quota::buckets`]), kept for
+    /// [`Self::spent`]. Signed out where `agy usage` or `agy models` says so.
     async fn capacity(&self) -> Result<steery_sdk::wire::capacity::Capacity, Error> {
         use steery_sdk::wire::capacity::{Capacity, Identity, SignedIn};
         let models = self.list().await?;
@@ -150,28 +152,46 @@ impl Driver {
             None => SignedIn::No,
             Some(_) => steery_driver_common::capacity::signed_in(models.signed_in),
         };
+        let buckets = buckets.unwrap_or_default();
+        buckets.clone_into(&mut self.buckets.lock().unwrap_or_else(|e| e.into_inner()));
         Ok(Capacity {
             identities: vec![Identity {
                 vendor: "google".into(),
                 account: None,
                 signed_in,
                 signed_in_at: None,
-                buckets: buckets.unwrap_or_default(),
+                buckets,
             }],
             watch: models.watch,
             models: models
                 .models
                 .into_iter()
                 .map(|model| {
-                    let vendor = [("gemini-", "google"), ("claude-", "anthropic"), ("gpt-", "openai")]
-                        .into_iter()
-                        .find(|(prefix, _)| model.model.starts_with(prefix))
-                        .map(|(_, vendor)| vendor.to_owned());
+                    let vendor = vendor(&model.model).map(str::to_owned);
                     let id = vendor.as_ref().map(|_| model.model.clone());
                     steery_driver_common::capacity::model(model, vendor, id)
                 })
                 .collect(),
         })
+    }
+
+    /// What a turn on `model`, Antigravity's id, spends: the vendor its id names, that id as
+    /// the vendor's, and the one bucket of the last `capacity` that the model spends.
+    fn spent(&self, model: Option<String>) -> steery_driver_common::outcome::Spent {
+        let Some(vendor) = model.as_deref().and_then(vendor) else {
+            return steery_driver_common::outcome::Spent::default();
+        };
+        let bucket = model.as_deref().and_then(|model| {
+            steery_driver_common::capacity::bucket_of(
+                &self.buckets.lock().unwrap_or_else(|e| e.into_inner()),
+                model,
+            )
+        });
+        steery_driver_common::outcome::Spent {
+            vendor: Some(vendor.to_owned()),
+            vendor_model: model,
+            bucket,
+        }
     }
 
     fn info(protocol: u32) -> wire::HarnessInfo {
@@ -258,6 +278,15 @@ impl Driver {
             ]),
         }
     }
+}
+
+/// The vendor that Antigravity's model id `model` names: `gemini-*` Google's, `claude-*`
+/// Anthropic's, `gpt-*` OpenAI's.
+fn vendor(model: &str) -> Option<&'static str> {
+    [("gemini-", "google"), ("claude-", "anthropic"), ("gpt-", "openai")]
+        .into_iter()
+        .find(|(prefix, _)| model.starts_with(prefix))
+        .map(|(_, vendor)| vendor)
 }
 
 impl Program for Driver {
@@ -392,11 +421,14 @@ impl Program for Driver {
             method::TURN_READ => {
                 let read: harness::TurnRead = steery_sdk::params(params)?;
                 let line = read.line.clone();
+                let turn = read.turn.clone();
+                let said = crate::turn::drive::turn_line(drive::LABEL, read);
                 result(steery_driver_common::outcome::turn_line(
                     self.place()?.protocol,
                     &line,
-                    crate::turn::drive::turn_line(drive::LABEL, read),
+                    said,
                     None,
+                    |_| self.spent(crate::turn::drive::model(&turn)),
                 ))
             }
             method::STOP => {

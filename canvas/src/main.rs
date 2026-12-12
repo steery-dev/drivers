@@ -179,6 +179,12 @@ impl Program for Canvas {
                     &read.line,
                     line,
                     failure,
+                    // The canvas calls each vendor's API by the vendor's own model id.
+                    |failure| steery_driver_common::outcome::Spent {
+                        vendor: failure.and_then(|failure| failure.provider.clone()),
+                        vendor_model: failure.and_then(|failure| failure.model.clone()),
+                        bucket: None,
+                    },
                 ))
             }
             method::HELD => result(drive::held(&self.root()?, steery_sdk::params(params)?)?),

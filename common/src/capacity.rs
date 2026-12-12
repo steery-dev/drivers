@@ -134,3 +134,26 @@ pub fn bucket(bucket: String, models: BucketModels, windows: Vec<Window>) -> Buc
 pub fn spent_by(vendor_models: Vec<String>) -> Option<BucketModels> {
     (!vendor_models.is_empty()).then_some(BucketModels::Models(vendor_models))
 }
+
+/// The one bucket of `buckets` that the model `vendor_model` spends: the only one that names
+/// it (or says `all`), else the only one of those with nothing left. None where no bucket, or
+/// more than one, is it.
+pub fn bucket_of(buckets: &[Bucket], vendor_model: &str) -> Option<String> {
+    let spending: Vec<&Bucket> = buckets
+        .iter()
+        .filter(|bucket| match &bucket.models {
+            BucketModels::All => true,
+            BucketModels::Models(models) => models.iter().any(|model| model == vendor_model),
+        })
+        .collect();
+    let one = |of: Vec<&Bucket>| match of.as_slice() {
+        [bucket] => Some(bucket.bucket.clone()),
+        _ => None,
+    };
+    one(spending.clone()).or_else(|| {
+        one(spending
+            .into_iter()
+            .filter(|bucket| bucket.state == BucketState::Exhausted)
+            .collect())
+    })
+}

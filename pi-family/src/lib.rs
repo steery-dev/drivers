@@ -291,6 +291,8 @@ impl Program for Driver {
                     &line,
                     drive::read(harness, read),
                     None,
+                    // A kept turn's lines are its standard error alone, which names no model.
+                    |_| steery_driver_common::outcome::Spent::default(),
                 ))
             }
             method::RECEIPT_MARK => {

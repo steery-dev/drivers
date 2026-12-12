@@ -7,9 +7,10 @@
 //! reads as the words and never as a flag or a file), and follows it through `claude agents
 //! --json` to where its turn stopped. Every change in how the session is listed goes to
 //! standard output as `{"listed": <entry>}`, and the entry that settles the turn as
-//! `{"settled": <entry>}`, each with `"took"`: whether the session's transcript holds the
-//! person's input carrying the words' delivery marker yet (null for words carrying none);
-//! what Claude Code refused, in its own words, goes to standard error, and the mode exits 1.
+//! `{"settled": <entry>, "model": <the model asked>}`, each with `"took"`: whether the
+//! session's transcript holds the person's input carrying the words' delivery marker yet
+//! (null for words carrying none); what Claude Code refused, in its own words, goes to
+//! standard error, and the mode exits 1.
 //!
 //! Where the listing leaves a question — whether a stop it shows is this turn's, and what
 //! went wrong — the session's own `Stop` and `StopFailure` hooks answer it: the launch
@@ -594,7 +595,7 @@ async fn follow(
                     if mismatched {
                         discard(&turn.binary, &short).await;
                     }
-                    return say(out, json!({ "settled": entry, "took": took }));
+                    return say(out, json!({ "settled": entry, "took": took, "model": turn.model }));
                 }
                 if mismatched && !taking.took {
                     let since = *mismatched_since.get_or_insert_with(tokio::time::Instant::now);
@@ -1308,10 +1309,16 @@ pub fn read(read: TurnRead) -> TurnLine {
     } else {
         agents::named(entry)
     };
+    let mut ended = agents::end(entry)
+        .unwrap_or(steery_driver_common::outcome::ended(TurnState::Interrupted, None));
+    ended.vendor_model = line
+        .get("model")
+        .and_then(Value::as_str)
+        .and_then(crate::drive::vendor_model);
     TurnLine {
         named,
         took,
-        ended: Some(agents::end(entry).unwrap_or(steery_driver_common::outcome::ended(TurnState::Interrupted, None))),
+        ended: Some(ended),
         refused,
         ..TurnLine::default()
     }

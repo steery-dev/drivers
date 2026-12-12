@@ -27,6 +27,15 @@ pub(crate) const MINIMUM: &str = "0.67.0";
 /// npm's package of Gemini CLI.
 pub(crate) const PACKAGE: &str = "@google/gemini-cli";
 
+/// The vendor of every model Gemini CLI runs: Google's, by Google's own ids.
+const VENDOR: &str = "google";
+
+/// Google's id of the model Gemini CLI spells `model`: itself where it is one (`gemini-*`),
+/// none for one of Gemini CLI's own names (`auto`).
+fn vendor_model(model: &str) -> Option<String> {
+    model.starts_with("gemini-").then(|| model.to_owned())
+}
+
 /// The driver: what `initialize` said, the listings it answered, and the models Gemini
 /// listed last.
 #[derive(Default)]
@@ -251,8 +260,8 @@ impl Program for Driver {
                 *self.listed.lock().unwrap_or_else(|e| e.into_inner()) = models.models.clone();
                 result(steery_driver_common::capacity::of_models(
                     models,
-                    "google",
-                    |model| model.starts_with("gemini-").then(|| model.to_owned()),
+                    VENDOR,
+                    vendor_model,
                     None,
                 ))
             }
@@ -276,11 +285,20 @@ impl Program for Driver {
             method::TURN_READ => {
                 let read: harness::TurnRead = steery_sdk::params(params)?;
                 let line = read.line.clone();
+                let turn = read.turn.clone();
+                let said = crate::turn::drive::turn_line("Gemini CLI", read);
                 result(steery_driver_common::outcome::turn_line(
                     self.place()?.protocol,
                     &line,
-                    crate::turn::drive::turn_line("Gemini CLI", read),
+                    said,
                     None,
+                    |_| steery_driver_common::outcome::Spent {
+                        vendor: Some(VENDOR.to_owned()),
+                        vendor_model: crate::turn::drive::model(&turn)
+                            .as_deref()
+                            .and_then(vendor_model),
+                        bucket: None,
+                    },
                 ))
             }
             method::STOP => result(crate::turn::drive::stop(

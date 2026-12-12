@@ -257,7 +257,7 @@ impl Program for Codex {
                 let picked = self.protocol.get().copied().unwrap_or_default();
                 result(steery_driver_common::capacity::of_models(
                     self.drive()?.models(picked).await?,
-                    "openai",
+                    drive::VENDOR,
                     |model| Some(model.to_owned()),
                     None,
                 ))
@@ -276,6 +276,7 @@ impl Program for Codex {
                     &raw,
                     line,
                     None,
+                    drive::spent,
                 ))
             }
             method::STOP => result(self.drive()?.stop(steery_sdk::params(params)?).await?),

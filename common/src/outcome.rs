@@ -30,7 +30,18 @@ pub fn unclassified(line: impl Into<String>) -> Error {
 /// else `unclassified`.
 pub fn failed(line: impl Into<String>) -> Error {
     let line: String = line.into();
-    Error::outcome(of(Word::Unclassified, &line, None))
+    Error::outcome(of(Word::Unclassified, &line, None, &Spent::default()))
+}
+
+/// What a failed turn ran on, as its driver knows it: the vendor that serves the model, the
+/// vendor's own id of the model, and the one bucket that the driver's last `capacity` says
+/// the model spends. The server holds an account's allowance only where its vendor is named;
+/// else it holds only that model on that machine.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Spent {
+    pub vendor: Option<String>,
+    pub vendor_model: Option<String>,
+    pub bucket: Option<String>,
 }
 
 /// A refusal for a conversation that someone holds, and who, where the driver can tell.
@@ -69,10 +80,11 @@ fn kind_word(failure: &Failure) -> Word {
 /// The outcome of `word` on `line`, with what `failure` typed: its status, code, retry time
 /// and model. A driver's own word wins; where it has none (`unclassified`), the line's words
 /// say one ([`read`]). A status or retry time that `failure` does not type is read from the
-/// line. A `limited` that a 5xx answered is the provider's, `unavailable`. An `offline`
-/// says only its cause, which the server shows verbatim. A `busy` the driver read in a line
-/// names no holder it can tell: `unknown`.
-pub fn of(word: Word, line: &str, failure: Option<&Failure>) -> Outcome {
+/// line. A `limited` that a 5xx answered is the provider's, `unavailable`. A `limited` or
+/// `unavailable` names what `spent` says: its vendor and model, and a `limited` its bucket.
+/// An `offline` says only its cause, which the server shows verbatim. A `busy` the driver
+/// read in a line names no holder it can tell: `unknown`.
+pub fn of(word: Word, line: &str, failure: Option<&Failure>, spent: &Spent) -> Outcome {
     let line = failure
         .map(|failure| failure.line.as_str())
         .filter(|said| !said.trim().is_empty())
@@ -100,11 +112,21 @@ pub fn of(word: Word, line: &str, failure: Option<&Failure>) -> Outcome {
         _ => line,
     };
     let mut outcome = Outcome::new(word, said);
+    let spends = matches!(outcome.word, Word::Limited | Word::Unavailable);
     outcome.evidence = Evidence {
         status,
         vendor_code: code.map(str::to_owned),
         retry_at,
-        vendor_model: failure.and_then(|failure| failure.model.clone()),
+        vendor: spent.vendor.clone().filter(|_| spends),
+        bucket: spent
+            .bucket
+            .clone()
+            .filter(|_| outcome.word == Word::Limited),
+        vendor_model: spent
+            .vendor_model
+            .clone()
+            .filter(|_| spends)
+            .or_else(|| failure.and_then(|failure| failure.model.clone())),
         ..outcome.evidence
     };
     if outcome.word == Word::Busy {
@@ -479,20 +501,32 @@ fn span(text: &str, bare: bool) -> Option<u64> {
 }
 
 /// `turn` as the protocol `picked` says it, the line `raw` read. Before 24, a word of 24 that
-/// a classifier said (`gone`) is said as the word of 23 that stands for it (`not-found`), and
-/// the rest is as the driver made it. From 24, its `refused` becomes `outcome`, `ended.error`
+/// a classifier said (`gone`) is said as the word of 23 that stands for it (`not-found`),
+/// `ended` names no model (`vendor_model` is 24's), and the rest is as the driver made it.
+/// From 24, its `refused` becomes `outcome`, `ended.error`
 /// becomes `ended.outcome` (the driver's word for the line or the harness's recorded failure,
 /// the more specific first, else the word the line's words say, [`read`]), and a line that
 /// names the conversation or shows the words taken says that `stage`. An end with no line and
 /// no recorded failure says no outcome: the driver does not know one. `failure` is the one the
-/// driver read in the line itself, where its events do not carry it.
-pub fn turn_line(picked: u32, raw: &str, mut turn: TurnLine, failure: Option<Failure>) -> TurnLine {
+/// driver read in the line itself, where its events do not carry it. `spent` says what the
+/// turn ran on, from the failure where the driver read one; the vendor's model id that `ended`
+/// names stands where it says none.
+pub fn turn_line(
+    picked: u32,
+    raw: &str,
+    mut turn: TurnLine,
+    failure: Option<Failure>,
+    spent: impl FnOnce(Option<&Failure>) -> Spent,
+) -> TurnLine {
     if picked < steery_sdk::OUTCOMES {
         if let Some(said) = turn.refused.as_mut()
             && !refusal::ONLY_23.contains(&said.as_str())
             && let word @ Word::Gone = Word::read(said, steery_sdk::OUTCOMES)
         {
             *said = word.said_in_23(None).to_owned();
+        }
+        if let Some(ended) = turn.ended.as_mut() {
+            ended.vendor_model = None;
         }
         return turn;
     }
@@ -505,6 +539,10 @@ pub fn turn_line(picked: u32, raw: &str, mut turn: TurnLine, failure: Option<Fai
             _ => None,
         })
     });
+    let mut spent = spent(failure.as_ref());
+    if spent.vendor_model.is_none() {
+        spent.vendor_model = turn.ended.as_ref().and_then(|ended| ended.vendor_model.clone());
+    }
     let recorded = failure.as_ref().map(kind_word);
     let said = turn.refused.take().map(|said| match word(&said) {
         Word::Unclassified => recorded.clone().unwrap_or(Word::Unclassified),
@@ -513,15 +551,15 @@ pub fn turn_line(picked: u32, raw: &str, mut turn: TurnLine, failure: Option<Fai
     let error = turn.ended.as_mut().and_then(|ended| ended.error.take());
     let line = error.as_deref().unwrap_or(raw);
     if let Some(word) = &said {
-        turn.outcome = Some(of(word.clone(), line, failure.as_ref()));
+        turn.outcome = Some(of(word.clone(), line, failure.as_ref(), &spent));
     }
     if let Some(ended) = turn.ended.as_mut()
         && ended.state != TurnState::Finished
     {
         let classified = said.or(recorded);
         ended.outcome = match (classified, &error) {
-            (Some(word), _) => Some(of(word, line, failure.as_ref())),
-            (None, Some(error)) => Some(of(Word::Unclassified, error, None)),
+            (Some(word), _) => Some(of(word, line, failure.as_ref(), &spent)),
+            (None, Some(error)) => Some(of(Word::Unclassified, error, None, &spent)),
             (None, None) => None,
         };
     }

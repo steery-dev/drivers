@@ -775,7 +775,14 @@ pub async fn models(home: &Path, root: &Path, picked: u32) -> Models {
 }
 
 /// The vendor of every model Claude Code runs.
-const VENDOR: &str = "anthropic";
+pub const VENDOR: &str = "anthropic";
+
+/// The vendor's id of the model Claude Code spells `model`: itself where it is one
+/// (`claude-opus-5-5`, its one-million-token window `[1m]` aside), none for an alias (`opus`).
+pub fn vendor_model(model: &str) -> Option<String> {
+    let concrete = model.strip_suffix("[1m]").unwrap_or(model);
+    concrete.starts_with("claude-").then(|| concrete.to_owned())
+}
 
 /// What [`models`] lists here ([`listed`]), and the files a login, a model choice and a
 /// policy change rewrite.
@@ -823,8 +830,7 @@ pub async fn capacity(home: &Path, root: &Path) -> Result<Capacity, Error> {
         models: models
             .into_iter()
             .map(|mut model| {
-                let concrete = model.model.strip_suffix("[1m]").unwrap_or(&model.model);
-                let vendor_model = concrete.starts_with("claude-").then(|| concrete.to_owned());
+                let vendor_model = vendor_model(&model.model);
                 model.runs.clear();
                 steery_driver_common::capacity::model(model, Some(VENDOR.into()), vendor_model)
             })

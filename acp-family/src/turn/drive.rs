@@ -3,9 +3,11 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use serde_json::Value;
 use steery_driver_common::receipt::{DELIVERED, marked};
+use steery_driver_common::runs::Runs;
 use steery_sdk::wire::harness::{
     Act, Ended, Launch, Model, Receipt, Start, Stdin, Stop, Stopped, Stream, TurnLine, TurnRead,
     TurnState,
@@ -13,6 +15,47 @@ use steery_sdk::wire::harness::{
 use steery_sdk::{Error, refusal};
 
 use super::Asked;
+
+/// The model each run's lines last said its session runs on.
+static MODELS: LazyLock<Mutex<Runs<Option<String>>>> = LazyLock::new(Default::default);
+
+/// The model that the lines of the run `turn` read so far last said its session runs on.
+pub fn model(turn: &str) -> Option<String> {
+    MODELS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .of(turn)
+        .clone()
+}
+
+/// The model that an ACP line says the session runs on: an answer's model config option
+/// (`configOptions`) or `models.currentModelId`, or the turn's own request that picks one
+/// (`session/set_config_option` of `model`, `session/set_model`).
+fn runs_on(line: &Value, method: Option<&str>) -> Option<String> {
+    let picked = match method {
+        None => line
+            .pointer("/result/configOptions")
+            .and_then(Value::as_array)
+            .and_then(|options| {
+                options
+                    .iter()
+                    .find(|option| option.get("id").and_then(Value::as_str) == Some("model"))
+            })
+            .and_then(|option| option.get("currentValue"))
+            .or_else(|| line.pointer("/result/models/currentModelId")),
+        Some("session/set_config_option")
+            if line.pointer("/params/configId").and_then(Value::as_str) == Some("model") =>
+        {
+            line.pointer("/params/value")
+        }
+        Some("session/set_model") => line.pointer("/params/modelId"),
+        Some(_) => None,
+    };
+    picked
+        .and_then(Value::as_str)
+        .filter(|model| !model.is_empty())
+        .map(str::to_owned)
+}
 
 /// The updates of a session that only a prompt makes: the harness answering words.
 const ANSWERING: [&str; 5] = [
@@ -178,6 +221,12 @@ pub fn turn_line(label: &str, read: TurnRead) -> TurnLine {
             };
             let method = line.get("method").and_then(Value::as_str);
             let answer = method.is_none() && line.get("id").is_some();
+            if let Some(model) = runs_on(&line, method) {
+                *MODELS
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .of(&read.turn) = Some(model);
+            }
             let named = if answer {
                 line.pointer("/result/sessionId")
             } else if method == Some("session/prompt") {

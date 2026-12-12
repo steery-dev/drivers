@@ -10,7 +10,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use steery_driver_common::receipt::{DELIVERED, marked};
 use steery_sdk::wire::harness::{
-    Act, Beyond, Door, Ended, Execution, FailureKind, Held, HeldBy, Holder, HolderStop, Launch,
+    Act, Beyond, Door, Ended, Execution, Failure, FailureKind, Held, HeldBy, Holder, HolderStop, Launch,
     Look, Looked, Marked, Model, Models, Pick, Picked, ReadAs, Reader, ReaderPlan, ReaderRead,
     ReaderTools, Receipt, ReceiptFind, ReceiptMark, Said, Sampled, Say, SayMode, Start, Stdin,
     Stop, Stopped, Stream, Terminal, TerminalCommand, Text, TurnLine, TurnRead, TurnState,
@@ -610,7 +610,12 @@ impl Drive {
                     return Ok(Said { took: true });
                 }
                 Some(Took::No(word, line)) => {
-                    return Err(Error::outcome(steery_driver_common::outcome::of(steery_driver_common::outcome::word(word), &line, None)));
+                    return Err(Error::outcome(steery_driver_common::outcome::of(
+                        steery_driver_common::outcome::word(word),
+                        &line,
+                        None,
+                        &steery_driver_common::outcome::Spent::default(),
+                    )));
                 }
                 Some(Took::Nobody) | None => {}
             }
@@ -1087,6 +1092,23 @@ fn page_of(result: &Value) -> Result<Page, String> {
         ));
     }
     Ok((models, next))
+}
+
+/// The vendor of Codex's own model ids, OpenAI.
+pub const VENDOR: &str = "openai";
+
+/// What a failed turn ran on, by `failure`, what the app server said the thread ran on: its
+/// model, served by OpenAI only where its provider is OpenAI's own (`openai`), not a provider
+/// that a person configured.
+pub fn spent(failure: Option<&Failure>) -> steery_driver_common::outcome::Spent {
+    steery_driver_common::outcome::Spent {
+        vendor: failure
+            .and_then(|failure| failure.provider.as_deref())
+            .filter(|provider| *provider == VENDOR)
+            .map(str::to_owned),
+        vendor_model: failure.and_then(|failure| failure.model.clone()),
+        bucket: None,
+    }
 }
 
 /// `turn/read`: one line of a turn's output, as the turn mode writes it — every message

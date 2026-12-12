@@ -311,6 +311,11 @@ impl Program for ClaudeCode {
                     &line,
                     turn::read(read),
                     None,
+                    // Every model Claude Code runs is Anthropic's; `ended` names its id.
+                    |_| steery_driver_common::outcome::Spent {
+                        vendor: Some(drive::VENDOR.to_owned()),
+                        ..Default::default()
+                    },
                 ))
             }
             method::STOP => {

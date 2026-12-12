@@ -14,8 +14,9 @@
 //! probe, kept for a plan while the probe
 //! gives none ([`signed`]), when a harness last wrote its login's credentials
 //! ([`credentials`]), what a harness's account has left, from its own command or its last
-//! refusal for quota ([`quota`]), and protocol 24's `capacity` ([`capacity`]) and typed
-//! outcomes, with the one classifier of a harness's failure line ([`outcome`]).
+//! refusal for quota ([`quota`]), what a driver keeps from one line of a run to the next
+//! ([`runs`]), and protocol 24's `capacity` ([`capacity`]) and typed outcomes, with the one
+//! classifier of a harness's failure line ([`outcome`]).
 
 pub mod anthropic;
 pub mod capacity;
@@ -32,6 +33,7 @@ pub mod program;
 pub mod quiet;
 pub mod quota;
 pub mod receipt;
+pub mod runs;
 pub mod signed;
 pub mod tree;
 pub mod wire;
