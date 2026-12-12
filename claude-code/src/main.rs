@@ -157,10 +157,12 @@ pub(crate) async fn blocking<T: Send + 'static>(
 impl Program for ClaudeCode {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
         use steery_driver_common::program as picks;
-        let protocol = picks::protocol_model_runs(&params.protocol, |offered| {
-            picks::protocol_quota(offered, |offered| {
-                picks::protocol_track_external(offered, |offered| {
-                    picks::protocol_call_error(offered, picks::protocol_signed_in_at)
+        let protocol = picks::protocol_model_access(&params.protocol, |offered| {
+            picks::protocol_model_runs(offered, |offered| {
+                picks::protocol_quota(offered, |offered| {
+                    picks::protocol_track_external(offered, |offered| {
+                        picks::protocol_call_error(offered, picks::protocol_signed_in_at)
+                    })
                 })
             })
         })

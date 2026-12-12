@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use steery_driver_common::program::helper;
-use steery_sdk::wire::harness::{Model, Models};
+use steery_sdk::wire::harness::{Access, Model, Models};
 use steery_sdk::{Error, refusal};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 use tokio::sync::watch;
@@ -59,14 +59,27 @@ impl Catalog {
     }
 
     /// `models`: every model the harness has a sign-in for, as it lists them, the default
-    /// first, and the files whose change changes the list. `no-binary` where the harness
+    /// first, each with whose road it is on ([`access`]) under the protocol `picked` 24 or
+    /// newer, and the files whose change changes the list. `no-binary` where the harness
     /// is not here; a list it will not give is refused with why. Always asked afresh: the
     /// runtime asks when what decides the list changed.
-    pub async fn list(&self, harness: Harness, home: &Path, root: &Path) -> Result<Models, Error> {
+    pub async fn list(
+        &self,
+        harness: Harness,
+        home: &Path,
+        root: &Path,
+        picked: u32,
+    ) -> Result<Models, Error> {
         harness.need_binary()?;
-        let models = answer(self.asking(harness, root, true))
+        let mut models = answer(self.asking(harness, root, true))
             .await
             .map_err(|why| Error::refused(refusal::REFUSED, why))?;
+        if steery_driver_common::program::model_access(picked) {
+            let addressed = addressed(harness, root);
+            for model in &mut models {
+                model.access = Some(access(model.provider.as_deref(), &addressed));
+            }
+        }
         Ok(Models {
             models,
             unlisted: None,
@@ -274,6 +287,7 @@ fn omp_offers(printed: &[u8]) -> Result<Vec<Model>, String> {
                 thinking,
                 cost: price(row),
                 runs: Vec::new(),
+                access: None,
             })
         })
         .collect()
@@ -583,6 +597,7 @@ fn pi_joined(rows: Option<Vec<Row>>, defined: Vec<Value>) -> Result<Vec<Model>, 
         thinking,
         cost,
         runs: Vec::new(),
+        access: None,
     };
     let mut models: Vec<Model> = rows
         .into_iter()
@@ -630,6 +645,117 @@ impl Drop for Private {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// The built-in providers of omp and pi that are a model maker's own service and serve that
+/// maker's models alone: Anthropic's, OpenAI's (its API, and a ChatGPT plan through Codex),
+/// Google's Gemini API and Gemini CLI sign-in, xAI's, DeepSeek's and Mistral's. Every other
+/// built-in provider is another company's road (`github-copilot`, `google-vertex`,
+/// `google-antigravity`, `amazon-bedrock`, `openrouter`, `cursor`, …): one this list misses
+/// reads as that, which only keeps work that needs its member's own access off it.
+const MAKERS: [&str; 8] = [
+    "anthropic",
+    "openai",
+    "openai-codex",
+    "google",
+    "google-gemini-cli",
+    "xai",
+    "deepseek",
+    "mistral",
+];
+
+/// Whose road a model of `provider` is on: one the person gave an address of their own in the
+/// harness's models file (`addressed`), else its maker's own ([`MAKERS`]), else another
+/// company's. A built-in provider the person only tuned there (its models, its key) keeps its
+/// own road.
+fn access(provider: Option<&str>, addressed: &BTreeSet<String>) -> Access {
+    match provider {
+        Some(provider) if addressed.contains(provider) => Access::Configured,
+        Some(provider) if MAKERS.contains(&provider) => Access::Maker,
+        _ => Access::ThirdParty,
+    }
+}
+
+/// The providers that the person gave an address of their own (`baseUrl`) in the harness's
+/// models file in `root`: omp's `models.yml`, else `models.yaml`, else `models.json`, the one
+/// it reads; pi's `models.json`. None where there is no file, or it names none.
+fn addressed(harness: Harness, root: &Path) -> BTreeSet<String> {
+    let names: &[&str] = match harness {
+        Harness::Omp => &["models.yml", "models.yaml", "models.json"],
+        Harness::Pi => &["models.json"],
+    };
+    let Some((name, text)) = names
+        .iter()
+        .find_map(|name| Some((*name, std::fs::read_to_string(root.join(name)).ok()?)))
+    else {
+        return BTreeSet::new();
+    };
+    if name.ends_with(".json") {
+        json_addressed(&text)
+    } else {
+        yaml_addressed(&text)
+    }
+}
+
+/// `{"providers": {"<name>": {"baseUrl": …}}}`: each provider with an address.
+fn json_addressed(text: &str) -> BTreeSet<String> {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .as_ref()
+        .and_then(|file| file.get("providers")?.as_object())
+        .map(|providers| {
+            providers
+                .iter()
+                .filter(|(_, provider)| {
+                    provider
+                        .get("baseUrl")
+                        .and_then(Value::as_str)
+                        .is_some_and(|url| !url.trim().is_empty())
+                })
+                .map(|(name, _)| name.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The top-level block `providers:` of a YAML file: each provider a key one level in, with
+/// an address where `baseUrl:` is among its own keys, not a model's.
+fn yaml_addressed(text: &str) -> BTreeSet<String> {
+    let bare = |line: &str| {
+        let line = line.trim();
+        line.is_empty() || line.starts_with('#')
+    };
+    let unquoted = |value: &str| {
+        let value = value.split(" #").next().unwrap_or_default();
+        value.trim().trim_matches(['"', '\'']).to_owned()
+    };
+    let mut lines = text.lines();
+    if !lines.any(|line| line.strip_prefix("providers:").is_some_and(bare)) {
+        return BTreeSet::new();
+    }
+    let mut found = BTreeSet::new();
+    let (mut provider, mut child, mut own): (Option<String>, Option<usize>, Option<usize>) =
+        (None, None, None);
+    for line in lines.take_while(|line| bare(line) || line.starts_with([' ', '\t'])) {
+        if bare(line) {
+            continue;
+        }
+        let at = line.len() - line.trim_start().len();
+        let key = line.trim_start().split_once(':');
+        if at <= *child.get_or_insert(at) {
+            provider = key.map(|(name, _)| unquoted(name));
+            own = None;
+            continue;
+        }
+        if at == *own.get_or_insert(at)
+            && let (Some(name), Some((key, value))) = (&provider, key)
+            && unquoted(key) == "baseUrl"
+            && !unquoted(value).is_empty()
+        {
+            found.insert(name.clone());
+        }
+    }
+    found
 }
 
 /// The files whose change changes what the harness lists. omp: its configuration and

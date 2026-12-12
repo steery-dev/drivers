@@ -105,6 +105,7 @@ async fn hook_read_uses_disk_model_cache_without_spawning_agy() {
             thinking: vec!["low".into(), "high".into()],
             cost: None,
             runs: Vec::new(),
+            access: None,
         }])
         .unwrap(),
     )

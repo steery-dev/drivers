@@ -10,9 +10,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use steery_driver_common::receipt::{self, End};
 use steery_sdk::wire::harness::{
-    Act, Beyond, Door, Execution, Held, HeldBy, Holder, HolderStop, Launch, Look, Looked, Marked,
-    Model, Models, ReadAs, Reader, ReaderPlan, ReaderTools, Receipt, ReceiptFind, ReceiptMark,
-    Sample, Sampled, Start, Stdin, Stop, Stopped, Terminal, TerminalCommand, TurnState, Unlisted,
+    Access, Act, Beyond, Door, Execution, Held, HeldBy, Holder, HolderStop, Launch, Look, Looked,
+    Marked, Model, Models, ReadAs, Reader, ReaderPlan, ReaderTools, Receipt, ReceiptFind,
+    ReceiptMark, Sample, Sampled, Start, Stdin, Stop, Stopped, Terminal, TerminalCommand,
+    TurnState, Unlisted,
 };
 use steery_sdk::{Error, refusal};
 use tokio::sync::Mutex;
@@ -752,13 +753,20 @@ pub(crate) async fn signed_in(key: bool) -> Option<bool> {
 /// Signed in, under the protocol `picked` 18 or newer, it also says when ([`signed_in_at`]):
 /// a login while `claude auth status` said yes all along (a revoked token) lifts it too.
 /// Under 23 or newer each alias also says the families it runs ([`ALIASES`]), so the server
-/// reads `opusplan` as no Opus and `opus[1m]` as the same Opus as `opus`.
+/// reads `opusplan` as no Opus and `opus[1m]` as the same Opus as `opus`. Under 24 or newer
+/// each says whose road Claude Code reaches it by ([`access`]).
 pub async fn models(home: &Path, root: &Path, picked: u32) -> Models {
     let managed = managed_files();
     let mut models = listed(root, &managed);
     if !steery_driver_common::program::model_runs(picked) {
         for model in &mut models {
             model.runs.clear();
+        }
+    }
+    if steery_driver_common::program::model_access(picked) {
+        let access = access(root, &managed);
+        for model in &mut models {
+            model.access = Some(access);
         }
     }
     let mut watch = vec![
@@ -782,6 +790,47 @@ pub async fn models(home: &Path, root: &Path, picked: u32) -> Models {
         watch,
         signed_in,
         signed_in_at,
+    }
+}
+
+/// The variables that send Claude Code's turns through another company's service: Amazon
+/// Bedrock, Google Vertex AI and Microsoft Foundry
+/// (https://code.claude.com/docs/en/third-party-integrations).
+const THIRD_PARTY: [&str; 3] = [
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+];
+
+/// Whose road Claude Code reaches Claude by here, as the variables of its turns say it: this
+/// driver's own environment, which its turns get, and the `env` of its user settings
+/// (`<root>/settings.json`) and of the `managed` files, which Claude Code sets on itself.
+/// Another company's where one of [`THIRD_PARTY`] is on; else the person's own address where
+/// `ANTHROPIC_BASE_URL` names one (a company's gateway); else Anthropic's own, on a Claude
+/// plan or key.
+fn access(root: &Path, managed: &[PathBuf]) -> Access {
+    let settings: Vec<Value> = std::iter::once(root.join("settings.json"))
+        .chain(managed.iter().cloned())
+        .filter_map(|file| serde_json::from_slice::<Value>(&std::fs::read(file).ok()?).ok())
+        .collect();
+    let set = |name: &str| {
+        let given = |value: &str| {
+            let value = value.trim();
+            !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false")
+        };
+        std::env::var(name).is_ok_and(|value| given(&value))
+            || settings.iter().any(|file| {
+                file.pointer(&format!("/env/{name}"))
+                    .and_then(Value::as_str)
+                    .is_some_and(given)
+            })
+    };
+    if THIRD_PARTY.iter().any(|name| set(name)) {
+        Access::ThirdParty
+    } else if set(steery_driver_common::claude::BASE_URL) {
+        Access::Configured
+    } else {
+        Access::Maker
     }
 }
 
@@ -853,6 +902,7 @@ fn listed(root: &Path, managed: &[PathBuf]) -> Vec<Model> {
             thinking: thinking(alias),
             cost: None,
             runs: families.iter().map(|&family| family.to_owned()).collect(),
+            access: None,
         })
         .collect();
     if let Some(chosen) = chosen {
@@ -865,6 +915,7 @@ fn listed(root: &Path, managed: &[PathBuf]) -> Vec<Model> {
                 label: None,
                 cost: None,
                 runs: Vec::new(),
+                access: None,
             },
         };
         models.insert(0, first);

@@ -883,7 +883,8 @@ impl Drive {
 
     /// `models`: what Codex's own app server lists (`model/list`), the default first, and
     /// whether Codex is signed in ([`signed_in`]); signed in, under the protocol `picked` 18
-    /// or newer, also when ([`signed_in_at`]).
+    /// or newer, also when ([`signed_in_at`]). Under 24 or newer each model also says whose
+    /// road Codex reaches it by ([`access`]).
     pub async fn models(&self, picked: u32) -> Result<Models, Error> {
         let codex = binary()?;
         let root = self.store.root();
@@ -903,11 +904,17 @@ impl Drive {
                 true => signed_in_at(root).await,
                 false => None,
             };
-        let listed = listed
+        let mut listed = listed
             .map_err(|_| {
                 Error::refused(refusal::NO_ANSWER, "Codex did not list its models in time")
             })?
             .map_err(|line| Error::refused(refusal::REFUSED, line))?;
+        if steery_driver_common::program::model_access(picked) {
+            let access = access(root);
+            for model in &mut listed {
+                model.access = Some(access);
+            }
+        }
         let mut watch: Vec<PathBuf> = ["config.toml", "models_cache.json"]
             .iter()
             .map(|name| root.join(name))
@@ -930,6 +937,37 @@ impl Drive {
 /// "file"`, its default), and its encrypted store (`"keyring"` with the feature
 /// `secret_auth_storage`; codex-rs `secrets/src/local.rs`).
 const CREDENTIALS: [&str; 2] = ["auth.json", "secrets/codex_auth.age"];
+
+/// Whose road Codex reaches its models by here, as its `config.toml` in `root` says it: the
+/// `model_provider` of its active `profile`, else its own, else `openai`. A provider the
+/// person defined (`[model_providers.<id>]`) is their own; `openai` is OpenAI's own unless
+/// `OPENAI_BASE_URL` gives it an address of the person's; any other built-in provider (`oss`,
+/// `ollama`, `lmstudio`) is no road of the model's maker.
+fn access(root: &Path) -> steery_sdk::wire::harness::Access {
+    use steery_sdk::wire::harness::Access;
+    let config = std::fs::read_to_string(root.join("config.toml"))
+        .ok()
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .unwrap_or_default();
+    let provider = config
+        .get("profile")
+        .and_then(|profile| config.get("profiles")?.get(profile.as_str()?))
+        .and_then(|profile| profile.get("model_provider"))
+        .or_else(|| config.get("model_provider"))
+        .and_then(|provider| provider.as_str())
+        .unwrap_or("openai");
+    let defined = config
+        .get("model_providers")
+        .and_then(|providers| providers.get(provider))
+        .is_some();
+    let addressed = std::env::var_os("OPENAI_BASE_URL").is_some_and(|url| !url.is_empty());
+    match provider {
+        _ if defined => Access::Configured,
+        "openai" if addressed => Access::Configured,
+        "openai" => Access::Maker,
+        _ => Access::ThirdParty,
+    }
+}
 
 /// When Codex last wrote its login's credentials in its home `root`: the latest of
 /// [`CREDENTIALS`] changing and, on macOS, the `mdat` of its keychain item (`"keyring"` or
@@ -1109,6 +1147,7 @@ fn page_of(result: &Value) -> Result<Page, String> {
                 thinking,
                 cost: None,
                 runs: Vec::new(),
+                access: None,
             },
         ));
     }

@@ -110,6 +110,7 @@ fn models(out: &str) -> Result<Vec<Model>, String> {
                 thinking: Vec::new(),
                 cost: None,
                 runs: Vec::new(),
+                access: None,
             })
         })
         .collect())

@@ -183,6 +183,7 @@ mod tests {
             thinking: Vec::new(),
             cost: None,
             runs: Vec::new(),
+            access: None,
         }
     }
 

@@ -103,12 +103,12 @@ impl Driver {
 
 impl Program for Driver {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_driver_common::program::protocol_quota(&params.protocol, |offered| {
-            steery_driver_common::program::protocol_track_external(offered, |offered| {
-                steery_driver_common::program::protocol_call_error(
-                    offered,
-                    steery_driver_common::program::protocol_words,
-                )
+        use steery_driver_common::program as picks;
+        let protocol = picks::protocol_model_access(&params.protocol, |offered| {
+            picks::protocol_quota(offered, |offered| {
+                picks::protocol_track_external(offered, |offered| {
+                    picks::protocol_call_error(offered, picks::protocol_words)
+                })
             })
         })
         .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
@@ -243,7 +243,7 @@ impl Program for Driver {
                 let place = self.place()?;
                 result(
                     self.catalog
-                        .list(harness, &place.home, self.store()?.root())
+                        .list(harness, &place.home, self.store()?.root(), place.protocol)
                         .await?,
                 )
             }
