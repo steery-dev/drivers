@@ -140,8 +140,7 @@ impl Codex {
 impl Program for Codex {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
         use steery_driver_common::program as picks;
-        // 24 for a model's `access`; Codex has no `quota` (22), which the runtime then reads
-        // as saying nothing.
+        // 24 for a model's `access`. 22 and newer have `quota`, of which Codex says nothing.
         let protocol = picks::protocol_model_access(&params.protocol, |offered| {
             picks::protocol_track_external(offered, |offered| {
                 picks::protocol_call_error(offered, picks::protocol_signed_in_at)
@@ -248,6 +247,14 @@ impl Program for Codex {
                 let _: wire::Empty = steery_sdk::params(params)?;
                 let picked = self.protocol.get().copied().unwrap_or_default();
                 result(self.drive()?.models(picked).await?)
+            }
+            method::QUOTA
+                if steery_driver_common::program::quota(
+                    self.protocol.get().copied().unwrap_or_default(),
+                ) =>
+            {
+                let _: wire::Empty = steery_sdk::params(params)?;
+                result(harness::Quota { groups: Vec::new() })
             }
             method::START => result(self.drive()?.start(steery_sdk::params(params)?)?),
             method::TURN_READ => {
