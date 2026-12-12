@@ -52,7 +52,7 @@ pub async fn list(root: &Path) -> Result<Models, Error> {
         last(&scopes, "/security/auth/selectedType").and_then(Value::as_str),
         &env,
     );
-    let access = access(auth);
+    let access = access(auth, &env);
     for model in &mut models {
         model.access = access;
     }
@@ -125,7 +125,8 @@ fn models(out: &str) -> Result<Vec<Model>, String> {
 }
 
 /// The auth type Gemini signs in with: `selected` from the settings, else the type the
-/// environment `env` picks; none where neither picks one.
+/// environment `env` picks, in Gemini's order (`getAuthTypeFromEnv`, gemini-cli
+/// `core/src/core/contentGenerator.ts`); none where neither picks one.
 fn auth<'a>(selected: Option<&'a str>, env: &dyn Fn(&str) -> Option<String>) -> Option<&'a str> {
     let on = |name: &str| env(name).as_deref() == Some("true");
     selected.or_else(|| {
@@ -133,22 +134,36 @@ fn auth<'a>(selected: Option<&'a str>, env: &dyn Fn(&str) -> Option<String>) -> 
             Some("oauth-personal")
         } else if on("GOOGLE_GENAI_USE_VERTEXAI") {
             Some("vertex-ai")
+        } else if env(GEMINI_BASE_URL).is_some() {
+            Some("gateway")
         } else if env("GEMINI_API_KEY").is_some() {
             Some("gemini-api-key")
+        } else if on("CLOUD_SHELL") || on("GEMINI_CLI_USE_COMPUTE_ADC") {
+            Some("compute-default-credentials")
         } else {
             None
         }
     })
 }
 
-/// Whose road Gemini reaches its models, every one Google's, by with the auth type `auth`:
-/// each of Google's own (a Google sign-in, a Gemini API key, Vertex AI, Cloud Shell, the
-/// machine's Google Cloud credentials) is the maker's own. None for any other type (a
-/// gateway) and where none is picked.
-fn access(auth: Option<&str>) -> Option<Access> {
+/// The variable that gives Gemini's API, a gateway included, another address.
+const GEMINI_BASE_URL: &str = "GOOGLE_GEMINI_BASE_URL";
+/// The variable that gives Vertex AI another address.
+const VERTEX_BASE_URL: &str = "GOOGLE_VERTEX_BASE_URL";
+
+/// Whose road Gemini reaches its models, every one Google's, by with the auth type `auth`.
+/// A Gemini API key, Vertex AI and a gateway go to the address the environment `env` gives
+/// ([`GEMINI_BASE_URL`], for Vertex AI [`VERTEX_BASE_URL`]) where it gives one, whose that
+/// is ([`steery_driver_common::access::at`]); else Google's own, as a Google sign-in, Cloud
+/// Shell and the machine's Google Cloud credentials always are. None for a gateway with no
+/// address, any other type, and where none is picked.
+fn access(auth: Option<&str>, env: &dyn Fn(&str) -> Option<String>) -> Option<Access> {
+    let address = |name: &str| env(name).map(|url| steery_driver_common::access::at(&url, true));
     match auth? {
-        "oauth-personal" | "gemini-api-key" | "vertex-ai" | "cloud-shell"
-        | "compute-default-credentials" => Some(Access::Maker),
+        "gemini-api-key" => address(GEMINI_BASE_URL).unwrap_or(Some(Access::Maker)),
+        "vertex-ai" => address(VERTEX_BASE_URL).unwrap_or(Some(Access::Maker)),
+        "gateway" => address(GEMINI_BASE_URL).flatten(),
+        "oauth-personal" | "cloud-shell" | "compute-default-credentials" => Some(Access::Maker),
         _ => None,
     }
 }
@@ -200,5 +215,45 @@ mod tests {
         assert_eq!(models.models[0].label.as_deref(), Some("Auto"));
         assert_ne!(models.signed_in, Some(true));
         assert!(models.watch.contains(&root.join("oauth_creds.json")));
+    }
+
+    /// Whose road Gemini's models are on, as its auth type and the environment say: Google's
+    /// own by default, the address a base URL gives where one is set (a gateway the
+    /// person's own, OpenRouter another company's), and none for a gateway with no address.
+    #[test]
+    fn the_road_follows_the_base_url() {
+        let road = |selected: Option<&str>, vars: &[(&str, &str)]| {
+            let env = |name: &str| {
+                vars.iter()
+                    .find(|(var, _)| *var == name)
+                    .map(|(_, value)| (*value).to_owned())
+            };
+            serde_json::to_value(access(auth(selected, &env), &env)).unwrap()
+        };
+        assert_eq!(road(Some("oauth-personal"), &[]), "maker");
+        assert_eq!(road(None, &[("GEMINI_API_KEY", "k")]), "maker");
+        assert_eq!(
+            road(
+                None,
+                &[("GOOGLE_GEMINI_BASE_URL", "https://llm.example.com/gemini")]
+            ),
+            "configured"
+        );
+        assert_eq!(
+            road(
+                Some("gemini-api-key"),
+                &[("GOOGLE_GEMINI_BASE_URL", "https://openrouter.ai/api")]
+            ),
+            "third_party"
+        );
+        assert_eq!(
+            road(
+                Some("vertex-ai"),
+                &[("GOOGLE_VERTEX_BASE_URL", "https://us-aiplatform.googleapis.com")]
+            ),
+            "maker"
+        );
+        assert_eq!(road(Some("gateway"), &[]), Value::Null);
+        assert_eq!(road(None, &[]), Value::Null);
     }
 }
