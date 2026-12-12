@@ -167,14 +167,17 @@ impl Driver {
 }
 
 impl Program for Driver {
-    fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_driver_common::program::protocol_capacity(&params.protocol, |offered| {
-            steery_driver_common::program::protocol_track_external(
-                offered,
-                steery_driver_common::program::protocol,
-            )
-        })
-        .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
+    /// 4 to 14; 20 (`track_external`); 22 and 23, whose `quota` Gemini answers with no
+    /// group; 24 (a model's `access`); 25 (`capacity`).
+    fn protocols(&self) -> &[u32] {
+        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 20, 22, 23, 24, 25]
+    }
+
+    fn initialize(
+        &self,
+        params: &wire::InitializeParams,
+        protocol: u32,
+    ) -> Result<wire::Initialized, Error> {
         let root = root(&params.home);
         let _ = self.place.set(Place {
             home: params.home.clone(),

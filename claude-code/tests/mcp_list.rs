@@ -64,7 +64,8 @@ async fn list(client: &Client, params: Value) -> Value {
 /// input and output by its name alone, an entry Claude Code skips left out. In a trusted
 /// folder, its local-scope server and the one `.mcp.json` server approved come first, and
 /// the server the folder turns off is gone; in a folder never trusted, its own approval of
-/// its `.mcp.json` counts for nothing. A runtime offering 3 alone is refused. `models` at 23
+/// its `.mcp.json` counts for nothing. A runtime offering 3 alone gets the SDK's one answer
+/// with every version Claude Code speaks. `models` at 23
 /// says no road; at 24 each model says Claude Code's own, from its settings' `env`. Cursor runs
 /// the hooks of Claude Code's settings under its own chat id, its sign-in token in the
 /// hook's environment: none of its documents is a moment, and none is answered.
@@ -266,7 +267,12 @@ async fn claude_code_lists_the_servers_a_conversation_loads_and_no_secret() {
         json!({"enabledPlugins": {"tools@market": true}}),
     );
     let old = start(&home).await;
-    assert!(old.initialize(&offer(vec![3], &home)).await.is_err());
+    let refused = old.initialize(&offer(vec![3], &home)).await;
+    let Err(steery_sdk::client::CallError::NoCommonProtocol(speaks)) = refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(speaks.protocols.first(), Some(&4));
+    assert_eq!(speaks.protocols.last(), Some(&25));
     old.shutdown().await.unwrap();
     let plugged = start(&home).await;
     plugged.initialize(&offer(vec![23], &home)).await.unwrap();

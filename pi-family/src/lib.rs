@@ -107,18 +107,17 @@ impl Driver {
 }
 
 impl Program for Driver {
-    fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        use steery_driver_common::program as picks;
-        let protocol = picks::protocol_capacity(&params.protocol, |offered| {
-            picks::protocol_model_access(offered, |offered| {
-                picks::protocol_quota(offered, |offered| {
-                    picks::protocol_track_external(offered, |offered| {
-                        picks::protocol_call_error(offered, picks::protocol_words)
-                    })
-                })
-            })
-        })
-        .ok_or_else(|| Error::invalid(picks::unspoken()))?;
+    /// 4 to 17 (up to Steery's words), 19 (`call_ended`'s `error`), 20 (`track_external`), 22
+    /// (`quota`); 23, whose models run themselves; 24 (`access`); 25 (`capacity`).
+    fn protocols(&self) -> &[u32] {
+        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 22, 23, 24, 25]
+    }
+
+    fn initialize(
+        &self,
+        params: &wire::InitializeParams,
+        protocol: u32,
+    ) -> Result<wire::Initialized, Error> {
         let harness = self.harness;
         let _ = self.place.set(Place {
             protocol,

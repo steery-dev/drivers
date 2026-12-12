@@ -103,12 +103,17 @@ impl Canvas {
 }
 
 impl Program for Canvas {
-    fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        use steery_driver_common::program as picks;
-        let protocol = picks::protocol_capacity(&params.protocol, |offered| {
-            picks::protocol_call_error(offered, picks::protocol_signed_in_at)
-        })
-        .ok_or_else(|| Error::invalid(picks::unspoken()))?;
+    /// 4 to 19 (up to `call_ended`'s `error`); 23 and 24, whose plotter model runs itself and
+    /// says no road; 25 (`capacity`).
+    fn protocols(&self) -> &[u32] {
+        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 23, 24, 25]
+    }
+
+    fn initialize(
+        &self,
+        params: &wire::InitializeParams,
+        protocol: u32,
+    ) -> Result<wire::Initialized, Error> {
         let protocol = *self.protocol.get_or_init(|| protocol);
         let _ = self.home.set(params.home.clone());
         Ok(wire::Initialized {

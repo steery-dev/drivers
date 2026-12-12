@@ -290,16 +290,17 @@ fn vendor(model: &str) -> Option<&'static str> {
 }
 
 impl Program for Driver {
-    fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        use steery_driver_common::program as picks;
-        let protocol = picks::protocol_capacity(&params.protocol, |offered| {
-            picks::protocol_quota(offered, |offered| {
-                picks::protocol_taste(offered, |offered| {
-                    picks::protocol_track_external(offered, picks::protocol)
-                })
-            })
-        })
-        .ok_or_else(|| Error::invalid(picks::unspoken()))?;
+    /// 4 to 14; 20 (`track_external`), 21 (taste), 22 (`quota`); 23 and 24, whose models
+    /// run themselves and say their road; 25 (`capacity`).
+    fn protocols(&self) -> &[u32] {
+        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 20, 21, 22, 23, 24, 25]
+    }
+
+    fn initialize(
+        &self,
+        params: &wire::InitializeParams,
+        protocol: u32,
+    ) -> Result<wire::Initialized, Error> {
         let root = root(&params.home);
         let cached = models::load_cached(&params.config);
         if !cached.is_empty() {

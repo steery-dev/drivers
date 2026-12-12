@@ -160,20 +160,17 @@ pub(crate) async fn blocking<T: Send + 'static>(
 }
 
 impl Program for ClaudeCode {
-    fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        use steery_driver_common::program as picks;
-        let protocol = picks::protocol_capacity(&params.protocol, |offered| {
-            picks::protocol_model_access(offered, |offered| {
-                picks::protocol_model_runs(offered, |offered| {
-                    picks::protocol_quota(offered, |offered| {
-                        picks::protocol_track_external(offered, |offered| {
-                            picks::protocol_call_error(offered, picks::protocol_signed_in_at)
-                        })
-                    })
-                })
-            })
-        })
-        .ok_or_else(|| Error::invalid(picks::unspoken()))?;
+    /// 4 to 20 (up to `track_external`); 22 (`quota`), 23 (`runs`), 24 (`access`), 25
+    /// (`capacity`).
+    fn protocols(&self) -> &[u32] {
+        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25]
+    }
+
+    fn initialize(
+        &self,
+        params: &wire::InitializeParams,
+        protocol: u32,
+    ) -> Result<wire::Initialized, Error> {
         let store = root(&params.home).map(|root| Arc::new(transcripts::Store::new(root)));
         let place = Place {
             protocol,
