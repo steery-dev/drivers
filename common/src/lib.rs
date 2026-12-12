@@ -13,9 +13,11 @@
 //! that signs in to Claude as Claude Code does ([`claude`]), the last answer of a sign-in
 //! probe, kept for a plan while the probe
 //! gives none ([`signed`]), when a harness last wrote its login's credentials
-//! ([`credentials`]), and what a harness's account has left, from its own command or its last
-//! refusal for quota ([`quota`]).
+//! ([`credentials`]), what a harness's account has left, from its own command or its last
+//! refusal for quota ([`quota`]), and whose road an address a harness sends turns to is
+//! ([`access`]).
 
+pub mod access;
 pub mod anthropic;
 pub mod claude;
 pub mod credentials;

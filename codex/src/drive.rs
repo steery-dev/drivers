@@ -883,8 +883,8 @@ impl Drive {
 
     /// `models`: what Codex's own app server lists (`model/list`), the default first, and
     /// whether Codex is signed in ([`signed_in`]); signed in, under the protocol `picked` 18
-    /// or newer, also when ([`signed_in_at`]). Under 24 or newer each model also says whose
-    /// road Codex reaches it by ([`access`]).
+    /// or newer, also when ([`signed_in_at`]). Each model also says whose road Codex reaches
+    /// it by ([`access`]), which `serve` drops from a pick older than 24.
     pub async fn models(&self, picked: u32) -> Result<Models, Error> {
         let codex = binary()?;
         let root = self.store.root();
@@ -909,12 +909,7 @@ impl Drive {
                 Error::refused(refusal::NO_ANSWER, "Codex did not list its models in time")
             })?
             .map_err(|line| Error::refused(refusal::REFUSED, line))?;
-        if steery_driver_common::program::model_access(picked) {
-            let access = access(root);
-            for model in &mut listed {
-                model.access = Some(access);
-            }
-        }
+        access(root, &mut listed);
         let mut watch: Vec<PathBuf> = ["config.toml", "models_cache.json"]
             .iter()
             .map(|name| root.join(name))
@@ -938,34 +933,60 @@ impl Drive {
 /// `secret_auth_storage`; codex-rs `secrets/src/local.rs`).
 const CREDENTIALS: [&str; 2] = ["auth.json", "secrets/codex_auth.age"];
 
-/// Whose road Codex reaches its models by here, as its `config.toml` in `root` says it: the
-/// `model_provider` of its active `profile`, else its own, else `openai`. A provider the
-/// person defined (`[model_providers.<id>]`) is their own; `openai` is OpenAI's own unless
-/// `OPENAI_BASE_URL` gives it an address of the person's; any other built-in provider (`oss`,
-/// `ollama`, `lmstudio`) is no road of the model's maker.
-fn access(root: &Path) -> steery_sdk::wire::harness::Access {
+/// Says on each of `models` whose road Codex reaches it by here, as its `config.toml` in `root`
+/// says it: the `model_provider` of its active `profile`, else its own, else `openai`. A
+/// provider the person defined (`[model_providers.<id>]`) is whose its `base_url` is
+/// ([`steery_driver_common::access::at`]: Azure's is another company's, a company's gateway
+/// its own); `openai` is OpenAI's own unless `OPENAI_BASE_URL` gives it another address; a
+/// local server (`oss`, `ollama`, `lmstudio`) is the person's own. None where `config.toml` is
+/// there but unreadable, or names a provider it does not define or one with no address.
+fn access(root: &Path, models: &mut [Model]) {
+    use steery_driver_common::access::{at, google_made};
     use steery_sdk::wire::harness::Access;
-    let config = std::fs::read_to_string(root.join("config.toml"))
-        .ok()
-        .and_then(|text| text.parse::<toml::Table>().ok())
-        .unwrap_or_default();
-    let provider = config
-        .get("profile")
-        .and_then(|profile| config.get("profiles")?.get(profile.as_str()?))
-        .and_then(|profile| profile.get("model_provider"))
-        .or_else(|| config.get("model_provider"))
-        .and_then(|provider| provider.as_str())
-        .unwrap_or("openai");
-    let defined = config
-        .get("model_providers")
-        .and_then(|providers| providers.get(provider))
-        .is_some();
-    let addressed = std::env::var_os("OPENAI_BASE_URL").is_some_and(|url| !url.is_empty());
-    match provider {
-        _ if defined => Access::Configured,
-        "openai" if addressed => Access::Configured,
-        "openai" => Access::Maker,
-        _ => Access::ThirdParty,
+    let config = match std::fs::read_to_string(root.join("config.toml")) {
+        Ok(text) => text.parse::<toml::Table>().ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(toml::Table::new()),
+        Err(_) => None,
+    };
+    /// A road that is the same for every model, or an address whose road hangs on the model.
+    enum Road {
+        Fixed(Option<Access>),
+        At(String),
+    }
+    let road = |config: &toml::Table| {
+        let Some(provider) = config
+            .get("profile")
+            .and_then(|profile| config.get("profiles")?.get(profile.as_str()?))
+            .and_then(|profile| profile.get("model_provider"))
+            .or_else(|| config.get("model_provider"))
+            .map_or(Some("openai"), toml::Value::as_str)
+        else {
+            return Road::Fixed(None);
+        };
+        if let Some(defined) = config
+            .get("model_providers")
+            .and_then(|providers| providers.get(provider))
+        {
+            return match defined.get("base_url").and_then(toml::Value::as_str) {
+                Some(url) => Road::At(url.to_owned()),
+                None => Road::Fixed(None),
+            };
+        }
+        match provider {
+            "openai" => match std::env::var("OPENAI_BASE_URL") {
+                Ok(url) if !url.trim().is_empty() => Road::At(url),
+                _ => Road::Fixed(Some(Access::Maker)),
+            },
+            "oss" | "ollama" | "lmstudio" => Road::Fixed(Some(Access::Configured)),
+            _ => Road::Fixed(None),
+        }
+    };
+    let road = config.as_ref().map_or(Road::Fixed(None), road);
+    for model in models {
+        model.access = match &road {
+            Road::Fixed(access) => *access,
+            Road::At(url) => at(url, google_made(&model.model)),
+        };
     }
 }
 
@@ -1869,7 +1890,9 @@ mod tests {
     }
 
     /// As Codex lists them: the default first, a hidden one left out, each with the
-    /// efforts it takes and a name for a person only where it differs.
+    /// efforts it takes and a name for a person only where it differs, and whose road its
+    /// `config.toml` puts it on: Azure another company's, a profile's gateway the person's
+    /// own; a file that does not parse says none.
     #[test]
     fn codex_lists_its_shown_models_default_first() {
         let (mut listed, next) = page_of(&json!({"data": [
@@ -1881,7 +1904,7 @@ mod tests {
         ]})).unwrap();
         assert!(next.is_none());
         listed.sort_by_key(|(default, _)| !*default);
-        let listed: Vec<Model> = listed.into_iter().map(|(_, model)| model).collect();
+        let mut listed: Vec<Model> = listed.into_iter().map(|(_, model)| model).collect();
         assert_eq!(
             listed.iter().map(|m| m.model.as_str()).collect::<Vec<_>>(),
             ["gpt-6-astra", "gpt-6-sol"]
@@ -1889,6 +1912,38 @@ mod tests {
         assert_eq!(listed[0].label.as_deref(), Some("GPT-6 Astra"));
         assert_eq!(listed[1].label, None);
         assert_eq!(listed[1].thinking, ["low", "ultra"]);
+        let root = std::env::temp_dir().join(format!("codex-access-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut road = |config: &str| {
+            std::fs::write(root.join("config.toml"), config).unwrap();
+            access(&root, &mut listed);
+            listed
+                .iter()
+                .map(|model| serde_json::to_value(model.access).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            road(
+                "model_provider = \"azure\"\n\
+                 [model_providers.azure]\n\
+                 name = \"Azure\"\n\
+                 base_url = \"https://acme.openai.azure.com/openai\"\n"
+            ),
+            [json!("third_party"), json!("third_party")]
+        );
+        assert_eq!(
+            road(
+                "profile = \"work\"\n\
+                 [profiles.work]\n\
+                 model_provider = \"gateway\"\n\
+                 [model_providers.gateway]\n\
+                 name = \"Gateway\"\n\
+                 base_url = \"https://llm.example.com/v1\"\n"
+            ),
+            [json!("configured"), json!("configured")]
+        );
+        assert_eq!(road("model_provider = "), [Value::Null, Value::Null]);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

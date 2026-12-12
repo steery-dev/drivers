@@ -137,11 +137,13 @@ impl Driver {
 
 impl Program for Driver {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_driver_common::program::protocol_track_external(
-            &params.protocol,
-            steery_driver_common::program::protocol,
-        )
-        .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
+        use steery_driver_common::program as picks;
+        // 24 for a model's `access`. 22 and newer have `quota`, of which Gemini says nothing;
+        // 23's models run themselves.
+        let protocol = picks::protocol_model_access(&params.protocol, |offered| {
+            picks::protocol_track_external(offered, picks::protocol)
+        })
+        .ok_or_else(|| Error::invalid(picks::unspoken()))?;
         let root = root(&params.home);
         let _ = self.place.set(Place {
             home: params.home.clone(),
@@ -222,6 +224,10 @@ impl Program for Driver {
                 let models = models::list(&self.place()?.root).await?;
                 *self.listed.lock().unwrap_or_else(|e| e.into_inner()) = models.models.clone();
                 result(models)
+            }
+            method::QUOTA if steery_driver_common::program::quota(self.place()?.protocol) => {
+                let _: wire::Empty = steery_sdk::params(params)?;
+                result(harness::Quota { groups: Vec::new() })
             }
             method::HELD => result(drive::held(self.store()?, &steery_sdk::params(params)?)?),
             method::IDLE => result(drive::idle(self.store()?, &steery_sdk::params(params)?)),

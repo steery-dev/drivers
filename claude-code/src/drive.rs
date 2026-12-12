@@ -752,22 +752,15 @@ pub(crate) async fn signed_in(key: bool) -> Option<bool> {
 /// 2026-10-19), and watches the files a login, a model choice and a policy change rewrite.
 /// Signed in, under the protocol `picked` 18 or newer, it also says when ([`signed_in_at`]):
 /// a login while `claude auth status` said yes all along (a revoked token) lifts it too.
-/// Under 23 or newer each alias also says the families it runs ([`ALIASES`]), so the server
-/// reads `opusplan` as no Opus and `opus[1m]` as the same Opus as `opus`. Under 24 or newer
-/// each says whose road Claude Code reaches it by ([`access`]).
+/// Each alias also says the families it runs ([`ALIASES`]), so the server reads `opusplan` as
+/// no Opus and `opus[1m]` as the same Opus as `opus`, and each model whose road Claude Code
+/// reaches it by ([`access`]); `serve` drops either from a pick that lacks it.
 pub async fn models(home: &Path, root: &Path, picked: u32) -> Models {
     let managed = managed_files();
     let mut models = listed(root, &managed);
-    if !steery_driver_common::program::model_runs(picked) {
-        for model in &mut models {
-            model.runs.clear();
-        }
-    }
-    if steery_driver_common::program::model_access(picked) {
-        let access = access(root, &managed);
-        for model in &mut models {
-            model.access = Some(access);
-        }
+    let access = access(root, &managed);
+    for model in &mut models {
+        model.access = access;
     }
     let mut watch = vec![
         root.join("settings.json"),
@@ -802,35 +795,39 @@ const THIRD_PARTY: [&str; 3] = [
     "CLAUDE_CODE_USE_FOUNDRY",
 ];
 
-/// Whose road Claude Code reaches Claude by here, as the variables of its turns say it: this
-/// driver's own environment, which its turns get, and the `env` of its user settings
-/// (`<root>/settings.json`) and of the `managed` files, which Claude Code sets on itself.
-/// Another company's where one of [`THIRD_PARTY`] is on; else the person's own address where
-/// `ANTHROPIC_BASE_URL` names one (a company's gateway); else Anthropic's own, on a Claude
-/// plan or key.
-fn access(root: &Path, managed: &[PathBuf]) -> Access {
-    let settings: Vec<Value> = std::iter::once(root.join("settings.json"))
-        .chain(managed.iter().cloned())
-        .filter_map(|file| serde_json::from_slice::<Value>(&std::fs::read(file).ok()?).ok())
-        .collect();
-    let set = |name: &str| {
-        let given = |value: &str| {
-            let value = value.trim();
-            !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false")
-        };
-        std::env::var(name).is_ok_and(|value| given(&value))
-            || settings.iter().any(|file| {
-                file.pointer(&format!("/env/{name}"))
-                    .and_then(Value::as_str)
-                    .is_some_and(given)
-            })
+/// Whose road Claude Code reaches Claude by here, as the variables of its turns say it: the
+/// `env` of the `managed` files, else of its user settings (`<root>/settings.json`), which
+/// Claude Code sets on itself over this driver's own environment, which its turns get.
+/// Another company's where one of [`THIRD_PARTY`] is on; else where `ANTHROPIC_BASE_URL`
+/// names an address, whose that is ([`steery_driver_common::access::at`]: OpenRouter's is
+/// another company's, a company's gateway its own); else Anthropic's own, on a Claude plan or
+/// key. None where a settings file is there but unreadable, or its address names no host.
+fn access(root: &Path, managed: &[PathBuf]) -> Option<Access> {
+    let mut settings = Vec::new();
+    for file in managed.iter().rev().chain([&root.join("settings.json")]) {
+        match std::fs::read(file) {
+            Ok(bytes) => settings.push(serde_json::from_slice::<Value>(&bytes).ok()?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    let value = |name: &str| {
+        settings
+            .iter()
+            .find_map(|file| file.pointer(&format!("/env/{name}"))?.as_str().map(str::to_owned))
+            .or_else(|| std::env::var(name).ok())
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
     };
-    if THIRD_PARTY.iter().any(|name| set(name)) {
-        Access::ThirdParty
-    } else if set(steery_driver_common::claude::BASE_URL) {
-        Access::Configured
-    } else {
-        Access::Maker
+    let on = |name: &&str| {
+        value(name).is_some_and(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
+    };
+    if THIRD_PARTY.iter().any(on) {
+        return Some(Access::ThirdParty);
+    }
+    match value(steery_driver_common::claude::BASE_URL) {
+        Some(address) => steery_driver_common::access::at(&address, false),
+        None => Some(Access::Maker),
     }
 }
 
@@ -1315,7 +1312,9 @@ mod tests {
     /// file sets one, the managed list alone where one does. An alias goes when a model it
     /// may run is blocked (`best` with Fable out), `haiku` takes every effort, and a version
     /// entry turns its family's own entry off for the ids a turn may name. Each alias says the
-    /// families it runs (`opusplan` both Opus and Sonnet), and a chosen concrete id none.
+    /// families it runs (`opusplan` both Opus and Sonnet), and a chosen concrete id none. Each
+    /// model says whose road `ANTHROPIC_BASE_URL` puts it on: a company's gateway its own,
+    /// OpenRouter another company's; settings that do not parse say none.
     #[test]
     fn the_allowlist_decides_what_is_listed_and_run() {
         let bench = crate::registry::tests::Scratch::new("allowlist");
@@ -1372,6 +1371,23 @@ mod tests {
         let chosen = listed(root, &[]);
         assert_eq!(chosen[0].model, "claude-opus-5-5", "the chosen id comes first");
         assert!(chosen[0].runs.is_empty(), "a concrete id runs itself");
+        let road = |settings: &str| {
+            std::fs::write(root.join("settings.json"), settings).unwrap();
+            serde_json::to_value(access(root, &[])).unwrap()
+        };
+        assert_eq!(
+            road(r#"{"env": {"ANTHROPIC_BASE_URL": "https://llm.example.com/anthropic"}}"#),
+            json!("configured")
+        );
+        assert_eq!(
+            road(r#"{"env": {"ANTHROPIC_BASE_URL": "https://openrouter.ai/api"}}"#),
+            json!("third_party")
+        );
+        assert_eq!(
+            road(r#"{"env": {"ANTHROPIC_BASE_URL": "https://llm.example.com", "CLAUDE_CODE_USE_VERTEX": "1"}}"#),
+            json!("third_party")
+        );
+        assert_eq!(road(r#"{"env": "#), Value::Null);
     }
 
     /// Only one person's input carrying the whole marker is a receipt; a marker quoted in

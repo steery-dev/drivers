@@ -176,12 +176,6 @@ pub fn protocol_model_runs(
         .or_else(|| otherwise(offered))
 }
 
-/// Whether the protocol `picked` has a model's `runs`: 23 or newer. A driver says none to an
-/// older one, whose `Model` rejects the whole list for it.
-pub fn model_runs(picked: u32) -> bool {
-    picked >= steery_sdk::MODEL_RUNS
-}
-
 /// Like `otherwise`, for a driver that says whose road its harness reaches each model it lists
 /// by (`steery_sdk::MODEL_ACCESS`, protocol 24: a model's `access`): 24 where the runtime
 /// offered it, else what `otherwise` gives.
@@ -193,12 +187,6 @@ pub fn protocol_model_access(
         .contains(&steery_sdk::MODEL_ACCESS)
         .then_some(steery_sdk::MODEL_ACCESS)
         .or_else(|| otherwise(offered))
-}
-
-/// Whether the protocol `picked` has a model's `access`: 24 or newer. A driver says none to an
-/// older one, whose `Model` rejects the whole list for it.
-pub fn model_access(picked: u32) -> bool {
-    picked >= steery_sdk::MODEL_ACCESS
 }
 
 /// Whether the protocol `picked` has `setup/plan`'s `track_external`: 20 or newer.
@@ -472,7 +460,6 @@ mod tests {
             protocol_model_runs(&[4, 14, 22], |o| protocol_quota(o, protocol)),
             Some(22)
         );
-        assert!(model_runs(23) && !model_runs(22));
     }
 
     #[test]

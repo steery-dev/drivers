@@ -201,15 +201,16 @@ impl Driver {
 
 impl Program for Driver {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_driver_common::program::protocol_quota(&params.protocol, |offered| {
-            steery_driver_common::program::protocol_taste(offered, |offered| {
-                steery_driver_common::program::protocol_track_external(
-                    offered,
-                    steery_driver_common::program::protocol,
-                )
+        use steery_driver_common::program as picks;
+        // 24 for a model's `access`, which covers 23: its models run themselves.
+        let protocol = picks::protocol_model_access(&params.protocol, |offered| {
+            picks::protocol_quota(offered, |offered| {
+                picks::protocol_taste(offered, |offered| {
+                    picks::protocol_track_external(offered, picks::protocol)
+                })
             })
         })
-        .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
+        .ok_or_else(|| Error::invalid(picks::unspoken()))?;
         let root = root(&params.home);
         let cached = models::load_cached(&params.config);
         if !cached.is_empty() {

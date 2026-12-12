@@ -6,7 +6,7 @@
 //! prints every model it has a sign-in for, in its own order, and its RPC mode's
 //! `get_available_models` says each one's thinking levels and price. pi names no default.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -59,27 +59,16 @@ impl Catalog {
     }
 
     /// `models`: every model the harness has a sign-in for, as it lists them, the default
-    /// first, each with whose road it is on ([`access`]) under the protocol `picked` 24 or
-    /// newer, and the files whose change changes the list. `no-binary` where the harness
-    /// is not here; a list it will not give is refused with why. Always asked afresh: the
-    /// runtime asks when what decides the list changed.
-    pub async fn list(
-        &self,
-        harness: Harness,
-        home: &Path,
-        root: &Path,
-        picked: u32,
-    ) -> Result<Models, Error> {
+    /// first, each with whose road it is on ([`access`]), and the files whose change changes
+    /// the list. `no-binary` where the harness is not here; a list it will not give is
+    /// refused with why. Always asked afresh: the runtime asks when what decides the list
+    /// changed.
+    pub async fn list(&self, harness: Harness, home: &Path, root: &Path) -> Result<Models, Error> {
         harness.need_binary()?;
         let mut models = answer(self.asking(harness, root, true))
             .await
             .map_err(|why| Error::refused(refusal::REFUSED, why))?;
-        if steery_driver_common::program::model_access(picked) {
-            let addressed = addressed(harness, root);
-            for model in &mut models {
-                model.access = Some(access(model.provider.as_deref(), &addressed));
-            }
-        }
+        access(harness, root, &mut models);
         Ok(Models {
             models,
             unlisted: None,
@@ -649,10 +638,7 @@ impl Drop for Private {
 
 /// The built-in providers of omp and pi that are a model maker's own service and serve that
 /// maker's models alone: Anthropic's, OpenAI's (its API, and a ChatGPT plan through Codex),
-/// Google's Gemini API and Gemini CLI sign-in, xAI's, DeepSeek's and Mistral's. Every other
-/// built-in provider is another company's road (`github-copilot`, `google-vertex`,
-/// `google-antigravity`, `amazon-bedrock`, `openrouter`, `cursor`, …): one this list misses
-/// reads as that, which only keeps work that needs its member's own access off it.
+/// Google's Gemini API and Gemini CLI sign-in, xAI's, DeepSeek's and Mistral's.
 const MAKERS: [&str; 8] = [
     "anthropic",
     "openai",
@@ -664,98 +650,87 @@ const MAKERS: [&str; 8] = [
     "mistral",
 ];
 
-/// Whose road a model of `provider` is on: one the person gave an address of their own in the
-/// harness's models file (`addressed`), else its maker's own ([`MAKERS`]), else another
-/// company's. A built-in provider the person only tuned there (its models, its key) keeps its
-/// own road.
-fn access(provider: Option<&str>, addressed: &BTreeSet<String>) -> Access {
-    match provider {
-        Some(provider) if addressed.contains(provider) => Access::Configured,
-        Some(provider) if MAKERS.contains(&provider) => Access::Maker,
-        _ => Access::ThirdParty,
+/// The built-in providers that are Google's services serving other makers' models too: its
+/// maker's road for a model Google made, another company's for the rest.
+const GOOGLE: [&str; 2] = ["google-vertex", "google-antigravity"];
+
+/// The built-in providers that are another company's service, which resells or routes
+/// other makers' models.
+const RESELLERS: [&str; 6] = [
+    "github-copilot",
+    "cursor",
+    "openrouter",
+    "amazon-bedrock",
+    "azure-openai-responses",
+    "vercel-ai-gateway",
+];
+
+/// Says on each of `models` whose road it is on, by its provider: one with an address in the
+/// harness's models file ([`addresses`]) is whose that address is
+/// ([`steery_driver_common::access::at`]: OpenRouter's or Copilot's is another company's,
+/// a company's gateway its own); else a maker's own ([`MAKERS`]), Google's ([`GOOGLE`]) or
+/// another company's ([`RESELLERS`]). A built-in provider the person only tuned there (its
+/// models, its key) keeps its own road. None where the models file is there but does not
+/// parse, and for a provider none of these names.
+fn access(harness: Harness, root: &Path, models: &mut [Model]) {
+    use steery_driver_common::access::{at, google_made};
+    let addresses = addresses(harness, root);
+    for model in models {
+        model.access = addresses.as_ref().and_then(|addresses| {
+            let provider = model.provider.as_deref()?;
+            let google = google_made(&model.model);
+            match addresses.get(provider) {
+                Some(address) => at(address, google),
+                None if MAKERS.contains(&provider) => Some(Access::Maker),
+                None if GOOGLE.contains(&provider) && google => Some(Access::Maker),
+                None if GOOGLE.contains(&provider) || RESELLERS.contains(&provider) => {
+                    Some(Access::ThirdParty)
+                }
+                None => None,
+            }
+        });
     }
 }
 
-/// The providers that the person gave an address of their own (`baseUrl`) in the harness's
-/// models file in `root`: omp's `models.yml`, else `models.yaml`, else `models.json`, the one
-/// it reads; pi's `models.json`. None where there is no file, or it names none.
-fn addressed(harness: Harness, root: &Path) -> BTreeSet<String> {
+/// Each provider that the harness's models file in `root` gives an address (`baseUrl`), by
+/// name: omp's `models.yml`, else `models.yaml`, else `models.json`, the one it reads; pi's
+/// `models.json`. `{"providers": {"<name>": {"baseUrl": …}}}`, in YAML with its merge keys.
+/// Empty where there is no file; none where one is there but unreadable or does not parse.
+fn addresses(harness: Harness, root: &Path) -> Option<BTreeMap<String, String>> {
     let names: &[&str] = match harness {
         Harness::Omp => &["models.yml", "models.yaml", "models.json"],
         Harness::Pi => &["models.json"],
     };
-    let Some((name, text)) = names
-        .iter()
-        .find_map(|name| Some((*name, std::fs::read_to_string(root.join(name)).ok()?)))
-    else {
-        return BTreeSet::new();
+    let mut read = names.iter().filter_map(|name| {
+        match std::fs::read_to_string(root.join(name)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            text => Some((*name, text)),
+        }
+    });
+    let Some((name, text)) = read.next() else {
+        return Some(BTreeMap::new());
     };
-    if name.ends_with(".json") {
-        json_addressed(&text)
+    let text = text.ok()?;
+    let file: Value = if name.ends_with(".json") {
+        serde_json::from_str(&text).ok()?
     } else {
-        yaml_addressed(&text)
-    }
-}
-
-/// `{"providers": {"<name>": {"baseUrl": …}}}`: each provider with an address.
-fn json_addressed(text: &str) -> BTreeSet<String> {
-    serde_json::from_str::<Value>(text)
-        .ok()
-        .as_ref()
-        .and_then(|file| file.get("providers")?.as_object())
-        .map(|providers| {
-            providers
-                .iter()
-                .filter(|(_, provider)| {
-                    provider
-                        .get("baseUrl")
-                        .and_then(Value::as_str)
-                        .is_some_and(|url| !url.trim().is_empty())
-                })
-                .map(|(name, _)| name.clone())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// The top-level block `providers:` of a YAML file: each provider a key one level in, with
-/// an address where `baseUrl:` is among its own keys, not a model's.
-fn yaml_addressed(text: &str) -> BTreeSet<String> {
-    let bare = |line: &str| {
-        let line = line.trim();
-        line.is_empty() || line.starts_with('#')
+        let mut yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).ok()?;
+        yaml.apply_merge().ok()?;
+        serde_yaml_ng::from_value(yaml).ok()?
     };
-    let unquoted = |value: &str| {
-        let value = value.split(" #").next().unwrap_or_default();
-        value.trim().trim_matches(['"', '\'']).to_owned()
+    let Some(providers) = file.get("providers").filter(|providers| !providers.is_null()) else {
+        return Some(BTreeMap::new());
     };
-    let mut lines = text.lines();
-    if !lines.any(|line| line.strip_prefix("providers:").is_some_and(bare)) {
-        return BTreeSet::new();
-    }
-    let mut found = BTreeSet::new();
-    let (mut provider, mut child, mut own): (Option<String>, Option<usize>, Option<usize>) =
-        (None, None, None);
-    for line in lines.take_while(|line| bare(line) || line.starts_with([' ', '\t'])) {
-        if bare(line) {
-            continue;
-        }
-        let at = line.len() - line.trim_start().len();
-        let key = line.trim_start().split_once(':');
-        if at <= *child.get_or_insert(at) {
-            provider = key.map(|(name, _)| unquoted(name));
-            own = None;
-            continue;
-        }
-        if at == *own.get_or_insert(at)
-            && let (Some(name), Some((key, value))) = (&provider, key)
-            && unquoted(key) == "baseUrl"
-            && !unquoted(value).is_empty()
-        {
-            found.insert(name.clone());
-        }
-    }
-    found
+    Some(
+        providers
+            .as_object()?
+            .iter()
+            .filter_map(|(name, provider)| {
+                let address = provider.get("baseUrl")?.as_str()?.trim();
+                (!address.is_empty()).then(|| (name.clone(), address.to_owned()))
+            })
+            .collect(),
+    )
 }
 
 /// The files whose change changes what the harness lists. omp: its configuration and
@@ -853,7 +828,9 @@ mod tests {
 
     /// omp lists only what `enabledModels` names: a selector with or without its thinking
     /// level, a bare id under every provider serving it, a glob; a list naming nothing
-    /// leaves the catalog whole.
+    /// leaves the catalog whole. Each model says whose road its provider is, as `models.yml`
+    /// gives it an address: a gateway (also through a merge key) the person's own, Copilot's
+    /// another company's; a file that does not parse says none.
     #[test]
     fn omp_lists_only_its_enabled_models() {
         let root = std::env::temp_dir().join(format!("omp-enabled-{}", std::process::id()));
@@ -892,6 +869,54 @@ mod tests {
         std::fs::write(root.join("config.yml"), "enabledModels: [nobody-here]\n").unwrap();
         let enabled = crate::harness::omp_list(&root, "enabledModels").unwrap();
         assert_eq!(omp_enabled(catalog.clone(), &enabled), catalog);
+        std::fs::write(
+            root.join("models.yml"),
+            "providers:\n\
+             \x20 steery-claude: &gateway\n\
+             \x20   baseUrl: https://llm.example.com/v1 # the company's gateway\n\
+             \x20   api: anthropic-messages\n\
+             \x20 \"steery-gemini\":\n\
+             \x20   <<: *gateway\n\
+             \x20   api: google-generative-ai\n\
+             \x20 copilot: {baseUrl: 'https://api.githubcopilot.com', api: openai-completions}\n\
+             \x20 anthropic:\n\
+             \x20   models: [{id: claude-opus-5-5}]\n",
+        )
+        .unwrap();
+        let rows = [
+            ("steery-claude", "claude-opus-5-5"),
+            ("steery-gemini", "gemini-4-neon"),
+            ("copilot", "claude-sonnet-5-5"),
+            ("github-copilot", "gpt-6"),
+            ("anthropic", "claude-opus-5-5"),
+            ("google-antigravity", "gemini-4-neon"),
+            ("google-antigravity", "claude-opus-5-5"),
+            ("local", "tiny"),
+        ]
+        .map(|(provider, id)| json!({"provider": provider, "selector": format!("{provider}/{id}")}));
+        let mut models = omp_offers(json!({"models": rows}).to_string().as_bytes()).unwrap();
+        let roads = |models: &mut [Model]| {
+            access(Harness::Omp, &root, models);
+            models
+                .iter()
+                .map(|model| serde_json::to_value(model.access).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            roads(&mut models),
+            [
+                json!("configured"),
+                json!("configured"),
+                json!("third_party"),
+                json!("third_party"),
+                json!("maker"),
+                json!("maker"),
+                json!("third_party"),
+                Value::Null
+            ]
+        );
+        std::fs::write(root.join("models.yml"), "providers: [unclosed\n").unwrap();
+        assert!(roads(&mut models).iter().all(Value::is_null));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

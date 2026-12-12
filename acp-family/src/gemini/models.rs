@@ -18,13 +18,14 @@ use std::path::Path;
 
 use serde_json::Value;
 use steery_driver_common::program::{PROBE, helper};
-use steery_sdk::wire::harness::{Model, Models};
+use steery_sdk::wire::harness::{Access, Model, Models};
 use steery_sdk::{Error, refusal};
 
 use super::mcp::{last, settings, system};
 
 /// `models` for Gemini in its root `root`: `no-binary` where Gemini is not here, refused
-/// with why where `gemini models list` gave no list.
+/// with why where `gemini models list` gave no list. Each model says whose road its auth type
+/// is ([`access`]).
 pub async fn list(root: &Path) -> Result<Models, Error> {
     let binary = super::binary()
         .ok_or_else(|| Error::refused(refusal::NO_BINARY, "gemini is not installed here"))?;
@@ -47,7 +48,14 @@ pub async fn list(root: &Path) -> Result<Models, Error> {
         models.insert(0, model);
     }
     let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
-    let selected = last(&scopes, "/security/auth/selectedType").and_then(Value::as_str);
+    let auth = auth(
+        last(&scopes, "/security/auth/selectedType").and_then(Value::as_str),
+        &env,
+    );
+    let access = access(auth);
+    for model in &mut models {
+        model.access = access;
+    }
     Ok(Models {
         models,
         unlisted: None,
@@ -57,7 +65,7 @@ pub async fn list(root: &Path) -> Result<Models, Error> {
             system,
             root.join("oauth_creds.json"),
         ],
-        signed_in: signed_in(selected, &env, root.join("oauth_creds.json").is_file()),
+        signed_in: signed_in(auth, &env, root.join("oauth_creds.json").is_file()),
         signed_in_at: None,
     })
 }
@@ -116,15 +124,11 @@ fn models(out: &str) -> Result<Vec<Model>, String> {
         .collect())
 }
 
-/// Whether Gemini has what its auth type needs: `selected` from the settings, else the type
-/// the environment `env` picks; `oauth` says whether `oauth_creds.json` is there.
-fn signed_in(
-    selected: Option<&str>,
-    env: &dyn Fn(&str) -> Option<String>,
-    oauth: bool,
-) -> Option<bool> {
+/// The auth type Gemini signs in with: `selected` from the settings, else the type the
+/// environment `env` picks; none where neither picks one.
+fn auth<'a>(selected: Option<&'a str>, env: &dyn Fn(&str) -> Option<String>) -> Option<&'a str> {
     let on = |name: &str| env(name).as_deref() == Some("true");
-    let chosen = selected.or_else(|| {
+    selected.or_else(|| {
         if on("GOOGLE_GENAI_USE_GCA") {
             Some("oauth-personal")
         } else if on("GOOGLE_GENAI_USE_VERTEXAI") {
@@ -134,8 +138,29 @@ fn signed_in(
         } else {
             None
         }
-    });
-    match chosen {
+    })
+}
+
+/// Whose road Gemini reaches its models, every one Google's, by with the auth type `auth`:
+/// each of Google's own (a Google sign-in, a Gemini API key, Vertex AI, Cloud Shell, the
+/// machine's Google Cloud credentials) is the maker's own. None for any other type (a
+/// gateway) and where none is picked.
+fn access(auth: Option<&str>) -> Option<Access> {
+    match auth? {
+        "oauth-personal" | "gemini-api-key" | "vertex-ai" | "cloud-shell"
+        | "compute-default-credentials" => Some(Access::Maker),
+        _ => None,
+    }
+}
+
+/// Whether Gemini has what its auth type `auth` needs, as the environment `env` holds it;
+/// `oauth` says whether `oauth_creds.json` is there.
+fn signed_in(
+    auth: Option<&str>,
+    env: &dyn Fn(&str) -> Option<String>,
+    oauth: bool,
+) -> Option<bool> {
+    match auth {
         // Gemini asks which way to sign in before it runs anything.
         None => Some(false),
         // A Google sign-in kept outside the file lives in the Keychain.
