@@ -68,11 +68,11 @@ async fn printed(binary: &Path, root: &Path) -> Result<String, String> {
     let mut command = helper(binary);
     command
         .args(["models", "list", "-o", "json"])
-        .stdout(std::process::Stdio::piped());
+        .stdout(steery_sdk::start::Stdio::piped());
     if let Some(home) = root.parent() {
         command.env("GEMINI_CLI_HOME", home);
     }
-    let output = tokio::time::timeout(PROBE, command.output())
+    let output = tokio::time::timeout(PROBE, command.output_async())
         .await
         .map_err(|_| {
             format!(

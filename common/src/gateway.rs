@@ -15,9 +15,9 @@
 
 use std::net::IpAddr;
 use std::path::Path;
-use std::process::Stdio;
 use std::time::Duration;
 
+use steery_sdk::start::{Command, Stdio};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// The way's id in every plan.
@@ -110,7 +110,7 @@ fn quoted(word: &str) -> Option<String> {
 /// Run `curl` on `config` for at most `within`: the status and the start of the body of the
 /// gateway's answer, or why there is none.
 async fn run(curl: &Path, config: &str, within: Duration) -> Result<(u16, String), String> {
-    let mut command = tokio::process::Command::new(curl);
+    let mut command = Command::new(curl);
     command
         // First, so no `.curlrc` of the person changes what is sent.
         .arg("--disable")
@@ -126,7 +126,7 @@ async fn run(curl: &Path, config: &str, within: Duration) -> Result<(u16, String
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     let mut child = command
-        .spawn()
+        .spawn_async()
         .map_err(|e| format!("`curl` did not start: {e}"))?;
     let (Some(mut stdin), Some(stdout), Some(mut stderr)) =
         (child.stdin.take(), child.stdout.take(), child.stderr.take())

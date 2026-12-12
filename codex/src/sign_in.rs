@@ -11,11 +11,11 @@
 //! code that "expires in 15 minutes".
 
 use std::path::Path;
-use std::process::Stdio;
 use std::time::Duration;
 
 use steery_driver_common::login::{self, Login, Waiting};
-use steery_driver_common::program::helper;
+use steery_driver_common::program::{helper, terminal_helper};
+use steery_sdk::start::Stdio;
 use steery_sdk::wire::harness::{Field, Give, Given, Need, NeedLink, Way};
 use steery_sdk::{Error, refusal};
 use tokio::io::AsyncWriteExt as _;
@@ -207,7 +207,7 @@ impl SignIns {
     fn start(&self, root: &Path, args: &[&str], way: &str) -> Result<Login, Error> {
         self.0.end();
         let binary = crate::drive::binary()?;
-        let mut command = helper(&binary);
+        let mut command = terminal_helper(&binary);
         command.arg("login").args(args).env("CODEX_HOME", root);
         Login::start(command, way.into(), false)
             .map_err(|e| refused(format!("codex login did not start: {e}")))
@@ -228,7 +228,7 @@ async fn api_key(root: &Path, key: &str) -> Result<(), Error> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command
-        .spawn()
+        .spawn_async()
         .map_err(|e| refused(format!("codex login did not start: {e}")))?;
     let mut stdin = child
         .stdin

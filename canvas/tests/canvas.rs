@@ -1,7 +1,8 @@
 //! The driver, run as the runtime runs it, over standard input and output: against a
 //! transcript the canvas's contract describes (`fixtures/sessions`), a finished turn with
 //! both voices' lines and tokens, then one that failed on a usage limit; and its own turn
-//! mode, the canvas's harness, against a mock of the Messages API on loopback.
+//! mode, the canvas's harness, against a mock of the Messages API on loopback, and against
+//! a stand-in for Google's Gemini API on a Google key.
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
@@ -447,7 +448,7 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
     assert_eq!(ended["state"], "failed");
     assert_eq!(
         ended["failure"],
-        json!({"kind": "sign_in", "service": mock.base,
+        json!({"kind": "sign_in", "service": mock.base, "model": "claude-sonnet-5-5",
                "line": format!("Your Claude gateway at {} answered HTTP 401: invalid x-api-key.",
                    mock.base)})
     );
@@ -472,7 +473,204 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
         .iter()
         .map(|way| way["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ways, ["api-key", "gateway"], "no Claude Code here, so no plan sign-in");
+    assert_eq!(
+        ways,
+        ["api-key", "gateway", "google-api-key"],
+        "no Claude Code here, so no plan sign-in"
+    );
+}
+
+/// The canvas on a Google key alone (`GEMINI_API_KEY`, to a stand-in for Google on loopback):
+/// `models` lists the plotter's Gemini model with provider `google`, signed in; a start may
+/// name it and no Claude model. A settled turn streams Gemini's chunks into the plotter's
+/// lines (a thought part is none of them, and a line may span chunks) and writes the one
+/// `tokens` record: the prompt's count with its cached part, the candidates and the thoughts
+/// as output. The call is the one `streamGenerateContent` of the docs: the key in
+/// `x-goog-api-key`, the prompt as `systemInstruction`, one user entry, `maxOutputTokens`
+/// 8192, thinking `LOW`. Partial speech runs the sketcher's Gemini model. A key Google
+/// refuses (400, `API key not valid`, as its docs say) ends a turn `failed`, kind `sign_in`,
+/// naming its model, read back with provider `google`, and plans the need with the Google key
+/// as a fourth way; the way checks a key once, keeps a good one as `GEMINI_API_KEY` and
+/// refuses a bad one. A role named for Claude where no Claude sign-in is here fails with the
+/// notice, never silently on Gemini.
+#[tokio::test]
+async fn canvas_draws_a_turn_on_gemini_with_a_google_key() {
+    let home = home("gemini");
+    let mock = Mock::start();
+    let signed = mock.google("good");
+    let driver = start(&home, &signed).await;
+    let cwd = home.join("project");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let models = call(&driver, method::MODELS, json!({})).await.unwrap();
+    assert_eq!(models["models"].as_array().unwrap().len(), 1, "{models}");
+    let listed = &models["models"][0];
+    assert_eq!(listed["model"], "gemini-4-neon", "{models}");
+    assert_eq!(listed["provider"], "google");
+    assert_eq!(listed["label"], "gemini-4-neon (gemini-4-hydrogen sketches)");
+    assert_eq!(models["signed_in"], true, "{models}");
+
+    let new = json!({"act": "new", "cwd": cwd, "folder": home.join("turn"), "worktree": false});
+    let mut picked = new.clone();
+    picked["model"] = json!("claude-sonnet-5-5");
+    let refused = call(&driver, method::START, picked).await;
+    assert!(
+        matches!(&refused, Err(CallError::Refused { word, .. }) if word == "selection-unsupported"),
+        "{refused:?}"
+    );
+    let mut named = new.clone();
+    named["model"] = json!("gemini-4-neon");
+    let launch = call(&driver, method::START, named).await.unwrap();
+
+    let (said, ok) = run(&home, &launch, &signed, "Sketch the login flow");
+    assert!(ok, "{said:?}");
+    let id = said[0]["named"].as_str().unwrap().to_owned();
+    let voices: Vec<(&str, &str)> = said
+        .iter()
+        .filter_map(|line| Some((line["line"]["voice"].as_str()?, line["line"]["text"].as_str()?)))
+        .collect();
+    assert_eq!(
+        voices,
+        [
+            ("plotter", "box login \"Login\" in=flow"),
+            ("plotter", "login -> home \"signs in\""),
+            ("plotter", "reply \"Drew the login flow.\""),
+        ],
+        "{said:?}"
+    );
+    let shapes: Vec<&str> = said
+        .iter()
+        .map(|line| line.as_object().unwrap().keys().next().unwrap().as_str())
+        .collect();
+    assert_eq!(shapes, ["named", "line", "line", "line", "tokens", "ended"]);
+    let tokens = said.iter().find_map(|line| line.get("tokens")).unwrap();
+    assert_eq!(
+        (&tokens["voice"], &tokens["model"], &tokens["in"], &tokens["cached"], &tokens["out"]),
+        (&json!("plotter"), &json!("gemini-4-neon"), &json!(900), &json!(600), &json!(30))
+    );
+    assert_eq!(said.last().unwrap()["ended"]["state"], "finished", "{said:?}");
+
+    let asked = mock.asked();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(
+        asked[0]["path"],
+        "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse"
+    );
+    assert_eq!(asked[0]["key"], "good");
+    let request = &asked[0]["request"];
+    assert!(
+        request["systemInstruction"]["parts"][0]["text"].as_str().unwrap().len() > 100,
+        "{request}"
+    );
+    assert_eq!(request["contents"].as_array().unwrap().len(), 1);
+    assert_eq!(request["contents"][0]["role"], "user");
+    assert_eq!(
+        request["contents"][0]["parts"][0]["text"],
+        "Canvas outline:\n(empty)\n\nWords (the person stopped):\ntype \"Sketch the login flow\""
+    );
+    assert_eq!(request["generationConfig"]["maxOutputTokens"], 8192);
+    assert_eq!(request["generationConfig"]["thinkingConfig"]["thinkingLevel"], "LOW");
+
+    let path = canvas_home(&home).join(format!("sessions/{id}.jsonl"));
+    let records: Vec<Value> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let record_kinds: Vec<&str> = records.iter().map(|r| r["kind"].as_str().unwrap()).collect();
+    assert_eq!(
+        record_kinds,
+        ["session", "turn_began", "words", "line", "line", "line", "tokens", "turn_ended"]
+    );
+    let turn_id = records[1]["turn"].as_str().unwrap();
+    assert_eq!(records[3]["message"], format!("{turn_id}/plotter"));
+    assert_eq!(records[3]["text"], "box login \"Login\" in=flow");
+    assert_eq!(
+        (&records[6]["voice"], &records[6]["model"], &records[6]["in"], &records[6]["cached"],
+            &records[6]["out"]),
+        (&json!("plotter"), &json!("gemini-4-neon"), &json!(900), &json!(600), &json!(30))
+    );
+    let read = call(&driver, method::SESSIONS_READ, json!({"external_id": id}))
+        .await
+        .unwrap();
+    assert_eq!(of_type(&read, "model")[0]["model"], "gemini-4-neon");
+    assert_eq!(of_type(&read, "model")[0]["provider"], "google");
+    assert_eq!(of_type(&read, "tokens")[0]["input"], 900);
+
+    let partial = "Canvas outline:\n(empty)\n\nsay \"sketch login\" partial=true";
+    let (sketched, ok) = run(&home, &launch, &signed, partial);
+    assert!(ok, "{sketched:?}");
+    let sketchers: Vec<&str> = sketched
+        .iter()
+        .filter_map(|line| line["line"]["voice"].as_str())
+        .collect();
+    assert_eq!(sketchers, ["sketcher", "sketcher"], "{sketched:?}");
+    assert_eq!(mock.asked()[1]["model"], "gemini-4-hydrogen");
+
+    // A role named for Claude, with no Claude sign-in here, fails: it never runs on Gemini.
+    let mut claude_role = signed.clone();
+    claude_role.push(("CANVAS_PLOTTER_MODEL".into(), "claude-sonnet-5-5".into()));
+    let (failed, ok) = run(&home, &launch, &claude_role, "Once more");
+    assert!(!ok, "{failed:?}");
+    let ended = &failed.last().unwrap()["ended"];
+    assert_eq!(ended["failure"]["kind"], "sign_in", "{failed:?}");
+    assert_eq!(ended["failure"]["service"], "claude");
+    assert_eq!(ended["failure"]["model"], "claude-sonnet-5-5");
+    assert!(ended["failure"]["line"].as_str().unwrap().contains("GEMINI_API_KEY"), "{ended}");
+    assert_eq!(mock.asked().len(), 2, "no call went to Google: {:?}", mock.asked());
+
+    let refused = mock.google("bad");
+    let (failed, ok) = run(&home, &launch, &refused, "Once more");
+    assert!(!ok, "a failed turn exits 1: {failed:?}");
+    assert_eq!(
+        failed.last().unwrap()["ended"]["failure"],
+        json!({"kind": "sign_in", "service": mock.base, "model": "gemini-4-neon",
+               "line": format!("The Gemini API at {} answered HTTP 400: API key not valid. \
+                                Please pass a valid API key.", mock.base)})
+    );
+    let failed_id = failed[0]["named"].as_str().unwrap();
+    let read = call(&driver, method::SESSIONS_READ, json!({"external_id": failed_id}))
+        .await
+        .unwrap();
+    let last = of_type(&read, "turn_ended").pop().unwrap().clone();
+    assert_eq!(last["failure"]["kind"], "sign_in", "{read}");
+    assert_eq!(last["failure"]["provider"], "google", "{read}");
+
+    let signed_out = start(&home, &refused).await;
+    let models = call(&signed_out, method::MODELS, json!({})).await.unwrap();
+    assert_eq!(models["signed_in"], false);
+    assert_eq!(models["models"][0]["provider"], "google");
+    let setup = json!({"mcp_url": "http://127.0.0.1:7777/mcp", "skill": "",
+        "hook": "steery hook canvas", "door": "ws://127.0.0.1:7777/door", "release": "7.0.0",
+        "timeout": 120});
+    let plan = call(&signed_out, method::SETUP_PLAN, setup).await.unwrap();
+    let need = &plan["needs"][0];
+    assert_eq!(
+        need["line"],
+        format!("The Gemini API at {} refused the key (HTTP 400): API key not valid. Please pass \
+                 a valid API key.", mock.base)
+    );
+    let ways: Vec<&str> = need["ways"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|way| way["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ways, ["api-key", "gateway", "google-api-key"]);
+
+    let give = |key: &str| {
+        json!({"need": "sign-in", "way": "google-api-key", "values": {"key": key}})
+    };
+    let done = call(&signed_out, method::NEEDS_GIVE, give("good")).await.unwrap();
+    assert_eq!(done["done"]["env"], json!({"GEMINI_API_KEY": "good"}), "{done}");
+    assert_eq!(done["done"]["line"], "The canvas uses your Google API key for Gemini");
+    let bad = call(&signed_out, method::NEEDS_GIVE, give("bad")).await;
+    assert!(
+        matches!(&bad, Err(CallError::Refused { word, .. }) if word == "refused"),
+        "{bad:?}"
+    );
+    let none = call(&signed_out, method::NEEDS_GIVE, give(" ")).await;
+    assert!(matches!(&none, Err(CallError::Refused { .. })), "{none:?}");
 }
 
 /// Words the runtime says through the door while a turn draws are held, answered
@@ -675,6 +873,14 @@ impl Mock {
         ]
     }
 
+    /// The Google key `key`, and this mock standing in for Google's address.
+    fn google(&self, key: &str) -> Vec<(String, String)> {
+        vec![
+            ("GEMINI_API_KEY".into(), key.into()),
+            ("CANVAS_GEMINI_BASE_URL".into(), self.base.clone()),
+        ]
+    }
+
     fn asked(&self) -> Vec<Value> {
         self.asked.lock().unwrap().clone()
     }
@@ -696,12 +902,42 @@ fn answer(mut stream: TcpStream, asked: &Mutex<Vec<Value>>) {
         match name.to_ascii_lowercase().as_str() {
             "content-length" => length = value.trim().parse().unwrap(),
             "authorization" => token = value.trim().trim_start_matches("Bearer ").to_owned(),
+            "x-goog-api-key" => token = value.trim().to_owned(),
             _ => {}
         }
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
-    let (status, kind, text) = if token != "good" {
+    let google = head.contains(" /v1beta/");
+    let (status, kind, text) = if google && token != "good" {
+        // Google refuses an unknown key with 400, as its docs say.
+        (
+            "400 Bad Request",
+            "application/json",
+            r#"{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}"#
+                .to_owned(),
+        )
+    } else if google && head.starts_with("GET /v1beta/models ") {
+        ("200 OK", "application/json", r#"{"models":[]}"#.to_owned())
+    } else if google {
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        let path = head.split_whitespace().nth(1).unwrap().to_owned();
+        let model = path.strip_prefix("/v1beta/models/").unwrap().split(':').next().unwrap();
+        let events = match model {
+            "gemini-4-hydrogen" => gemini_sse(
+                &["box login \"Log", "in\"\n# the login page\n\n", "box home \"Home\""],
+                (100, 40, 9, 3),
+            ),
+            _ => gemini_sse(
+                &["box login \"Login\" in=flow\nlogin -> ho", "me \"signs in\"\n",
+                    "reply \"Drew the login flow.\""],
+                (900, 600, 24, 6),
+            ),
+        };
+        asked.lock().unwrap().push(json!({"model": model, "path": path, "key": token,
+            "request": request}));
+        ("200 OK", "text/event-stream", events)
+    } else if token != "good" {
         (
             "401 Unauthorized",
             "application/json",
@@ -736,6 +972,39 @@ fn answer(mut stream: TcpStream, asked: &Mutex<Vec<Value>>) {
         "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
         text.len()
     );
+}
+
+/// A streamed Gemini answer in these chunks of text, with these input (cached part
+/// included), cached, output (candidates) and thoughts tokens: the first chunk carries a
+/// thought part too, each but the last only the prompt's count, and the last the whole usage.
+fn gemini_sse(
+    deltas: &[&str],
+    (input, cached, output, thoughts): (u64, u64, u64, u64),
+) -> String {
+    let last = deltas.len() - 1;
+    deltas
+        .iter()
+        .enumerate()
+        .map(|(at, text)| {
+            let mut parts = vec![json!({"text": text})];
+            if at == 0 {
+                parts.insert(0, json!({"text": "Let me think.", "thought": true}));
+            }
+            let mut chunk = json!({
+                "candidates": [{"content": {"role": "model", "parts": parts}, "index": 0}],
+                "usageMetadata": {"promptTokenCount": input, "cachedContentTokenCount": cached},
+                "modelVersion": "gemini-4-neon",
+                "responseId": "r1",
+            });
+            if at == last {
+                chunk["candidates"][0]["finishReason"] = json!("STOP");
+                chunk["usageMetadata"] = json!({"promptTokenCount": input,
+                    "cachedContentTokenCount": cached, "candidatesTokenCount": output,
+                    "thoughtsTokenCount": thoughts, "totalTokenCount": input + output + thoughts});
+            }
+            format!("data: {chunk}\r\n\r\n")
+        })
+        .collect()
 }
 
 /// A streamed Messages answer of one text block in these deltas, with these input, cached

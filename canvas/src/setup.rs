@@ -1,9 +1,9 @@
 //! `setup/plan`: the canvas is this driver's own turn mode, so it is here wherever the driver
 //! is, and installs nothing. It reads no MCP server, skill or hooks. Its one entry is
 //! Steery's door in `<CANVAS_HOME>/steery.json`, which each turn dials at its start. Where
-//! `needs` (protocol 5) and the check of [`crate::claude`] says Claude does not answer, the
-//! plan asks the sign-in ([`crate::sign_in`]) with the check's line; where the person asked
-//! to give it again (protocol 15), it asks it as a change.
+//! `needs` (protocol 5) and the check of [`crate::access`] says the plotter's model, Claude or
+//! Gemini, does not answer, the plan asks the sign-in ([`crate::sign_in`]) with the check's
+//! line; where the person asked to give it again (protocol 15), it asks it as a change.
 
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
@@ -13,7 +13,8 @@ use steery_driver_common::program;
 use steery_driver_common::signed::{Known, sure};
 use steery_sdk::wire::harness::{Entry, Format, Found, Part, Planned, Setup};
 
-use crate::claude::Source;
+use crate::access::Access;
+use crate::models::PLOTTER;
 use crate::{home, sign_in};
 
 /// The last answer of the sign-in probe in this process. A probe with no answer uses it.
@@ -38,7 +39,8 @@ pub async fn plan(home: &Path, root: &Path, setup: Setup, protocol: u32) -> Plan
     if protocol >= program::NEEDS {
         let why = Mutex::new(None);
         let now = sure(|| async {
-            let notice = Source::read().check().await;
+            let access = Access::read();
+            let notice = access.check(&PLOTTER.model(&access)).await;
             let signed_in = notice.is_none();
             *why.lock().unwrap_or_else(PoisonError::into_inner) = notice;
             Some(signed_in)
@@ -72,7 +74,8 @@ pub async fn plan(home: &Path, root: &Path, setup: Setup, protocol: u32) -> Plan
         notes: vec![
             "The canvas is this driver's own headless harness. It reads no MCP server, skill \
              or hooks. Steery writes only its door to steery.json. The canvas runs on Claude: \
-             a Claude plan through Claude Code, an Anthropic API key, or a gateway."
+             a Claude plan through Claude Code, an Anthropic API key, or a gateway; or on \
+             Gemini, with a Google API key."
                 .to_owned(),
         ],
         install: None,

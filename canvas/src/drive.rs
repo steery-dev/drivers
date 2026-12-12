@@ -19,6 +19,7 @@ use steery_sdk::wire::harness::{
 };
 use steery_sdk::{Error, refusal};
 
+use crate::access::Access;
 use crate::sessions::unreadable;
 use crate::{home, transcript, turn};
 
@@ -47,7 +48,7 @@ pub fn start(root: &Path, start: Start) -> Result<Launch, Error> {
             "Steery does not start the canvas in a worktree of its own",
         ));
     }
-    let listed = crate::models::PLOTTER.model();
+    let listed = crate::models::PLOTTER.model(&Access::read());
     let unlisted = start.model.as_deref().filter(|model| *model != listed);
     if let Some(picked) = unlisted.or(start.thinking.as_deref()) {
         return Err(Error::refused(

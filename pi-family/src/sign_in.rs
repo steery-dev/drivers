@@ -24,7 +24,7 @@
 //! Claude plan, which Anthropic's terms forbid.
 
 use steery_driver_common::login::{self, Login, Waiting};
-use steery_driver_common::program::helper;
+use steery_driver_common::program::terminal_helper;
 use steery_driver_common::{anthropic, claude, gateway};
 use steery_sdk::wire::harness::{Field, Give, Given, Need, NeedLink, Way};
 use steery_sdk::{Error, refusal};
@@ -263,7 +263,7 @@ impl SignIns {
         let binary = Harness::Omp
             .binary()
             .ok_or_else(|| gone("omp is not installed here"))?;
-        let mut command = helper(&binary);
+        let mut command = terminal_helper(&binary);
         command.args(["login", provider.id]);
         let address = provider.returns == Returns::Address;
         let mut running = Login::start(command, provider.step(), address)

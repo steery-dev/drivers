@@ -33,10 +33,10 @@ use steery_sdk::wire::harness::{
     self, Count, Event, Events, Failure, FailureKind, Folded, TurnState, Voice,
 };
 
+use crate::access::Family;
+
 /// The voice whose model is the session's.
 const ANSWERS: &str = "plotter";
-/// Who serves every model the canvas runs.
-pub const PROVIDER: &str = "anthropic";
 /// How many bytes before a cursor it keeps, to see the file rewritten.
 const SEAL: u64 = 32;
 
@@ -92,6 +92,9 @@ enum Body {
 pub struct Fault {
     pub kind: FailureKind,
     pub line: String,
+    /// The model of the call that failed, where one was in hand.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 /// What the records before a cursor left.
@@ -384,7 +387,7 @@ fn fold_one(record: Record, fallback: u64, state: &mut State, out: &mut Vec<Even
                 out.push(Event::Model {
                     at,
                     model: model.clone(),
-                    provider: Some(PROVIDER.into()),
+                    provider: Some(Family::of(&model).provider().into()),
                     thinking: None,
                 });
             }
@@ -433,9 +436,12 @@ pub fn tokens(at: u64, id: String, model: String, input: u64, cached: u64, outpu
     }
 }
 
-/// A turn's failure. Every kind but `other` comes from Claude: a refused sign-in, a limit, a
-/// prompt over the model's limit.
+/// A turn's failure. Every kind but `other` comes from the model's service: a refused
+/// sign-in, a limit, a prompt over the model's limit. Its provider is the family of the model
+/// of the call that failed, else of the plotter's last (Anthropic's, where none is known).
 pub fn failure(fault: Fault, model: Option<String>) -> Failure {
+    let called = fault.model.as_deref().or(model.as_deref());
+    let family = called.map_or(Family::Anthropic, Family::of);
     Failure {
         service: fault.kind != FailureKind::Other,
         kind: fault.kind,
@@ -443,7 +449,7 @@ pub fn failure(fault: Fault, model: Option<String>) -> Failure {
         http_status: None,
         code: None,
         retry_at: None,
-        provider: Some(PROVIDER.into()),
+        provider: Some(family.provider().into()),
         model,
         thinking: None,
     }
