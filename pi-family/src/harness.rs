@@ -382,54 +382,45 @@ fn absolute(path: PathBuf) -> Result<PathBuf, String> {
 /// real.
 pub const OMP_CONFIG: [&str; 2] = ["config.yml", "config.yaml"];
 
-/// The value omp's `config.yml` gives `key` in its top-level block `section`
-/// (`section:` then indented `key: value`), unquoted.
-pub fn omp_setting(root: &Path, section: &str, key: &str) -> Option<String> {
-    let text = OMP_CONFIG
-        .iter()
-        .find_map(|name| std::fs::read_to_string(root.join(name)).ok())?;
-    let mut inside = false;
-    text.lines().find_map(|line| {
-        if line.trim().is_empty() || line.trim_start().starts_with('#') {
-            return None;
-        }
-        if !line.starts_with([' ', '\t']) {
-            inside = line.trim_end().strip_suffix(':') == Some(section);
-            return None;
-        }
-        inside
-            .then(|| line.trim_start().strip_prefix(key)?.strip_prefix(':'))
-            .flatten()
-            .map(|value| value.trim().trim_matches(['"', '\'']).to_owned())
-    })
+/// A YAML text as JSON, its merge keys (`<<: *anchor`) applied; none where it does not parse
+/// or holds a key JSON has no form for.
+pub fn yaml(text: &str) -> Option<serde_json::Value> {
+    let mut yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).ok()?;
+    yaml.apply_merge().ok()?;
+    serde_yaml_ng::from_value(yaml).ok()
 }
 
-/// The strings omp's `config.yml` lists under its top-level `key`, as a block (`key:` then
-/// indented `- value` lines) or in flow (`key: [a, b]`), unquoted; none where it lists none.
+/// omp's `config.yml` in its agent folder `root` ([`OMP_CONFIG`]); none where there is none
+/// or it does not parse.
+fn omp_config(root: &Path) -> Option<serde_json::Value> {
+    yaml(
+        &OMP_CONFIG
+            .iter()
+            .find_map(|name| std::fs::read_to_string(root.join(name)).ok())?,
+    )
+}
+
+/// The value omp's `config.yml` gives `key` in its top-level map `section`, as text
+/// (`false` for a boolean false); none where it gives no scalar.
+pub fn omp_setting(root: &Path, section: &str, key: &str) -> Option<String> {
+    match omp_config(root)?.get(section)?.get(key)? {
+        serde_json::Value::String(value) => Some(value.clone()),
+        serde_json::Value::Bool(value) => Some(value.to_string()),
+        serde_json::Value::Number(value) => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+/// The strings omp's `config.yml` lists under its top-level `key`; none where it lists none.
 pub fn omp_list(root: &Path, key: &str) -> Option<Vec<String>> {
-    let text = OMP_CONFIG
+    let listed: Vec<String> = omp_config(root)?
+        .get(key)?
+        .as_array()?
         .iter()
-        .find_map(|name| std::fs::read_to_string(root.join(name)).ok())?;
-    let unquoted = |value: &str| {
-        let value = value.split(" #").next().unwrap_or_default();
-        value.trim().trim_matches(['"', '\'']).to_owned()
-    };
-    let mut lines = text.lines();
-    let after = lines.find_map(|line| line.strip_prefix(key)?.strip_prefix(':'))?;
-    let after = after.split(" #").next().unwrap_or_default().trim();
-    let listed: Vec<String> = if let Some(flow) = after.strip_prefix('[') {
-        flow.trim_end_matches(']')
-            .split(',')
-            .map(unquoted)
-            .filter(|value| !value.is_empty())
-            .collect()
-    } else {
-        lines
-            .take_while(|line| line.trim().is_empty() || line.starts_with([' ', '\t', '-', '#']))
-            .filter_map(|line| line.trim_start().strip_prefix('-').map(unquoted))
-            .filter(|value| !value.is_empty())
-            .collect()
-    };
+        .filter_map(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect();
     (!listed.is_empty()).then_some(listed)
 }
 

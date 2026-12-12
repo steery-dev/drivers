@@ -714,9 +714,7 @@ fn addresses(harness: Harness, root: &Path) -> Option<BTreeMap<String, String>> 
     let file: Value = if name.ends_with(".json") {
         serde_json::from_str(&text).ok()?
     } else {
-        let mut yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).ok()?;
-        yaml.apply_merge().ok()?;
-        serde_yaml_ng::from_value(yaml).ok()?
+        crate::harness::yaml(&text)?
     };
     let Some(providers) = file.get("providers").filter(|providers| !providers.is_null()) else {
         return Some(BTreeMap::new());
@@ -828,9 +826,11 @@ mod tests {
 
     /// omp lists only what `enabledModels` names: a selector with or without its thinking
     /// level, a bare id under every provider serving it, a glob; a list naming nothing
-    /// leaves the catalog whole. Each model says whose road its provider is, as `models.yml`
-    /// gives it an address: a gateway (also through a merge key) the person's own, Copilot's
-    /// another company's; a file that does not parse says none.
+    /// leaves the catalog whole. `config.yml` is YAML: a quoted key, a flow list over lines
+    /// and an alias read as omp reads them, as does a flow map of `mcp` settings. Each model
+    /// says whose road its provider is, as `models.yml` gives it an address: a gateway (also
+    /// through a merge key) the person's own, Copilot's another company's; a file that does
+    /// not parse says none.
     #[test]
     fn omp_lists_only_its_enabled_models() {
         let root = std::env::temp_dir().join(format!("omp-enabled-{}", std::process::id()));
@@ -869,6 +869,27 @@ mod tests {
         std::fs::write(root.join("config.yml"), "enabledModels: [nobody-here]\n").unwrap();
         let enabled = crate::harness::omp_list(&root, "enabledModels").unwrap();
         assert_eq!(omp_enabled(catalog.clone(), &enabled), catalog);
+        std::fs::write(
+            root.join("config.yml"),
+            "mine: &mine [\n  \"easycli/claude-opus-5-5:medium\", # Opus\n  easycli/claude-haiku-*\n]\n\
+             \"enabledModels\": *mine\n\
+             mcp: {enableProjectConfig: false, \"a: b\": 1}\n",
+        )
+        .unwrap();
+        let enabled = crate::harness::omp_list(&root, "enabledModels").unwrap();
+        let kept = omp_enabled(catalog.clone(), &enabled);
+        assert_eq!(
+            kept.iter().map(|m| m.model.as_str()).collect::<Vec<_>>(),
+            ["easycli/claude-opus-5-5", "easycli/claude-haiku-5-5"]
+        );
+        assert_eq!(
+            crate::harness::omp_setting(&root, "mcp", "enableProjectConfig").as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            crate::harness::omp_setting(&root, "mcp", "a: b").as_deref(),
+            Some("1")
+        );
         std::fs::write(
             root.join("models.yml"),
             "providers:\n\

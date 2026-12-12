@@ -196,6 +196,15 @@ fn merged(text: &str, provider: Option<&str>) -> Result<Option<Merged>, String> 
             (true, false) => Some(Merged::Write(lines.concat())),
         });
     };
+    // What the person's own file says, as omp reads it.
+    let own = crate::harness::yaml(&lines.concat())
+        .ok_or("does not parse as YAML; Steery cannot add to it")?;
+    if own.get(PROVIDER).is_some() {
+        return Err(format!("has a key named {PROVIDER} of its own"));
+    }
+    if own.pointer(&format!("/providers/{PROVIDER}")).is_some() {
+        return Err(format!("has a provider named {PROVIDER} of its own"));
+    }
     // The provider's lines `indent` columns in.
     let indented = |indent: usize| -> String {
         provider
@@ -214,18 +223,11 @@ fn merged(text: &str, provider: Option<&str>) -> Result<Option<Merged>, String> 
             if !rest.is_empty() && !rest.starts_with('#') {
                 return Err("has `providers` in a form that Steery cannot add to".into());
             }
-            let children = lines[at + 1..]
+            let indent = lines[at + 1..]
                 .iter()
                 .take_while(|line| bare(line) || line.starts_with([' ', '\t']))
-                .filter(|line| !bare(line));
-            let indent = children
-                .clone()
-                .next()
+                .find(|line| !bare(line))
                 .map_or(2, |line| line.len() - line.trim_start().len());
-            let mine = format!("{}{PROVIDER}:", " ".repeat(indent));
-            if children.clone().any(|line| line.trim_end() == mine) {
-                return Err(format!("has a provider named {PROVIDER} of its own"));
-            }
             if !out[at].ends_with('\n') {
                 out[at].push('\n');
             }
@@ -236,12 +238,6 @@ fn merged(text: &str, provider: Option<&str>) -> Result<Option<Merged>, String> 
             );
         }
         None => {
-            if lines
-                .iter()
-                .any(|line| line.starts_with(&format!("{PROVIDER}:")))
-            {
-                return Err(format!("has a key named {PROVIDER} of its own"));
-            }
             if let Some(last) = out.last_mut()
                 && !last.ends_with('\n')
             {
@@ -251,6 +247,14 @@ fn merged(text: &str, provider: Option<&str>) -> Result<Option<Merged>, String> 
         }
     }
     let merged = out.concat();
+    // The block reads as a provider of `providers`, and the file still parses: no key the
+    // text above missed (a quoted `"providers"`) is given twice.
+    if crate::harness::yaml(&merged)
+        .and_then(|file| file.pointer(&format!("/providers/{PROVIDER}/baseUrl")).cloned())
+        .is_none()
+    {
+        return Err("has `providers` in a form that Steery cannot add to".into());
+    }
     Ok((merged != text).then_some(Merged::Write(merged)))
 }
 
@@ -356,14 +360,20 @@ mod tests {
         assert_eq!(merged("other: 1\n", None).unwrap(), None);
     }
 
-    /// A file that Steery cannot add to is refused in one line, and not changed.
+    /// A file that Steery cannot add to is refused in one line, and not changed: a provider
+    /// of that name also as a quoted key in a flow map, a quoted `providers` key a second
+    /// block would repeat, a file that does not parse.
     #[test]
     fn a_file_that_cannot_take_the_block_is_refused() {
         let own = format!("providers:\n  {PROVIDER}:\n    baseUrl: http://x\n");
+        let flow = format!("providers:\n  local: {{baseUrl: http://y}}\n  \"{PROVIDER}\": {{baseUrl: http://x}}\n");
         for text in [
             "providers: {}\n",
             "{\"providers\": {}}",
             own.as_str(),
+            flow.as_str(),
+            "\"providers\":\n  local:\n    baseUrl: http://y\n",
+            "providers:\n  local: [unclosed\n",
             format!("{BEGIN}\nproviders:\n").as_str(),
         ] {
             assert!(
