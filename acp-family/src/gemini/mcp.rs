@@ -501,11 +501,14 @@ mod tests {
         std::fs::create_dir_all(&elsewhere).unwrap();
         scratch.put(
             "home/.gemini/settings.json",
-            r#"{
+            // A byte-order mark, as some editors write one.
+            &format!(
+                "\u{feff}{}",
+                r#"{
                 // The person's own servers.
                 "mcpServers": {
                     "a": {"httpUrl": "https://a.example/mcp?key=secret"},
-                    "b": {"command": "b-server"},
+                    "b": {"command": "b-server" /* a block, // not a line comment, ends */},
                     "x": {"url": "https://x.example"},
                     "shared": {"command": "u", "timeout": 5000},
                     "off": {"command": "off-server"},
@@ -515,7 +518,8 @@ mod tests {
                     "excluded": ["x"],
                     "allowed": ["a", "b", "x", "p", "ext1", "shared", "off", "t", "t2"]
                 }
-            }"#,
+            }"#
+            ),
         );
         scratch.put(
             "home/.gemini/trustedFolders.json",
