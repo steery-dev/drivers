@@ -2,7 +2,7 @@
 //! (API.md §8.2 to §8.4), `steery-driver-canvas turn [--session <id>] [--cwd <dir>]`.
 //!
 //! The message on standard input goes to the sketcher, then to the plotter with the sketch's
-//! lines ([`crate::claude`]). Every non-empty line of a drawer's text that is not a `#`
+//! lines ([`crate::access`]). Every non-empty line of a drawer's text that is not a `#`
 //! comment is one `line`, verbatim: Steery's server parses the strokes and refuses those it
 //! does not take. Each record goes to the session's transcript ([`crate::transcript`]), to
 //! standard output as a JSON line, and to Steery's plugin door ([`crate::door`]) where
@@ -26,7 +26,7 @@ use tokio::io::AsyncReadExt as _;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Notify;
 
-use crate::claude::{Failure, Line, Source};
+use crate::access::{Access, Failure, Line};
 use crate::door::{self, Door};
 use crate::models::{PLOTTER, SIMPLIFIER, SKETCHER};
 use crate::{home, transcript};
@@ -111,13 +111,19 @@ pub async fn run(args: impl Iterator<Item = String>) -> ExitCode {
     ExitCode::from(code)
 }
 
+/// The service a failure of this turn names before any call is in hand: the plotter's.
+fn service() -> String {
+    let access = Access::read();
+    access.service(&PLOTTER.model(&access)).to_owned()
+}
+
 /// A turn that fails at once, with a fresh `id` and the time now, writing nothing.
 fn refused(line: &str) -> ExitCode {
     say(&json!({"ended": {
         "id": fresh(),
         "at": now_at(),
         "state": TurnState::Failed,
-        "failure": {"kind": FailureKind::Other, "line": line, "service": Source::read().service()},
+        "failure": {"kind": FailureKind::Other, "line": line, "service": service()},
     }}));
     ExitCode::FAILURE
 }
@@ -133,7 +139,11 @@ struct Turn {
     cwd: PathBuf,
     transcript: PathBuf,
     began_at: u64,
-    source: Source,
+    access: Access,
+    /// The plotter's model: the session's.
+    plotter: String,
+    /// The model of the call in hand, or of the last one: it is the model a failure names.
+    called: RefCell<Option<String>>,
     door: Option<Door>,
     stop: Arc<Notify>,
     open: RefCell<Option<Open>>,
@@ -142,6 +152,8 @@ struct Turn {
 impl Turn {
     fn new(id: String, cwd: PathBuf, root: &Path, transcript: PathBuf) -> Self {
         let began_at = transcript::now();
+        let access = Access::read();
+        let plotter = PLOTTER.model(&access);
         let stop = Arc::new(Notify::new());
         let door = door::url(root).map(|url| {
             let records = std::fs::read_to_string(&transcript)
@@ -155,7 +167,7 @@ impl Turn {
                 id,
                 cwd.clone(),
                 records,
-                running(began_at),
+                running(began_at, &plotter),
                 Arc::clone(&stop),
             )
         });
@@ -164,7 +176,9 @@ impl Turn {
             cwd,
             transcript,
             began_at,
-            source: Source::read(),
+            access,
+            plotter,
+            called: RefCell::new(None),
             door,
             stop,
             open: RefCell::new(None),
@@ -249,7 +263,7 @@ impl Turn {
         let mut message = String::new();
         if let Err(e) = tokio::io::stdin().read_to_string(&mut message).await {
             return Err(Some(Failure::other(
-                self.source.service(),
+                self.access.service(&self.plotter),
                 format!("cannot read the message on stdin: {e}"),
             )));
         }
@@ -267,7 +281,7 @@ impl Turn {
         self.record("words", json!({"text": message}));
         if message.trim().is_empty() {
             return Err(Some(Failure::other(
-                self.source.service(),
+                self.access.service(&self.plotter),
                 "no message on stdin".into(),
             )));
         }
@@ -311,15 +325,15 @@ impl Turn {
     /// - Settled speech or typed input -> Sonnet plotter only (`<pass>/plotter`).
     async fn drawing(&self, pass: &str, message: &str) -> Result<(), Failure> {
         if is_simplify(message) {
-            let model = SIMPLIFIER.model();
-            let mut line = Line::open(&self.source, model.clone(), SIMPLIFIER_PROMPT, &self.cwd)?;
+            let model = SIMPLIFIER.model(&self.access);
+            let mut line = self.opened(&model, SIMPLIFIER_PROMPT)?;
             self.draw(&mut line, pass, SIMPLIFIER.role, &model, message)
                 .await?;
             return Ok(());
         }
         if is_partial(message) {
-            let model = SKETCHER.model();
-            let mut line = Line::open(&self.source, model.clone(), SKETCHER_PROMPT, &self.cwd)?;
+            let model = SKETCHER.model(&self.access);
+            let mut line = self.opened(&model, SKETCHER_PROMPT)?;
             self.draw(
                 &mut line,
                 pass,
@@ -330,8 +344,8 @@ impl Turn {
             .await?;
             return Ok(());
         }
-        let model = PLOTTER.model();
-        let mut line = Line::open(&self.source, model.clone(), PLOTTER_PROMPT, &self.cwd)?;
+        let model = PLOTTER.model(&self.access);
+        let mut line = self.opened(&model, PLOTTER_PROMPT)?;
         self.draw(
             &mut line,
             pass,
@@ -341,6 +355,12 @@ impl Turn {
         )
         .await?;
         Ok(())
+    }
+
+    /// The line to `model`, which a failure names from now on.
+    fn opened(&self, model: &str, system: &'static str) -> Result<Line, Failure> {
+        *self.called.borrow_mut() = Some(model.to_owned());
+        Line::open(&self.access, model.to_owned(), system, &self.cwd)
     }
 
     /// One model call of `voice`, keyed `<pass>/<voice>`: each of its lines out as it ends;
@@ -359,7 +379,7 @@ impl Turn {
             text: String::new(),
         });
         if let Some(door) = &self.door {
-            door.state(running(self.began_at));
+            door.state(running(self.began_at, &self.plotter));
         }
         let mut drawn = Vec::new();
         let mut each = |text: &str| {
@@ -418,7 +438,12 @@ impl Turn {
     /// process's exit code.
     fn end(&mut self, state: TurnState, failure: Option<Failure>) -> u8 {
         let failure = failure.map(|failure| {
-            json!({"kind": failure.kind, "line": failure.line, "service": failure.service})
+            let mut fields =
+                json!({"kind": failure.kind, "line": failure.line, "service": failure.service});
+            if let Some(model) = self.called.take() {
+                fields["model"] = model.into();
+            }
+            fields
         });
         let mut fields = json!({"state": state});
         if let Some(failure) = &failure {
@@ -455,13 +480,13 @@ impl Turn {
 
 /// The door's state while the turn draws. The session runs on the plotter's model, whichever
 /// role's call is in hand: the sketcher's model is no model the session can be continued on.
-fn running(began_at: u64) -> LiveState {
+fn running(began_at: u64, plotter: &str) -> LiveState {
     LiveState {
         turn: Some(LiveTurn {
             began_at,
             says: Vec::new(),
         }),
-        model: Some(PLOTTER.model()),
+        model: Some(plotter.to_owned()),
         ..LiveState::default()
     }
 }

@@ -87,7 +87,7 @@ Every driver crate is an **independent Cargo workspace** with its own `Cargo.loc
 | [`claude-code/`](claude-code/) | `claude-code` | Transcripts, sub-agents, hooks (with Cursor guard), `--bg` turn runner, inbox live control, and gateway/OAuth sign-in. |
 | [`codex/`](codex/) | `codex` | Rollout reader, hook trust restoration, `codex app-server` turn runner, app router IPC live control, and ChatGPT/device/API-key sign-in. |
 | [`acp-family/`](acp-family/) | `gemini`, `antigravity` | Shared ACP turn runner + WebSocket plugin door (`src/turn/`), ACP model lister (`src/listing.rs`), JSONC parser (`src/jsonc.rs`), and harness modules for Gemini CLI and Antigravity. |
-| [`canvas/`](canvas/) | `canvas` | Headless sketch-then-plot drawing harness on Claude + JSONL transcript store + direct plugin door client. |
+| [`canvas/`](canvas/) | `canvas` | Headless sketch-then-plot drawing harness on Claude or Gemini + JSONL transcript store + direct plugin door client. |
 | [`release.sh`](release.sh) | Release script | Cross-compiles all 7 binaries for 4 targets, packs `steery-programs.json`, publishes to GitHub, and records on `drivers-releases`. |
 
 ---
@@ -145,7 +145,7 @@ Drivers report authentication status via `models.signed_in` (bounded to a **5 s*
 | `codex` | `codex login` | `codex login status` (exit 0 vs exit 1 `Not logged in`) | `chatgpt`, `device`, `api-key` | Yes (`auth.json`, `codex_auth.age`, macOS Keychain) |
 | `gemini` | `gemini` (choose sign-in) | `security.auth.selectedType` / env vars + `oauth_creds.json` | Terminal sign-in | No |
 | `antigravity` | `agy` (Google or `GEMINI_API_KEY`) | `agy models` (exit 0 vs auth stderr) | Terminal sign-in | No |
-| `canvas` | `claude auth login` | `GET <base>/v1/models` (8 s) or `claude auth status` | `claude-sign-in` (if `claude` present), `api-key`, `gateway` (+ `unset`) | Yes (follows Claude source) |
+| `canvas` | `claude auth login` | `GET <base>/v1/models` (8 s) or `claude auth status` | `claude-sign-in` (if `claude` present), `api-key`, `gateway` (+ `unset`), `google-api-key` | Yes (follows the plotter's family: Claude source, or `GET /v1beta/models` with the Google key) |
 
 <details>
 <summary><strong>omp OAuth provider classification</strong> (<code>pi-family/src/sign_in.rs</code>)</summary>
@@ -376,11 +376,12 @@ cargo test --locked --test gemini
 One crate, one binary: `steery-driver-canvas` (no driver settings; `unsafe_code = "forbid"`). Acts as both Steery driver and headless drawing harness.
 
 - **Two-Stage Turn Pipeline (`steery-driver-canvas turn`):**
-  1. **Sketcher** (`CANVAS_SKETCH_MODEL`, default `claude-haiku-5-5`, [`prompts/SKETCHER.md`](canvas/prompts/SKETCHER.md)) produces initial strokes.
-  2. **Plotter** (`CANVAS_PLOTTER_MODEL`, default `claude-sonnet-5-5`, [`prompts/PLOTTER.md`](canvas/prompts/PLOTTER.md)) refines the sketch lines verbatim for Steery's stroke parser.
+  1. **Sketcher** (`CANVAS_SKETCH_MODEL`, default `claude-haiku-5-5`, or `gemini-4-hydrogen` by the default order below, [`prompts/SKETCHER.md`](canvas/prompts/SKETCHER.md)) produces initial strokes.
+  2. **Plotter** (`CANVAS_PLOTTER_MODEL`, default `claude-sonnet-5-5`, or `gemini-4-neon` by the default order below, [`prompts/PLOTTER.md`](canvas/prompts/PLOTTER.md)) refines the sketch lines verbatim for Steery's stroke parser.
+  - A model named `gemini-*` runs on Google, any other on Anthropic; a role whose family has no access fails with the sign-in notice. Default family, in order: an Anthropic gateway or key runs Claude; else a Google key runs Gemini; else `claude` on `PATH` (a plan) runs Claude; else none, and the sign-in notice (`claude` on `PATH` is often only Claude Code, perhaps logged out, so an explicit key outranks it). `CANVAS_SIMPLIFIER_MODEL` follows the plotter's default; each `CANVAS_*_MODEL` overrides and its name picks the family. Gemini runs on the person's own Google API key (`GEMINI_API_KEY`, else `GOOGLE_API_KEY`, sent as `x-goog-api-key` to `generativelanguage.googleapis.com`; `CANVAS_GEMINI_BASE_URL` names another address): one `streamGenerateContent?alt=sse` call per message, thinking `LOW`, 8192 output tokens.
   - Calls Claude via `ANTHROPIC_BASE_URL` + token/key (gateway), `ANTHROPIC_API_KEY` (Messages API via `ureq`), or `claude -p --output-format stream-json` (plan fallback). 20 s per-call timeout; `SIGINT`/`SIGTERM` or door `stop` ends the turn `interrupted`.
 - **Sessions & Folding (`sessions/*`):** Stores UUIDv7 JSONL files at `<CANVAS_HOME>/sessions/<id>.jsonl` (default `~/Library/Application Support/steery-canvas` on macOS, `${XDG_DATA_HOME:-~/.local/share}/steery-canvas` elsewhere). Interoperable read (byte-offset) and fold (record-ID) cursors.
-- **Setup, Drive & Live (`plugin` door):** Finds itself (nothing to install), writes `<CANVAS_HOME>/steery.json` with `/door`, refuses `mcp/list`, tracks `<id>.pid` for `held`/`idle`/`stop` (`SIGINT`, 2.5 s wait), and connects directly to Steery's plugin door from the turn process (`canvas/src/door.rs`). Sign-in shares Claude Code's three ways (`claude-sign-in`, `api-key`, `gateway`) with protocol 15 `unset`.
+- **Setup, Drive & Live (`plugin` door):** Finds itself (nothing to install), writes `<CANVAS_HOME>/steery.json` with `/door`, refuses `mcp/list`, tracks `<id>.pid` for `held`/`idle`/`stop` (`SIGINT`, 2.5 s wait), and connects directly to Steery's plugin door from the turn process (`canvas/src/door.rs`). Sign-in shares Claude Code's three ways (`claude-sign-in`, `api-key`, `gateway`) with protocol 15 `unset`, and adds a fourth, the Google key (`google-api-key`, kept as `GEMINI_API_KEY`).
 
 ```sh
 cd canvas && cargo build && cargo test --locked

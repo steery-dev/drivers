@@ -5,19 +5,20 @@
 //!
 //! The call blocks on its own thread and hands each server-sent event to the drawer. One
 //! that sends no event within [`FIRST_BYTE`] fails; an abort drops the drawer's side, and
-//! the thread ends at its next event or with the process.
+//! the thread ends at its next event or with the process. That relay ([`relay`], [`forward`])
+//! is the one Gemini's call uses too ([`crate::gemini`]).
 
 use std::io::BufRead as _;
 
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::claude::{CHECK, Direct, FIRST_BYTE, Failure, Reading, Usage, api_words, kind_of};
+use crate::access::{CHECK, Direct, FIRST_BYTE, Failure, Reading, Usage, api_words, kind_of};
 
 const VERSION: &str = "2023-06-01";
 const MAX_TOKENS: u32 = 8192;
 
-fn agent(within: Option<std::time::Duration>) -> ureq::Agent {
+pub fn agent(within: Option<std::time::Duration>) -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_global(within)
@@ -76,27 +77,42 @@ pub async fn stream(
         "thinking": {"type": "disabled"},
     })
     .to_string();
-    let (events, mut said) = mpsc::unbounded_channel();
     let call = direct.clone();
-    std::thread::spawn(move || post(&call, &body, &events));
     let mut reading = Reading::new(&direct.base);
+    relay(
+        &direct.base,
+        &direct.place(),
+        move |events| post(&call, &body, &events),
+        |event| reading.event(event, text),
+    )
+    .await?;
+    Ok(reading.spent)
+}
+
+/// A streamed call: `call` runs on a thread of its own and sends each event, or the failure,
+/// to its channel; `each` reads each event in order. A call that sends nothing within
+/// [`FIRST_BYTE`] fails in the words of `place`, naming `service`.
+pub async fn relay(
+    service: &str,
+    place: &str,
+    call: impl FnOnce(mpsc::UnboundedSender<Result<Value, Failure>>) + Send + 'static,
+    mut each: impl FnMut(&Value) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    let (events, mut said) = mpsc::unbounded_channel();
+    std::thread::spawn(move || call(events));
     let mut next = tokio::time::timeout(FIRST_BYTE, said.recv())
         .await
         .map_err(|_| {
             Failure::other(
-                &direct.base,
-                format!(
-                    "{} sent nothing in {} s.",
-                    direct.place(),
-                    FIRST_BYTE.as_secs()
-                ),
+                service,
+                format!("{place} sent nothing in {} s.", FIRST_BYTE.as_secs()),
             )
         })?;
     loop {
         match next {
-            None => return Ok(reading.spent),
+            None => return Ok(()),
             Some(Err(failure)) => return Err(failure),
-            Some(Ok(event)) => reading.event(&event, text)?,
+            Some(Ok(event)) => each(&event)?,
         }
         next = said.recv().await;
     }
@@ -104,16 +120,17 @@ pub async fn stream(
 
 /// The call itself: each `data:` event to `events`, or the failure.
 fn post(direct: &Direct, body: &str, events: &mpsc::UnboundedSender<Result<Value, Failure>>) {
-    let failed = |line: String| {
-        let _ = events.send(Err(Failure::other(&direct.base, line)));
-    };
     let request = agent(None)
         .post(format!("{}/v1/messages", direct.base))
         .header("anthropic-version", VERSION)
         .header("content-type", "application/json");
     let response = match direct.authorize(request).send(body) {
         Ok(response) => response,
-        Err(e) => return failed(format!("{} did not answer: {e}", direct.place())),
+        Err(e) => {
+            let line = format!("{} did not answer: {e}", direct.place());
+            let _ = events.send(Err(Failure::other(&direct.base, line)));
+            return;
+        }
     };
     let status = response.status();
     let mut answer = response.into_body();
@@ -133,10 +150,25 @@ fn post(direct: &Direct, body: &str, events: &mpsc::UnboundedSender<Result<Value
         }));
         return;
     }
-    for line in std::io::BufReader::new(answer.into_reader()).lines() {
+    forward(answer.into_reader(), &direct.base, &direct.place(), events);
+}
+
+/// Each `data:` event of the server-sent stream `answer` to `events`, until the stream ends,
+/// its reader is gone, or the stream is cut (a failure, in the words of `place`).
+pub fn forward(
+    answer: impl std::io::Read,
+    service: &str,
+    place: &str,
+    events: &mpsc::UnboundedSender<Result<Value, Failure>>,
+) {
+    for line in std::io::BufReader::new(answer).lines() {
         let line = match line {
             Ok(line) => line,
-            Err(e) => return failed(format!("{} cut its stream: {e}", direct.place())),
+            Err(e) => {
+                let line = format!("{place} cut its stream: {e}");
+                let _ = events.send(Err(Failure::other(service, line)));
+                return;
+            }
         };
         let Some(data) = line.strip_prefix("data:") else {
             continue;
