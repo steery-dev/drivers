@@ -750,18 +750,13 @@ pub(crate) async fn signed_in(key: bool) -> Option<bool> {
 /// Signed in, under the protocol `picked` 18 or newer, it also says when ([`signed_in_at`]):
 /// a login while `claude auth status` said yes all along (a revoked token) lifts it too.
 /// Under 23 or newer each alias also says the families it runs ([`ALIASES`]), so the server
-/// reads `opusplan` as no Opus and `opus[1m]` as the same Opus as `opus`. Under 24 or newer
-/// each says whose road Claude Code reaches it by ([`access`]).
+/// reads `opusplan` as no Opus and `opus[1m]` as the same Opus as `opus`. Each says whose road
+/// Claude Code reaches it by ([`access`]); `steery_sdk::serve` leaves that out below 24.
 pub async fn models(home: &Path, root: &Path, picked: u32) -> Models {
     let (mut models, watch) = catalog(home, root);
     if !steery_driver_common::program::model_runs(picked) {
         for model in &mut models {
             model.runs.clear();
-        }
-    }
-    if !steery_driver_common::program::model_access(picked) {
-        for model in &mut models {
-            model.access = None;
         }
     }
     let signed_in = signed_in(true).await;

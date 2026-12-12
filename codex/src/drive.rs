@@ -868,8 +868,8 @@ impl Drive {
 
     /// `models`: what Codex's own app server lists (`model/list`), the default first, and
     /// whether Codex is signed in ([`signed_in`]); signed in, under the protocol `picked` 18
-    /// or newer, also when ([`signed_in_at`]). Under 24 or newer each model also says whose
-    /// road Codex reaches it by ([`access`]).
+    /// or newer, also when ([`signed_in_at`]). Each model also says whose road Codex reaches
+    /// it by ([`access`]); `steery_sdk::serve` leaves that out below 24.
     pub async fn models(&self, picked: u32) -> Result<Models, Error> {
         let codex = binary()?;
         let root = self.store.root();
@@ -894,11 +894,9 @@ impl Drive {
                 Error::refused(steery_sdk::refusal::Word::NoAnswer, "Codex did not list its models in time")
             })?
             .map_err(steery_driver_common::outcome::failed)?;
-        if steery_driver_common::program::model_access(picked) {
-            let access = access(root);
-            for model in &mut listed {
-                model.access = Some(access);
-            }
+        let access = access(root);
+        for model in &mut listed {
+            model.access = Some(access);
         }
         let mut watch: Vec<PathBuf> = ["config.toml", "models_cache.json"]
             .iter()

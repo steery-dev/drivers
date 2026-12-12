@@ -250,7 +250,7 @@ impl Program for Driver {
                 let place = self.place()?;
                 result(
                     self.catalog
-                        .list(harness, &place.home, self.store()?.root(), place.protocol)
+                        .list(harness, &place.home, self.store()?.root())
                         .await?,
                 )
             }

@@ -59,26 +59,18 @@ impl Catalog {
     }
 
     /// `models`: every model the harness has a sign-in for, as it lists them, the default
-    /// first, each with whose road it is on ([`access`]) under the protocol `picked` 24 or
-    /// newer, and the files whose change changes the list. `no-binary` where the harness
+    /// first, each with whose road it is on ([`access`]; `steery_sdk::serve` leaves that out
+    /// below 24), and the files whose change changes the list. `no-binary` where the harness
     /// is not here; a list it will not give is refused with why. Always asked afresh: the
     /// runtime asks when what decides the list changed.
-    pub async fn list(
-        &self,
-        harness: Harness,
-        home: &Path,
-        root: &Path,
-        picked: u32,
-    ) -> Result<Models, Error> {
+    pub async fn list(&self, harness: Harness, home: &Path, root: &Path) -> Result<Models, Error> {
         harness.need_binary()?;
         let mut models = answer(self.asking(harness, root, true))
             .await
             .map_err(steery_driver_common::outcome::failed)?;
-        if steery_driver_common::program::model_access(picked) {
-            let addressed = addressed(harness, root);
-            for model in &mut models {
-                model.access = Some(access(model.provider.as_deref(), &addressed));
-            }
+        let addressed = addressed(harness, root);
+        for model in &mut models {
+            model.access = Some(access(model.provider.as_deref(), &addressed));
         }
         Ok(Models {
             models,

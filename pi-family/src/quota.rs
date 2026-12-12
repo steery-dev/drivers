@@ -61,10 +61,7 @@ pub async fn capacity(
     catalog: &Catalog,
 ) -> Result<Capacity, Error> {
     let binary = harness.need_binary()?;
-    let (usage, listed) = tokio::join!(
-        usage(harness, &binary),
-        catalog.list(harness, home, root, steery_sdk::CAPACITY)
-    );
+    let (usage, listed) = tokio::join!(usage(harness, &binary), catalog.list(harness, home, root));
     let (usage, listed) = (usage?, listed?);
     let identities = identities(usage.as_ref(), &listed.models);
     Ok(Capacity {

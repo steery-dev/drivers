@@ -195,12 +195,6 @@ pub fn protocol_model_access(
         .or_else(|| otherwise(offered))
 }
 
-/// Whether the protocol `picked` has a model's `access`: 24 or newer. A driver says none to an
-/// older one, whose `Model` rejects the whole list for it.
-pub fn model_access(picked: u32) -> bool {
-    picked >= steery_sdk::MODEL_ACCESS
-}
-
 /// The pick of a driver on protocol 25 (`steery_sdk::CAPACITY`: outcomes, `capacity`, its
 /// declared methods): 25 where the runtime offered it, else what `otherwise` gives (the
 /// driver's pick of 24 or older, as before), else the newest of 24 and 23 that the runtime
