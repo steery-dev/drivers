@@ -21,11 +21,12 @@ pub fn methods(answered: &[&str]) -> BTreeMap<String, u32> {
         .collect()
 }
 
-/// A model that `models` of 23 listed, with its vendor and the vendor's id where the driver
-/// knows them.
+/// A model that `models` of 23 listed, with its label, and its vendor and the vendor's id
+/// where the driver knows them.
 pub fn model(listed: harness::Model, vendor: Option<String>, vendor_model: Option<String>) -> Model {
     Model {
         model: listed.model,
+        label: listed.label,
         vendor,
         vendor_model,
         levels: listed.thinking,

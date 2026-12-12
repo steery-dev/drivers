@@ -273,8 +273,9 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
     let capacity = call(&driver, method::CAPACITY, json!({})).await.unwrap();
     assert_eq!(
         capacity["models"],
-        json!([{"model": "claude-sonnet-5-5", "vendor": "anthropic",
-                "vendor_model": "claude-sonnet-5-5", "levels": []}]),
+        json!([{"model": "claude-sonnet-5-5",
+                "label": "claude-sonnet-5-5 (claude-haiku-5-5 sketches)",
+                "vendor": "anthropic", "vendor_model": "claude-sonnet-5-5", "levels": []}]),
         "{capacity}"
     );
     assert_eq!(
@@ -539,6 +540,7 @@ async fn canvas_draws_a_turn_on_gemini_with_a_google_key() {
     assert_eq!(listed["model"], "gemini-4-neon", "{capacity}");
     assert_eq!(listed["vendor"], "google");
     assert_eq!(listed["vendor_model"], "gemini-4-neon");
+    assert_eq!(listed["label"], "gemini-4-neon (gemini-4-hydrogen sketches)");
     assert_eq!(capacity["identities"][0]["vendor"], "google", "{capacity}");
     assert_eq!(capacity["identities"][0]["signed_in"], "yes", "{capacity}");
 

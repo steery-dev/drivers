@@ -14,7 +14,7 @@ name = "steery-driver-pi"
 path = "src/bin/pi.rs"
 
 [dependencies]
-steery-sdk = { git = "https://github.com/steery-dev/sdk", rev = "3bd197e5f13fa945ddc52cfd54c3fdae21f6dca3" }
+steery-sdk = { git = "https://github.com/steery-dev/sdk", rev = "2a26b162990eb6d7d3ff446271a5a0cc3a6df984" }
 steery-driver-common = { path = "../common" }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 memchr = "2"
