@@ -15,7 +15,7 @@
 use std::path::{Path, PathBuf};
 
 use steery_driver_common::program::{PROBE, helper};
-use steery_sdk::wire::harness::{Model, Models};
+use steery_sdk::wire::harness::{Access, Model, Models};
 use steery_sdk::Error;
 
 use crate::listing;
@@ -64,7 +64,8 @@ const SIGNED_OUT: [&str; 2] = ["Please sign in", "environment variable is not se
 
 /// `models` for Antigravity in the person's home `home`: `no-binary` where `agy` is not
 /// here, refused with why where `agy models` gave no list and no sign-in answer, or `agy acp`
-/// listed nothing.
+/// listed nothing. Antigravity is Google's service: the maker's own road for a model Google
+/// made, another company's for the rest (Claude, GPT-OSS).
 pub async fn list(home: &Path, root: &Path) -> Result<Models, Error> {
     let binary = super::binary(home)
         .ok_or_else(|| Error::refused(steery_sdk::refusal::Word::NoBinary, "agy is not installed here"))?;
@@ -93,7 +94,15 @@ pub async fn list(home: &Path, root: &Path) -> Result<Models, Error> {
         let said = error["message"].as_str().unwrap_or("refused");
         return Err(steery_driver_common::outcome::failed(format!("`agy acp` opened no session: {said}")));
     }
-    let models = opened.models(super::drive::THINKING);
+    let mut models = opened.models(super::drive::THINKING);
+    for model in &mut models {
+        model.access = Some(
+            match steery_driver_common::access::google_made(&model.model) {
+                true => Access::Maker,
+                false => Access::ThirdParty,
+            },
+        );
+    }
     if models.is_empty() {
         return Err(steery_driver_common::outcome::unclassified("`agy acp` listed no models"));
     }

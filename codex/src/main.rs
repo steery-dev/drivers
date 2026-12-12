@@ -266,6 +266,14 @@ impl Program for Codex {
                     None,
                 ))
             }
+            method::QUOTA
+                if steery_driver_common::program::quota(
+                    self.protocol.get().copied().unwrap_or_default(),
+                ) =>
+            {
+                let _: wire::Empty = steery_sdk::params(params)?;
+                result(harness::Quota { groups: Vec::new() })
+            }
             method::START => result(self.drive()?.start(steery_sdk::params(params)?)?),
             method::TURN_READ => {
                 let read: harness::TurnRead = steery_sdk::params(params)?;

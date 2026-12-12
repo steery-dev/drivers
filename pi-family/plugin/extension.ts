@@ -16,21 +16,31 @@
 // the runtime answers the one paragraph Steery has for its agent (`say`), and at a turn's
 // end (`settle`) the words that keep it going. In a
 // conversation Steery started, the runtime asks the copy over the same door to hand words
-// to it (`say`), switch its model (`pick`), stop a turn (`stop`) and
-// compact it (`compact`). The copy draws nothing in the harness and takes no answer there:
-// a person answers Steery on Steery's own surfaces. pi's copy also carries Steery's MCP
-// entry, registering it for each conversation with headers naming it; omp lets no
-// extension register one, so its copy carries none and omp reaches Steery through the
-// entry `steery setup` writes into its own `mcp.json`. Each place the two harnesses' APIs
-// differ is a branch on `HARNESS`, here and nowhere else. Nothing here decides anything or
-// stands in a call's way: every handler
-// nowhere else. Nothing here decides anything or stands in a call's way: every handler
+// to it (`say`: the words, and each picture they show from a file the runtime wrote for a
+// Steery blob read in beside them, [`handed`]), switch its model (`pick`), stop a turn
+// (`stop`) and compact it (`compact`). The copy draws nothing in the harness and takes no
+// answer there: a person answers Steery on Steery's own surfaces. pi's copy also carries
+// Steery's MCP entry, registering it for each conversation with headers naming it; omp
+// lets no extension register one, so its copy carries none and omp reaches Steery through
+// the entry `steery setup` writes into its own `mcp.json`. Each place the two harnesses'
+// APIs differ is a branch on `HARNESS`, here and nowhere else. Nothing here decides
+// anything or stands in a call's way: every handler
 // observes, the only waits are short and bounded — a moment's answer, a settle's, and a
 // conversation's last moments as it closes — a failure is swallowed, and a Steery that
 // is gone leaves the harness exactly as it would be without this file.
 
-import { closeSync, constants, existsSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
 /** `O_CLOEXEC` from `<fcntl.h>`, which `node:fs` does not export. */
@@ -568,8 +578,11 @@ type Event = {
 type Api = {
   on(event: string, handler: (event: Event, ctx: Context) => unknown): void;
   getAllTools(): unknown[];
-  /** pi returns nothing; omp a promise that settles when the turn the words start ends. */
-  sendUserMessage(words: string, options?: { deliverAs: string }): unknown;
+  /**
+   * pi returns nothing; omp a promise that settles when the turn the words start ends. Both
+   * take the words as one text or as parts, text and pictures (pi-ai's `TextContent`, `ImageContent`).
+   */
+  sendUserMessage(content: string | Part[], options?: { deliverAs: string }): unknown;
   /** `false` where the model's provider has no credentials. */
   setModel?(model: Model): Promise<boolean>;
   getThinkingLevel?(): string | undefined;
@@ -1171,6 +1184,64 @@ function spoken(message: unknown): string | undefined {
       part && typeof part === "object" && "type" in part && part.type === "text" && "text" in part ? [part.text] : [],
     )
     .join("\n");
+}
+
+/** A part of what both harnesses' `sendUserMessage` takes: pi-ai's `TextContent` or `ImageContent`. */
+type Part = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
+
+/**
+ * The most pictures one say hands in: the fewest a model of either harness takes in one
+ * message (pi 1.0.0's catalog, Bedrock's `inputLimits.images.maxPerMessage`); omp shrinks
+ * every picture of a request that holds more (`ANTHROPIC_MANY_IMAGE_THRESHOLD`).
+ */
+const PICTURES_MAX = 20;
+/**
+ * The largest picture file handed in: omp's `MAX_IMAGE_INPUT_BYTES`, the largest image file
+ * it reads in itself. Each harness shrinks every picture to its model's size before it
+ * goes out (omp to 500 KiB, pi to 4.5 MiB).
+ */
+const PICTURE_BYTES_MAX = 20 << 20;
+/** A Markdown picture and its target: in `<…>` where the runtime wrapped a path holding a space or a parenthesis. */
+const PICTURE = /!\[[^\]\n]*\]\((?:<([^<>\n]+)>|([^\s()<>]+))\)/g;
+/** A file the runtime wrote for a Steery blob: `<config>/blobs/<sha256>/<name>`. */
+const BLOB = /[\\/]blobs[\\/][0-9a-f]{64}[\\/][^\\/]+$/;
+const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/** A picture's media type, from its leading bytes, where it is one both harnesses take. */
+function pictureType(bytes: Buffer): string | undefined {
+  if (bytes.subarray(0, PNG.length).equals(PNG)) return "image/png";
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+  const head = bytes.toString("latin1", 0, 12);
+  if (head.startsWith("GIF87a") || head.startsWith("GIF89a")) return "image/gif";
+  if (head.startsWith("RIFF") && head.slice(8) === "WEBP") return "image/webp";
+  return undefined;
+}
+
+/**
+ * What the harness is handed for `words`: the words themselves where they show no picture
+ * it can take; else the words, unchanged, as one text part, then each picture they show
+ * from a file the runtime wrote for a Steery blob (`blobs.rs` `localize`), read in once.
+ * A picture missing, of another type, or past [`PICTURES_MAX`] or [`PICTURE_BYTES_MAX`]
+ * stays its path in the words only.
+ */
+function handed(words: string): string | Part[] {
+  const parts: Part[] = [{ type: "text", text: words }];
+  const read = new Set<string>();
+  for (const [, wrapped, bare] of words.matchAll(PICTURE)) {
+    if (parts.length > PICTURES_MAX) break;
+    const path = wrapped ?? bare;
+    if (path === undefined || read.has(path) || !isAbsolute(path) || !BLOB.test(path)) continue;
+    read.add(path);
+    try {
+      if (statSync(path).size > PICTURE_BYTES_MAX) continue;
+      const bytes = readFileSync(path);
+      const mimeType = pictureType(bytes);
+      if (mimeType) parts.push({ type: "image", data: bytes.toString("base64"), mimeType });
+    } catch {
+      continue;
+    }
+  }
+  return parts.length > 1 ? parts : words;
 }
 
 /**
@@ -2700,7 +2771,8 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
 
   /**
    * Hand the person's words to the harness, and say once it holds them: `steer` into the
-   * turn running now, `queue` once it has ended; idle, either starts a turn.
+   * turn running now, `queue` once it has ended; idle, either starts a turn. The words go
+   * in as they are, with each Steery picture they show read in beside them ([`handed`]).
    *
    * Neither harness says so through `sendUserMessage`: pi's returns nothing and reports a
    * refusal to its own error handlers, omp's settles only once a turn the words started
@@ -2841,8 +2913,9 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
         // idle, the same call starts a turn. omp queues words given `deliverAs` even when
         // idle, where nothing takes them until some later turn: idle, they go in as the
         // person's own words would, which starts one.
+        const content = handed(words);
         const sent =
-          HARNESS === "pi" || running ? pi.sendUserMessage(words, { deliverAs }) : pi.sendUserMessage(words);
+          HARNESS === "pi" || running ? pi.sendUserMessage(content, { deliverAs }) : pi.sendUserMessage(content);
         if (sent instanceof Promise) {
           // omp's call settles once the turn its words started ends. Idle, it throws before
           // it takes them where it finds no model or credentials after all: nothing went in.
@@ -3117,7 +3190,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       one.starting = Date.now();
       preparation = { opener: one.id, says: [], busy: false };
       try {
-        const sent = pi.sendUserMessage(one.words);
+        const sent = pi.sendUserMessage(handed(one.words));
         if (sent instanceof Promise) {
           sent.catch(async (error: unknown) => {
             if (droppedWith(ctx, one, error) || one.taken_at !== undefined) return;

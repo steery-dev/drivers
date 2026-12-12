@@ -229,6 +229,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "jsonc-parser"
+version = "0.34.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "37d02357f104f0cb7ef2b2d8c18b814af0350311618e8741ffb201d834fcc3f7"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -512,6 +521,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "futures-util",
+ "jsonc-parser",
  "libc",
  "listeners",
  "memchr",
@@ -538,13 +548,12 @@ dependencies = [
 
 [[package]]
 name = "steery-sdk"
-version = "25.0.0"
-source = "git+https://github.com/steery-dev/sdk?rev=d52fed70a6c4d9606513dcc85b60d4fa162586ed#d52fed70a6c4d9606513dcc85b60d4fa162586ed"
+version = "24.0.0"
+source = "git+https://github.com/steery-dev/sdk?tag=v24.0.0#3831c03931a4292a5af9403ff94a409f6034d46b"
 dependencies = [
  "libc",
  "serde",
  "serde_json",
- "sha2",
  "thiserror",
  "tokio",
 ]

@@ -265,6 +265,10 @@ impl Program for Driver {
                     None,
                 ))
             }
+            method::QUOTA if steery_driver_common::program::quota(self.place()?.protocol) => {
+                let _: wire::Empty = steery_sdk::params(params)?;
+                result(harness::Quota { groups: Vec::new() })
+            }
             method::HELD => result(drive::held(self.store()?, &steery_sdk::params(params)?)?),
             method::IDLE => result(drive::idle(self.store()?, &steery_sdk::params(params)?)),
             method::START => {
