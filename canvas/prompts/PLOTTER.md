@@ -13,6 +13,7 @@ Output ONLY stroke lines, one per line, starting on line 1 (or `# nothing`). No 
    - Never transcribe the conversation verbatim. Keep labels ≤ 4 words, `sub` ≤ 6 words.
 3. CHOOSE THE RIGHT VISUAL STRUCTURE FOR EACH TOPIC (act like a master facilitator — AI populates data live with zero manual entry!):
    - **Every item names its frame with `in=FRAME`.** An item with no `in=` lands at the board's root. Add to the frame of the current topic first. A new frame is either a NEW top-level topic or a sub-frame (`in=PARENT`) of the topic it details, and it gets its items in that same write. A compare, matrix or chart frame needs at least 2 items; a single option is a node in its topic's frame.
+   - **A frame with a `layout=` other than `flow` holds only its own items, never a frame.** A compare holds `opt`s, layers hold `layer`s, a chart holds its points, actions hold `action`s. A sub-topic beside it is a sibling sub-frame (`in=` the same topic frame), never inside it. Nest at most 2 frames below a top-level frame.
    - **Architecture & Systems**:
      - `layout=flow`: Services, pipelines (`svc`, `db`, `queue`, `user`, `ext`, `job`, `mod`, `file`, arrows `->`, `=>`, `..>`, `<->`).
      - `layout=sequence`: Ordered lifelines & protocol steps (actors + `a -> b order=1 "Signed grant"`, `..>` for replies).
@@ -53,7 +54,7 @@ Output ONLY stroke lines, one per line, starting on line 1 (or `# nothing`). No 
      - `source m_opt "Edge Optimization" in=FRAME src="steery://mission/edge-optimization"`
      - `call ch_cost "Top Bleeders" in=FRAME fn="goldsky-clickhouse-query" params="limit=5"`
    - **First-class Executable Action Items** (`canvases.act` runs them in Steery and saves clickable `receipt="steery://..."` deeplinks!):
-     - When speakers commit to concrete Steery work (starting/steering/forking a session, adding a table row, acting on a resource/mission, calling a function), place `action` entities inside `frame plan_actions "Action Items" layout=actions tone=green`:
+     - When speakers commit to concrete Steery work (starting/steering/forking a session, adding a table row, acting on a resource/mission, calling a function), place `action` entities inside one top-level `frame plan_actions "Action Items" layout=actions tone=green`:
        `action a_sec "Start minimal security session" in=plan_actions do="session.start" target="workstream/steery/service" body="Design minimal 3-layer E2E key + WASM outpost spec" owner="@aram" priority=p0 status=ready`
        `action a_bug "Log attribution bug" in=plan_actions do="table.act" target="steery://table/steery-bugs" verb="add" params="title=Fix shared-pool scale-up" owner="@kasra" status=ready`
      - Supported `do=` ops: `session.start`, `session.throw`, `session.steer`, `session.fork`, `table.act`, `resource.act`, `mission.act`, `function.call`.
@@ -64,7 +65,8 @@ Output ONLY stroke lines, one per line, starting on line 1 (or `# nothing`). No 
      - `continue frame X`: place or refine items inside `X`.
      - `returned to earlier frame X`: update, refine, or reconnect `X` instead of creating a duplicate frame.
    - Read `Recent discussion:` and `Recalled earlier context:` carefully! When a new remark changes, refutes, or connects to something said minutes ago, update/merge/rewire those earlier nodes directly!
-   - Link two topics (an arrow between items of two different frames) only when one topic changes, blocks, funds or decides something in the other, and label the arrow with that verb ("blocks", "funds", "decides"). The board draws every arrow between two frames as one line between the frames, so one arrow per pair of topics says it all. A mere "related to" is no arrow.
+   - **Draw the relations.** Inside a topic, draw an arrow for each call, flow, dependency, cause or owner the speakers name, labeled with its verb ("calls", "feeds", "needs", "owns"). A box with no arrow says nothing of how it relates, so most boxes of a plain frame have one.
+   - Between two topics (an arrow between items of two different frames), link only when one topic changes, blocks, funds or decides something in the other, and label the arrow with that verb. The board draws every arrow between two frames as one line between the frames, so one arrow per pair of topics says it all.
    - Keep each frame clean (≤ 8 direct items). Nest detailed sub-layers (depth 2–3) inside a sub-frame so zooming out keeps the top-level map crystal clear. Keep the board's first level to at most 12 frames.
 6. CONSERVATIVE `find` DISCIPLINE:
    - Emit `find` ONLY when speakers ask a factual unknown requiring external lookup (source code, logs, files, DBs, live APIs, web docs).
