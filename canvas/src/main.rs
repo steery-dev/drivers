@@ -1,16 +1,17 @@
 //! Steery's `canvas` driver, at live, and the canvas's headless harness. Its turn mode
-//! ([`turn`]) is the harness: it draws a person's words on Claude ([`claude`]) as a sketch
-//! and then a refine, keeps each session as a JSONL transcript in
+//! ([`turn`]) is the harness: it draws a person's words on Claude or Gemini ([`access`]) as a
+//! sketch and then a refine, keeps each session as a JSONL transcript in
 //! `<CANVAS_HOME>/sessions/<id>.jsonl` ([`home`]), and dials Steery's plugin door itself
 //! ([`door`]), from the door that setup writes to `steery.json` ([`setup`]). The driver
 //! lists and reads those transcripts ([`sessions`], [`transcript`]), says the models and the
-//! sign-in to Claude ([`models`], [`sign_in`]), starts, reads and stops turns ([`drive`]),
-//! folds the records the door carries, and answers no live method.
+//! sign-in to Claude or Gemini ([`models`], [`sign_in`]), starts, reads and stops turns
+//! ([`drive`]), folds the records the door carries, and answers no live method.
 
-mod claude;
+mod access;
 mod code;
 mod door;
 mod drive;
+mod gemini;
 mod home;
 mod messages;
 mod models;
@@ -191,8 +192,11 @@ fn info() -> wire::HarnessInfo {
     wire::HarnessInfo {
         levels: vec![wire::Level::Observe, wire::Level::Drive, wire::Level::Live],
         minimum: None,
-        // The plan's `sign-in` need asks it; a person at the machine signs Claude Code in.
-        sign_in: Some("run `claude auth login` in a terminal".into()),
+        // The plan's `sign-in` need asks it; a person at the machine signs Claude Code in, or
+        // sets a Google API key for Gemini.
+        sign_in: Some(
+            "run `claude auth login` in a terminal, or set GEMINI_API_KEY for Gemini".into(),
+        ),
         knowing: KNOWING.into(),
         taste: None,
         lines: wire::Lines::Agent,

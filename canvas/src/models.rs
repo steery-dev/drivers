@@ -1,42 +1,60 @@
 //! The canvas's models, each in its role (API.md §6.1, §8.1), and `models`: the one model a
-//! canvas session is, and whether Claude answers here, by the check of
-//! [`crate::claude::Source::check`].
+//! canvas session is, and whether its family answers here, by the check of
+//! [`crate::access::Access::check`].
+//!
+//! A role's variable names its model, and the model's name picks its family
+//! ([`crate::access::Family`]). Without one, the access that is here picks the default: any
+//! Anthropic access runs Claude; no Anthropic access but a Google key runs Gemini.
 
 use steery_sdk::wire::harness::{Model, Models};
 
-use crate::claude::Source;
-use crate::transcript::PROVIDER;
+use crate::access::{Access, Family};
 
-/// One role and the model it runs: its variable, else its default.
+/// The longest label Steery keeps for a model, in characters.
+const LABEL: usize = 64;
+
+/// One role and the model it runs: its variable, else its default by the access here.
 pub struct Role {
     pub role: &'static str,
     variable: &'static str,
-    default: &'static str,
+    claude: &'static str,
+    gemini: &'static str,
 }
 
 impl Role {
-    pub fn model(&self) -> String {
+    pub fn model(&self, access: &Access) -> String {
         std::env::var(self.variable)
             .ok()
             .filter(|model| !model.trim().is_empty())
-            .unwrap_or_else(|| self.default.to_owned())
+            .unwrap_or_else(|| self.default(access).to_owned())
+    }
+
+    /// Its default: Claude's where Anthropic access is here or no Google key is, else Gemini's.
+    fn default(&self, access: &Access) -> &'static str {
+        match access.anthropic() || access.google.is_none() {
+            true => self.claude,
+            false => self.gemini,
+        }
     }
 }
 
 pub const SKETCHER: Role = Role {
     role: "sketcher",
     variable: "CANVAS_SKETCH_MODEL",
-    default: "claude-haiku-5-5",
+    claude: "claude-haiku-5-5",
+    gemini: "gemini-4-hydrogen",
 };
 pub const PLOTTER: Role = Role {
     role: "plotter",
     variable: "CANVAS_PLOTTER_MODEL",
-    default: "claude-sonnet-5-5",
+    claude: "claude-sonnet-5-5",
+    gemini: "gemini-4-neon",
 };
 pub const SIMPLIFIER: Role = Role {
     role: "simplifier",
     variable: "CANVAS_SIMPLIFIER_MODEL",
-    default: "claude-sonnet-5-5",
+    claude: "claude-sonnet-5-5",
+    gemini: "gemini-4-neon",
 };
 
 /// `models`: the plotter's model alone. A canvas session is its plotter, which writes the
@@ -44,13 +62,13 @@ pub const SIMPLIFIER: Role = Role {
 /// names a listed model in each start, so the one listed is the one a start may name
 /// ([`crate::drive::start`]).
 pub async fn models() -> Models {
-    let signed_in = Source::read().check().await.is_none();
-    let model = PLOTTER.model();
+    let access = Access::read();
+    let model = PLOTTER.model(&access);
+    let signed_in = access.check(&model).await.is_none();
     Models {
         models: vec![Model {
-            provider: Some(PROVIDER.into()),
-            // Steery keeps a model's label to 64 characters: the defaults read 45.
-            label: Some(format!("{model} ({} sketches)", SKETCHER.model())),
+            provider: Some(Family::of(&model).provider().into()),
+            label: Some(label(&model, &SKETCHER.model(&access))),
             model,
             thinking: Vec::new(),
             cost: None,
@@ -60,5 +78,62 @@ pub async fn models() -> Models {
         watch: Vec::new(),
         signed_in: Some(signed_in),
         signed_in_at: None,
+    }
+}
+
+/// `<plotter> (<sketcher> sketches)`, within Steery's 64 characters: the defaults read 45 and
+/// 42. Names too long for it leave the plotter alone, cut to fit.
+fn label(plotter: &str, sketcher: &str) -> String {
+    let label = format!("{plotter} ({sketcher} sketches)");
+    match label.chars().count() <= LABEL {
+        true => label,
+        false => plotter.chars().take(LABEL).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access::{Google, Source};
+
+    fn access(claude: bool, google: bool) -> Access {
+        Access {
+            claude: match claude {
+                true => Source::Plan("claude".into()),
+                false => Source::None,
+            },
+            google: google.then(|| Google::new("key".into())),
+        }
+    }
+
+    /// Anthropic access of any kind keeps Claude's defaults, even beside a Google key; a
+    /// Google key alone runs Gemini; no access names Claude's, for its notice.
+    #[test]
+    fn the_access_here_picks_the_defaults() {
+        for (claude, google, plotter, sketcher) in [
+            (true, false, "claude-sonnet-5-5", "claude-haiku-5-5"),
+            (true, true, "claude-sonnet-5-5", "claude-haiku-5-5"),
+            (false, true, "gemini-4-neon", "gemini-4-hydrogen"),
+            (false, false, "claude-sonnet-5-5", "claude-haiku-5-5"),
+        ] {
+            let access = access(claude, google);
+            assert_eq!(PLOTTER.default(&access), plotter);
+            assert_eq!(SIMPLIFIER.default(&access), plotter);
+            assert_eq!(SKETCHER.default(&access), sketcher);
+        }
+    }
+
+    #[test]
+    fn the_name_picks_the_family_and_the_label_fits() {
+        assert_eq!(Family::of("gemini-4-neon"), Family::Google);
+        assert_eq!(Family::of("claude-sonnet-5-5"), Family::Anthropic);
+        assert_eq!(Family::of("my-gemini-gateway"), Family::Anthropic);
+        assert_eq!(
+            label("gemini-4-neon", "gemini-4-hydrogen"),
+            "gemini-4-neon (gemini-4-hydrogen sketches)"
+        );
+        assert_eq!(label("claude-sonnet-5-5", "claude-haiku-5-5").chars().count(), 45);
+        let long = "gemini-4-neon-with-a-very-long-name-that-cannot-fit-in-a-label-at-all";
+        assert!(label(long, "gemini-4-hydrogen").chars().count() <= LABEL);
     }
 }

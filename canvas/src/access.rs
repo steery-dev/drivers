@@ -1,5 +1,8 @@
-//! The one home of Claude access (API.md §6.0, §6.1). The source is read once, from Claude
-//! Code's own variables, and never falls back to another:
+//! The one home of model access (API.md §6.0, §6.1). The access is read once, from the
+//! environment, and never falls back from one family to the other: a model whose name
+//! starts with `gemini-` runs on Google, any other model on Anthropic ([`Family`]).
+//!
+//! Anthropic, from Claude Code's own variables, never falling back to another way:
 //!
 //! - `gateway`: `ANTHROPIC_BASE_URL` with `ANTHROPIC_AUTH_TOKEN` (sent as `Authorization:
 //!   Bearer`) or `ANTHROPIC_API_KEY` (sent as `x-api-key`).
@@ -7,10 +10,16 @@
 //! - `plan`: neither, and `claude` on `PATH`: a plan signs in only inside Claude Code.
 //! - `none`.
 //!
+//! Google, an API key alone: `GEMINI_API_KEY`, else `GOOGLE_API_KEY`, sent as
+//! `x-goog-api-key` to `https://generativelanguage.googleapis.com`. `CANVAS_GEMINI_BASE_URL`
+//! names another address for that API, as `ANTHROPIC_BASE_URL` does for Claude: the canvas's
+//! tests stand a vendor in on loopback with it.
+//!
 //! A gateway or a key streams one Messages call per message ([`crate::messages`]); a plan
-//! runs one warm `claude` per drawer ([`crate::code`]). Both read the same stream events
-//! ([`Reading`]), and a failed call says its kind, its service and its own words
-//! ([`Failure`]).
+//! runs one warm `claude` per drawer ([`crate::code`]); a Google key streams one
+//! `streamGenerateContent` call per message ([`crate::gemini`]). Every way reads its stream
+//! into the same text and tokens ([`Reading`], [`Usage`]), and a failed call says its kind,
+//! its service and its own words ([`Failure`]).
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -19,12 +28,13 @@ use serde_json::{Map, Value};
 use steery_driver_common::{anthropic, claude, program};
 use steery_sdk::wire::harness::FailureKind;
 
-use crate::{code, messages};
+use crate::{code, gemini, messages};
 
 /// The notice where no source is here.
-pub const NO_SIGN_IN: &str = "No Claude sign-in. Use one: set ANTHROPIC_API_KEY; or set \
-ANTHROPIC_BASE_URL and ANTHROPIC_AUTH_TOKEN for a Claude gateway; or sign in to Claude Code \
-with `claude auth login`.";
+pub const NO_SIGN_IN: &str = "No sign-in for the canvas's models. Use one: set \
+ANTHROPIC_API_KEY; or set ANTHROPIC_BASE_URL and ANTHROPIC_AUTH_TOKEN for a Claude gateway; or \
+sign in to Claude Code with `claude auth login`; or set GEMINI_API_KEY (or GOOGLE_API_KEY) for \
+Gemini.";
 /// How long the check has.
 pub const CHECK: Duration = Duration::from_secs(8);
 /// A call that sends nothing back by then fails, in its service's words: never a silent hang.
@@ -33,6 +43,133 @@ pub const FIRST_BYTE: Duration = Duration::from_secs(20);
 const API: &str = "https://api.anthropic.com";
 /// The service a plan's failure names.
 pub const CLAUDE: &str = "claude";
+/// The Gemini API, where a Google key goes.
+const GOOGLE_API: &str = "https://generativelanguage.googleapis.com";
+/// The variables of a Google key, in the order they are read.
+pub const GOOGLE_KEYS: [&str; 2] = ["GEMINI_API_KEY", "GOOGLE_API_KEY"];
+/// The variable that names another address for the Gemini API.
+const GOOGLE_BASE_URL: &str = "CANVAS_GEMINI_BASE_URL";
+/// The service a failure names where no Google key is here.
+pub const GEMINI: &str = "gemini";
+
+/// The value of the variable `name`, trimmed, where it is not empty.
+fn var(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// Who serves a model, by its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    Anthropic,
+    Google,
+}
+
+impl Family {
+    pub fn of(model: &str) -> Self {
+        match model.starts_with("gemini-") {
+            true => Self::Google,
+            false => Self::Anthropic,
+        }
+    }
+
+    /// The provider a model's record and its listing name.
+    pub const fn provider(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::Google => "google",
+        }
+    }
+}
+
+/// The person's access, read once: Anthropic's ways, and the Google key.
+pub struct Access {
+    pub claude: Source,
+    pub google: Option<Google>,
+}
+
+/// A Google key: the base URL and the key, in its header.
+#[derive(Clone)]
+pub struct Google {
+    pub base: String,
+    key: String,
+}
+
+impl Google {
+    /// The key of this process's environment.
+    fn read() -> Option<Self> {
+        GOOGLE_KEYS.iter().find_map(|name| var(name)).map(Self::new)
+    }
+
+    /// `key` at the address of this process's environment.
+    pub fn new(key: String) -> Self {
+        let base = var(GOOGLE_BASE_URL)
+            .map(|base| base.trim_end_matches('/').to_owned())
+            .filter(|base| !base.is_empty())
+            .unwrap_or_else(|| GOOGLE_API.to_owned());
+        Self { base, key }
+    }
+
+    /// How a line names it.
+    pub fn place(&self) -> String {
+        format!("The Gemini API at {}", self.base)
+    }
+
+    /// `request` with the key in its header.
+    pub fn authorize<B>(&self, request: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
+        request.header("x-goog-api-key", self.key.as_str())
+    }
+
+    /// The check: what Gemini made of the key. `GET <base>/v1beta/models` with the key within
+    /// [`CHECK`].
+    pub async fn tried(&self) -> gemini::Checked {
+        let google = self.clone();
+        tokio::task::spawn_blocking(move || gemini::check(&google))
+            .await
+            .unwrap_or_else(|e| gemini::Checked::Unchecked(format!("the sign-in check failed: {e}")))
+    }
+}
+
+impl Access {
+    /// The access of this process's environment.
+    pub fn read() -> Self {
+        Self {
+            claude: Source::read(),
+            google: Google::read(),
+        }
+    }
+
+    /// Whether any Anthropic way is here: it picks the defaults of the roles.
+    pub fn anthropic(&self) -> bool {
+        !matches!(self.claude, Source::None)
+    }
+
+    /// Where calls of `model` go, as a failure names it.
+    pub fn service(&self, model: &str) -> &str {
+        match Family::of(model) {
+            Family::Anthropic => self.claude.service(),
+            Family::Google => self.google.as_ref().map_or(GEMINI, |google| &google.base),
+        }
+    }
+
+    /// The check of the access that serves `model`: none where it answers, else the notice.
+    pub async fn check(&self, model: &str) -> Option<String> {
+        match Family::of(model) {
+            Family::Anthropic => self.claude.check().await,
+            Family::Google => match &self.google {
+                Some(google) => match google.tried().await {
+                    gemini::Checked::Taken => None,
+                    gemini::Checked::Refused(notice) | gemini::Checked::Unchecked(notice) => {
+                        Some(notice)
+                    }
+                },
+                None => Some(NO_SIGN_IN.into()),
+            },
+        }
+    }
+}
 
 /// Where the person's Claude comes from.
 pub enum Source {
@@ -53,12 +190,6 @@ pub struct Direct {
 impl Source {
     /// The source of this process's environment.
     pub fn read() -> Self {
-        let var = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty())
-        };
         let base = var(claude::BASE_URL)
             .map(|base| base.trim_end_matches('/').to_owned())
             .filter(|base| !base.is_empty());
@@ -224,9 +355,10 @@ pub struct Usage {
     pub output: u64,
 }
 
-/// The Messages API stream events of one call, read in order: its text (a newline between
-/// text blocks), and at its stop the usage. The same events arrive directly and inside
-/// Claude Code's `stream_event`.
+/// The stream events of one call, read in order: with the Messages API's, its text (a newline
+/// between text blocks), and at its stop the usage (the same events arrive directly and inside
+/// Claude Code's `stream_event`); with Gemini's chunks, its text, and the usage its last chunk
+/// said.
 pub struct Reading {
     service: String,
     blocks: u32,
@@ -296,10 +428,59 @@ impl Reading {
         }
         Ok(())
     }
+
+    /// One chunk of Gemini's stream: its text to `text` (its thoughts, which a call does not
+    /// ask for, are none of the drawing); the usage its `usageMetadata` says so far, which
+    /// counts what the call has used up to this chunk. A stream's `error`, or a prompt Gemini
+    /// blocked, is the call's failure.
+    pub fn chunk(&mut self, chunk: &Value, text: &mut dyn FnMut(&str)) -> Result<(), Failure> {
+        if chunk["error"].is_object() {
+            let error = &chunk["error"];
+            let words = error["message"].as_str().unwrap_or("the stream failed");
+            let code = error["code"].as_u64().and_then(|code| u16::try_from(code).ok());
+            return Err(Failure {
+                kind: gemini::kind(code, error["status"].as_str(), words),
+                service: self.service.clone(),
+                line: words.to_owned(),
+            });
+        }
+        if let Some(reason) = chunk["promptFeedback"]["blockReason"].as_str()
+            && reason != "BLOCK_REASON_UNSPECIFIED"
+        {
+            return Err(Failure::other(
+                &self.service,
+                format!("Gemini blocked the prompt: {reason}."),
+            ));
+        }
+        for part in chunk["candidates"][0]["content"]["parts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if part["thought"] != true
+                && let Some(delta) = part["text"].as_str()
+                && !delta.is_empty()
+            {
+                text(delta);
+            }
+        }
+        if let Some(usage) = chunk["usageMetadata"].as_object() {
+            let n = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+            // The prompt's count includes the cached part; the thoughts are output, and billed
+            // as output.
+            self.spent = Some(Usage {
+                input: n("promptTokenCount"),
+                cached: n("cachedContentTokenCount"),
+                output: n("candidatesTokenCount") + n("thoughtsTokenCount"),
+            });
+        }
+        Ok(())
+    }
 }
 
-/// One drawer's line to Claude: a streamed Messages call per message on a gateway or a key;
-/// on a plan, its own warm `claude`, started as the line opens.
+/// One drawer's line to its model: a streamed Messages call per message on a gateway or a key;
+/// on a plan, its own warm `claude`, started as the line opens; a streamed Gemini call per
+/// message on a Google key.
 pub enum Line {
     Direct {
         direct: Direct,
@@ -307,29 +488,49 @@ pub enum Line {
         system: &'static str,
     },
     Plan(Box<code::Code>),
+    Google {
+        google: Google,
+        model: String,
+        system: &'static str,
+    },
 }
 
 impl Line {
-    /// The line of the drawer whose model and prompt these are, in `cwd`.
+    /// The line of the drawer whose model and prompt these are, in `cwd`. The model's family
+    /// picks the access: a family with none fails with the sign-in notice.
     pub fn open(
-        source: &Source,
+        access: &Access,
         model: String,
         system: &'static str,
         cwd: &std::path::Path,
     ) -> Result<Self, Failure> {
-        match source {
-            Source::Direct(direct) => Ok(Self::Direct {
-                direct: direct.clone(),
-                model,
-                system,
-            }),
-            Source::Plan(claude) => code::Code::start(claude, &model, system, cwd)
-                .map(|code| Self::Plan(Box::new(code))),
-            Source::None => Err(Failure {
-                kind: FailureKind::SignIn,
-                service: CLAUDE.into(),
-                line: NO_SIGN_IN.into(),
-            }),
+        match Family::of(&model) {
+            Family::Anthropic => match &access.claude {
+                Source::Direct(direct) => Ok(Self::Direct {
+                    direct: direct.clone(),
+                    model,
+                    system,
+                }),
+                Source::Plan(claude) => code::Code::start(claude, &model, system, cwd)
+                    .map(|code| Self::Plan(Box::new(code))),
+                Source::None => Err(Failure {
+                    kind: FailureKind::SignIn,
+                    service: CLAUDE.into(),
+                    line: NO_SIGN_IN.into(),
+                }),
+            },
+            Family::Google => match &access.google {
+                Some(google) => Ok(Self::Google {
+                    google: google.clone(),
+                    model,
+                    system,
+                }),
+                None => Err(Failure {
+                    kind: FailureKind::SignIn,
+                    service: GEMINI.into(),
+                    line: NO_SIGN_IN.into(),
+                }),
+            },
         }
     }
 
@@ -346,6 +547,11 @@ impl Line {
                 system,
             } => messages::stream(direct, model, system, message, text).await,
             Self::Plan(code) => code.ask(message, text).await,
+            Self::Google {
+                google,
+                model,
+                system,
+            } => gemini::stream(google, model, system, message, text).await,
         }
     }
 }

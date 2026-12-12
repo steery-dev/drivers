@@ -17,7 +17,7 @@ use steery_driver_common::program;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
-use crate::claude::{CHECK, CLAUDE, FIRST_BYTE, Failure, Reading, Usage, kind_of};
+use crate::access::{CHECK, CLAUDE, FIRST_BYTE, Failure, Reading, Usage, kind_of};
 
 /// The lines of standard error kept, and how many a failure says.
 const KEPT: usize = 20;
