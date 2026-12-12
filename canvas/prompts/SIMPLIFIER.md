@@ -21,9 +21,11 @@ Output ONLY stroke lines, one per line (or `# nothing` if the board is already c
    - When `Trigger:` names `frame X holds no item`, move the board's items that belong in `X` into it (`KIND ID in=X`). Erase `X` only when nothing on the board or in the recent discussion belongs there.
    - When `Trigger:` names `table T holds no row`, add one `row ID "Label" in=T` with values in its `cols` for each item the outline or recent discussion names. Erase `T` only when neither names any.
    - When `Trigger:` names `N top-level frames`, nest each frame that details another topic under that topic's frame (`frame F in=PARENT`), and merge frames that cover the same topic (`merge F1 F2 -> F`), until the first level holds at most 12 frames.
+   - When `Trigger:` names `frame X stands inside the L frame Y`, move `X` out beside `Y` (`frame X in=` the frame `Y` stands in, or `in=""` at the top). An `L` frame holds only its own items.
 5. **PRUNE SPAGHETTI ARROWS**:
    - Erase redundant transitive or noisy arrows (`- A>B`) while keeping every critical dependency, data flow, and cross-topic connection.
    - When `Trigger:` names `N links between frames`, keep between two topics only the arrows where one topic changes, blocks, funds or decides something in the other; erase the rest (`- A>B`), until the board has no more lines between frames than frames.
+   - When `Trigger:` names `only N of M items in plain frames have an arrow`, add an arrow for each call, flow, dependency, cause or owner that the outline or recent discussion names between those items, labeled with its verb. Never draw a relation nobody said.
 
 # Rules
 - Never invent new topics or facts not already present in the outline or recent discussion.
