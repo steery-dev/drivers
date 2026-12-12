@@ -147,9 +147,13 @@ impl Codex {
 impl Program for Codex {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
         use steery_driver_common::program as picks;
+        // 24 for a model's `access`; Codex has no `quota` (22), which the runtime then reads
+        // as saying nothing.
         let protocol = picks::protocol_capacity(&params.protocol, |offered| {
-            picks::protocol_track_external(offered, |offered| {
-                picks::protocol_call_error(offered, picks::protocol_signed_in_at)
+            picks::protocol_model_access(offered, |offered| {
+                picks::protocol_track_external(offered, |offered| {
+                    picks::protocol_call_error(offered, picks::protocol_signed_in_at)
+                })
             })
         })
         .ok_or_else(|| Error::invalid(picks::unspoken()))?;

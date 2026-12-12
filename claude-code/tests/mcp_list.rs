@@ -64,7 +64,8 @@ async fn list(client: &Client, params: Value) -> Value {
 /// input and output by its name alone, an entry Claude Code skips left out. In a trusted
 /// folder, its local-scope server and the one `.mcp.json` server approved come first, and
 /// the server the folder turns off is gone; in a folder never trusted, its own approval of
-/// its `.mcp.json` counts for nothing. A runtime offering 3 alone is refused. Cursor runs
+/// its `.mcp.json` counts for nothing. A runtime offering 3 alone is refused. `models` at 23
+/// says no road; at 24 each model says Claude Code's own, from its settings' `env`. Cursor runs
 /// the hooks of Claude Code's settings under its own chat id, its sign-in token in the
 /// hook's environment: none of its documents is a moment, and none is answered.
 #[tokio::test]
@@ -115,8 +116,11 @@ async fn claude_code_lists_the_servers_a_conversation_loads_and_no_secret() {
     );
 
     let driver = start(&home).await;
-    let initialized = driver.initialize(&offer(vec![23, 24], &home)).await.unwrap();
-    assert_eq!(initialized.protocol, 24);
+    let initialized = driver
+        .initialize(&offer(vec![23, 24, 25], &home))
+        .await
+        .unwrap();
+    assert_eq!(initialized.protocol, 25);
     let methods = &initialized.harness.as_ref().unwrap().methods;
     assert_eq!(methods.get(method::CAPACITY), Some(&1), "{methods:?}");
     assert!(!methods.contains_key(method::MODELS) && !methods.contains_key(method::QUOTA));
@@ -268,6 +272,30 @@ async fn claude_code_lists_the_servers_a_conversation_loads_and_no_secret() {
     plugged.initialize(&offer(vec![23], &home)).await.unwrap();
     assert_eq!(list(&plugged, json!({})).await["complete"], false);
     plugged.shutdown().await.unwrap();
+    for (offered, env, road) in [
+        (vec![23], json!({}), Value::Null),
+        (vec![23, 24], json!({}), json!("maker")),
+        (
+            vec![23, 24],
+            json!({"ANTHROPIC_BASE_URL": "https://gateway.example.com"}),
+            json!("configured"),
+        ),
+    ] {
+        write(&home.join(".claude/settings.json"), json!({ "env": env }));
+        let driver = start(&home).await;
+        let picked = *offered.last().unwrap();
+        let initialized = driver.initialize(&offer(offered, &home)).await.unwrap();
+        assert_eq!(initialized.protocol, picked);
+        let models = ask(&driver, method::MODELS, json!({})).await;
+        let roads: Vec<&Value> = models["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|model| &model["access"])
+            .collect();
+        assert!(!roads.is_empty() && roads.iter().all(|said| **said == road), "{models}");
+        driver.shutdown().await.unwrap();
+    }
 
     let _ = std::fs::remove_dir_all(&home);
 }

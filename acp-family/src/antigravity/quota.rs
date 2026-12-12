@@ -49,7 +49,7 @@ pub async fn read(home: &Path, listed: &[Model]) -> Result<Quota, Error> {
     groups(&stdout, listed)
 }
 
-/// The buckets of `capacity` (protocol 24): each bucket of `agy usage --json` that applies
+/// The buckets of `capacity` (protocol 25): each bucket of `agy usage --json` that applies
 /// now, as `google:<its id>` (`google:gemini-weekly`), with its one counted window, spent by
 /// the models of its group that `listed` names. None where Antigravity is not signed in.
 pub async fn buckets(home: &Path, listed: &[Model]) -> Result<Option<Vec<Bucket>>, Error> {
@@ -227,6 +227,7 @@ mod tests {
             thinking: Vec::new(),
             cost: None,
             runs: Vec::new(),
+            access: None,
         }
     }
 

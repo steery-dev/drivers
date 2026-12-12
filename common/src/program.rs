@@ -182,9 +182,29 @@ pub fn model_runs(picked: u32) -> bool {
     picked >= steery_sdk::MODEL_RUNS
 }
 
-/// The pick of a driver on protocol 24 (`steery_sdk::CAPACITY`: outcomes, `capacity`, its
-/// declared methods): 24 where the runtime offered it, else what `otherwise` gives (the
-/// driver's pick of 23 or older, as before), else 23 where the runtime offers only that.
+/// Like `otherwise`, for a driver that says whose road its harness reaches each model it lists
+/// by (`steery_sdk::MODEL_ACCESS`, protocol 24: a model's `access`): 24 where the runtime
+/// offered it, else what `otherwise` gives.
+pub fn protocol_model_access(
+    offered: &[u32],
+    otherwise: impl FnOnce(&[u32]) -> Option<u32>,
+) -> Option<u32> {
+    offered
+        .contains(&steery_sdk::MODEL_ACCESS)
+        .then_some(steery_sdk::MODEL_ACCESS)
+        .or_else(|| otherwise(offered))
+}
+
+/// Whether the protocol `picked` has a model's `access`: 24 or newer. A driver says none to an
+/// older one, whose `Model` rejects the whole list for it.
+pub fn model_access(picked: u32) -> bool {
+    picked >= steery_sdk::MODEL_ACCESS
+}
+
+/// The pick of a driver on protocol 25 (`steery_sdk::CAPACITY`: outcomes, `capacity`, its
+/// declared methods): 25 where the runtime offered it, else what `otherwise` gives (the
+/// driver's pick of 24 or older, as before), else the newest of 24 and 23 that the runtime
+/// offers.
 pub fn protocol_capacity(
     offered: &[u32],
     otherwise: impl FnOnce(&[u32]) -> Option<u32>,
@@ -194,14 +214,14 @@ pub fn protocol_capacity(
         .then_some(steery_sdk::CAPACITY)
         .or_else(|| otherwise(offered))
         .or_else(|| {
-            offered
-                .contains(&steery_sdk::MODEL_RUNS)
-                .then_some(steery_sdk::MODEL_RUNS)
+            [steery_sdk::MODEL_ACCESS, steery_sdk::MODEL_RUNS]
+                .into_iter()
+                .find(|version| offered.contains(version))
         })
 }
 
 /// Whether the protocol `picked` has `capacity` in place of `models` and `quota`, outcomes,
-/// and the methods a driver declares: 24 or newer.
+/// and the methods a driver declares: 25 or newer.
 pub fn capacity(picked: u32) -> bool {
     picked >= steery_sdk::CAPACITY
 }

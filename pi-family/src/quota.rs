@@ -47,12 +47,13 @@ pub async fn read(
     })
 }
 
-/// `capacity` (protocol 24) for `harness`, whose files are in `root`: every model `models`
-/// lists, each with its provider as vendor and its id under that provider as the vendor's id;
-/// one identity per account that `omp usage` names (its organization's id, else its own),
-/// with a bucket for each allowance whose windows it counted; and one identity with no account
-/// and no bucket for each other provider of the list. pi has no usage command, so all its
-/// identities read `unknown`. A refusal for quota is the turn's `limited` outcome, not a bucket.
+/// `capacity` (protocol 25) for `harness`, whose files are in `root`: every model `models`
+/// lists, each with its road, its provider as vendor and its id under that provider as the
+/// vendor's id; one identity per account that `omp usage` names (its organization's id, else
+/// its own), with a bucket for each allowance whose windows it counted; and one identity with
+/// no account and no bucket for each other provider of the list. pi has no usage command, so
+/// all its identities read `unknown`. A refusal for quota is the turn's `limited` outcome, not
+/// a bucket.
 pub async fn capacity(
     harness: Harness,
     home: &Path,
@@ -60,7 +61,10 @@ pub async fn capacity(
     catalog: &Catalog,
 ) -> Result<Capacity, Error> {
     let binary = harness.need_binary()?;
-    let (usage, listed) = tokio::join!(usage(harness, &binary), catalog.list(harness, home, root));
+    let (usage, listed) = tokio::join!(
+        usage(harness, &binary),
+        catalog.list(harness, home, root, steery_sdk::CAPACITY)
+    );
     let (usage, listed) = (usage?, listed?);
     let identities = identities(usage.as_ref(), &listed.models);
     Ok(Capacity {
@@ -558,6 +562,7 @@ mod tests {
             thinking: Vec::new(),
             cost: None,
             runs: Vec::new(),
+            access: None,
         }
     }
 

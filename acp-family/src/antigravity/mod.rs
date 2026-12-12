@@ -140,7 +140,7 @@ impl Driver {
         Ok(models)
     }
 
-    /// `capacity` (protocol 24): the models of [`Self::list`], each with the vendor its id
+    /// `capacity` (protocol 25): the models of [`Self::list`], each with the vendor its id
     /// names ([`vendor`]) and that id as the vendor's; and one Google identity, whose account
     /// `agy` never names, with the buckets `agy usage` counted ([`quota::buckets`]), kept for
     /// [`Self::spent`]. Signed out where `agy usage` or `agy models` says so.

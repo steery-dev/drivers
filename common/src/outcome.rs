@@ -1,4 +1,4 @@
-//! Protocol 24's typed outcomes (`steery_sdk::refusal::Outcome`), made once from what a
+//! Protocol 25's typed outcomes (`steery_sdk::refusal::Outcome`), made once from what a
 //! driver already classifies. A driver's turn follower still names a failure with the words
 //! of 23 (`refused`, `ended.error`); [`turn_line`] says that line in the shape of the
 //! protocol picked, so the classification lives in one place per driver and its shape here.
@@ -51,11 +51,11 @@ pub fn busy(holder: BusyHolder, line: impl Into<String>) -> Error {
     Error::outcome(outcome)
 }
 
-/// The word of protocol 24 that a word a driver's classifier said, `said`, means. A driver
+/// The word of protocol 25 that a word a driver's classifier said, `said`, means. A driver
 /// says `gone` itself, and only where the harness's own store has no such conversation; a
 /// `not-found` that no lookup made is no `gone`. So `not-found`, `refused` and `no-session`
-/// (the harness named no conversation, which 24 has no word for) are `unclassified`, and
-/// `harness-busy` and `held` are `busy`. Any other word that 24 does not have is kept
+/// (the harness named no conversation, which 25 has no word for) are `unclassified`, and
+/// `harness-busy` and `held` are `busy`. Any other word that 25 does not have is kept
 /// verbatim, as an unknown word at layer `unknown`: it is never folded into another word.
 pub fn word(said: &str) -> Word {
     match said {
@@ -500,10 +500,10 @@ fn span(text: &str, bare: bool) -> Option<u64> {
     (read && (1..=YEAR).contains(&total)).then_some(total)
 }
 
-/// `turn` as the protocol `picked` says it, the line `raw` read. Before 24, a word of 24 that
+/// `turn` as the protocol `picked` says it, the line `raw` read. Before 25, a word of 25 that
 /// a classifier said (`gone`) is said as the word of 23 that stands for it (`not-found`),
-/// `ended` names no model (`vendor_model` is 24's), and the rest is as the driver made it.
-/// From 24, its `refused` becomes `outcome`, `ended.error`
+/// `ended` names no model (`vendor_model` is 25's), and the rest is as the driver made it.
+/// From 25, its `refused` becomes `outcome`, `ended.error`
 /// becomes `ended.outcome` (the driver's word for the line or the harness's recorded failure,
 /// the more specific first, else the word the line's words say, [`read`]), and a line that
 /// names the conversation or shows the words taken says that `stage`. An end with no line and

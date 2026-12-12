@@ -6,7 +6,7 @@ license = "MIT"
 description = "Steery's driver for Codex: it reads Codex's conversations, plans its setup, and starts, steers and stops Codex turns through Codex's own app server."
 
 [dependencies]
-steery-sdk = { git = "https://github.com/steery-dev/sdk", rev = "2a26b162990eb6d7d3ff446271a5a0cc3a6df984" }
+steery-sdk = { git = "https://github.com/steery-dev/sdk", rev = "a1baacf499c03dc55e8e535ae5e96aeb117bf84a" }
 steery-driver-common = { path = "../common" }
 base64 = "0.22"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
