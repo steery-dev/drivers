@@ -170,7 +170,7 @@ pub fn start(
         return Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "Antigravity continues a conversation or starts one; it has no fork or hand-over"));
     }
     if signed_out {
-        return Err(steery_driver_common::outcome::unclassified(SIGNED_OUT));
+        return Err(Error::refused(steery_sdk::refusal::Word::SignedOut, SIGNED_OUT));
     }
     if let Some(named) = start.model.take() {
         let (model, level) = super::models::run_of(listed, &named);

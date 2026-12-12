@@ -66,7 +66,7 @@ impl Catalog {
         harness.need_binary()?;
         let models = answer(self.asking(harness, root, true))
             .await
-            .map_err(|why| steery_driver_common::outcome::unclassified(why))?;
+            .map_err(steery_driver_common::outcome::failed)?;
         Ok(Models {
             models,
             unlisted: None,

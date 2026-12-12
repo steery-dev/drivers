@@ -247,7 +247,7 @@ impl Waiting {
                 let _ =
                     tokio::time::timeout(Duration::from_secs(1), said.wait_for(|_| false)).await;
                 let own = own_line(&said.borrow(), before, echo);
-                Err(refused(own.unwrap_or_else(|| {
+                Err(crate::outcome::failed(own.unwrap_or_else(|| {
                     format!("{label}'s sign-in ended with {status}")
                 })))
             }
@@ -272,7 +272,7 @@ impl Waiting {
                     }
                 };
                 self.put_back(login);
-                Err(refused(line))
+                Err(crate::outcome::failed(line))
             }
         }
     }

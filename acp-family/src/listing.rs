@@ -163,7 +163,7 @@ async fn opened(server: &Server<'_>) -> Result<Opened, Error> {
             .ask(0, server.end, json!({"sessionId": session}))
             .await?;
         if let Some(error) = ended.get("error") {
-            return Err(steery_driver_common::outcome::unclassified(format!(
+            return Err(steery_driver_common::outcome::failed(format!(
                 "{} kept the session it listed models in: {error}",
                 server.named
             )));

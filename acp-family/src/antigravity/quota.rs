@@ -100,7 +100,7 @@ async fn usage(home: &Path) -> Result<Option<Vec<u8>>, Error> {
     if answer.said.contains(SIGNED_OUT) {
         return Ok(None);
     }
-    Err(steery_driver_common::outcome::unclassified(format!(
+    Err(steery_driver_common::outcome::failed(format!(
         "agy usage exited with {}: {}",
         answer
             .code

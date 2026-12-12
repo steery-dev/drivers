@@ -213,7 +213,7 @@ async fn usage(harness: Harness, binary: &Path) -> Result<Option<Value>, Error> 
         .await
         .map_err(|why| steery_driver_common::outcome::unclassified(format!("omp usage {why}")))?;
     if answer.code != Some(0) {
-        return Err(steery_driver_common::outcome::unclassified(format!(
+        return Err(steery_driver_common::outcome::failed(format!(
             "omp usage exited with {}: {}",
             answer
                 .code

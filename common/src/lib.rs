@@ -15,7 +15,7 @@
 //! gives none ([`signed`]), when a harness last wrote its login's credentials
 //! ([`credentials`]), what a harness's account has left, from its own command or its last
 //! refusal for quota ([`quota`]), and protocol 24's `capacity` ([`capacity`]) and typed
-//! outcomes ([`outcome`]).
+//! outcomes, with the one classifier of a harness's failure line ([`outcome`]).
 
 pub mod anthropic;
 pub mod capacity;

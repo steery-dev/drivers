@@ -69,7 +69,7 @@ pub async fn give(
     let listed = crate::setup::listed_hooks(binary, root)
         .await
         .map_err(|why| {
-            steery_driver_common::outcome::unclassified(format!("Codex did not list its hooks: {why}"))
+            steery_driver_common::outcome::failed(format!("Codex did not list its hooks: {why}"))
         })?;
     let hook = match hook {
         Some(hook) => hook.to_owned(),
@@ -106,7 +106,7 @@ pub async fn give(
         .await;
     server.close().await;
     written.map_err(|e| {
-        steery_driver_common::outcome::unclassified(format!("Codex did not keep the trust: {e}"))
+        steery_driver_common::outcome::failed(format!("Codex did not keep the trust: {e}"))
     })?;
     Ok(Given::Done {
         line: format!(

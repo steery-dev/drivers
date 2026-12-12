@@ -251,7 +251,7 @@ async fn api_key(root: &Path, key: &str) -> Result<(), Error> {
         return Ok(());
     }
     let said = String::from_utf8_lossy(&ended.stderr);
-    Err(refused(
+    Err(steery_driver_common::outcome::failed(
         said.lines()
             .map(str::trim)
             .rfind(|line| !line.is_empty())
@@ -264,7 +264,7 @@ async fn api_key(root: &Path, key: &str) -> Result<(), Error> {
 
 /// Why a started login gave no link: its own last line, where it printed one.
 fn unprinted(running: &Login) -> Error {
-    refused(running.last_line().unwrap_or_else(|| {
+    steery_driver_common::outcome::failed(running.last_line().unwrap_or_else(|| {
         format!(
             "codex login printed no sign-in link within {} s",
             LINK_WITHIN.as_secs()

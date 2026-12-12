@@ -504,7 +504,7 @@ impl Drive {
         .map_err(|_| {
             Error::refused(steery_sdk::refusal::Word::NoAnswer, "Codex did not list the thread's turns in time")
         })?
-        .map_err(|line| steery_driver_common::outcome::unclassified(line))?;
+        .map_err(steery_driver_common::outcome::failed)?;
         Ok(Marked {
             mark: json!({"home": home, "before": marked.0, "queue": marked.1}).to_string(),
         })
@@ -552,7 +552,7 @@ impl Drive {
         .map_err(|_| {
             Error::refused(steery_sdk::refusal::Word::NoAnswer, "Codex did not list the thread's turns in time")
         })?
-        .map_err(|line| steery_driver_common::outcome::unclassified(line))?;
+        .map_err(steery_driver_common::outcome::failed)?;
         let (turn, queued) = found;
         Ok(Receipt {
             found: turn.is_some(),
@@ -610,7 +610,7 @@ impl Drive {
                     return Ok(Said { took: true });
                 }
                 Some(Took::No(word, line)) => {
-                    return Err(Error::refused(steery_driver_common::outcome::word(word), line));
+                    return Err(Error::outcome(steery_driver_common::outcome::of(steery_driver_common::outcome::word(word), &line, None)));
                 }
                 Some(Took::Nobody) | None => {}
             }
@@ -640,7 +640,7 @@ impl Drive {
                 self.watch(thread, waiting);
                 Ok(Said { took: false })
             }
-            Some(Err(failed)) => Err(steery_driver_common::outcome::unclassified(failed.to_string())),
+            Some(Err(failed)) => Err(steery_driver_common::outcome::failed(failed.to_string())),
             None => Err(Error::refused(steery_sdk::refusal::Word::NoDoor, "no Codex window or app server takes words for it now")),
         }
     }
@@ -739,14 +739,14 @@ impl Drive {
         let result = async {
             let listed = list(&mut server)
                 .await
-                .map_err(|line| steery_driver_common::outcome::unclassified(line))?;
+                .map_err(steery_driver_common::outcome::failed)?;
             let read = server
                 .call(
                     "thread/read",
                     json!({"threadId": thread, "includeTurns": false}),
                 )
                 .await
-                .map_err(|e| steery_driver_common::outcome::unclassified(e.to_string()))?;
+                .map_err(|e| steery_driver_common::outcome::failed(e.to_string()))?;
             let model = pick.model.clone().or_else(|| {
                 read.pointer("/thread/model")
                     .and_then(Value::as_str)
@@ -763,14 +763,14 @@ impl Drive {
             server
                 .call("thread/settings/update", settings)
                 .await
-                .map_err(|e| steery_driver_common::outcome::unclassified(e.to_string()))?;
+                .map_err(|e| steery_driver_common::outcome::failed(e.to_string()))?;
             let read = server
                 .call(
                     "thread/read",
                     json!({"threadId": thread, "includeTurns": false}),
                 )
                 .await
-                .map_err(|e| steery_driver_common::outcome::unclassified(e.to_string()))?;
+                .map_err(|e| steery_driver_common::outcome::failed(e.to_string()))?;
             Ok(Picked {
                 model: read
                     .pointer("/thread/model")
@@ -802,7 +802,7 @@ impl Drive {
         })
         .await
         .map_err(|_| Error::refused(steery_sdk::refusal::Word::NoAnswer, "Codex did not list its models in time"))?
-        .map_err(|line| steery_driver_common::outcome::unclassified(line))?;
+        .map_err(steery_driver_common::outcome::failed)?;
         let kept = self.followers.picked(thread);
         let tail = self.store.latest(thread, LATEST).unwrap_or_default();
         let model = pick
@@ -887,7 +887,7 @@ impl Drive {
             .map_err(|_| {
                 Error::refused(steery_sdk::refusal::Word::NoAnswer, "Codex did not list its models in time")
             })?
-            .map_err(|line| steery_driver_common::outcome::unclassified(line))?;
+            .map_err(steery_driver_common::outcome::failed)?;
         let mut watch: Vec<PathBuf> = ["config.toml", "models_cache.json"]
             .iter()
             .map(|name| root.join(name))

@@ -71,7 +71,7 @@ pub async fn list(home: &Path, root: &Path) -> Result<Models, Error> {
     let watch = vec![root.join("settings.json")];
     if !signed_in(&binary, home)
         .await
-        .map_err(|why| steery_driver_common::outcome::unclassified(why))?
+        .map_err(steery_driver_common::outcome::failed)?
     {
         return Ok(Models {
             models: Vec::new(),
@@ -91,7 +91,7 @@ pub async fn list(home: &Path, root: &Path) -> Result<Models, Error> {
     .await?;
     if let Some(error) = opened.answer.get("error") {
         let said = error["message"].as_str().unwrap_or("refused");
-        return Err(steery_driver_common::outcome::unclassified(format!("`agy acp` opened no session: {said}")));
+        return Err(steery_driver_common::outcome::failed(format!("`agy acp` opened no session: {said}")));
     }
     let models = opened.models(super::drive::THINKING);
     if models.is_empty() {

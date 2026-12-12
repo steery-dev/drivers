@@ -343,7 +343,7 @@ impl SignIns {
 
 /// Why a started login gave no link: its own last line, where it printed one.
 fn unprinted(running: &Login) -> Error {
-    refused(running.last_line().unwrap_or_else(|| {
+    steery_driver_common::outcome::failed(running.last_line().unwrap_or_else(|| {
         format!(
             "omp login printed no sign-in link within {} s",
             LINK_WITHIN.as_secs()

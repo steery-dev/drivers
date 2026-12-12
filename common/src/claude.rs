@@ -116,7 +116,7 @@ pub async fn start(binary: &Path, waiting: &Waiting) -> Result<Given, Error> {
     };
     drop(browser);
     let Some(url) = url else {
-        return Err(refused(running.last_line().unwrap_or_else(|| {
+        return Err(crate::outcome::failed(running.last_line().unwrap_or_else(|| {
             format!(
                 "claude auth login gave no sign-in link within {} s",
                 LINK_WITHIN.as_secs()
