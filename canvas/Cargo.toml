@@ -6,7 +6,7 @@ license = "MIT"
 description = "Steery's driver for the canvas, and the canvas's headless harness: its turn mode draws a person's words as a sketch and then a refine on Claude, and the driver reads the JSONL transcripts it writes."
 
 [dependencies]
-steery-sdk = { git = "https://github.com/steery-dev/sdk", rev = "39121cd96414ca048b86464f9450e299179cca8c" }
+steery-sdk = { git = "https://github.com/steery-dev/sdk", rev = "9d757defe1d7321794f831b4d093ffc96b17c165" }
 steery-driver-common = { path = "../common" }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 libc = "0.2"
