@@ -310,6 +310,7 @@ impl Program for ClaudeCode {
                     self.place()?.protocol,
                     &line,
                     turn::read(read),
+                    None,
                 ))
             }
             method::STOP => {

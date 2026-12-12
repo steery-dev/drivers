@@ -91,16 +91,19 @@ pub fn of(word: Word, line: &str, failure: Option<&Failure>) -> Outcome {
 /// (the word that the line or the harness's recorded failure says, else `unclassified`), and
 /// a line that names the conversation or shows the words taken says that `stage`. An end
 /// with no line and no recorded failure says no outcome: the driver does not know one.
-pub fn turn_line(picked: u32, raw: &str, mut turn: TurnLine) -> TurnLine {
+/// `failure` is the one the driver read in the line itself, where its events do not carry it.
+pub fn turn_line(picked: u32, raw: &str, mut turn: TurnLine, failure: Option<Failure>) -> TurnLine {
     if picked < steery_sdk::OUTCOMES {
         return turn;
     }
-    let failure = turn.events.iter().rev().find_map(|event| match event {
-        Event::TurnEnded {
-            failure: Some(failure),
-            ..
-        } => Some(failure.clone()),
-        _ => None,
+    let failure = failure.or_else(|| {
+        turn.events.iter().rev().find_map(|event| match event {
+            Event::TurnEnded {
+                failure: Some(failure),
+                ..
+            } => Some(failure.clone()),
+            _ => None,
+        })
     });
     let said = turn.refused.take().map(|said| word(&said));
     let error = turn.ended.as_mut().and_then(|ended| ended.error.take());

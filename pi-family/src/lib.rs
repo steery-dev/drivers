@@ -290,6 +290,7 @@ impl Program for Driver {
                     self.place()?.protocol,
                     &line,
                     drive::read(harness, read),
+                    None,
                 ))
             }
             method::RECEIPT_MARK => {

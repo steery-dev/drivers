@@ -173,10 +173,12 @@ impl Program for Canvas {
             method::START => result(drive::start(&self.root()?, steery_sdk::params(params)?)?),
             method::TURN_READ => {
                 let read: harness::TurnRead = steery_sdk::params(params)?;
+                let (line, failure) = drive::read(&read);
                 result(steery_driver_common::outcome::turn_line(
                     self.protocol()?,
                     &read.line,
-                    drive::read(&read),
+                    line,
+                    failure,
                 ))
             }
             method::HELD => result(drive::held(&self.root()?, steery_sdk::params(params)?)?),

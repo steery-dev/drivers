@@ -280,6 +280,7 @@ impl Program for Driver {
                     self.place()?.protocol,
                     &line,
                     crate::turn::drive::turn_line("Gemini CLI", read),
+                    None,
                 ))
             }
             method::STOP => result(crate::turn::drive::stop(

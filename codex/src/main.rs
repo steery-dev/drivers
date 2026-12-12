@@ -275,6 +275,7 @@ impl Program for Codex {
                     picked.unwrap_or_default(),
                     &raw,
                     line,
+                    None,
                 ))
             }
             method::STOP => result(self.drive()?.stop(steery_sdk::params(params)?).await?),

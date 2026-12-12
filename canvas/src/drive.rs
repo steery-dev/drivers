@@ -137,8 +137,9 @@ impl Ending {
     }
 }
 
-/// `turn/read`: one line of the turn mode, each event at its record's time.
-pub fn read(read: &TurnRead) -> TurnLine {
+/// `turn/read`: one line of the turn mode, each event at its record's time, and the failure
+/// its `ended` names, which types the end's outcome under protocol 24.
+pub fn read(read: &TurnRead) -> (TurnLine, Option<steery_sdk::wire::harness::Failure>) {
     let said = match read.stream {
         Stream::Stdout => serde_json::from_str::<Said>(&read.line).unwrap_or_default(),
         Stream::Stderr => Said::default(),
@@ -158,12 +159,21 @@ pub fn read(read: &TurnRead) -> TurnLine {
             spent.out,
         ));
     }
-    TurnLine {
+    let failure = said
+        .ended
+        .as_ref()
+        .and_then(|ending| ending.failure.clone())
+        .map(|fault| {
+            let model = fault.model.clone();
+            transcript::failure(fault, model)
+        });
+    let line = TurnLine {
         named: said.named,
         ended: said.ended.map(Ending::ended),
         events,
         ..TurnLine::default()
-    }
+    };
+    (line, failure)
 }
 
 /// Who holds a session, by its `.pid` file.
