@@ -25,7 +25,7 @@ use super::mcp::{last, settings, system};
 
 /// `models` for Gemini in its root `root`: `no-binary` where Gemini is not here, refused
 /// with why where `gemini models list` gave no list. Each model says whose road its auth type
-/// is ([`access`]).
+/// is ([`access`]), as the environment and the user's own `.env` file give it ([`user_env`]).
 pub async fn list(root: &Path) -> Result<Models, Error> {
     let binary = super::binary()
         .ok_or_else(|| Error::refused(refusal::NO_BINARY, "gemini is not installed here"))?;
@@ -47,12 +47,18 @@ pub async fn list(root: &Path) -> Result<Models, Error> {
         let model = models.remove(at);
         models.insert(0, model);
     }
-    let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let process = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let home = root.parent().unwrap_or(root);
+    let user = user_env(home, trust(&scopes, &process));
+    let env = |name: &str| process(name).or_else(|| user.vars.get(name).cloned());
     let auth = auth(
         last(&scopes, "/security/auth/selectedType").and_then(Value::as_str),
         &env,
     );
-    let access = access(auth, &env);
+    let access = match user.unsure.iter().any(|&name| process(name).is_none()) {
+        true => None,
+        false => access(auth, &env),
+    };
     for model in &mut models {
         model.access = access;
     }
@@ -64,6 +70,8 @@ pub async fn list(root: &Path) -> Result<Models, Error> {
             root.join("settings.json"),
             system,
             root.join("oauth_creds.json"),
+            root.join(".env"),
+            home.join(".env"),
         ],
         signed_in: signed_in(auth, &env, root.join("oauth_creds.json").is_file()),
         signed_in_at: None,
@@ -168,6 +176,87 @@ fn access(auth: Option<&str>, env: &dyn Fn(&str) -> Option<String>) -> Option<Ac
     }
 }
 
+/// Whether Gemini trusts the folder it runs in, where that is the same in every folder:
+/// `GEMINI_RESTRICTED_MODE` or `GEMINI_CLI_TRUST_WORKSPACE` in the environment `env`, else
+/// folder trust turned off in the settings `scopes` (on by default). None where it trusts
+/// each folder as the person said for that folder (gemini-cli `core/src/utils/trust.ts`).
+fn trust(scopes: &[&Value], env: &dyn Fn(&str) -> Option<String>) -> Option<bool> {
+    let is = |name: &str, value: &str| env(name).as_deref() == Some(value);
+    if is("GEMINI_RESTRICTED_MODE", "true") || is("GEMINI_CLI_TRUST_WORKSPACE", "false") {
+        Some(false)
+    } else if is("GEMINI_CLI_TRUST_WORKSPACE", "true")
+        || last(scopes, "/security/folderTrust/enabled") == Some(&Value::Bool(false))
+    {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// The variables Gemini takes from a `.env` file of its user, below its environment.
+struct UserEnv {
+    vars: std::collections::BTreeMap<String, String>,
+    /// The base URL variables that a trusted folder takes from the user's file and an
+    /// untrusted one does not: where trust is per folder, whose road the models are on hangs
+    /// on the folder.
+    unsure: Vec<&'static str>,
+}
+
+/// The variables of the user's own `.env` file in Gemini's home `home`, as gemini-cli
+/// (`cli/src/config/settings.ts`, `findEnvFile` and `loadEnvironment`) loads them: a trusted
+/// folder takes the first of `.gemini/.env` and `.env` whole; an untrusted one takes `.env`
+/// alone, and from it only the keys of [`UNTRUSTED`]. Gemini parses the file with Node's
+/// `dotenv`; `dotenvy` reads the same lines.
+///
+/// gemini-cli takes one file: the first it finds walking up from the session's folder to
+/// the root, the user's own last. A model list belongs to the machine, not to any folder, so
+/// only the user's own file counts here; a folder with a `.env` of its own reads its own.
+fn user_env(home: &Path, trust: Option<bool>) -> UserEnv {
+    let read = |path: &Path| -> Option<std::collections::BTreeMap<String, String>> {
+        Some(dotenvy::from_path_iter(path).ok()?.filter_map(Result::ok).collect())
+    };
+    let trusted = || {
+        [home.join(".gemini/.env"), home.join(".env")]
+            .iter()
+            .find_map(|path| read(path))
+            .unwrap_or_default()
+    };
+    let untrusted = || {
+        let mut vars = read(&home.join(".env")).unwrap_or_default();
+        vars.retain(|name, _| UNTRUSTED.contains(&name.as_str()));
+        vars
+    };
+    match trust {
+        Some(true) => UserEnv {
+            vars: trusted(),
+            unsure: Vec::new(),
+        },
+        Some(false) => UserEnv {
+            vars: untrusted(),
+            unsure: Vec::new(),
+        },
+        None => {
+            let given = trusted();
+            UserEnv {
+                vars: untrusted(),
+                unsure: [GEMINI_BASE_URL, VERTEX_BASE_URL]
+                    .into_iter()
+                    .filter(|name| given.contains_key(*name))
+                    .collect(),
+            }
+        }
+    }
+}
+
+/// The keys an untrusted folder takes from a `.env` file (`AUTH_ENV_VAR_WHITELIST`).
+const UNTRUSTED: [&str; 5] = [
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_PROJECT_ID",
+    "GOOGLE_CLOUD_LOCATION",
+];
+
 /// Whether Gemini has what its auth type `auth` needs, as the environment `env` holds it;
 /// `oauth` says whether `oauth_creds.json` is there.
 fn signed_in(
@@ -255,5 +344,37 @@ mod tests {
         );
         assert_eq!(road(Some("gateway"), &[]), Value::Null);
         assert_eq!(road(None, &[]), Value::Null);
+        // The user's own `.env` files, as a trusted, an untrusted and a per-folder trust
+        // reads them.
+        let home = std::env::temp_dir().join(format!("gemini-env-{}", std::process::id()));
+        std::fs::create_dir_all(home.join(".gemini")).unwrap();
+        std::fs::write(
+            home.join(".gemini/.env"),
+            "# the gateway\nGEMINI_API_KEY=k\nexport GOOGLE_GEMINI_BASE_URL=\"https://openrouter.ai/api\" # OpenRouter\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".env"),
+            "GEMINI_API_KEY='other'\nGOOGLE_GEMINI_BASE_URL=https://llm.example.com\n",
+        )
+        .unwrap();
+        let from_file = |trust: Option<bool>| {
+            let user = user_env(&home, trust);
+            let vars: Vec<(&str, &str)> = user
+                .vars
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect();
+            (road(None, &vars), user.unsure)
+        };
+        assert_eq!(from_file(Some(true)), (Value::from("third_party"), Vec::new()));
+        assert_eq!(from_file(Some(false)), (Value::from("maker"), Vec::new()));
+        assert_eq!(
+            from_file(None),
+            (Value::from("maker"), vec!["GOOGLE_GEMINI_BASE_URL"])
+        );
+        std::fs::remove_file(home.join(".gemini/.env")).unwrap();
+        assert_eq!(from_file(Some(true)), (Value::from("configured"), Vec::new()));
+        std::fs::remove_dir_all(&home).unwrap();
     }
 }
