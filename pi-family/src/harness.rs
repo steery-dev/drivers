@@ -409,12 +409,113 @@ fn absolute(path: PathBuf) -> Result<PathBuf, String> {
 /// real.
 pub const OMP_CONFIG: [&str; 2] = ["config.yml", "config.yaml"];
 
-/// A YAML text as JSON, its merge keys (`<<: *anchor`) applied; none where it does not parse
-/// or holds a key JSON has no form for.
+/// A YAML text as JSON, read as omp's own parser (`Bun.YAML.parse`) reads it: a key given
+/// twice keeps its last value, a key that is no string (`8080:`) is its text, and merge keys
+/// (`<<: *anchor`) give what the map does not give itself. None where it does not parse.
 pub fn yaml(text: &str) -> Option<serde_json::Value> {
-    let mut yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).ok()?;
-    yaml.apply_merge().ok()?;
-    serde_yaml_ng::from_value(yaml).ok()
+    use serde::Deserialize as _;
+    Loose::deserialize(serde_yaml_ng::Deserializer::from_str(text))
+        .ok()
+        .map(|loose| loose.0)
+}
+
+/// A YAML value as [`yaml`] reads it.
+struct Loose(serde_json::Value);
+
+impl<'de> serde::Deserialize<'de> for Loose {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(LooseVisitor)
+    }
+}
+
+struct LooseVisitor;
+
+impl<'de> serde::de::Visitor<'de> for LooseVisitor {
+    type Value = Loose;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("any YAML value")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Loose, E> {
+        Ok(Loose(value.into()))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Loose, E> {
+        Ok(Loose(value.into()))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Loose, E> {
+        Ok(Loose(value.into()))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Loose, E> {
+        Ok(Loose(serde_json::Number::from_f64(value).map_or(
+            serde_json::Value::Null,
+            serde_json::Value::Number,
+        )))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Loose, E> {
+        Ok(Loose(value.into()))
+    }
+
+    fn visit_unit<E>(self) -> Result<Loose, E> {
+        Ok(Loose(serde_json::Value::Null))
+    }
+
+    fn visit_none<E>(self) -> Result<Loose, E> {
+        Ok(Loose(serde_json::Value::Null))
+    }
+
+    fn visit_some<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Loose, D::Error> {
+        serde::Deserialize::deserialize(deserializer)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Loose, A::Error> {
+        let mut items = Vec::new();
+        while let Some(Loose(item)) = seq.next_element()? {
+            items.push(item);
+        }
+        Ok(Loose(items.into()))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Loose, A::Error> {
+        let mut own = serde_json::Map::new();
+        let mut merged = Vec::new();
+        while let Some((Loose(key), Loose(value))) = map.next_entry()? {
+            let key = match key {
+                serde_json::Value::String(key) => key,
+                other => other.to_string(),
+            };
+            match (key.as_str(), value) {
+                ("<<", serde_json::Value::Object(from)) => merged.push(from),
+                ("<<", serde_json::Value::Array(froms)) => {
+                    merged.extend(froms.into_iter().filter_map(|from| match from {
+                        serde_json::Value::Object(from) => Some(from),
+                        _ => None,
+                    }))
+                }
+                (_, value) => {
+                    own.insert(key, value);
+                }
+            }
+        }
+        // The map's own keys first, then each merged map in its order.
+        for from in merged {
+            for (key, value) in from {
+                own.entry(key).or_insert(value);
+            }
+        }
+        Ok(Loose(own.into()))
+    }
+
+    /// A tagged value (`!env HOME`) is its value.
+    fn visit_enum<A: serde::de::EnumAccess<'de>>(self, data: A) -> Result<Loose, A::Error> {
+        use serde::de::VariantAccess as _;
+        let (_, variant): (Loose, _) = data.variant()?;
+        variant.newtype_variant()
+    }
 }
 
 /// omp's `config.yml` in its agent folder `root` ([`OMP_CONFIG`]); none where there is none

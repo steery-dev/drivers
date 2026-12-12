@@ -25,7 +25,7 @@ use super::mcp::{last, settings, system};
 
 /// `models` for Gemini in its root `root`: `no-binary` where Gemini is not here, refused
 /// with why where `gemini models list` gave no list. Each model says whose road its auth type
-/// is ([`access`]).
+/// is ([`access`]), as the environment and the user's own `.env` file give it ([`user_env`]).
 pub async fn list(root: &Path) -> Result<Models, Error> {
     let binary = super::binary()
         .ok_or_else(|| Error::refused(steery_sdk::refusal::Word::NoBinary, "gemini is not installed here"))?;
@@ -47,12 +47,18 @@ pub async fn list(root: &Path) -> Result<Models, Error> {
         let model = models.remove(at);
         models.insert(0, model);
     }
-    let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let process = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let home = root.parent().unwrap_or(root);
+    let user = user_env(home, trust(&scopes, &process));
+    let env = |name: &str| process(name).or_else(|| user.vars.get(name).cloned());
     let auth = auth(
         last(&scopes, "/security/auth/selectedType").and_then(Value::as_str),
         &env,
     );
-    let access = access(auth);
+    let access = match user.unsure.iter().any(|&name| process(name).is_none()) {
+        true => None,
+        false => access(auth, &env),
+    };
     for model in &mut models {
         model.access = access;
     }
@@ -64,6 +70,8 @@ pub async fn list(root: &Path) -> Result<Models, Error> {
             root.join("settings.json"),
             system,
             root.join("oauth_creds.json"),
+            root.join(".env"),
+            home.join(".env"),
         ],
         signed_in: signed_in(auth, &env, root.join("oauth_creds.json").is_file()),
         signed_in_at: None,
@@ -125,7 +133,8 @@ fn models(out: &str) -> Result<Vec<Model>, String> {
 }
 
 /// The auth type Gemini signs in with: `selected` from the settings, else the type the
-/// environment `env` picks; none where neither picks one.
+/// environment `env` picks, in Gemini's order (`getAuthTypeFromEnv`, gemini-cli
+/// `core/src/core/contentGenerator.ts`); none where neither picks one.
 fn auth<'a>(selected: Option<&'a str>, env: &dyn Fn(&str) -> Option<String>) -> Option<&'a str> {
     let on = |name: &str| env(name).as_deref() == Some("true");
     selected.or_else(|| {
@@ -133,25 +142,120 @@ fn auth<'a>(selected: Option<&'a str>, env: &dyn Fn(&str) -> Option<String>) -> 
             Some("oauth-personal")
         } else if on("GOOGLE_GENAI_USE_VERTEXAI") {
             Some("vertex-ai")
+        } else if env(GEMINI_BASE_URL).is_some() {
+            Some("gateway")
         } else if env("GEMINI_API_KEY").is_some() {
             Some("gemini-api-key")
+        } else if on("CLOUD_SHELL") || on("GEMINI_CLI_USE_COMPUTE_ADC") {
+            Some("compute-default-credentials")
         } else {
             None
         }
     })
 }
 
-/// Whose road Gemini reaches its models, every one Google's, by with the auth type `auth`:
-/// each of Google's own (a Google sign-in, a Gemini API key, Vertex AI, Cloud Shell, the
-/// machine's Google Cloud credentials) is the maker's own. None for any other type (a
-/// gateway) and where none is picked.
-fn access(auth: Option<&str>) -> Option<Access> {
+/// The variable that gives Gemini's API, a gateway included, another address.
+const GEMINI_BASE_URL: &str = "GOOGLE_GEMINI_BASE_URL";
+/// The variable that gives Vertex AI another address.
+const VERTEX_BASE_URL: &str = "GOOGLE_VERTEX_BASE_URL";
+
+/// Whose road Gemini reaches its models, every one Google's, by with the auth type `auth`.
+/// A Gemini API key, Vertex AI and a gateway go to the address the environment `env` gives
+/// ([`GEMINI_BASE_URL`], for Vertex AI [`VERTEX_BASE_URL`]) where it gives one, whose that
+/// is ([`steery_driver_common::access::at`]); else Google's own, as a Google sign-in, Cloud
+/// Shell and the machine's Google Cloud credentials always are. None for a gateway with no
+/// address, any other type, and where none is picked.
+fn access(auth: Option<&str>, env: &dyn Fn(&str) -> Option<String>) -> Option<Access> {
+    let address = |name: &str| env(name).map(|url| steery_driver_common::access::at(&url, true));
     match auth? {
-        "oauth-personal" | "gemini-api-key" | "vertex-ai" | "cloud-shell"
-        | "compute-default-credentials" => Some(Access::Maker),
+        "gemini-api-key" => address(GEMINI_BASE_URL).unwrap_or(Some(Access::Maker)),
+        "vertex-ai" => address(VERTEX_BASE_URL).unwrap_or(Some(Access::Maker)),
+        "gateway" => address(GEMINI_BASE_URL).flatten(),
+        "oauth-personal" | "cloud-shell" | "compute-default-credentials" => Some(Access::Maker),
         _ => None,
     }
 }
+
+/// Whether Gemini trusts the folder it runs in, where that is the same in every folder:
+/// `GEMINI_RESTRICTED_MODE` or `GEMINI_CLI_TRUST_WORKSPACE` in the environment `env`, else
+/// folder trust turned off in the settings `scopes` (on by default). None where it trusts
+/// each folder as the person said for that folder (gemini-cli `core/src/utils/trust.ts`).
+fn trust(scopes: &[&Value], env: &dyn Fn(&str) -> Option<String>) -> Option<bool> {
+    let is = |name: &str, value: &str| env(name).as_deref() == Some(value);
+    if is("GEMINI_RESTRICTED_MODE", "true") || is("GEMINI_CLI_TRUST_WORKSPACE", "false") {
+        Some(false)
+    } else if is("GEMINI_CLI_TRUST_WORKSPACE", "true")
+        || last(scopes, "/security/folderTrust/enabled") == Some(&Value::Bool(false))
+    {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// The variables Gemini takes from a `.env` file of its user, below its environment.
+struct UserEnv {
+    vars: std::collections::BTreeMap<String, String>,
+    /// The base URL variables that a trusted folder takes from the user's file and an
+    /// untrusted one does not: where trust is per folder, whose road the models are on hangs
+    /// on the folder.
+    unsure: Vec<&'static str>,
+}
+
+/// The variables of the user's own `.env` file in Gemini's home `home`, as gemini-cli
+/// (`cli/src/config/settings.ts`, `findEnvFile` and `loadEnvironment`) loads them: a trusted
+/// folder takes the first of `.gemini/.env` and `.env` whole; an untrusted one takes `.env`
+/// alone, and from it only the keys of [`UNTRUSTED`]. Gemini parses the file with Node's
+/// `dotenv`; `dotenvy` reads the same lines.
+///
+/// gemini-cli takes one file: the first it finds walking up from the session's folder to
+/// the root, the user's own last. A model list belongs to the machine, not to any folder, so
+/// only the user's own file counts here; a folder with a `.env` of its own reads its own.
+fn user_env(home: &Path, trust: Option<bool>) -> UserEnv {
+    let read = |path: &Path| -> Option<std::collections::BTreeMap<String, String>> {
+        Some(dotenvy::from_path_iter(path).ok()?.filter_map(Result::ok).collect())
+    };
+    let trusted = || {
+        [home.join(".gemini/.env"), home.join(".env")]
+            .iter()
+            .find_map(|path| read(path))
+            .unwrap_or_default()
+    };
+    let untrusted = || {
+        let mut vars = read(&home.join(".env")).unwrap_or_default();
+        vars.retain(|name, _| UNTRUSTED.contains(&name.as_str()));
+        vars
+    };
+    match trust {
+        Some(true) => UserEnv {
+            vars: trusted(),
+            unsure: Vec::new(),
+        },
+        Some(false) => UserEnv {
+            vars: untrusted(),
+            unsure: Vec::new(),
+        },
+        None => {
+            let given = trusted();
+            UserEnv {
+                vars: untrusted(),
+                unsure: [GEMINI_BASE_URL, VERTEX_BASE_URL]
+                    .into_iter()
+                    .filter(|name| given.contains_key(*name))
+                    .collect(),
+            }
+        }
+    }
+}
+
+/// The keys an untrusted folder takes from a `.env` file (`AUTH_ENV_VAR_WHITELIST`).
+const UNTRUSTED: [&str; 5] = [
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_PROJECT_ID",
+    "GOOGLE_CLOUD_LOCATION",
+];
 
 /// Whether Gemini has what its auth type `auth` needs, as the environment `env` holds it;
 /// `oauth` says whether `oauth_creds.json` is there.
@@ -200,5 +304,77 @@ mod tests {
         assert_eq!(models.models[0].label.as_deref(), Some("Auto"));
         assert_ne!(models.signed_in, Some(true));
         assert!(models.watch.contains(&root.join("oauth_creds.json")));
+    }
+
+    /// Whose road Gemini's models are on, as its auth type and the environment say: Google's
+    /// own by default, the address a base URL gives where one is set (a gateway the
+    /// person's own, OpenRouter another company's), and none for a gateway with no address.
+    #[test]
+    fn the_road_follows_the_base_url() {
+        let road = |selected: Option<&str>, vars: &[(&str, &str)]| {
+            let env = |name: &str| {
+                vars.iter()
+                    .find(|(var, _)| *var == name)
+                    .map(|(_, value)| (*value).to_owned())
+            };
+            serde_json::to_value(access(auth(selected, &env), &env)).unwrap()
+        };
+        assert_eq!(road(Some("oauth-personal"), &[]), "maker");
+        assert_eq!(road(None, &[("GEMINI_API_KEY", "k")]), "maker");
+        assert_eq!(
+            road(
+                None,
+                &[("GOOGLE_GEMINI_BASE_URL", "https://llm.example.com/gemini")]
+            ),
+            "configured"
+        );
+        assert_eq!(
+            road(
+                Some("gemini-api-key"),
+                &[("GOOGLE_GEMINI_BASE_URL", "https://openrouter.ai/api")]
+            ),
+            "third_party"
+        );
+        assert_eq!(
+            road(
+                Some("vertex-ai"),
+                &[("GOOGLE_VERTEX_BASE_URL", "https://us-aiplatform.googleapis.com")]
+            ),
+            "maker"
+        );
+        assert_eq!(road(Some("gateway"), &[]), Value::Null);
+        assert_eq!(road(None, &[]), Value::Null);
+        // The user's own `.env` files, as a trusted, an untrusted and a per-folder trust
+        // reads them.
+        let home = std::env::temp_dir().join(format!("gemini-env-{}", std::process::id()));
+        std::fs::create_dir_all(home.join(".gemini")).unwrap();
+        std::fs::write(
+            home.join(".gemini/.env"),
+            "# the gateway\nGEMINI_API_KEY=k\nexport GOOGLE_GEMINI_BASE_URL=\"https://openrouter.ai/api\" # OpenRouter\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".env"),
+            "GEMINI_API_KEY='other'\nGOOGLE_GEMINI_BASE_URL=https://llm.example.com\n",
+        )
+        .unwrap();
+        let from_file = |trust: Option<bool>| {
+            let user = user_env(&home, trust);
+            let vars: Vec<(&str, &str)> = user
+                .vars
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect();
+            (road(None, &vars), user.unsure)
+        };
+        assert_eq!(from_file(Some(true)), (Value::from("third_party"), Vec::new()));
+        assert_eq!(from_file(Some(false)), (Value::from("maker"), Vec::new()));
+        assert_eq!(
+            from_file(None),
+            (Value::from("maker"), vec!["GOOGLE_GEMINI_BASE_URL"])
+        );
+        std::fs::remove_file(home.join(".gemini/.env")).unwrap();
+        assert_eq!(from_file(Some(true)), (Value::from("configured"), Vec::new()));
+        std::fs::remove_dir_all(&home).unwrap();
     }
 }
