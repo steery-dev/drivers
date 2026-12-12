@@ -2,8 +2,9 @@
 //! release it says it is.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
+
+use steery_sdk::start::{Command, Stdio};
 
 /// How long a probe — `--version` — has to answer before nothing is claimed of it.
 pub const PROBE: Duration = Duration::from_secs(5);
@@ -273,13 +274,27 @@ pub fn others_note(
 /// `binary`, started by the driver for something that writes no conversation: a release,
 /// a model catalog, a listing, a stop. `STEERY_STARTED` says so to Steery's plugin, which
 /// then stays out (PROTOCOL.md §3.3). It reads nothing, its errors go nowhere, and it is
-/// killed once its handle is dropped, so a probe given up on never outlives it.
-pub fn helper(binary: &Path) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new(binary);
+/// killed once its handle is dropped, so a probe given up on never outlives it. It starts
+/// through `steery_sdk::start`, so it gets only its own pipes, never one that another start
+/// of the driver made at the same moment.
+pub fn helper(binary: &Path) -> Command {
+    let mut command = Command::new(binary);
     command
         .env("STEERY_STARTED", format!("{}:nothing", std::process::id()))
         .stdin(Stdio::null())
         .stderr(Stdio::null())
+        .kill_on_drop(true);
+    command
+}
+
+/// [`helper`] for a sign-in on a terminal of the driver's ([`crate::login::Login`]). That
+/// terminal must become the sign-in's controlling terminal, which `posix_spawn` cannot give,
+/// so it starts as Rust's own start does, with `login_tty` after the fork. It runs only while
+/// its person signs in.
+pub fn terminal_helper(binary: &Path) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(binary);
+    command
+        .env("STEERY_STARTED", format!("{}:nothing", std::process::id()))
         .kill_on_drop(true);
     command
 }
@@ -292,7 +307,7 @@ pub async fn version(binary: &Path) -> Option<String> {
         helper(binary)
             .arg("--version")
             .stdout(Stdio::piped())
-            .output(),
+            .output_async(),
     )
     .await
     .ok()?
@@ -319,22 +334,19 @@ pub struct Answer {
 /// `command` (a [`helper`], its arguments given) run to its end within [`PROBE`], its
 /// standard output and error read. Why it gave no answer, in a few words, where it did not
 /// start or did not end in time, in which case it is killed.
-pub async fn ask(command: tokio::process::Command) -> Result<Answer, String> {
+pub async fn ask(command: Command) -> Result<Answer, String> {
     ask_within(command, PROBE).await
 }
 
 /// Like [`ask`], for a command that may take up to `within`: one that asks a service over the
 /// network, such as a usage report.
-pub async fn ask_within(
-    mut command: tokio::process::Command,
-    within: Duration,
-) -> Result<Answer, String> {
+pub async fn ask_within(mut command: Command, within: Duration) -> Result<Answer, String> {
     let output = tokio::time::timeout(
         within,
         command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output(),
+            .output_async(),
     )
     .await
     .map_err(|_| format!("did not answer within {} s", within.as_secs()))?

@@ -233,13 +233,13 @@ async fn worktree(harness: Harness, home: &Path, cwd: &Path) -> Result<Option<Pa
 
 /// What `git` said on standard output where it succeeded, else on standard error.
 async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = tokio::process::Command::new("git")
+    let out = steery_sdk::start::Command::new("git")
         .arg("-C")
         .arg(dir)
         .args(args)
-        .stdin(std::process::Stdio::null())
+        .stdin(steery_sdk::start::Stdio::null())
         .kill_on_drop(true)
-        .output()
+        .output_async()
         .await
         .map_err(|e| format!("cannot run git: {e}"))?;
     let said = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_owned();

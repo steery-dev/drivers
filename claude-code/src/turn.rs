@@ -428,14 +428,14 @@ async fn follow(
         .filter(|(name, _)| name.starts_with(STEERY))
         .map(|(name, value)| (name, Value::String(value)))
         .collect();
-    let mut command = tokio::process::Command::new(&turn.binary);
+    let mut command = steery_sdk::start::Command::new(&turn.binary);
     for name in env.keys() {
         command.env_remove(name);
     }
     if turn.bare.is_some() {
         env.extend(BARE_ENV.map(|(name, value)| (name.to_owned(), Value::from(value))));
     }
-    command.stdin(std::process::Stdio::null());
+    command.stdin(steery_sdk::start::Stdio::null());
     command.args(turn.launching(bypass, kept.is_some())?);
     // The key is read through the helper where `ANTHROPIC_API_KEY` is set and one of these
     // holds ([`through_helper`]): a company's gateway (`ANTHROPIC_BASE_URL`,
@@ -485,9 +485,9 @@ async fn follow(
     let launch = command
         .arg("--")
         .arg(words)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .output()
+        .stdout(steery_sdk::start::Stdio::piped())
+        .stderr(steery_sdk::start::Stdio::piped())
+        .output_async()
         .await
         .map_err(|e| format!("starting {}: {e}", turn.binary.display()))?;
     let said = format!(

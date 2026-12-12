@@ -11,13 +11,13 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use steery_sdk::start::{AsyncChild, Command, Stdio};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Join, Lines};
-use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::net::unix::pipe::{Receiver, Sender};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -63,7 +63,7 @@ pub(crate) const CLOSED_WITHIN: Duration = Duration::from_secs(10);
 
 /// A running `codex app-server`, initialized.
 pub(crate) struct AppServer {
-    child: Child,
+    child: AsyncChild,
     wire: Wire,
     next: u64,
     /// Notifications read while waiting on a response, for a loop that waits on more:
@@ -83,28 +83,28 @@ pub(crate) struct AppServer {
 /// app-server proxy` carries over its standard input and output.
 enum Wire {
     Lines {
-        input: ChildStdin,
-        output: Lines<BufReader<ChildStdout>>,
+        input: Sender,
+        output: Lines<BufReader<Receiver>>,
     },
-    Socket(Box<WebSocketStream<Join<ChildStdout, ChildStdin>>>),
+    Socket(Box<WebSocketStream<Join<Receiver, Sender>>>),
 }
 
 impl AppServer {
     /// Start `command app-server` and initialize it. `command` carries the binary and the
     /// environment the caller wants ([`crate::home::helper`] for a look that writes no
     /// conversation); its standard input and output are taken here.
-    pub(crate) async fn open(command: tokio::process::Command, echo: bool) -> Result<Self, Failed> {
+    pub(crate) async fn open(command: Command, echo: bool) -> Result<Self, Failed> {
         Self::spawn(command, false, echo).await
     }
 
     /// The app server already running for this home, reached on its control socket
     /// through `codex app-server proxy`, which finds the socket itself.
-    pub(crate) async fn running(command: tokio::process::Command) -> Result<Self, Failed> {
+    pub(crate) async fn running(command: Command) -> Result<Self, Failed> {
         Self::spawn(command, true, false).await
     }
 
     async fn spawn(
-        mut command: tokio::process::Command,
+        mut command: Command,
         socket: bool,
         echo: bool,
     ) -> Result<Self, Failed> {
@@ -116,7 +116,7 @@ impl AppServer {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
-            .spawn()?;
+            .spawn_async()?;
         let input = child.stdin.take().ok_or(Failed::Ended)?;
         let output = child.stdout.take().ok_or(Failed::Ended)?;
         let wire = match socket {

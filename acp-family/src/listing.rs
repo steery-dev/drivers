@@ -7,14 +7,14 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::Path;
-use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use steery_sdk::wire::harness::Model;
+use steery_sdk::start::{Command, Stdio};
 use steery_sdk::{Error, refusal};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{ChildStdin, ChildStdout};
+use tokio::net::unix::pipe::{Receiver as ChildStdout, Sender as ChildStdin};
 
 /// How long a harness's ACP server has to open the session that lists its models.
 const WITHIN: Duration = Duration::from_secs(30);
@@ -103,7 +103,7 @@ async fn opened(server: &Server<'_>) -> Result<Opened, Error> {
         std::process::id()
     ));
     std::fs::create_dir_all(&cwd).map_err(failed)?;
-    let mut child = tokio::process::Command::new(server.binary)
+    let mut child = Command::new(server.binary)
         .arg("acp")
         .envs(server.env.iter().copied())
         .current_dir(&cwd)
@@ -111,7 +111,7 @@ async fn opened(server: &Server<'_>) -> Result<Opened, Error> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
-        .spawn()
+        .spawn_async()
         .map_err(failed)?;
     let mut stdin = child
         .stdin

@@ -57,10 +57,10 @@ pub async fn said(binary: &Path, args: &[&str], within: Duration) -> Result<Outp
     let mut command = steery_driver_common::program::helper(binary);
     command
         .args(args)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stdout(steery_sdk::start::Stdio::piped())
+        .stderr(steery_sdk::start::Stdio::piped());
     let child = command
-        .spawn()
+        .spawn_async()
         .map_err(|e| format!("starting {}: {e}", binary.display()))?;
     let mut out = tokio::time::timeout(within, child.wait_with_output())
         .await

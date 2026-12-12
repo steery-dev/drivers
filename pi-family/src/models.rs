@@ -208,8 +208,8 @@ async fn said(binary: &Path, args: &[&str], within: Duration) -> Result<Vec<u8>,
         within,
         helper(binary)
             .args(args)
-            .stdout(std::process::Stdio::piped())
-            .output(),
+            .stdout(steery_sdk::start::Stdio::piped())
+            .output_async(),
     )
     .await
     .map_err(|_| {
@@ -483,9 +483,9 @@ async fn pi_catalog(binary: &Path, within: Duration) -> Result<Vec<Value>, Strin
             "--approve",
         ])
         .current_dir(&folder.0)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
+        .stdin(steery_sdk::start::Stdio::piped())
+        .stdout(steery_sdk::start::Stdio::piped())
+        .spawn_async()
         .map_err(|e| format!("pi --mode rpc: {e}"))?;
     let asked = async {
         let mut stdin = child.stdin.take().ok_or("pi did not take the input")?;

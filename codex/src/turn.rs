@@ -15,10 +15,10 @@
 //! `HEAD`.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use steery_sdk::start::{Command, Stdio};
 use steery_sdk::wire::harness::HEARD;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -110,11 +110,11 @@ pub async fn run(asked: Asked) -> Result<(), String> {
     let cwd =
         std::env::current_dir().map_err(|e| format!("cannot read where the turn runs: {e}"))?;
     let place = match asked.worktree && asked.act != "continue" {
-        true => made(&cwd)?,
+        true => made(&cwd).await?,
         false => None,
     };
     let place = place.as_deref().unwrap_or(&cwd);
-    let mut command = tokio::process::Command::new(&asked.codex);
+    let mut command = Command::new(&asked.codex);
     command.stderr(Stdio::null());
     let mut server = AppServer::open(command, true)
         .await
@@ -362,8 +362,8 @@ async fn config_state(
 /// A new worktree of the repository `cwd` is in, where Codex makes its own, and the folder
 /// in it that `cwd` is (the worktree itself where that folder holds nothing the repository
 /// tracks); none where `cwd` is in no repository.
-fn made(cwd: &Path) -> Result<Option<PathBuf>, String> {
-    let Some(top) = git(cwd, &["rev-parse", "--show-toplevel"]).map(PathBuf::from) else {
+async fn made(cwd: &Path) -> Result<Option<PathBuf>, String> {
+    let Some(top) = git(cwd, &["rev-parse", "--show-toplevel"]).await.map(PathBuf::from) else {
         return Ok(None);
     };
     let home = std::env::var_os("HOME")
@@ -379,6 +379,7 @@ fn made(cwd: &Path) -> Result<Option<PathBuf>, String> {
         .join(name);
     let dir_arg = dir.to_string_lossy().into_owned();
     git(&top, &["worktree", "add", "--detach", &dir_arg, "HEAD"])
+        .await
         .ok_or_else(|| format!("cannot make a worktree at {dir_arg}"))?;
     let within = cwd
         .canonicalize()
@@ -393,14 +394,15 @@ fn made(cwd: &Path) -> Result<Option<PathBuf>, String> {
 }
 
 /// What `git` said on standard output, where it succeeded.
-fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("git")
+async fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
         .arg("-C")
         .arg(dir)
         .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .output()
+        .output_async()
+        .await
         .ok()?;
     out.status
         .success()
