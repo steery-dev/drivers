@@ -17,7 +17,7 @@ use std::sync::{Mutex, OnceLock};
 
 use serde_json::Value;
 use steery_sdk::wire::{self, harness};
-use steery_sdk::{Error, Program, method, refusal, result};
+use steery_sdk::{Error, Program, method, result};
 
 use crate::Harness;
 
@@ -131,16 +131,40 @@ impl Driver {
                 )
                 .collect(),
             bare: false,
+            // `gemini --acp` names its own session: `start`'s `session_key` goes to no harness.
+            preset: false,
+            methods: steery_driver_common::capacity::methods(&[
+                method::OUTCOME,
+                method::SETUP_PLAN,
+                method::SESSIONS_LIST,
+                method::SESSIONS_LOCATE,
+                method::SESSIONS_READ,
+                method::SESSIONS_FOLD,
+                method::MCP_LIST,
+                method::HOOK_READ,
+                method::HOOK_ANSWER,
+                method::HELD,
+                method::IDLE,
+                method::CAPACITY,
+                method::START,
+                method::TURN_READ,
+                method::STOP,
+                method::RECEIPT_MARK,
+                method::RECEIPT_FIND,
+                method::TERMINAL,
+            ]),
         }
     }
 }
 
 impl Program for Driver {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_driver_common::program::protocol_track_external(
-            &params.protocol,
-            steery_driver_common::program::protocol,
-        )
+        let protocol = steery_driver_common::program::protocol_capacity(&params.protocol, |offered| {
+            steery_driver_common::program::protocol_track_external(
+                offered,
+                steery_driver_common::program::protocol,
+            )
+        })
         .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
         let root = root(&params.home);
         let _ = self.place.set(Place {
@@ -176,10 +200,7 @@ impl Program for Driver {
             method::SESSIONS_READ => result(self.store()?.read(steery_sdk::params(params)?)?),
             method::SESSIONS_FOLD => {
                 let _: harness::Fold = steery_sdk::params(params)?;
-                Err(Error::refused(
-                    refusal::SELECTION_UNSUPPORTED,
-                    "Gemini CLI's door sends no records: its chat file has them",
-                ))
+                Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "Gemini CLI's door sends no records: its chat file has them"))
             }
             method::SETUP_PLAN => {
                 let place = self.place()?;
@@ -217,11 +238,23 @@ impl Program for Driver {
                     result(hooks::answer(answer)?)
                 }
             }
-            method::MODELS => {
+            method::MODELS if !steery_driver_common::program::capacity(self.place()?.protocol) => {
                 let _: wire::Empty = steery_sdk::params(params)?;
                 let models = models::list(&self.place()?.root).await?;
                 *self.listed.lock().unwrap_or_else(|e| e.into_inner()) = models.models.clone();
                 result(models)
+            }
+            // Gemini CLI runs Google's models by Google's own ids; it names no account.
+            method::CAPACITY if steery_driver_common::program::capacity(self.place()?.protocol) => {
+                let _: wire::Empty = steery_sdk::params(params)?;
+                let models = models::list(&self.place()?.root).await?;
+                *self.listed.lock().unwrap_or_else(|e| e.into_inner()) = models.models.clone();
+                result(steery_driver_common::capacity::of_models(
+                    models,
+                    "google",
+                    |model| model.starts_with("gemini-").then(|| model.to_owned()),
+                    None,
+                ))
             }
             method::HELD => result(drive::held(self.store()?, &steery_sdk::params(params)?)?),
             method::IDLE => result(drive::idle(self.store()?, &steery_sdk::params(params)?)),
@@ -240,10 +273,15 @@ impl Program for Driver {
                     steery_sdk::params(params)?,
                 )?)
             }
-            method::TURN_READ => result(crate::turn::drive::turn_line(
-                "Gemini CLI",
-                steery_sdk::params(params)?,
-            )),
+            method::TURN_READ => {
+                let read: harness::TurnRead = steery_sdk::params(params)?;
+                let line = read.line.clone();
+                result(steery_driver_common::outcome::turn_line(
+                    self.place()?.protocol,
+                    &line,
+                    crate::turn::drive::turn_line("Gemini CLI", read),
+                ))
+            }
             method::STOP => result(crate::turn::drive::stop(
                 "Gemini CLI",
                 &steery_sdk::params(params)?,

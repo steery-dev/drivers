@@ -28,7 +28,7 @@ use serde_json::Value;
 use steery_driver_common::program::{NEEDS, WAITED};
 use steery_driver_common::signed::Known;
 use steery_sdk::wire;
-use steery_sdk::{Error, Program, method, refusal, result};
+use steery_sdk::{Error, Program, method, result};
 
 pub use harness::Harness;
 
@@ -84,7 +84,7 @@ impl Driver {
         self.place()?
             .store
             .as_ref()
-            .map_err(|why| Error::refused(refusal::REFUSED, why.clone()))
+            .map_err(|why| steery_driver_common::outcome::unclassified(why.clone()))
     }
 
     /// A runtime on an older protocol rejects a field it does not know: `events` say no
@@ -99,19 +99,24 @@ impl Driver {
         }
         Ok(())
     }
+
+    /// Whether the protocol picked asks `capacity` in place of `models` and `quota`.
+    fn capacity(&self) -> Result<bool, Error> {
+        Ok(steery_driver_common::program::capacity(self.place()?.protocol))
+    }
 }
 
 impl Program for Driver {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_driver_common::program::protocol_quota(&params.protocol, |offered| {
-            steery_driver_common::program::protocol_track_external(offered, |offered| {
-                steery_driver_common::program::protocol_call_error(
-                    offered,
-                    steery_driver_common::program::protocol_words,
-                )
+        use steery_driver_common::program as picks;
+        let protocol = picks::protocol_capacity(&params.protocol, |offered| {
+            picks::protocol_quota(offered, |offered| {
+                picks::protocol_track_external(offered, |offered| {
+                    picks::protocol_call_error(offered, picks::protocol_words)
+                })
             })
         })
-        .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
+        .ok_or_else(|| Error::invalid(picks::unspoken()))?;
         let harness = self.harness;
         let _ = self.place.set(Place {
             protocol,
@@ -238,7 +243,7 @@ impl Program for Driver {
             )),
             method::HELD => result(drive::held(self.store()?, steery_sdk::params(params)?)),
             method::IDLE => result(drive::idle(self.store()?, steery_sdk::params(params)?)),
-            method::MODELS => {
+            method::MODELS if !self.capacity()? => {
                 let _: wire::Empty = steery_sdk::params(params)?;
                 let place = self.place()?;
                 result(
@@ -247,10 +252,21 @@ impl Program for Driver {
                         .await?,
                 )
             }
-            method::QUOTA if steery_driver_common::program::quota(self.place()?.protocol) => {
+            method::QUOTA
+                if steery_driver_common::program::quota(self.place()?.protocol)
+                    && !self.capacity()? =>
+            {
                 let _: wire::Empty = steery_sdk::params(params)?;
                 result(
                     quota::read(harness, self.store()?.root(), &self.catalog, &self.refusals)
+                        .await?,
+                )
+            }
+            method::CAPACITY if self.capacity()? => {
+                let _: wire::Empty = steery_sdk::params(params)?;
+                let place = self.place()?;
+                result(
+                    quota::capacity(harness, &place.home, self.store()?.root(), &self.catalog)
                         .await?,
                 )
             }
@@ -267,7 +283,15 @@ impl Program for Driver {
                     .await?,
                 )
             }
-            method::TURN_READ => result(drive::read(harness, steery_sdk::params(params)?)),
+            method::TURN_READ => {
+                let read: wire::harness::TurnRead = steery_sdk::params(params)?;
+                let line = read.line.clone();
+                result(steery_driver_common::outcome::turn_line(
+                    self.place()?.protocol,
+                    &line,
+                    drive::read(harness, read),
+                ))
+            }
             method::RECEIPT_MARK => {
                 result(drive::mark(self.store()?, steery_sdk::params(params)?)?)
             }

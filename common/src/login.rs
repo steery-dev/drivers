@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
@@ -553,9 +553,9 @@ unsafe extern "C" {
 use libc::ptsname_r;
 
 fn gone(line: impl Into<String>) -> Error {
-    Error::refused(refusal::NOT_FOUND, line)
+    Error::refused(steery_sdk::refusal::Word::Gone, line)
 }
 
 fn refused(line: impl Into<String>) -> Error {
-    Error::refused(refusal::REFUSED, line)
+    crate::outcome::unclassified(line)
 }

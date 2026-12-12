@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use steery_driver_common::program::{PROBE, helper};
 use steery_sdk::wire::harness::{Model, Models};
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 
 use crate::listing;
 
@@ -67,11 +67,11 @@ const SIGNED_OUT: [&str; 2] = ["Please sign in", "environment variable is not se
 /// listed nothing.
 pub async fn list(home: &Path, root: &Path) -> Result<Models, Error> {
     let binary = super::binary(home)
-        .ok_or_else(|| Error::refused(refusal::NO_BINARY, "agy is not installed here"))?;
+        .ok_or_else(|| Error::refused(steery_sdk::refusal::Word::NoBinary, "agy is not installed here"))?;
     let watch = vec![root.join("settings.json")];
     if !signed_in(&binary, home)
         .await
-        .map_err(|why| Error::refused(refusal::REFUSED, why))?
+        .map_err(|why| steery_driver_common::outcome::unclassified(why))?
     {
         return Ok(Models {
             models: Vec::new(),
@@ -91,17 +91,11 @@ pub async fn list(home: &Path, root: &Path) -> Result<Models, Error> {
     .await?;
     if let Some(error) = opened.answer.get("error") {
         let said = error["message"].as_str().unwrap_or("refused");
-        return Err(Error::refused(
-            refusal::REFUSED,
-            format!("`agy acp` opened no session: {said}"),
-        ));
+        return Err(steery_driver_common::outcome::unclassified(format!("`agy acp` opened no session: {said}")));
     }
     let models = opened.models(super::drive::THINKING);
     if models.is_empty() {
-        return Err(Error::refused(
-            refusal::REFUSED,
-            "`agy acp` listed no models",
-        ));
+        return Err(steery_driver_common::outcome::unclassified("`agy acp` listed no models"));
     }
     Ok(Models {
         models,

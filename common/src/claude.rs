@@ -40,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use steery_sdk::wire::harness::{Field, Given, NeedLink, Way};
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 
 use crate::gateway::{self, Checked};
 use crate::login::{self, Login, Waiting};
@@ -429,7 +429,7 @@ fn header(given: &str) -> Result<Header, String> {
 }
 
 fn refused(line: impl Into<String>) -> Error {
-    Error::refused(refusal::REFUSED, line)
+    crate::outcome::unclassified(line)
 }
 
 #[cfg(test)]
@@ -590,13 +590,13 @@ mod tests {
             "HTTP/1.1 401 Unauthorized\r\nconnection: close\r\n\r\n{\"error\":\"Invalid API key\"}",
         );
         let asked = values(&[(GATEWAY_URL, address.as_str()), (GATEWAY_KEY, SECRET)]);
-        let Err(Error::Refused { word, line }) =
+        let Err(Error::Refused(outcome)) =
             gateway_given(&asked, HARNESS, Some(&[MARKER])).await
         else {
             panic!("a refused key was given");
         };
-        assert_eq!(word, refusal::REFUSED);
-        let line = line.expect("a line");
+        assert_eq!(outcome.word, steery_sdk::refusal::Word::Unclassified);
+        let line = outcome.evidence.line;
         assert!(
             line.contains("refused your key (HTTP 401): Invalid API key."),
             "{line}"

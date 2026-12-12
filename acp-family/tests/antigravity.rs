@@ -49,7 +49,7 @@ async fn hook_read_uses_disk_model_cache_without_spawning_agy() {
                 .await
                 .unwrap();
             let init = wire::InitializeParams {
-                protocol: vec![steery_sdk::TRACK_EXTERNAL],
+                protocol: vec![23, 24],
                 runtime: wire::Runtime {
                     release: "7.1.502".into(),
                     os: std::env::consts::OS.into(),
@@ -58,6 +58,7 @@ async fn hook_read_uses_disk_model_cache_without_spawning_agy() {
                 home,
                 config: cfg,
                 settings: Default::default(),
+                methods: None,
             };
             driver.initialize(&init).await.unwrap();
             driver

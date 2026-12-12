@@ -47,13 +47,13 @@ pub struct Drive {
 
 pub(crate) fn binary() -> Result<PathBuf, Error> {
     crate::home::binary()
-        .ok_or_else(|| Error::refused(refusal::NO_BINARY, "codex is not installed here"))
+        .ok_or_else(|| Error::refused(steery_sdk::refusal::Word::NoBinary, "codex is not installed here"))
 }
 
 fn uuid(id: &str) -> Result<(), Error> {
     uuid::Uuid::parse_str(id)
         .map(|_| ())
-        .map_err(|_| Error::refused(refusal::NOT_FOUND, format!("{id} is not a Codex thread")))
+        .map_err(|_| Error::refused(steery_sdk::refusal::Word::Gone, format!("{id} is not a Codex thread")))
 }
 
 /// The native owner of a thread now, and the turn it runs.
@@ -247,10 +247,7 @@ impl Drive {
             Act::Fork => "fork",
             Act::New => "new",
             Act::Hand => {
-                return Err(Error::refused(
-                    refusal::SELECTION_UNSUPPORTED,
-                    "Codex has no hand-over",
-                ));
+                return Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "Codex has no hand-over"));
             }
         };
         if start.act != Act::New {
@@ -266,23 +263,17 @@ impl Drive {
                 && let Some(place) = self.store.place(id)?
                 && !place.is_dir()
             {
-                return Err(Error::refused(
-                    refusal::NO_PLACE,
-                    format!(
-                        "{} is gone, and Codex can resume the conversation only there",
-                        place.display()
-                    ),
-                ));
+                return Err(Error::refused(steery_sdk::refusal::Word::NoPlace, format!(
+                    "{} is gone, and Codex can resume the conversation only there",
+                    place.display()
+                )));
             }
         }
         if !start.cwd.is_absolute() || !start.folder.is_absolute() {
             return Err(Error::invalid("the folders must be absolute paths"));
         }
         let program = std::env::current_exe().map_err(|e| {
-            Error::refused(
-                refusal::START_FAILED,
-                format!("cannot find this driver's own path: {e}"),
-            )
+            Error::refused(steery_sdk::refusal::Word::StartFailed, format!("cannot find this driver's own path: {e}"))
         })?;
         let asked = crate::turn::Asked {
             codex,
@@ -313,7 +304,7 @@ impl Drive {
     /// turn its words went into is stopped, through the window or app server that owns
     /// the thread now where the holder is a terminal Codex.
     pub async fn stop(&self, stop: Stop) -> Result<Stopped, Error> {
-        let not_stopped = |line: String| Error::refused(refusal::NOT_STOPPED, line);
+        let not_stopped = |line: String| Error::refused(steery_sdk::refusal::Word::NotStopped, line);
         let idle = Stopped {
             stopped: false,
             proof: None,
@@ -370,7 +361,7 @@ impl Drive {
             .map_err(not_stopped)?;
         let (thread, turn, after) = match halted {
             Halt::Idle => return Ok(idle),
-            Halt::Other(line) => return Err(Error::refused(refusal::OTHER_TURN, line)),
+            Halt::Other(line) => return Err(Error::refused(steery_sdk::refusal::Word::OtherTurn, line)),
             Halt::Ended {
                 thread,
                 turn,
@@ -509,12 +500,9 @@ impl Drive {
         })
         .await
         .map_err(|_| {
-            Error::refused(
-                refusal::NO_ANSWER,
-                "Codex did not list the thread's turns in time",
-            )
+            Error::refused(steery_sdk::refusal::Word::NoAnswer, "Codex did not list the thread's turns in time")
         })?
-        .map_err(|line| Error::refused(refusal::REFUSED, line))?;
+        .map_err(|line| steery_driver_common::outcome::unclassified(line))?;
         Ok(Marked {
             mark: json!({"home": home, "before": marked.0, "queue": marked.1}).to_string(),
         })
@@ -560,12 +548,9 @@ impl Drive {
         })
         .await
         .map_err(|_| {
-            Error::refused(
-                refusal::NO_ANSWER,
-                "Codex did not list the thread's turns in time",
-            )
+            Error::refused(steery_sdk::refusal::Word::NoAnswer, "Codex did not list the thread's turns in time")
         })?
-        .map_err(|line| Error::refused(refusal::REFUSED, line))?;
+        .map_err(|line| steery_driver_common::outcome::unclassified(line))?;
         let (turn, queued) = found;
         Ok(Receipt {
             found: turn.is_some(),
@@ -595,10 +580,7 @@ impl Drive {
         if say.mode == SayMode::Immediate
             && let Some(Owned::Window(Some(_)) | Owned::Queue(Some(_))) = self.owned(thread).await
         {
-            return Err(Error::refused(
-                refusal::HARNESS_BUSY,
-                "Codex runs a turn in it",
-            ));
+            return Err(steery_driver_common::outcome::busy(steery_sdk::refusal::BusyHolder::Unknown, "Codex runs a turn in it"));
         }
         let waiting = match &say.id {
             Some(id) => self.waiting(thread, &say.words, id).await,
@@ -625,7 +607,9 @@ impl Drive {
                     self.watch(thread, waiting);
                     return Ok(Said { took: true });
                 }
-                Some(Took::No(word, line)) => return Err(Error::refused(word, line)),
+                Some(Took::No(word, line)) => {
+                    return Err(Error::refused(steery_driver_common::outcome::word(word), line));
+                }
                 Some(Took::Nobody) | None => {}
             }
         }
@@ -654,11 +638,8 @@ impl Drive {
                 self.watch(thread, waiting);
                 Ok(Said { took: false })
             }
-            Some(Err(failed)) => Err(Error::refused(refusal::REFUSED, failed.to_string())),
-            None => Err(Error::refused(
-                refusal::NO_DOOR,
-                "no Codex window or app server takes words for it now",
-            )),
+            Some(Err(failed)) => Err(steery_driver_common::outcome::unclassified(failed.to_string())),
+            None => Err(Error::refused(steery_sdk::refusal::Word::NoDoor, "no Codex window or app server takes words for it now")),
         }
     }
 
@@ -741,10 +722,7 @@ impl Drive {
         let home = self.thread_home(thread)?;
         let codex = binary()?;
         let unsupported = || {
-            Error::refused(
-                refusal::SELECTION_UNSUPPORTED,
-                "only a Codex app server or window that owns the thread applies a pick",
-            )
+            Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "only a Codex app server or window that owns the thread applies a pick")
         };
         let queued = tokio::time::timeout(native::WITHIN, native::queue(&codex, &home, thread))
             .await
@@ -759,14 +737,14 @@ impl Drive {
         let result = async {
             let listed = list(&mut server)
                 .await
-                .map_err(|line| Error::refused(refusal::REFUSED, line))?;
+                .map_err(|line| steery_driver_common::outcome::unclassified(line))?;
             let read = server
                 .call(
                     "thread/read",
                     json!({"threadId": thread, "includeTurns": false}),
                 )
                 .await
-                .map_err(|e| Error::refused(refusal::REFUSED, e.to_string()))?;
+                .map_err(|e| steery_driver_common::outcome::unclassified(e.to_string()))?;
             let model = pick.model.clone().or_else(|| {
                 read.pointer("/thread/model")
                     .and_then(Value::as_str)
@@ -783,14 +761,14 @@ impl Drive {
             server
                 .call("thread/settings/update", settings)
                 .await
-                .map_err(|e| Error::refused(refusal::REFUSED, e.to_string()))?;
+                .map_err(|e| steery_driver_common::outcome::unclassified(e.to_string()))?;
             let read = server
                 .call(
                     "thread/read",
                     json!({"threadId": thread, "includeTurns": false}),
                 )
                 .await
-                .map_err(|e| Error::refused(refusal::REFUSED, e.to_string()))?;
+                .map_err(|e| steery_driver_common::outcome::unclassified(e.to_string()))?;
             Ok(Picked {
                 model: read
                     .pointer("/thread/model")
@@ -821,8 +799,8 @@ impl Drive {
             listed
         })
         .await
-        .map_err(|_| Error::refused(refusal::NO_ANSWER, "Codex did not list its models in time"))?
-        .map_err(|line| Error::refused(refusal::REFUSED, line))?;
+        .map_err(|_| Error::refused(steery_sdk::refusal::Word::NoAnswer, "Codex did not list its models in time"))?
+        .map_err(|line| steery_driver_common::outcome::unclassified(line))?;
         let kept = self.followers.picked(thread);
         let tail = self.store.latest(thread, LATEST).unwrap_or_default();
         let model = pick
@@ -905,9 +883,9 @@ impl Drive {
             };
         let listed = listed
             .map_err(|_| {
-                Error::refused(refusal::NO_ANSWER, "Codex did not list its models in time")
+                Error::refused(steery_sdk::refusal::Word::NoAnswer, "Codex did not list its models in time")
             })?
-            .map_err(|line| Error::refused(refusal::REFUSED, line))?;
+            .map_err(|line| steery_driver_common::outcome::unclassified(line))?;
         let mut watch: Vec<PathBuf> = ["config.toml", "models_cache.json"]
             .iter()
             .map(|name| root.join(name))
@@ -1033,19 +1011,13 @@ async fn list(server: &mut AppServer) -> Result<Vec<Model>, String> {
 fn offered(listed: &[Model], pick: &Pick, model: &str) -> Result<(), Error> {
     let offer = listed.iter().find(|offer| offer.model == model);
     if pick.model.is_some() && offer.is_none() {
-        return Err(Error::refused(
-            refusal::MODEL_MISSING,
-            format!("Codex does not list {model} here"),
-        ));
+        return Err(Error::refused(steery_sdk::refusal::Word::ModelMissing, format!("Codex does not list {model} here")));
     }
     if let (Some(thinking), Some(offer)) = (&pick.thinking, offer)
         && !offer.thinking.is_empty()
         && !offer.thinking.contains(thinking)
     {
-        return Err(Error::refused(
-            refusal::SELECTION_UNSUPPORTED,
-            format!("{model} does not take the effort {thinking}"),
-        ));
+        return Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, format!("{model} does not take the effort {thinking}")));
     }
     Ok(())
 }
@@ -1149,6 +1121,7 @@ pub fn turn_line(read: TurnRead) -> TurnLine {
                 refused: class_of(&line).map(str::to_owned),
                 events,
                 title,
+                ..TurnLine::default()
             }
         }
     }
@@ -1210,21 +1183,12 @@ fn ended(line: &Value) -> Option<Ended> {
     }
     let turn = line.pointer("/params/turn")?;
     Some(match turn.get("status").and_then(Value::as_str)? {
-        "completed" => Ended {
-            state: TurnState::Finished,
-            error: None,
-        },
-        "failed" => Ended {
-            state: TurnState::Failed,
-            error: turn
-                .pointer("/error/message")
-                .and_then(Value::as_str)
-                .map(crate::events::one_line),
-        },
-        "interrupted" => Ended {
-            state: TurnState::Interrupted,
-            error: None,
-        },
+        "completed" => steery_driver_common::outcome::ended(TurnState::Finished, None),
+        "failed" => steery_driver_common::outcome::ended(TurnState::Failed, turn
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .map(crate::events::one_line)),
+        "interrupted" => steery_driver_common::outcome::ended(TurnState::Interrupted, None),
         _ => return None,
     })
 }
@@ -1346,10 +1310,7 @@ async fn servers(codex: &Path, cwd: &Path, off: &[&str]) -> Result<Vec<String>, 
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         {
-            return Err(Error::refused(
-                refusal::REFUSED,
-                format!("the driver cannot disable Codex's MCP server {name:?} for one read"),
-            ));
+            return Err(steery_driver_common::outcome::unclassified(format!("the driver cannot disable Codex's MCP server {name:?} for one read")));
         }
         names.push(name.to_owned());
     }
@@ -1367,17 +1328,11 @@ async fn features(codex: &Path) -> Result<Vec<String>, Error> {
     )
     .await
     .map_err(|_| {
-        Error::refused(
-            refusal::NO_ANSWER,
-            "`codex features list` did not answer in time",
-        )
+        Error::refused(steery_sdk::refusal::Word::NoAnswer, "`codex features list` did not answer in time")
     })?
-    .map_err(|e| Error::refused(refusal::NO_BINARY, format!("codex did not start: {e}")))?;
+    .map_err(|e| Error::refused(steery_sdk::refusal::Word::NoBinary, format!("codex did not start: {e}")))?;
     if !output.status.success() {
-        return Err(Error::refused(
-            refusal::REFUSED,
-            "`codex features list` failed",
-        ));
+        return Err(steery_driver_common::outcome::unclassified("`codex features list` failed"));
     }
     Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
@@ -1414,10 +1369,7 @@ pub fn reader_read(read: ReaderRead) -> Result<Text, Error> {
         }
     }
     said.map(|text| Text { text }).ok_or_else(|| {
-        Error::refused(
-            refusal::NO_ANSWER,
-            failed.unwrap_or_else(|| "the reader gave no text that is an answer".into()),
-        )
+        Error::refused(steery_sdk::refusal::Word::NoAnswer, failed.unwrap_or_else(|| "the reader gave no text that is an answer".into()))
     })
 }
 
@@ -1557,10 +1509,10 @@ mod tests {
         let failed = r#"{"method":"turn/completed","params":{"threadId":"01a1","turn":{"id":"u","status":"failed","error":{"message":"unexpected status 401 Unauthorized"}}}}"#;
         assert_eq!(
             line(Stream::Stdout, failed, None).ended,
-            Some(Ended {
-                state: TurnState::Failed,
-                error: Some("unexpected status 401 Unauthorized".into())
-            })
+            Some(steery_driver_common::outcome::ended(
+                TurnState::Failed,
+                Some("unexpected status 401 Unauthorized".into())
+            ))
         );
         assert_eq!(
             line(Stream::Stdout, failed, None).refused,

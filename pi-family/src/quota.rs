@@ -20,8 +20,11 @@ use std::path::Path;
 use serde_json::Value;
 use steery_driver_common::program::{ask_within, helper};
 use steery_driver_common::quota::{self, Limit, Refusals, WITHIN};
+use steery_sdk::Error;
+use steery_sdk::wire::capacity::{
+    Account, AccountKind, Bucket, BucketModels, Capacity, Identity, SignedIn,
+};
 use steery_sdk::wire::harness::{Model, Quota, QuotaGroup, QuotaState, QuotaWindow};
-use steery_sdk::{Error, refusal};
 
 use crate::harness::Harness;
 use crate::models::Catalog;
@@ -44,6 +47,161 @@ pub async fn read(
     })
 }
 
+/// `capacity` (protocol 24) for `harness`, whose files are in `root`: every model `models`
+/// lists, each with its provider as vendor and its id under that provider as the vendor's id;
+/// one identity per account that `omp usage` names (its organization's id, else its own),
+/// with a bucket for each allowance whose windows it counted; and one identity with no account
+/// and no bucket for each other provider of the list. pi has no usage command, so all its
+/// identities read `unknown`. A refusal for quota is the turn's `limited` outcome, not a bucket.
+pub async fn capacity(
+    harness: Harness,
+    home: &Path,
+    root: &Path,
+    catalog: &Catalog,
+) -> Result<Capacity, Error> {
+    let binary = harness.need_binary()?;
+    let (usage, listed) = tokio::join!(usage(harness, &binary), catalog.list(harness, home, root));
+    let (usage, listed) = (usage?, listed?);
+    let identities = identities(usage.as_ref(), &listed.models);
+    Ok(Capacity {
+        models: listed
+            .models
+            .into_iter()
+            .map(|model| {
+                let provider = model.provider.clone().filter(|provider| token(provider));
+                let id = provider
+                    .as_deref()
+                    .and_then(|provider| vendor_model(provider, &model.model));
+                steery_driver_common::capacity::model(model, provider, id)
+            })
+            .collect(),
+        identities,
+        watch: listed.watch,
+    })
+}
+
+/// Whether a provider's name can be a vendor: a lowercase token.
+fn token(provider: &str) -> bool {
+    !provider.is_empty()
+        && provider
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// The id under `provider` of the model the harness spells `model` (`anthropic/claude-x`).
+fn vendor_model(provider: &str, model: &str) -> Option<String> {
+    model
+        .strip_prefix(provider)
+        .and_then(|id| id.strip_prefix('/'))
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+/// The identities of omp's usage report, and one unknown identity for each other provider of
+/// `listed`.
+fn identities(usage: Option<&Value>, listed: &[Model]) -> Vec<Identity> {
+    let mut identities: Vec<Identity> = Vec::new();
+    let rows = |key: &str| -> Vec<&Value> {
+        usage
+            .and_then(|usage| usage.get(key))
+            .and_then(Value::as_array)
+            .map(|rows| rows.iter().collect())
+            .unwrap_or_default()
+    };
+    for report in rows("reports") {
+        let Some(provider) = report
+            .get("provider")
+            .and_then(Value::as_str)
+            .filter(|provider| token(provider))
+        else {
+            continue;
+        };
+        let scopes: Vec<&Value> = report
+            .get("limits")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|limit| limit.get("scope"))
+            .collect();
+        let ids = ids_of(report.get("metadata"), &scopes);
+        identities.push(Identity {
+            vendor: provider.to_owned(),
+            account: account(provider, &ids),
+            signed_in: SignedIn::Yes,
+            signed_in_at: None,
+            buckets: from_report(report, listed)
+                .into_iter()
+                .filter_map(|group| bucket(provider, group))
+                .collect(),
+        });
+    }
+    for (key, signed_in) in [
+        ("accountsWithoutUsage", SignedIn::Yes),
+        ("disabledCredentials", SignedIn::No),
+    ] {
+        for credential in rows(key) {
+            let Some(provider) = credential
+                .get("provider")
+                .and_then(Value::as_str)
+                .filter(|provider| token(provider))
+            else {
+                continue;
+            };
+            identities.push(Identity {
+                vendor: provider.to_owned(),
+                account: account(provider, &ids_of(Some(credential), &[])),
+                signed_in,
+                signed_in_at: None,
+                buckets: Vec::new(),
+            });
+        }
+    }
+    for provider in providers(listed) {
+        if token(provider) && !identities.iter().any(|known| known.vendor == provider) {
+            identities.push(Identity {
+                vendor: provider.to_owned(),
+                account: None,
+                signed_in: SignedIn::Unknown,
+                signed_in_at: None,
+                buckets: Vec::new(),
+            });
+        }
+    }
+    identities
+}
+
+/// The account at `provider` of the first of `ids`.
+fn account(provider: &str, ids: &[(String, AccountKind)]) -> Option<Account> {
+    let ids: Vec<(&str, AccountKind)> = ids.iter().map(|(id, kind)| (id.as_str(), *kind)).collect();
+    steery_driver_common::capacity::account(provider, &ids)
+}
+
+/// A group of a usage report as a bucket, vendor first: the provider's own windows are
+/// `<provider>:shared`, spent by every model of the account; a family's are
+/// `<provider>:<family>`, spent by its models. None where it counted no window, or names no
+/// model of the provider.
+fn bucket(provider: &str, group: QuotaGroup) -> Option<Bucket> {
+    if group.windows.is_empty() {
+        return None;
+    }
+    let (name, models) = if group.group == provider {
+        (format!("{provider}:shared"), BucketModels::All)
+    } else {
+        let ids = group
+            .models
+            .iter()
+            .filter_map(|model| vendor_model(provider, model))
+            .collect();
+        (group.group, steery_driver_common::capacity::spent_by(ids)?)
+    };
+    let windows = group
+        .windows
+        .into_iter()
+        .map(steery_driver_common::capacity::window)
+        .collect();
+    Some(steery_driver_common::capacity::bucket(name, models, windows))
+}
+
 /// What `omp usage --json` printed; none for pi, which has no such command.
 async fn usage(harness: Harness, binary: &Path) -> Result<Option<Value>, Error> {
     if harness != Harness::Omp {
@@ -53,26 +211,20 @@ async fn usage(harness: Harness, binary: &Path) -> Result<Option<Value>, Error> 
     command.args(["usage", "--json"]);
     let answer = ask_within(command, WITHIN)
         .await
-        .map_err(|why| Error::refused(refusal::REFUSED, format!("omp usage {why}")))?;
+        .map_err(|why| steery_driver_common::outcome::unclassified(format!("omp usage {why}")))?;
     if answer.code != Some(0) {
-        return Err(Error::refused(
-            refusal::REFUSED,
-            format!(
-                "omp usage exited with {}: {}",
-                answer
-                    .code
-                    .map_or("a signal".to_owned(), |code| code.to_string()),
-                answer.said
-            ),
-        ));
+        return Err(steery_driver_common::outcome::unclassified(format!(
+            "omp usage exited with {}: {}",
+            answer
+                .code
+                .map_or("a signal".to_owned(), |code| code.to_string()),
+            answer.said
+        )));
     }
     serde_json::from_slice(&answer.stdout)
         .map(Some)
         .map_err(|why| {
-            Error::refused(
-                refusal::REFUSED,
-                format!("omp usage printed no JSON: {why}"),
-            )
+            steery_driver_common::outcome::unclassified(format!("omp usage printed no JSON: {why}"))
         })
 }
 
@@ -270,14 +422,22 @@ fn from_report(report: &Value, listed: &[Model]) -> Vec<QuotaGroup> {
 /// The id of the account that `row` (a report's `metadata`, or a credential) and the `scopes`
 /// of its limits name, hashed: the organization's, else the account's.
 fn account_of(row: Option<&Value>, scopes: &[&Value]) -> Option<String> {
-    let said = |key: &str| -> Vec<&str> {
+    let ids = ids_of(row, scopes);
+    quota::account(&ids.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>())
+}
+
+/// The ids that `row` and `scopes` name, most specific first: each organization's, then each
+/// account's, with what each names.
+fn ids_of(row: Option<&Value>, scopes: &[&Value]) -> Vec<(String, AccountKind)> {
+    let said = |key: &str, kind: AccountKind| -> Vec<(String, AccountKind)> {
         row.into_iter()
             .chain(scopes.iter().copied())
-            .filter_map(|from| from.get(key)?.as_str())
+            .filter_map(|from| Some((from.get(key)?.as_str()?.to_owned(), kind)))
             .collect()
     };
-    let ids: Vec<&str> = said("orgId").into_iter().chain(said("accountId")).collect();
-    quota::account(&ids)
+    let mut ids = said("orgId", AccountKind::Org);
+    ids.extend(said("accountId", AccountKind::Seat));
+    ids
 }
 
 /// One limit as a window: none where it is not counted over a span of time, or says no count.

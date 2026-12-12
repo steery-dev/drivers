@@ -144,6 +144,8 @@ impl Tail {
             model: self.model.clone(),
             thinking: self.thinking.clone(),
             error,
+            account: None,
+            vendor_model: None,
             vacant: true,
             if_unheld: true,
         })
@@ -173,6 +175,8 @@ impl Tail {
             model: self.model.clone(),
             thinking: self.thinking.clone(),
             error: None,
+            account: None,
+            vendor_model: None,
             vacant: false,
             if_unheld: false,
         }

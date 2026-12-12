@@ -49,7 +49,7 @@ async fn start(home: &Path, path: &str) -> Client {
     .await
     .unwrap();
     let offered = wire::InitializeParams {
-        protocol: vec![3, 4],
+        protocol: vec![23, 24],
         runtime: wire::Runtime {
             release: "7.0.0".into(),
             os: std::env::consts::OS.into(),
@@ -58,8 +58,9 @@ async fn start(home: &Path, path: &str) -> Client {
         home: home.to_owned(),
         config: home.join(".config/steery"),
         settings: Default::default(),
+        methods: None,
     };
-    assert_eq!(client.initialize(&offered).await.unwrap().protocol, 4);
+    assert_eq!(client.initialize(&offered).await.unwrap().protocol, 24);
     client
 }
 
@@ -123,7 +124,8 @@ async fn codex_lists_the_servers_a_conversation_loads_and_no_secret() {
         .ask::<method::McpList>(&wire::harness::McpList { cwd: None })
         .await;
     assert!(
-        matches!(&refused, Err(CallError::Refused { word, .. }) if word == "no-binary"),
+        matches!(&refused, Err(CallError::Refused(outcome))
+            if outcome.word == steery_sdk::refusal::Word::NoBinary),
         "{refused:?}"
     );
     missing.shutdown().await.unwrap();

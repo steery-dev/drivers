@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use serde_json::json;
 use steery_sdk::wire::harness::{Said, Say, SayMode};
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
+use steery_sdk::refusal::Word;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::registry;
@@ -35,22 +36,16 @@ const POST_WITHIN: Duration = Duration::from_secs(8);
 pub async fn say(store: &Store, says: &Says, say: Say) -> Result<Said, Error> {
     let dir = registry::dir(store.root());
     let live = registry::live(&dir, &say.external_id)
-        .ok_or_else(|| Error::refused(refusal::NO_DOOR, "no Claude Code session holds it now"))?;
+        .ok_or_else(|| Error::refused(steery_sdk::refusal::Word::NoDoor, "no Claude Code session holds it now"))?;
     let idle = live.status.as_deref() == Some("idle");
     if say.mode == SayMode::Immediate && !idle {
-        return Err(Error::refused(
-            refusal::HARNESS_BUSY,
-            match live.status.as_deref() {
-                Some(status) => format!("the Claude Code session in it is {status}"),
-                None => "the Claude Code session in it says nothing about a turn".to_owned(),
-            },
-        ));
+        return Err(steery_driver_common::outcome::busy(steery_sdk::refusal::BusyHolder::Unknown, match live.status.as_deref() {
+            Some(status) => format!("the Claude Code session in it is {status}"),
+            None => "the Claude Code session in it says nothing about a turn".to_owned(),
+        }));
     }
     let socket = live.socket.ok_or_else(|| {
-        Error::refused(
-            refusal::NO_DOOR,
-            "the Claude Code session in it does not accept messages",
-        )
+        Error::refused(steery_sdk::refusal::Word::NoDoor, "the Claude Code session in it does not accept messages")
     })?;
     if let Some(id) = say.id.as_deref() {
         let transcript = store.transcript(&say.external_id).ok();
@@ -63,8 +58,8 @@ pub async fn say(store: &Store, says: &Says, say: Say) -> Result<Said, Error> {
         POST_WITHIN,
     )
     .await;
-    if let (Err(Error::Refused { word, .. }), Some(id)) = (&posted, say.id.as_deref())
-        && word == refusal::NO_DOOR
+    if let (Err(Error::Refused(outcome)), Some(id)) = (&posted, say.id.as_deref())
+        && outcome.word == Word::NoDoor
     {
         says.ungive(&say.external_id, id);
     }
@@ -114,19 +109,11 @@ async fn post(
     match posted {
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err(Error::refused(
-            if written {
-                refusal::NO_ANSWER
-            } else {
-                refusal::NO_DOOR
-            },
+            if written { Word::NoAnswer } else { Word::NoDoor },
             format!("Claude Code's inbox {}: {error}", socket.display()),
         )),
         Err(_) => Err(Error::refused(
-            if written {
-                refusal::NO_ANSWER
-            } else {
-                refusal::NO_DOOR
-            },
+            if written { Word::NoAnswer } else { Word::NoDoor },
             format!(
                 "Claude Code's inbox {} did not answer in time",
                 socket.display()
@@ -154,7 +141,7 @@ mod tests {
         let outcome = post(&socket, None, &big, Duration::from_millis(50)).await;
         assert!(matches!(
             outcome,
-            Err(Error::Refused { ref word, .. }) if word == refusal::NO_ANSWER
+            Err(Error::Refused(ref outcome)) if outcome.word == Word::NoAnswer
         ));
         let gone = post(
             &dir.path().join("none.sock"),
@@ -165,7 +152,7 @@ mod tests {
         .await;
         assert!(matches!(
             gone,
-            Err(Error::Refused { ref word, .. }) if word == refusal::NO_DOOR
+            Err(Error::Refused(ref outcome)) if outcome.word == Word::NoDoor
         ));
     }
 

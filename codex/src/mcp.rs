@@ -10,22 +10,13 @@ use std::time::Duration;
 
 use serde_json::Value;
 use steery_sdk::wire::harness::{McpList, McpServer, McpServers};
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 
 /// The servers a conversation of the Codex at `codex`, whose home is `root`, loads in
 /// `asked.cwd`; asked of no folder, where no project is, at `/`.
 pub async fn list(codex: &Path, root: &Path, asked: McpList) -> Result<McpServers, Error> {
     let cwd = asked.cwd.unwrap_or_else(|| PathBuf::from("/"));
-    // `mcp/list` refuses only `no-binary` and `refused`.
-    let entries = listed(codex, Some(root), &cwd, &[])
-        .await
-        .map_err(|error| match error {
-            Error::Refused { word, line } if word == refusal::NO_ANSWER => Error::Refused {
-                word: refusal::REFUSED.into(),
-                line,
-            },
-            error => error,
-        })?;
+    let entries = listed(codex, Some(root), &cwd, &[]).await?;
     let servers = entries
         .iter()
         .filter(|server| server.get("enabled").and_then(Value::as_bool) != Some(false))
@@ -77,12 +68,9 @@ pub async fn listed(
     )
     .await
     .map_err(|_| {
-        Error::refused(
-            refusal::NO_ANSWER,
-            "`codex mcp list` did not answer in time",
-        )
+        Error::refused(steery_sdk::refusal::Word::NoAnswer, "`codex mcp list` did not answer in time")
     })?
-    .map_err(|e| Error::refused(refusal::NO_BINARY, format!("codex did not start: {e}")))?;
+    .map_err(|e| Error::refused(steery_sdk::refusal::Word::NoBinary, format!("codex did not start: {e}")))?;
     serde_json::from_slice::<Value>(&output.stdout)
         .ok()
         .filter(|_| output.status.success())
@@ -91,9 +79,6 @@ pub async fn listed(
             _ => None,
         })
         .ok_or_else(|| {
-            Error::refused(
-                refusal::REFUSED,
-                "`codex mcp list` did not list its servers",
-            )
+            steery_driver_common::outcome::unclassified("`codex mcp list` did not list its servers")
         })
 }

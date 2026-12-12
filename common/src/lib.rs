@@ -13,10 +13,12 @@
 //! that signs in to Claude as Claude Code does ([`claude`]), the last answer of a sign-in
 //! probe, kept for a plan while the probe
 //! gives none ([`signed`]), when a harness last wrote its login's credentials
-//! ([`credentials`]), and what a harness's account has left, from its own command or its last
-//! refusal for quota ([`quota`]).
+//! ([`credentials`]), what a harness's account has left, from its own command or its last
+//! refusal for quota ([`quota`]), and protocol 24's `capacity` ([`capacity`]) and typed
+//! outcomes ([`outcome`]).
 
 pub mod anthropic;
+pub mod capacity;
 pub mod claude;
 pub mod credentials;
 pub mod follow;
@@ -25,6 +27,7 @@ pub mod kernel;
 pub mod lines;
 pub mod login;
 pub mod mcp;
+pub mod outcome;
 pub mod program;
 pub mod quiet;
 pub mod quota;

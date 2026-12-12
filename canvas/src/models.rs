@@ -83,6 +83,20 @@ pub async fn models() -> Models {
     }
 }
 
+/// `capacity` (protocol 24): the plotter's model of [`models`], its vendor the family that
+/// runs it and its id the vendor's own (the canvas calls the vendor's API by it), and one
+/// identity at that vendor, signed in where the canvas reaches it. The canvas names no account
+/// and counts nothing, so the identity has no account and no bucket: it reads `unknown`.
+pub async fn capacity() -> steery_sdk::wire::capacity::Capacity {
+    let listed = models().await;
+    let vendor = listed
+        .models
+        .first()
+        .and_then(|model| model.provider.clone())
+        .unwrap_or_else(|| Family::Anthropic.provider().to_owned());
+    steery_driver_common::capacity::of_models(listed, &vendor, |model| Some(model.to_owned()), None)
+}
+
 /// `<plotter> (<sketcher> sketches)`, within Steery's 64 characters: the defaults read 45 and
 /// 42. Names too long for it leave the plotter alone, cut to fit.
 fn label(plotter: &str, sketcher: &str) -> String {

@@ -27,7 +27,7 @@ use steery_driver_common::login::{self, Login, Waiting};
 use steery_driver_common::program::terminal_helper;
 use steery_driver_common::{anthropic, claude, gateway};
 use steery_sdk::wire::harness::{Field, Give, Given, Need, NeedLink, Way};
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 
 use crate::{Harness, omp_gateway};
 
@@ -352,11 +352,11 @@ fn unprinted(running: &Login) -> Error {
 }
 
 fn gone(line: impl Into<String>) -> Error {
-    Error::refused(refusal::NOT_FOUND, line)
+    Error::refused(steery_sdk::refusal::Word::Gone, line)
 }
 
 fn refused(line: impl Into<String>) -> Error {
-    Error::refused(refusal::REFUSED, line)
+    steery_driver_common::outcome::unclassified(line)
 }
 
 #[cfg(test)]
@@ -485,21 +485,21 @@ mod tests {
             "HTTP/1.1 401 Unauthorized\r\nconnection: close\r\n\r\n{\"error\":\"Invalid API key\"}",
         );
         let give = give_of(gateway::WAY, &[("url", &address), ("key", SECRET)]);
-        let Err(Error::Refused { word, line }) = SignIns::default()
+        let Err(Error::Refused(outcome)) = SignIns::default()
             .give(Harness::Omp, give.clone(), true)
             .await
         else {
             panic!("a refused key was given");
         };
-        assert_eq!(word, refusal::REFUSED);
-        let line = line.expect("a line");
+        assert_eq!(outcome.word, steery_sdk::refusal::Word::Unclassified);
+        let line = outcome.evidence.line;
         assert!(line.contains("refused your key (HTTP 401): Invalid API key."), "{line}");
         assert!(!line.contains(SECRET), "{line}");
-        let Err(Error::Refused { word, .. }) = SignIns::default().give(Harness::Pi, give, true).await
+        let Err(Error::Refused(outcome)) = SignIns::default().give(Harness::Pi, give, true).await
         else {
             panic!("pi took a gateway");
         };
-        assert_eq!(word, refusal::NOT_FOUND);
+        assert_eq!(outcome.word, steery_sdk::refusal::Word::Gone);
     }
 
     /// The API key sets its variable. In omp, from protocol 15, it unsets the gateway it

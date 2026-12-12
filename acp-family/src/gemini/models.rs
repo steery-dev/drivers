@@ -19,7 +19,7 @@ use std::path::Path;
 use serde_json::Value;
 use steery_driver_common::program::{PROBE, helper};
 use steery_sdk::wire::harness::{Model, Models};
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 
 use super::mcp::{last, settings, system};
 
@@ -27,10 +27,10 @@ use super::mcp::{last, settings, system};
 /// with why where `gemini models list` gave no list.
 pub async fn list(root: &Path) -> Result<Models, Error> {
     let binary = super::binary()
-        .ok_or_else(|| Error::refused(refusal::NO_BINARY, "gemini is not installed here"))?;
+        .ok_or_else(|| Error::refused(steery_sdk::refusal::Word::NoBinary, "gemini is not installed here"))?;
     let out = printed(&binary, root)
         .await
-        .map_err(|why| Error::refused(refusal::REFUSED, why))?;
+        .map_err(|why| steery_driver_common::outcome::unclassified(why))?;
     let (system, defaults) = system();
     let scopes = [
         settings(&defaults),
@@ -38,7 +38,7 @@ pub async fn list(root: &Path) -> Result<Models, Error> {
         settings(&system),
     ];
     let scopes: Vec<&Value> = scopes.iter().collect();
-    let mut models = models(&out).map_err(|why| Error::refused(refusal::REFUSED, why))?;
+    let mut models = models(&out).map_err(|why| steery_driver_common::outcome::unclassified(why))?;
     // The model the settings name is Gemini's default; else the first it lists, `auto`.
     if let Some(chosen) = last(&scopes, "/model/name").and_then(Value::as_str)
         && let Some(at) = models.iter().position(|model| model.model == chosen)

@@ -25,7 +25,7 @@ use steery_driver_common::quiet::{Memo, Quiet, Stamp};
 use steery_sdk::wire::harness::{
     Event, Events, List, Listed, Locate, Located, Read, Session, SubAgent,
 };
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 
 use crate::events::{self, Place, State, stamped, text};
 use crate::tail::Tail;
@@ -250,22 +250,16 @@ impl Store {
         let filed = family_in(&threads, &locate.external_id)?;
         let head = &newest(filed).head;
         if head.sub_agent() || headless(head) {
-            return Err(Error::refused(
-                refusal::NOT_FOUND,
-                format!(
-                    "{} is not a conversation that a person is in",
-                    locate.external_id
-                ),
-            ));
+            return Err(Error::refused(steery_sdk::refusal::Word::Gone, format!(
+                "{} is not a conversation that a person is in",
+                locate.external_id
+            )));
         }
         let mut session = session(&locate.external_id, filed).ok_or_else(|| {
-            Error::refused(
-                refusal::REFUSED,
-                format!(
-                    "more than one rollout of {} is equally current",
-                    locate.external_id
-                ),
-            )
+            steery_driver_common::outcome::unclassified(format!(
+                "more than one rollout of {} is equally current",
+                locate.external_id
+            ))
         })?;
         session.sub_agents = threads
             .by_id
@@ -360,10 +354,7 @@ impl Store {
         if let Some(agent) = &read.sub_agent {
             let head = &newest(&filed).head;
             if head.session_id.as_deref() != Some(read.external_id.as_str()) {
-                return Err(Error::refused(
-                    refusal::NOT_FOUND,
-                    format!("Codex has no sub-agent {agent} in {}", read.external_id),
-                ));
+                return Err(Error::refused(steery_sdk::refusal::Word::Gone, format!("Codex has no sub-agent {agent} in {}", read.external_id)));
             }
         }
         let mut stood = Vec::new();
@@ -448,10 +439,7 @@ impl Store {
             .map(|(_, filed)| filed)
             .collect();
         if filed.is_empty() {
-            return Err(Error::refused(
-                refusal::NOT_FOUND,
-                format!("Codex has no conversation {id} here"),
-            ));
+            return Err(Error::refused(steery_sdk::refusal::Word::Gone, format!("Codex has no conversation {id} here")));
         }
         Ok(filed)
     }
@@ -462,10 +450,7 @@ impl Store {
         if !equally_current(&filed) {
             Ok(newest(&filed).file.clone())
         } else {
-            Err(Error::refused(
-                refusal::REFUSED,
-                format!("more than one rollout of {id} is equally current"),
-            ))
+            Err(steery_driver_common::outcome::unclassified(format!("more than one rollout of {id} is equally current")))
         }
     }
 
@@ -703,10 +688,7 @@ fn family_in<'a>(threads: &'a Threads, id: &str) -> Result<&'a [Filed], Error> {
         .map(Vec::as_slice)
         .filter(|filed| !filed.is_empty())
         .ok_or_else(|| {
-            Error::refused(
-                refusal::NOT_FOUND,
-                format!("Codex has no conversation {id} here"),
-            )
+            Error::refused(steery_sdk::refusal::Word::Gone, format!("Codex has no conversation {id} here"))
         })
 }
 
@@ -1083,10 +1065,7 @@ fn read_from(
                             &mut events,
                         )
                         .map_err(|line| {
-                            Error::refused(
-                                refusal::REFUSED,
-                                format!("{}: {line}", segment.file.display()),
-                            )
+                            steery_driver_common::outcome::unclassified(format!("{}: {line}", segment.file.display()))
                         })?;
                 }
             }
@@ -1157,10 +1136,7 @@ fn answer(
 }
 
 fn unreadable(file: &Path) -> Error {
-    Error::refused(
-        refusal::REFUSED,
-        format!("the driver cannot read {}", file.display()),
-    )
+    steery_driver_common::outcome::unclassified(format!("the driver cannot read {}", file.display()))
 }
 
 /// The whole records read, each with where it starts, and where the read stopped.

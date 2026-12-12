@@ -27,7 +27,7 @@ use std::sync::OnceLock;
 
 use serde_json::Value;
 use steery_sdk::wire::{self, harness};
-use steery_sdk::{Error, Program, method, refusal, result};
+use steery_sdk::{Error, Program, method, result};
 
 /// The canvas's mark: a pencil with a band near its end, one SVG path's `d` in a 24 by 24
 /// box, filled with the even-odd rule.
@@ -104,11 +104,11 @@ impl Canvas {
 
 impl Program for Canvas {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_driver_common::program::protocol_call_error(
-            &params.protocol,
-            steery_driver_common::program::protocol_signed_in_at,
-        )
-        .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
+        use steery_driver_common::program as picks;
+        let protocol = picks::protocol_capacity(&params.protocol, |offered| {
+            picks::protocol_call_error(offered, picks::protocol_signed_in_at)
+        })
+        .ok_or_else(|| Error::invalid(picks::unspoken()))?;
         let protocol = *self.protocol.get_or_init(|| protocol);
         let _ = self.home.set(params.home.clone());
         Ok(wire::Initialized {
@@ -162,13 +162,23 @@ impl Program for Canvas {
             method::SESSIONS_FOLD => {
                 result(sessions::fold(&self.root()?, steery_sdk::params(params)?)?)
             }
-            method::MCP_LIST => Err(Error::refused(
-                refusal::SELECTION_UNSUPPORTED,
-                "the canvas has no MCP client",
-            )),
-            method::MODELS => result(models::models().await),
+            method::MCP_LIST => Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "the canvas has no MCP client")),
+            method::MODELS if !steery_driver_common::program::capacity(self.protocol()?) => {
+                result(models::models().await)
+            }
+            method::CAPACITY if steery_driver_common::program::capacity(self.protocol()?) => {
+                let _: wire::Empty = steery_sdk::params(params)?;
+                result(models::capacity().await)
+            }
             method::START => result(drive::start(&self.root()?, steery_sdk::params(params)?)?),
-            method::TURN_READ => result(drive::read(&steery_sdk::params(params)?)),
+            method::TURN_READ => {
+                let read: harness::TurnRead = steery_sdk::params(params)?;
+                result(steery_driver_common::outcome::turn_line(
+                    self.protocol()?,
+                    &read.line,
+                    drive::read(&read),
+                ))
+            }
             method::HELD => result(drive::held(&self.root()?, steery_sdk::params(params)?)?),
             method::IDLE => result(drive::idle(&self.root()?, steery_sdk::params(params)?)?),
             method::STOP => result(drive::stop(&steery_sdk::params(params)?).await?),
@@ -233,5 +243,26 @@ fn info() -> wire::HarnessInfo {
         },
         hooks: Vec::new(),
         bare: false,
+        // A new session takes `start`'s `session_key` as its id (`drive::start`).
+        preset: true,
+        // The canvas loads no MCP server, so it declares no `mcp/list`.
+        methods: steery_driver_common::capacity::methods(&[
+            method::OUTCOME,
+            method::SETUP_PLAN,
+            method::NEEDS_GIVE,
+            method::SESSIONS_LIST,
+            method::SESSIONS_LOCATE,
+            method::SESSIONS_READ,
+            method::SESSIONS_FOLD,
+            method::HELD,
+            method::IDLE,
+            method::CAPACITY,
+            method::START,
+            method::TURN_READ,
+            method::STOP,
+            method::RECEIPT_MARK,
+            method::RECEIPT_FIND,
+            method::TERMINAL,
+        ]),
     }
 }

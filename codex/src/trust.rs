@@ -16,7 +16,7 @@ use std::path::Path;
 
 use serde_json::{Map, Value, json};
 use steery_sdk::wire::harness::{Give, Given, Need, Way};
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 
 use crate::appserver::AppServer;
 
@@ -69,27 +69,18 @@ pub async fn give(
     let listed = crate::setup::listed_hooks(binary, root)
         .await
         .map_err(|why| {
-            Error::refused(
-                refusal::REFUSED,
-                format!("Codex did not list its hooks: {why}"),
-            )
+            steery_driver_common::outcome::unclassified(format!("Codex did not list its hooks: {why}"))
         })?;
     let hook = match hook {
         Some(hook) => hook.to_owned(),
         None => crate::setup::written_hook(&listed)
             .map_err(|why| {
-                Error::refused(
-                    refusal::REFUSED,
-                    format!("{why}. Ask again after the next plan."),
-                )
+                steery_driver_common::outcome::unclassified(format!("{why}. Ask again after the next plan."))
             })?
             .ok_or_else(|| gone("Codex lists no hook of Steery's here"))?,
     };
     let hooks = crate::setup::steery_hooks_in(&listed, root, &hook).map_err(|why| {
-        Error::refused(
-            refusal::REFUSED,
-            format!("Codex did not list its hooks: {why}"),
-        )
+        steery_driver_common::outcome::unclassified(format!("Codex did not list its hooks: {why}"))
     })?;
     if hooks.untrusted.is_empty() {
         return Err(gone("Codex runs every Steery hook already"));
@@ -103,7 +94,7 @@ pub async fn give(
     command.env("CODEX_HOME", root);
     let mut server = AppServer::open(command, false)
         .await
-        .map_err(|e| Error::refused(refusal::REFUSED, e.to_string()))?;
+        .map_err(|e| steery_driver_common::outcome::unclassified(e.to_string()))?;
     let written = server
         .call(
             "config/batchWrite",
@@ -115,10 +106,7 @@ pub async fn give(
         .await;
     server.close().await;
     written.map_err(|e| {
-        Error::refused(
-            refusal::REFUSED,
-            format!("Codex did not keep the trust: {e}"),
-        )
+        steery_driver_common::outcome::unclassified(format!("Codex did not keep the trust: {e}"))
     })?;
     Ok(Given::Done {
         line: format!(
@@ -131,5 +119,5 @@ pub async fn give(
 }
 
 fn gone(line: impl Into<String>) -> Error {
-    Error::refused(refusal::NOT_FOUND, line)
+    Error::refused(steery_sdk::refusal::Word::Gone, line)
 }

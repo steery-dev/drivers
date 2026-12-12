@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use steery_driver_common::program::{executable, on_path};
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 
 /// The variable that moves the canvas's folder.
 const CANVAS_HOME: &str = "CANVAS_HOME";
@@ -75,10 +75,7 @@ fn named_file(root: &Path, id: &str) -> Option<PathBuf> {
 }
 
 fn not_found(id: &str) -> Error {
-    Error::refused(
-        refusal::NOT_FOUND,
-        format!("no canvas session here has the id {id}"),
-    )
+    Error::refused(steery_sdk::refusal::Word::Gone, format!("no canvas session here has the id {id}"))
 }
 
 /// The file that holds the pid of the turn that holds the session `id`.

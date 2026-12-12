@@ -183,6 +183,33 @@ impl Harness {
             },
             hooks: self.hooks(protocol),
             bare: steery_driver_common::program::bare(protocol),
+            // Neither harness takes a conversation id it is given: `start`'s `session_key`
+            // goes to no harness.
+            preset: false,
+            // `stop`, `say` and `pick` are the plugin door's, which the runtime speaks itself.
+            methods: {
+                use steery_sdk::method;
+                steery_driver_common::capacity::methods(&[
+                    method::OUTCOME,
+                    method::SETUP_PLAN,
+                    method::NEEDS_GIVE,
+                    method::SESSIONS_LIST,
+                    method::SESSIONS_LOCATE,
+                    method::SESSIONS_READ,
+                    method::SESSIONS_FOLD,
+                    method::MCP_LIST,
+                    method::HOOK_READ,
+                    method::HELD,
+                    method::IDLE,
+                    method::CAPACITY,
+                    method::START,
+                    method::TURN_READ,
+                    method::RECEIPT_MARK,
+                    method::RECEIPT_FIND,
+                    method::READER,
+                    method::TERMINAL,
+                ])
+            },
         }
     }
 
@@ -361,7 +388,7 @@ impl Harness {
     pub fn need_binary(self) -> Result<PathBuf, steery_sdk::Error> {
         self.binary().ok_or_else(|| {
             steery_sdk::Error::refused(
-                steery_sdk::refusal::NO_BINARY,
+                steery_sdk::refusal::Word::NoBinary,
                 format!("{} is not installed here", self.id()),
             )
         })

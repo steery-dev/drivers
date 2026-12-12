@@ -16,7 +16,7 @@ use steery_sdk::wire::harness::{
     self, Holder, HolderStop, LiveCall, LiveEnded, LiveSettled, LiveState, LiveTurn, Model, Said,
     Say, SayMode, SessionChanged, Stop, Stopped,
 };
-use steery_sdk::{Error, Notifier, method, refusal};
+use steery_sdk::{Error, Notifier, method};
 
 use super::door::{self, Window};
 use super::{events, models, store::Store};
@@ -125,7 +125,7 @@ impl Live {
         let door = self
             .door(store, &say.external_id)
             .await
-            .map_err(|why| Error::refused(refusal::NO_DOOR, why))?;
+            .map_err(|why| Error::refused(steery_sdk::refusal::Word::NoDoor, why))?;
         let (running, pending) = {
             let fold = lock(&door.fold);
             (fold.running, fold.pending)
@@ -136,10 +136,7 @@ impl Live {
             SayMode::Steer | SayMode::Queue => WHEN_IDLE,
             SayMode::Immediate => {
                 if running || pending {
-                    return Err(Error::refused(
-                        refusal::HARNESS_BUSY,
-                        "Antigravity runs a turn in this conversation",
-                    ));
+                    return Err(steery_driver_common::outcome::busy(steery_sdk::refusal::BusyHolder::Unknown, "Antigravity runs a turn in this conversation"));
                 }
                 WHEN_IDLE
             }
@@ -182,10 +179,7 @@ impl Live {
         }
         if let Some(say) = &stop.say {
             if !says.contains(say) {
-                return Err(Error::refused(
-                    refusal::OTHER_TURN,
-                    "the turn that runs did not take these words",
-                ));
+                return Err(Error::refused(steery_sdk::refusal::Word::OtherTurn, "the turn that runs did not take these words"));
             }
         } else if token.is_some() && *token != now {
             return Ok(not_stopped("the turn it named ended; another runs"));
@@ -497,6 +491,8 @@ impl Fold {
             ended: self.ended.iter().cloned().collect(),
             dialog: None,
             settled: self.settled.iter().cloned().collect(),
+            account: None,
+            vendor_model: None,
         }
     }
 }
@@ -509,7 +505,7 @@ fn not_stopped(why: &str) -> Stopped {
 }
 
 fn no_answer(why: String) -> Error {
-    Error::refused(refusal::NO_ANSWER, why)
+    Error::refused(steery_sdk::refusal::Word::NoAnswer, why)
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {

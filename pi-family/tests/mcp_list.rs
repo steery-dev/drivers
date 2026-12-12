@@ -30,7 +30,7 @@ async fn start(binary: &str, home: &Path) -> Client {
     .await
     .unwrap();
     let offered = wire::InitializeParams {
-        protocol: vec![3, 4],
+        protocol: vec![23, 24],
         runtime: wire::Runtime {
             release: "7.0.0".into(),
             os: std::env::consts::OS.into(),
@@ -39,8 +39,9 @@ async fn start(binary: &str, home: &Path) -> Client {
         home: home.to_owned(),
         config: home.join(".config/steery"),
         settings: Default::default(),
+        methods: None,
     };
-    assert_eq!(client.initialize(&offered).await.unwrap().protocol, 4);
+    assert_eq!(client.initialize(&offered).await.unwrap().protocol, 24);
     client
 }
 
