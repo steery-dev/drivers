@@ -247,12 +247,23 @@ fn merged(text: &str, provider: Option<&str>) -> Result<Option<Merged>, String> 
         }
     }
     let merged = out.concat();
-    // The block reads as a provider of `providers`, and the file still parses: no key the
-    // text above missed (a quoted `"providers"`) is given twice.
-    if crate::harness::yaml(&merged)
-        .and_then(|file| file.pointer(&format!("/providers/{PROVIDER}/baseUrl")).cloned())
-        .is_none()
-    {
+    // As omp reads it, the file gives the block as a provider and keeps every provider and
+    // key it gave before: a key the text above missed (a quoted `"providers"`) is not given
+    // twice, where the last would hide the first.
+    let after = crate::harness::yaml(&merged);
+    let kept = |file: &serde_json::Value| {
+        let keys = |file: &serde_json::Value, at: &str| -> Vec<String> {
+            file.pointer(at)
+                .and_then(serde_json::Value::as_object)
+                .map(|map| map.keys().cloned().collect())
+                .unwrap_or_default()
+        };
+        let providers = keys(file, "/providers");
+        file.pointer(&format!("/providers/{PROVIDER}/baseUrl")).is_some()
+            && keys(&own, "/providers").iter().all(|name| providers.contains(name))
+            && keys(&own, "").iter().all(|key| file.get(key).is_some())
+    };
+    if !after.as_ref().is_some_and(kept) {
         return Err("has `providers` in a form that Steery cannot add to".into());
     }
     Ok((merged != text).then_some(Merged::Write(merged)))
@@ -347,7 +358,8 @@ mod tests {
     }
 
     /// A file that has no `providers` gets them at its end; one that held only the block is
-    /// removed with it.
+    /// removed with it. A key given twice and a key that is a number, which omp reads, take
+    /// the block too.
     #[test]
     fn a_file_made_for_the_block_goes_with_it() {
         let with = merge("other: 1", Header::Bearer);
@@ -358,6 +370,8 @@ mod tests {
         let alone = merge("", Header::Bearer);
         assert_eq!(merged(&alone, None).unwrap(), Some(Merged::Remove));
         assert_eq!(merged("other: 1\n", None).unwrap(), None);
+        let loose = merge("8080: port\nother: 1\nother: 2\n", Header::Bearer);
+        assert!(loose.contains("\nproviders:\n  claude-gateway:\n"), "{loose}");
     }
 
     /// A file that Steery cannot add to is refused in one line, and not changed: a provider

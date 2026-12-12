@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use steery_driver_common::program::helper;
-use steery_sdk::wire::harness::{Access, Model, Models};
+use steery_sdk::wire::harness::{Model, Models};
 use steery_sdk::{Error, refusal};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 use tokio::sync::watch;
@@ -636,44 +636,15 @@ impl Drop for Private {
     }
 }
 
-/// The built-in providers of omp and pi that are a model maker's own service and serve that
-/// maker's models alone: Anthropic's, OpenAI's (its API, and a ChatGPT plan through Codex),
-/// Google's Gemini API and Gemini CLI sign-in, xAI's, DeepSeek's and Mistral's.
-const MAKERS: [&str; 8] = [
-    "anthropic",
-    "openai",
-    "openai-codex",
-    "google",
-    "google-gemini-cli",
-    "xai",
-    "deepseek",
-    "mistral",
-];
-
-/// The built-in providers that are Google's services serving other makers' models too: its
-/// maker's road for a model Google made, another company's for the rest.
-const GOOGLE: [&str; 2] = ["google-vertex", "google-antigravity"];
-
-/// The built-in providers that are another company's service, which resells or routes
-/// other makers' models.
-const RESELLERS: [&str; 6] = [
-    "github-copilot",
-    "cursor",
-    "openrouter",
-    "amazon-bedrock",
-    "azure-openai-responses",
-    "vercel-ai-gateway",
-];
-
 /// Says on each of `models` whose road it is on, by its provider: one with an address in the
 /// harness's models file ([`addresses`]) is whose that address is
 /// ([`steery_driver_common::access::at`]: OpenRouter's or Copilot's is another company's,
-/// a company's gateway its own); else a maker's own ([`MAKERS`]), Google's ([`GOOGLE`]) or
-/// another company's ([`RESELLERS`]). A built-in provider the person only tuned there (its
-/// models, its key) keeps its own road. None where the models file is there but does not
-/// parse, and for a provider none of these names.
+/// a company's gateway its own); else whose the built-in provider is
+/// ([`steery_driver_common::access::of_provider`]). A built-in provider the person only tuned
+/// there (its models, its key) keeps its own road. None where the models file is there but
+/// does not parse, and for a provider neither names.
 fn access(harness: Harness, root: &Path, models: &mut [Model]) {
-    use steery_driver_common::access::{at, google_made};
+    use steery_driver_common::access::{at, google_made, of_provider};
     let addresses = addresses(harness, root);
     for model in models {
         model.access = addresses.as_ref().and_then(|addresses| {
@@ -681,12 +652,7 @@ fn access(harness: Harness, root: &Path, models: &mut [Model]) {
             let google = google_made(&model.model);
             match addresses.get(provider) {
                 Some(address) => at(address, google),
-                None if MAKERS.contains(&provider) => Some(Access::Maker),
-                None if GOOGLE.contains(&provider) && google => Some(Access::Maker),
-                None if GOOGLE.contains(&provider) || RESELLERS.contains(&provider) => {
-                    Some(Access::ThirdParty)
-                }
-                None => None,
+                None => of_provider(provider, google),
             }
         });
     }
@@ -826,11 +792,13 @@ mod tests {
 
     /// omp lists only what `enabledModels` names: a selector with or without its thinking
     /// level, a bare id under every provider serving it, a glob; a list naming nothing
-    /// leaves the catalog whole. `config.yml` is YAML: a quoted key, a flow list over lines
-    /// and an alias read as omp reads them, as does a flow map of `mcp` settings. Each model
-    /// says whose road its provider is, as `models.yml` gives it an address: a gateway (also
-    /// through a merge key) the person's own, Copilot's another company's; a file that does
-    /// not parse says none.
+    /// leaves the catalog whole. `config.yml` is YAML read as omp's own parser reads it: a
+    /// quoted key, a flow list over lines, an alias, a key given twice (the last stands) and a
+    /// key that is a number, as are a flow map of `mcp` settings. Each model says whose road
+    /// its provider is, as `models.yml` gives it an address: a gateway (also through a merge
+    /// key) the person's own, Copilot's and Vercel's AI Gateway's another company's, by name
+    /// or by host; Antigravity's Gemini in any case Google's; a file that does not parse says
+    /// none.
     #[test]
     fn omp_lists_only_its_enabled_models() {
         let root = std::env::temp_dir().join(format!("omp-enabled-{}", std::process::id()));
@@ -872,8 +840,9 @@ mod tests {
         std::fs::write(
             root.join("config.yml"),
             "mine: &mine [\n  \"easycli/claude-opus-5-5:medium\", # Opus\n  easycli/claude-haiku-*\n]\n\
+             enabledModels: [nobody-here]\n\
              \"enabledModels\": *mine\n\
-             mcp: {enableProjectConfig: false, \"a: b\": 1}\n",
+             mcp: {enableProjectConfig: false, \"a: b\": 1, 8080: port}\n",
         )
         .unwrap();
         let enabled = crate::harness::omp_list(&root, "enabledModels").unwrap();
@@ -890,6 +859,10 @@ mod tests {
             crate::harness::omp_setting(&root, "mcp", "a: b").as_deref(),
             Some("1")
         );
+        assert_eq!(
+            crate::harness::omp_setting(&root, "mcp", "8080").as_deref(),
+            Some("port")
+        );
         std::fs::write(
             root.join("models.yml"),
             "providers:\n\
@@ -899,7 +872,10 @@ mod tests {
              \x20 \"steery-gemini\":\n\
              \x20   <<: *gateway\n\
              \x20   api: google-generative-ai\n\
+             \x20 copilot: {baseUrl: 'https://llm.example.com/not-this-one'}\n\
              \x20 copilot: {baseUrl: 'https://api.githubcopilot.com', api: openai-completions}\n\
+             \x20 8080: {baseUrl: 'http://localhost:8080'}\n\
+             \x20 vercel: {baseUrl: 'https://ai-gateway.vercel.sh/v1'}\n\
              \x20 anthropic:\n\
              \x20   models: [{id: claude-opus-5-5}]\n",
         )
@@ -912,6 +888,10 @@ mod tests {
             ("anthropic", "claude-opus-5-5"),
             ("google-antigravity", "gemini-4-neon"),
             ("google-antigravity", "claude-opus-5-5"),
+            ("google-antigravity", "Gemini-4-Neon"),
+            ("8080", "tiny"),
+            ("vercel", "claude-opus-5-5"),
+            ("vercel-ai-gateway", "claude-opus-5-5"),
             ("local", "tiny"),
         ]
         .map(|(provider, id)| json!({"provider": provider, "selector": format!("{provider}/{id}")}));
@@ -932,6 +912,10 @@ mod tests {
                 json!("third_party"),
                 json!("maker"),
                 json!("maker"),
+                json!("third_party"),
+                json!("maker"),
+                json!("configured"),
+                json!("third_party"),
                 json!("third_party"),
                 Value::Null
             ]
