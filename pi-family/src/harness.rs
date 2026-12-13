@@ -59,13 +59,13 @@ impl Harness {
     /// passes. omp 18.13.0 is the first that knows `--no-context-files`, which a bare turn
     /// passes ([`crate::drive`]'s `bared`); an older omp exits 2 on it before it opens a
     /// session. 18.4.12 was the first that dials Steery's door from every process, writes the
-    /// run's end the plugin reads and classifies a context overflow. pi 1.0.0 is the first
-    /// with the extension events and `registerMcpServer` the plugin needs, and knows every
-    /// flag passed.
+    /// run's end the plugin reads and classifies a context overflow. pi 1.0.4 is the first
+    /// that knows `--no-mcp`, which a bare turn and read-only reader pass so provider
+    /// extensions stay loaded while built-in MCP stays off.
     fn minimum(self) -> &'static str {
         match self {
             Self::Omp => "18.13.0",
-            Self::Pi => "1.0.0",
+            Self::Pi => "1.0.4",
         }
     }
 

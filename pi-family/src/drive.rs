@@ -291,12 +291,15 @@ fn isolated_extension(
 }
 
 /// The flags of a bare turn (`start`'s `bare`, the same for a new conversation, a fork
-/// and a continue): `system` alone as the system prompt; no rules, skills, context files
-/// or prompt templates; the shell as the only tool; and of every extension only Steery's,
-/// loaded from Steery's config folder (or `root` as fallback), so its door stays.
-/// `--steery-bare` tells Steery's plugin so: it adds no skill block, and in pi registers no
-/// MCP entry. For omp the overlay [`OMP_BARE`] is written into the turn's `folder` first; it
-/// also drops omp's extension and package discovery.
+/// and a continue): `system` alone as the system prompt; no rules, skills, context files,
+/// prompt templates or MCP servers; the shell as the only tool; and Steery's plugin so its
+/// door stays. `--steery-bare` tells Steery's plugin so: it adds no skill block, and in pi
+/// registers no MCP entry. For omp the overlay [`OMP_BARE`] is written into the turn's
+/// `folder` first; it drops omp's extension and package discovery, so Steery's plugin is
+/// passed explicitly. For pi, user extensions stay enabled because model providers may come
+/// from them (as `models` lists them), `--no-mcp` turns off built-in MCP, `--no-approve`
+/// keeps project extensions out, `--tools bash` limits active tools to bash, and
+/// [`isolated_extension`] passes `-e` only when global `extensions/steery.ts` is absent.
 fn bared(
     harness: Harness,
     root: &Path,
@@ -308,12 +311,6 @@ fn bared(
         path.into_os_string()
             .into_string()
             .map_err(|path| format!("{} is not UTF-8", PathBuf::from(path).display()))
-    };
-    let launch_ext = crate::setup::launch_extension(harness, config, true);
-    let extension = if launch_ext.exists() {
-        path(launch_ext)?
-    } else {
-        path(root.join("extensions/steery.ts"))?
     };
     // An explicit empty append keeps the person's `APPEND_SYSTEM.md` out.
     let mut flags = [
@@ -327,6 +324,12 @@ fn bared(
     .to_vec();
     match harness {
         Harness::Omp => {
+            let launch_ext = crate::setup::launch_extension(harness, config, true);
+            let extension = if launch_ext.exists() {
+                path(launch_ext)?
+            } else {
+                path(root.join("extensions/steery.ts"))?
+            };
             let overlay = folder.join(OMP_BARE_FILE);
             std::fs::write(&overlay, OMP_BARE)
                 .map_err(|e| format!("cannot write {}: {e}", overlay.display()))?;
@@ -342,23 +345,23 @@ fn bared(
             );
             flags.extend([path(overlay)?, "-e".to_owned(), extension]);
         }
-        // `--no-extensions` also drops pi's built-in MCP support, so Steery's plugin
-        // registers no MCP entry.
+        // Keep user extensions so provider extensions stay available, matching `models` and
+        // normal launches; `--no-mcp` disables built-in MCP, `--no-approve` keeps project
+        // extensions out, and `--tools bash` excludes non-bash tools.
         Harness::Pi => {
             flags.extend(
                 [
                     "--no-skills",
                     "--no-context-files",
                     "--no-prompt-templates",
-                    "--no-extensions",
+                    "--no-mcp",
                     "--no-approve",
                     "--tools",
                     "bash",
-                    "-e",
                 ]
                 .map(String::from),
             );
-            flags.push(extension);
+            flags.extend(isolated_extension(harness, root, config)?);
         }
     }
     Ok(flags)
@@ -627,8 +630,9 @@ fn planned(harness: Harness, binary: &Path, reader: Reader) -> Result<ReaderPlan
         // omp's reading tools are `read`, `grep` and `glob`.
         (Harness::Omp, ReaderTools::Read) => &["--tools=read,grep,glob"],
         (Harness::Pi, ReaderTools::None) => &["--no-tools"],
-        // pi's are `read`, `grep`, `find` and `ls`.
-        (Harness::Pi, ReaderTools::Read) => &["--tools", "read,grep,find,ls", "--no-extensions"],
+        // pi's are `read`, `grep`, `find` and `ls`. Keep extensions so provider extensions
+        // stay available, disabling built-in MCP with `--no-mcp`.
+        (Harness::Pi, ReaderTools::Read) => &["--tools", "read,grep,find,ls", "--no-mcp"],
     };
     argv.extend(shut.iter().map(|flag| (*flag).to_owned()));
     let closed: &[&str] = match harness {
@@ -831,6 +835,43 @@ mod tests {
             .is_err(),
             "a folder that is no absolute path"
         );
+        let pi = planned(Harness::Pi, Path::new("/bin/pi"), asked(ReaderTools::Read)).unwrap();
+        assert!(pi.argv.iter().any(|arg| arg == "--no-mcp"));
+        assert!(!pi.argv.iter().any(|arg| arg == "--no-extensions"));
+    }
+
+    /// A bare pi turn keeps user extensions enabled so provider extensions stay available,
+    /// disables MCP with `--no-mcp`, and passes `-e pi-loader.ts` only when global
+    /// `extensions/steery.ts` is absent.
+    #[test]
+    fn bare_pi_keeps_provider_extensions_and_disables_mcp() {
+        let dir = std::env::temp_dir().join(format!("steery-pi-bare-{}", std::process::id()));
+        let root = dir.join("agent");
+        let config = dir.join("config");
+        let folder = dir.join("turn");
+        let loader = config.join("extension/pi-loader.ts");
+        std::fs::create_dir_all(loader.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&loader, "").unwrap();
+
+        let isolated = bared(Harness::Pi, &root, &config, &folder, "chat frame").unwrap();
+        assert!(isolated.iter().any(|arg| arg == "--no-mcp"));
+        assert!(isolated.iter().any(|arg| arg == "--no-approve"));
+        assert!(isolated.iter().any(|arg| arg == "--steery-bare"));
+        assert!(!isolated.iter().any(|arg| arg == "--no-extensions"));
+        let ext = isolated.iter().position(|arg| arg == "-e").unwrap();
+        assert_eq!(isolated[ext + 1], loader.to_string_lossy());
+
+        let global = root.join("extensions/steery.ts");
+        std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+        std::fs::write(&global, "").unwrap();
+        let tracked = bared(Harness::Pi, &root, &config, &folder, "chat frame").unwrap();
+        assert!(tracked.iter().any(|arg| arg == "--no-mcp"));
+        assert!(!tracked.iter().any(|arg| arg == "--no-extensions"));
+        assert!(!tracked.iter().any(|arg| arg == "-e"));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
