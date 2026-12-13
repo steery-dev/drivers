@@ -748,7 +748,7 @@ fn canvas_takes_words_said_while_it_draws() {
             door: 1,
             entries: None,
             live: false,
-            program_status: false,
+            program_status: true,
         });
         send(say("s1", "Add a logout", false));
         send(say("s0", "A chase", true));
