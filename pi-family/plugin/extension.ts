@@ -448,6 +448,8 @@ type Context = {
   modelRegistry?: {
     find?(provider: string, id: string): Model | undefined;
     hasConfiguredAuth?(model: Model): boolean;
+    /** pi 1.0+: resolves provider auth directly; returns undefined when unconfigured. */
+    getProviderAuth?(provider: string): Promise<unknown>;
     getApiKeyAndHeaders?(model: Model): Promise<{ ok: boolean; error?: string }>;
     /**
      * Read the model files again and rebuild the catalog from them, the session, its
@@ -482,13 +484,21 @@ async function unstartable(ctx: Context): Promise<Unready | undefined> {
   const model = ctx.model;
   if (!model) return { word: "model-missing", error: `${HARNESS} has no model selected` };
   const registry = ctx.modelRegistry;
-  if (!registry?.hasConfiguredAuth || !registry.getApiKeyAndHeaders) return undefined;
+  if (!registry?.hasConfiguredAuth) return undefined;
   const signedOut = (why: string): Unready => ({
     word: "signed-out",
     error: `${HARNESS} has no credentials for ${model.provider}/${model.id}: ${why}; ${signIn(model.provider)}`,
   });
   try {
     if (registry.hasConfiguredAuth(model)) return undefined;
+    // pi's getApiKeyAndHeaders returns { ok: true } with no apiKey for unauthenticated
+    // built-in providers where compatibility authHeader is false; getProviderAuth matches
+    // AgentSession._validateModelAndAuth and returns undefined when credentials are missing.
+    if (registry.getProviderAuth) {
+      const auth = await registry.getProviderAuth(model.provider);
+      return auth ? undefined : signedOut(`No API key found for ${model.provider}`);
+    }
+    if (!registry.getApiKeyAndHeaders) return undefined;
     const auth = await registry.getApiKeyAndHeaders(model);
     return auth.ok ? undefined : signedOut(auth.error ?? "none found");
   } catch (error) {
