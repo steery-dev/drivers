@@ -1,9 +1,9 @@
 //! What the end of a conversation's transcript says it stands at now: the model and effort
 //! of its newest main-thread answer, as Claude Code wrote them on that `assistant` record
 //! (`message.model`, `effort`), how much of its context window is left, when its newest
-//! turn ended, the request it waits to try again (an `api_error` record no answer
-//! followed), the background work its calls left running and no notice told over yet, and
-//! its newest call with no result.
+//! turn ended, the request it tries again (an `api_error` record, or a second `api-request`
+//! of one request, that no answer followed), the background work its calls left running and
+//! no notice told over yet, and its newest call with no result.
 //!
 //! The context is what the newest answer's `message.usage` counted (its input, fresh and
 //! from or into a cache, and its output), or after a compaction with no answer since, what
@@ -107,7 +107,7 @@ pub struct Now {
     /// When its newest turn ended, in milliseconds, where the records read say so.
     pub ended: Option<u64>,
     /// The newest request that failed, where no answer came after it, and until when
-    /// Claude Code said it waits before it tries again.
+    /// Claude Code said it waits before it tries again, where it said.
     pub retry: Option<Retry>,
     /// When each piece of background work the main thread's calls left running began, in
     /// milliseconds where its record says, oldest first: work no notice told over yet.
@@ -119,11 +119,15 @@ pub struct Now {
     pub open: Option<String>,
 }
 
-/// A request Claude Code waits to try again, as its `api_error` record says it.
+/// A request Claude Code tries again, as its `api_error` record says it, or a second
+/// `api-request` of the request: Claude Code 2.1.317 to 2.1.346 write no `api_error` in a
+/// session a person or `--bg` runs, only each try's `api-request` (Claude Code's 11 tries
+/// against a refused proxy on aram-work-mac, 2026-12-13).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Retry {
-    /// When it tries again, in milliseconds: the record's time and its `retryInMs`.
-    pub until: u64,
+    /// When it tries again, in milliseconds: an `api_error` record's time and its
+    /// `retryInMs`. `None` once it sent the try again, which waits on its answer.
+    pub until: Option<u64>,
     pub retry: LiveRetry,
 }
 
@@ -145,6 +149,9 @@ struct Seen {
     held: Option<u64>,
     ended: Option<u64>,
     retry: Option<Retry>,
+    /// How many tries of the main thread's newest request were sent with no answer after
+    /// them (`api-request`).
+    tries: u32,
     /// The work left running, by Claude Code's id, with when its record began, oldest
     /// first.
     jobs: Vec<(String, Option<u64>)>,
@@ -168,9 +175,14 @@ impl Seen {
             self.jobs.retain(|(job, _)| *job != work);
         }
         match text(record, "type") {
-            // An answer, or Claude Code's own error in place of one, ends the wait.
-            Some("assistant") => self.retry = None,
-            Some("user") => self.results(record, at()),
+            // An answer, or Claude Code's own error in place of one, ends the wait; a
+            // person's words or a call's result begin a new request.
+            Some("assistant") => self.answered(),
+            Some("user") => {
+                self.answered();
+                self.results(record, at());
+            }
+            Some("api-request") if main_request(record) => self.tried(),
             _ => {}
         }
         if main_answer(record) {
@@ -202,6 +214,30 @@ impl Seen {
                 _ => {}
             }
         }
+    }
+
+    /// No request waits on its answer any more.
+    fn answered(&mut self) {
+        self.retry = None;
+        self.tries = 0;
+    }
+
+    /// One more try of the main thread's request: from the second on, Claude Code tries
+    /// again one that failed, and says why only where its `api_error` record did.
+    fn tried(&mut self) {
+        self.tries = self.tries.saturating_add(1);
+        if self.tries < 2 {
+            return;
+        }
+        let said = self.retry.take().map(|retry| retry.retry);
+        self.retry = Some(Retry {
+            until: None,
+            retry: LiveRetry {
+                attempt: self.tries - 1,
+                of: said.as_ref().and_then(|said| said.of),
+                error: said.and_then(|said| said.error),
+            },
+        });
     }
 
     /// The calls an answer makes: each open until its result is written. Claude Code
@@ -341,7 +377,7 @@ fn retry(record: &Value) -> Option<Retry> {
         .filter(|words| !words.is_empty())
         .map(|words| cut(&words, RETRY_WORDS - 1));
     Some(Retry {
-        until: at.saturating_add(wait),
+        until: Some(at.saturating_add(wait)),
         retry: LiveRetry {
             attempt,
             of,
@@ -451,6 +487,15 @@ pub fn used(usage: &Value) -> u64 {
     .iter()
     .filter_map(|field| usage.get(field)?.as_u64())
     .sum()
+}
+
+/// Whether an `api-request` record is a request of the conversation's own thread: Claude
+/// Code names its source `repl_main_thread` in a session a person or `--bg` runs, and `sdk`
+/// in one a program runs (`-p`). A request of any other source is a helper's, never read
+/// as a try of the conversation's.
+fn main_request(record: &Value) -> bool {
+    text(record, "querySource")
+        .is_some_and(|source| source == "sdk" || source.starts_with("repl_main_thread"))
 }
 
 /// Whether a record is an answer of the model's own in the conversation's main thread.
@@ -606,22 +651,79 @@ mod tests {
             "retryInMs":60000,"retryAttempt":1,"maxRetries":10,"timestamp":at})
     }
 
+    /// One try of a request, as Claude Code 2.1.346 writes it in a session `--bg` runs.
+    fn api_request(at: &str) -> Value {
+        json!({"type":"api-request","sessionId":"1c285587","version":"2.1.346",
+            "querySource":"repl_main_thread","timestamp":at,"params":{"model":"claude-haiku-5-5"}})
+    }
+
     #[test]
     fn a_failed_request_is_waited_on_until_an_answer_comes() {
         let failed = api_error("2026-10-15T12:59:38.774Z");
         let waiting = seen(std::slice::from_ref(&failed));
+        let said = LiveRetry {
+            attempt: 1,
+            of: Some(11),
+            error: Some("429 All 3 accounts exhausted. Retry in 60s.".into()),
+        };
         assert_eq!(
             waiting.retry,
             Some(Retry {
-                until: millis("2026-10-15T13:00:38.774Z").unwrap(),
+                until: Some(millis("2026-10-15T13:00:38.774Z").unwrap()),
+                retry: said.clone(),
+            })
+        );
+        assert_eq!(seen(&[failed.clone(), answer(json!([]))]).retry, None);
+        // Its next try sent, it waits on that try's answer, still for the try that failed.
+        let again = seen(&[
+            api_request("2026-10-15T12:59:38.700Z"),
+            failed,
+            api_request("2026-10-15T13:00:38.800Z"),
+        ]);
+        assert_eq!(
+            again.retry,
+            Some(Retry {
+                until: None,
+                retry: said
+            })
+        );
+
+        // A session `--bg` runs writes no `api_error`: its second try says the first failed.
+        let first = api_request("2026-12-13T04:46:28.569Z");
+        assert_eq!(seen(std::slice::from_ref(&first)).retry, None);
+        let mut tries = vec![
+            first,
+            api_request("2026-12-13T04:46:29.081Z"),
+            api_request("2026-12-13T04:46:30.162Z"),
+        ];
+        assert_eq!(
+            seen(&tries).retry,
+            Some(Retry {
+                until: None,
                 retry: LiveRetry {
-                    attempt: 1,
-                    of: Some(11),
-                    error: Some("429 All 3 accounts exhausted. Retry in 60s.".into()),
+                    attempt: 2,
+                    of: None,
+                    error: None,
                 },
             })
         );
-        assert_eq!(seen(&[failed, answer(json!([]))]).retry, None);
+        // A helper's request is no try of the conversation's.
+        let mut helper = api_request("2026-12-13T04:46:28.600Z");
+        helper["querySource"] = json!("compact");
+        assert_eq!(
+            seen(&[api_request("2026-12-13T04:46:28.569Z"), helper]).retry,
+            None
+        );
+        // Claude Code's own error in place of an answer ends the tries, and a person's next
+        // words begin a request of their own.
+        tries.push(json!({"type":"assistant","isSidechain":false,"isApiErrorMessage":true,
+            "apiError":"connection_failed","timestamp":"2026-12-13T04:49:27.381Z",
+            "message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text",
+                "text":"API Error: Connection refused — a firewall or proxy may be blocking it (ECONNREFUSED)"}]}}));
+        tries.push(json!({"type":"user","isSidechain":false,
+            "message":{"role":"user","content":"try again"}}));
+        tries.push(api_request("2026-12-13T04:50:00.000Z"));
+        assert_eq!(seen(&tries).retry, None);
     }
 
     #[test]

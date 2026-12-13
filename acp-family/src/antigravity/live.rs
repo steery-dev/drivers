@@ -493,6 +493,7 @@ impl Fold {
             settled: self.settled.iter().cloned().collect(),
             account: None,
             vendor_model: None,
+            statuses: Vec::new(),
         }
     }
 }

@@ -59,13 +59,13 @@ impl Harness {
     /// passes. omp 18.13.0 is the first that knows `--no-context-files`, which a bare turn
     /// passes ([`crate::drive`]'s `bared`); an older omp exits 2 on it before it opens a
     /// session. 18.4.12 was the first that dials Steery's door from every process, writes the
-    /// run's end the plugin reads and classifies a context overflow. pi 1.0.0 is the first
-    /// with the extension events and `registerMcpServer` the plugin needs, and knows every
-    /// flag passed.
+    /// run's end the plugin reads and classifies a context overflow. pi 1.0.4 is the first
+    /// that knows `--no-mcp`, which a bare turn and read-only reader pass so provider
+    /// extensions stay loaded while built-in MCP stays off.
     fn minimum(self) -> &'static str {
         match self {
             Self::Omp => "18.13.0",
-            Self::Pi => "1.0.0",
+            Self::Pi => "1.0.4",
         }
     }
 
@@ -91,15 +91,12 @@ impl Harness {
         }
     }
 
-    /// What a person does at the machine to log in, read on their phone. omp has a terminal
-    /// counterpart of `/login` (`omp login`: "Log in to a model provider (terminal
-    /// counterpart of /login)"). pi has none (its commands are `install`, `remove`,
-    /// `uninstall`, `update`, `list`, `config`, `auth`, `mcp`; `auth` prints credentials and
-    /// checks readiness), so its login is typed inside it.
+    /// What a person does at the machine to log in, read on their phone. omp has `omp login`;
+    /// pi 1.5.1+ has `pi auth login <provider>` (and `/login` inside `pi`).
     fn sign_in(self) -> &'static str {
         match self {
             Self::Omp => "run `omp login` in a terminal",
-            Self::Pi => "run `pi` in a terminal and type /login in it",
+            Self::Pi => "run `pi auth login <provider>` in a terminal, or `pi` and type /login",
         }
     }
 
@@ -216,13 +213,12 @@ impl Harness {
     /// The harness's moments under the protocol `picked`, as Steery's plugin says them over
     /// the door: `session_start` (and a fresh context after a compaction), `before_agent_start`,
     /// `tool_call`, `tool_result`, the turn's end and `session_shutdown`. The plugin adds a
-    /// paragraph beside the person's words where they arrive; in omp also a line beside a
-    /// shell command's result through `tool_call`, and a paragraph for a sub-agent's own copy
-    /// at a call's result. A turn's end is kept going through the door's `settle`, not a
-    /// moment. Neither harness cuts a paragraph: no hook says `room`.
+    /// paragraph beside the person's words where they arrive, a line beside a shell command's
+    /// result (`PreToolUse`, `Says::Calls`), and a paragraph for a sub-agent's own copy at a
+    /// call's result (`PostToolUse`, `Says::Working`). A turn's end is kept going through the
+    /// door's `settle`, not a moment. Neither harness cuts a paragraph: no hook says `room`.
     fn hooks(self, picked: u32) -> Vec<harness::Hook> {
         use harness::{HookKind as Kind, Says};
-        let omp = self == Self::Omp;
         let prompt = match steery_driver_common::program::words(picked) {
             true => vec![Says::Context],
             false => vec![Says::Context, Says::Notice],
@@ -230,16 +226,8 @@ impl Harness {
         [
             ("SessionStart", Kind::SessionStart, Vec::new()),
             ("UserPromptSubmit", Kind::Prompt, prompt),
-            (
-                "PreToolUse",
-                Kind::BeforeCall,
-                if omp { vec![Says::Calls] } else { Vec::new() },
-            ),
-            (
-                "PostToolUse",
-                Kind::AfterCall,
-                if omp { vec![Says::Working] } else { Vec::new() },
-            ),
+            ("PreToolUse", Kind::BeforeCall, vec![Says::Calls]),
+            ("PostToolUse", Kind::AfterCall, vec![Says::Working]),
             ("Stop", Kind::TurnEnd, Vec::new()),
             ("SessionEnd", Kind::SessionEnd, Vec::new()),
         ]

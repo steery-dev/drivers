@@ -744,7 +744,12 @@ fn canvas_takes_words_said_while_it_draws() {
                 throw: (!idle).then(|| "t1".into()),
             })
         };
-        send(RuntimeFrame::Welcome { door: 1, entries: None, live: false });
+        send(RuntimeFrame::Welcome {
+            door: 1,
+            entries: None,
+            live: false,
+            program_status: false,
+        });
         send(say("s1", "Add a logout", false));
         send(say("s0", "A chase", true));
         send(say("s1", "", false));
