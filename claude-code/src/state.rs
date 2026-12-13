@@ -8,11 +8,12 @@
 //! ([`crate::context`]), and a turn its transcript ended since the one running began is
 //! over, whatever the registry was seen saying in between. The says a turn took are the
 //! ones whose words went in by its end ([`crate::says`]), and a turn that took any is
-//! said settled once it is over. The transcript also says when a running turn waits to try
-//! a failed request again (`retrying`, until the wait its `api_error` record names is
-//! over), how much background work its calls left running that the process holding the
-//! session runs and no notice told over yet (`jobs`), and which call a permission prompt
-//! asks about: the newest answer's first with no result. Nothing of Claude Code's says
+//! said settled once it is over. The transcript also says when a running turn tries a
+//! failed request again (`retrying`: until the wait its `api_error` record names is over,
+//! and from a second try of the request until an answer), how much background work its
+//! calls left running that the process holding the session runs and no notice told over
+//! yet (`jobs`), and which call a permission prompt asks about: the newest answer's first
+//! with no result. Nothing of Claude Code's says
 //! what its person is typing, what is queued, or that it compacts while it does (its
 //! `compact_boundary` is written once it is done), so those stay unsaid. A session whose
 //! process is gone is said once more, with nothing running and its turn settled.
@@ -167,7 +168,7 @@ impl Followed {
         let now_at = millis_now();
         let retry = now
             .retry
-            .filter(|retry| running && retry.until > now_at)
+            .filter(|retry| running && retry.until.is_none_or(|until| until > now_at))
             .map(|retry| retry.retry);
         LiveState {
             turn: self.began.map(|began_at| LiveTurn {
