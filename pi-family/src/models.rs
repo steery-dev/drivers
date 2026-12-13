@@ -286,6 +286,7 @@ fn omp_offers(printed: &[u8]) -> Result<Vec<Model>, String> {
                 thinking,
                 cost: price(row),
                 runs: Vec::new(),
+                access: None,
             })
         })
         .collect()
@@ -648,6 +649,7 @@ fn pi_joined(rows: Option<Vec<Row>>, defined: Vec<Value>) -> Result<Vec<Model>, 
         thinking,
         cost,
         runs: Vec::new(),
+        access: None,
     };
     let mut models: Vec<Model> = rows
         .into_iter()

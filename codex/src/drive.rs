@@ -1109,6 +1109,7 @@ fn page_of(result: &Value) -> Result<Page, String> {
                 thinking,
                 cost: None,
                 runs: Vec::new(),
+                access: None,
             },
         ));
     }

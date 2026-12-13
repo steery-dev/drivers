@@ -454,6 +454,7 @@ fn dial(shared: &Shared, io: &mut Io) -> Result<Conn, String> {
             door: DOOR,
             entries,
             live,
+            ..
         }) => (entries, live),
         Ok(RuntimeFrame::Welcome { door, .. }) => {
             io.mute = true;
