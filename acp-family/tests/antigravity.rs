@@ -118,15 +118,55 @@ async fn hook_read_uses_disk_model_cache_without_spawning_agy() {
             .unwrap(),
     )
     .unwrap();
-    warm.shutdown().await.unwrap();
+    // 3. `start` on a fresh driver with disk-cached models must return a launch plan without
+    // spawning `agy` when the requested model and thinking level are in `models.json`.
+    let start_out: wire::harness::Launch = serde_json::from_value(
+        warm.call(
+            method::START,
+            json!({
+                "act": "new",
+                "cwd": home,
+                "folder": dir.join("turn"),
+                "worktree": false,
+                "model": "gemini-4-neon",
+                "thinking": "high"
+            }),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(start_out.argv.iter().any(|arg| arg == "gemini-4-neon"));
+    assert!(start_out.argv.iter().any(|arg| arg == "high"));
     let warm_moment = warm_out.moment.expect("SessionStart yields a moment");
     assert_eq!(warm_moment.external_id, "conv-1");
     assert_eq!(warm_moment.model.as_deref(), Some("gemini-4-neon"));
     assert_eq!(warm_moment.thinking.as_deref(), Some("high"));
     assert!(
         !sentinel.exists(),
-        "hook/read must never spawn agy when models.json is cached"
+        "hook/read and start must use disk-cached models without spawning agy"
     );
+    // 4. An unlisted model on an unrefreshed driver triggers a live refresh fallback.
+    let _ = warm
+        .call(
+            method::START,
+            json!({
+                "act": "new",
+                "cwd": home,
+                "folder": dir.join("turn"),
+                "worktree": false,
+                "model": "gemini-9-future",
+                "thinking": "high"
+            }),
+            Duration::from_secs(5),
+        )
+        .await;
+    assert!(
+        sentinel.exists(),
+        "unlisted model on unrefreshed driver must fall back to live model listing"
+    );
+    warm.shutdown().await.unwrap();
 
     let _ = std::fs::remove_dir_all(&dir);
 }
