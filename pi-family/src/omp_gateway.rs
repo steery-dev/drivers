@@ -41,7 +41,7 @@ pub const HEADER: &str = "STEERY_OMP_GATEWAY_HEADER";
 pub const VARIABLES: [&str; 3] = [URL, KEY, HEADER];
 
 /// The provider's name in `models.yml`: omp names its models `claude-gateway/<id>`.
-const PROVIDER: &str = "claude-gateway";
+pub(crate) const PROVIDER: &str = "claude-gateway";
 
 /// The comment lines around the block that this driver writes and removes.
 const BEGIN: &str = "# Steery: your company's Claude gateway. Steery writes and removes the lines up to the end mark.";
@@ -65,6 +65,11 @@ fn named() -> Option<(String, Header)> {
     // by hand may not, and is no gateway.
     let url = gateway::address(&value(URL)?, "omp").ok()?;
     Some((url, Header::named(&value(HEADER)?)?))
+}
+
+/// Whether the driver's environment names a valid company Claude gateway.
+pub(crate) fn is_configured() -> bool {
+    named().is_some()
 }
 
 /// Make `models.yml` in omp's agent folder `root` say what the driver's environment says:
