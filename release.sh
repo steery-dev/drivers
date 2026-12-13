@@ -25,10 +25,10 @@ done
 root=$(cd "$(dirname "$0")" && pwd)
 cd "$root"
 
-# A published release is recorded on Steery's drivers-releases train: `build` as this
-# script starts, then `shipped`, or `failed` if it stops first. The train's
-# release-of-commit then finds the first release that carries a commit. `build` and
-# `failed` take the release as `release`; `shipped` takes `version` and `commit`.
+# A published release is recorded on Steery's drivers-releases train (weave
+# `package-release`): `build` as this script starts, then `shipped`, or `fail` if it stops
+# first. Each takes the release as `version`, and the commit's URL as `commit` (`fail`: the
+# `reason`). The train's release-of-commit then finds the first release that carries a commit.
 record() {
   "${STEERY:-steery}" --workspace steery-dev weaves call --address resource/drivers-releases \
     --action "$1" --arguments "$2" "${@:3}" >/dev/null
@@ -49,20 +49,10 @@ if [[ $publish -eq 1 ]]; then
   git fetch --quiet origin
   [[ -n $(git branch -r --contains "$commit") ]] || { echo "release.sh: push $commit first" >&2; exit 1; }
   commit_url=https://github.com/steery-dev/drivers/commit/$commit
-  is_w3=0
-  "${STEERY:-steery}" --workspace steery-dev instances get --address resource/drivers-releases >/dev/null 2>&1 && is_w3=1
-  if [[ $is_w3 -eq 1 ]]; then
-    record build "{\"release\":\"$tag\",\"source\":\"$commit_url\"}"
-  else
-    record build "{\"version\":\"$tag\",\"commit\":\"$commit_url\"}"
-  fi
+  record build "{\"version\":\"$tag\",\"commit\":\"$commit_url\"}"
   published=0
   trap 'code=$?; if [[ $code -ne 0 && $published -eq 0 ]]; then
-    if [[ $is_w3 -eq 1 ]]; then
-      record failed "{\"release\":\"$tag\",\"reason\":\"release.sh exited $code while $step\"}" || true
-    else
-      record failed "{\"version\":\"$tag\",\"reason\":\"release.sh exited $code while $step\"}" || true
-    fi
+    record fail "{\"version\":\"$tag\",\"reason\":\"release.sh exited $code while $step\"}" || true
   fi' EXIT
 fi
 
