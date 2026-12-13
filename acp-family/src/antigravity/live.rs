@@ -497,6 +497,7 @@ impl Fold {
             ended: self.ended.iter().cloned().collect(),
             dialog: None,
             settled: self.settled.iter().cloned().collect(),
+            statuses: Vec::new(),
         }
     }
 }

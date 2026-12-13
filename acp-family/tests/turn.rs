@@ -520,6 +520,7 @@ async fn antigravity_kept_door_handles_config_options_mid_turn_steer_and_quota_f
         door: steery_sdk::wire::door::DOOR,
         entries: None,
         live: false,
+        program_status: true,
     })
     .unwrap();
     ws.send(Message::text(welcome)).await.unwrap();

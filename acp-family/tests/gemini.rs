@@ -397,6 +397,7 @@ async fn a_held_turn_takes_every_word_through_the_door() {
         door: steery_sdk::wire::door::DOOR,
         entries: None,
         live: false,
+        program_status: true,
     })
     .await;
 
