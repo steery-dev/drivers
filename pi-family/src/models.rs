@@ -1,10 +1,11 @@
 //! `models`: what the harness runs here, each as its `--model` takes it exactly.
 //!
 //! omp lists its catalog with `omp models --json`, only what its `enabledModels` names where
-//! it names any, its default being `modelRoles.default`
-//! in its `config.yml`. pi lists its models two ways, both needed: `pi --list-models`
-//! prints every model it has a sign-in for, in its own order, and its RPC mode's
-//! `get_available_models` says each one's thinking levels and price. pi names no default.
+//! it names any, its default being `modelRoles.default` in its `config.yml`. pi lists its
+//! models two ways, both needed: `pi --list-models` prints every model it has a sign-in for,
+//! in its own order, and its RPC mode's `get_available_models` says each one's thinking
+//! levels and price; `settings.json`'s `enabledModels` filters that scope and its
+//! `defaultProvider` / `defaultModel` places the default first.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -48,14 +49,12 @@ struct Kept {
 type Asking = watch::Receiver<Option<Result<Vec<Model>, String>>>;
 
 impl Catalog {
-    /// Ask omp for its list as the driver starts, so a `start` right after finds it. A
+    /// Ask the harness for its list as the driver starts, so a `start` right after finds it. A
     /// driver the runtime started again had none: the runtime keeps its own list and asks
-    /// only after 10 minutes, so each start with a pick ran `omp models` itself within 8 s,
+    /// only after 10 minutes, so each start with a pick ran the list itself within 8 s,
     /// which a Mac under builds missed (2026-10-15 18:10, 13.6 s; 10-14 09:30, over 25 s).
     pub fn warm(&self, harness: Harness, root: &Path) {
-        if harness == Harness::Omp {
-            drop(self.asking(harness, root, false));
-        }
+        drop(self.asking(harness, root, false));
     }
 
     /// `models`: every model the harness has a sign-in for, as it lists them, the default
@@ -91,17 +90,18 @@ impl Catalog {
     ///
     /// The ask joins one in flight, and a start that stops waiting leaves it running: a
     /// slow `omp models` killed with each start never finished, so no Retry could pass.
-    pub async fn lists(&self, root: &Path, model: &str) -> Result<bool, String> {
+    pub async fn lists(&self, harness: Harness, root: &Path, model: &str) -> Result<bool, String> {
         let named = |models: &[Model]| models.iter().any(|offer| offer.model == model);
         if self.listed().as_deref().is_some_and(named) {
             return Ok(true);
         }
-        let asked = answer(self.asking(Harness::Omp, root, false));
+        let asked = answer(self.asking(harness, root, false));
         let models = tokio::time::timeout(A_TURN_WAITS, asked)
             .await
             .map_err(|_| {
                 format!(
-                    "omp did not list its models within {} s",
+                    "{} did not list its models within {} s",
+                    harness.id(),
                     A_TURN_WAITS.as_secs()
                 )
             })??;
@@ -175,7 +175,7 @@ async fn ask(harness: Harness, root: &Path) -> Result<Vec<Model>, String> {
             let mut models =
                 omp_offers(&said(&binary, &["models", "--json"], LISTED_WITHIN).await?)?;
             if let Some(enabled) = crate::harness::omp_list(root, "enabledModels") {
-                models = omp_enabled(models, &enabled);
+                models = enabled_models(models, &enabled);
             }
             if let Some(default) = omp_default(root, &models)
                 && let Some(at) = models.iter().position(|offer| offer.model == default)
@@ -193,7 +193,19 @@ async fn ask(harness: Harness, root: &Path) -> Result<Vec<Model>, String> {
                 },
                 pi_catalog(&binary, LISTED_WITHIN),
             );
-            pi_joined(rows?, defined?)?
+            let mut models = pi_joined(rows?, defined?)?;
+            if let Some(settings) = pi_settings(root) {
+                if let Some(enabled) = pi_enabled(&settings) {
+                    models = enabled_models(models, &enabled);
+                }
+                if let Some(default) = pi_default(&settings, &models)
+                    && let Some(at) = models.iter().position(|offer| offer.model == default)
+                {
+                    let offer = models.remove(at);
+                    models.insert(0, offer);
+                }
+            }
+            models
         }
     })
 }
@@ -287,15 +299,14 @@ fn price(model: &Value) -> Option<f64> {
         .filter(|cost| cost.is_finite() && *cost >= 0.0)
 }
 
-/// Of omp's catalog, the models `enabledModels` names: omp offers only those in its picker
-/// and model cycling, while `omp models` lists every model whatever it says. An entry names
-/// models as omp's scope reads it (`resolveModelScope` in omp's code), case aside: a glob
-/// (`*`, `?`, `[…]`) those whose `provider/id` or id it matches; else the one whose selector
-/// or id it is, with or without a `:<thinking>` suffix; else, where it is exactly none,
-/// those whose id holds it (within its provider where it names one), which covers the one
-/// omp's fuzzy match picks. Entries naming nothing leave the catalog whole, as omp leaves
-/// its scope.
-fn omp_enabled(models: Vec<Model>, enabled: &[String]) -> Vec<Model> {
+/// Of a pi-family catalog, the models `enabledModels` names: both omp and pi offer only
+/// those in their picker and model cycling, while `--list-models` / `omp models` lists every
+/// model whatever it says. An entry names models as `resolveModelScope` reads it, case aside:
+/// a glob (`*`, `?`, `[…]`) those whose `provider/id` or id it matches; else the one whose
+/// selector or id it is, with or without a `:<thinking>` suffix; else, where it is exactly
+/// none, those whose id holds it (within its provider where it names one). Entries naming
+/// nothing leave the catalog whole.
+fn enabled_models(models: Vec<Model>, enabled: &[String]) -> Vec<Model> {
     let selectors: Vec<String> = models
         .iter()
         .map(|model| model.model.to_lowercase())
@@ -411,6 +422,60 @@ fn omp_default(root: &Path, models: &[Model]) -> Option<String> {
     }
     let (selector, _level) = named.rsplit_once(':')?;
     listed(selector).then(|| selector.to_owned())
+}
+
+/// pi's global `settings.json` in `root`, parsed where present.
+fn pi_settings(root: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(root.join("settings.json")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// The `enabledModels` patterns from pi's `settings.json`, where non-empty.
+fn pi_enabled(settings: &Value) -> Option<Vec<String>> {
+    let listed: Vec<String> = settings
+        .get("enabledModels")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_owned)
+        .collect();
+    (!listed.is_empty()).then_some(listed)
+}
+
+/// The model pi runs by default: `defaultProvider` + `defaultModel` in `settings.json`,
+/// where that names one it lists.
+fn pi_default(settings: &Value, models: &[Model]) -> Option<String> {
+    let model = settings
+        .get("defaultModel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    let provider = settings
+        .get("defaultProvider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let listed = |selector: &str| models.iter().any(|offer| offer.model == selector);
+    if let Some(provider) = provider {
+        let full = format!("{provider}/{model}");
+        if listed(&full) {
+            return Some(full);
+        }
+    }
+    if listed(model) {
+        return Some(model.to_owned());
+    }
+    models
+        .iter()
+        .find(|offer| {
+            offer
+                .model
+                .split_once('/')
+                .is_some_and(|(_, id)| id == model)
+        })
+        .map(|offer| offer.model.clone())
 }
 
 /// One row of `pi --list-models`: the model as `provider/model`, and whether it thinks
@@ -752,7 +817,7 @@ mod tests {
         .map(|selector| json!({"selector": selector}));
         let catalog = omp_offers(json!({"models": rows}).to_string().as_bytes()).unwrap();
         let enabled = crate::harness::omp_list(&root, "enabledModels").unwrap();
-        let kept = omp_enabled(catalog.clone(), &enabled);
+        let kept = enabled_models(catalog.clone(), &enabled);
         let names: Vec<&str> = kept.iter().map(|m| m.model.as_str()).collect();
         assert_eq!(
             names,
@@ -765,7 +830,38 @@ mod tests {
         );
         std::fs::write(root.join("config.yml"), "enabledModels: [nobody-here]\n").unwrap();
         let enabled = crate::harness::omp_list(&root, "enabledModels").unwrap();
-        assert_eq!(omp_enabled(catalog.clone(), &enabled), catalog);
+        assert_eq!(enabled_models(catalog.clone(), &enabled), catalog);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// pi honors `enabledModels`, `defaultProvider`, and `defaultModel` from `settings.json`.
+    #[test]
+    fn pi_honors_enabled_models_and_default_from_settings_json() {
+        let root = std::env::temp_dir().join(format!("pi-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("settings.json"),
+            r#"{"defaultProvider":"google","defaultModel":"gemini-4","enabledModels":["anthropic/claude-*","google/gemini-4"]}"#,
+        )
+        .unwrap();
+        let rows = [
+            "anthropic/claude-opus-5",
+            "openai/gpt-6",
+            "google/gemini-4",
+        ]
+        .map(|selector| json!({"selector": selector}));
+        let catalog = omp_offers(json!({"models": rows}).to_string().as_bytes()).unwrap();
+        let settings = pi_settings(&root).unwrap();
+        let enabled = pi_enabled(&settings).unwrap();
+        let mut kept = enabled_models(catalog, &enabled);
+        let default = pi_default(&settings, &kept).unwrap();
+        assert_eq!(default, "google/gemini-4");
+        let at = kept.iter().position(|offer| offer.model == default).unwrap();
+        let first = kept.remove(at);
+        kept.insert(0, first);
+        let names: Vec<&str> = kept.iter().map(|m| m.model.as_str()).collect();
+        assert_eq!(names, ["google/gemini-4", "anthropic/claude-opus-5"]);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

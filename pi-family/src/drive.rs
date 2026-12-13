@@ -138,15 +138,13 @@ pub async fn start(
             ));
         }
     };
-    if harness == Harness::Omp
-        && let Some(model) = &start.model
-    {
-        match catalog.lists(store.root(), model).await {
+    if let Some(model) = &start.model {
+        match catalog.lists(harness, store.root(), model).await {
             Ok(true) => {}
             Ok(false) => {
                 return Err(Error::refused(
                     refusal::MODEL_MISSING,
-                    format!("omp does not list the model {model} here"),
+                    format!("{} does not list the model {model} here", harness.id()),
                 ));
             }
             Err(why) => return Err(Error::refused(refusal::START_FAILED, why)),
