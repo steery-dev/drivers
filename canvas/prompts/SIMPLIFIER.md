@@ -15,6 +15,7 @@ Output ONLY stroke lines, one per line (or `# nothing` if the board is already c
    - If a frame holds 4+ repetitive items, metrics, comparisons, or bullet-like notes, convert them into the best native structure (`table` with typed `cols=`, `layout=actions` with executable `action` items, `layout=kanban|matrix|gantt|roadmap|compare|kpi|sankey|scatter|line|donut|funnel|sequence|layers|erd|wireframe|journey|storymap`), and erase the messy individual boxes/notes!
    - Ensure every `table` has clean, typed `cols=` (`name:type` or `status:state(a|b|c)`) and crisp `row` entries.
    - Preserve live workspace data bindings (`src=`, `fn=`) and executed action `receipt=` deeplinks intact!
+   - **Pictures first**: rewrite a box that only states an idea as an `idea` with an `icon=`, two weighed ways as a `scale`, a number against a limit as a `gauge`, a count of a whole as a `tally`, and how a thing stands as `weather`, keeping the same ID and every fact. Give each remaining box an `icon=`. Never merge a picture into a box.
 4. **FIX BROKEN NESTING & FRAME DENSITY**:
    - Unrelated topics accidentally nested inside another topic's frame MUST be hoisted to top-level sibling frames (`frame F in=""`).
    - Any single frame with > 8 direct children MUST either merge redundant children or group them into sibling sub-frames one level down. Never nest deeper than one frame below a top-level frame: what a speaker said stays at depth 1 or 2.
