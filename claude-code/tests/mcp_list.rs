@@ -31,13 +31,18 @@ async fn start_with(home: &Path, env: &[&str]) -> Client {
         .unwrap()
 }
 
-/// A port on loopback where nothing listens: bound, then let go.
+/// A port free on loopback, IPv4 and IPv6, where nothing listens: bound on both, then let go.
+/// A socket held bound with no listener does not refuse on macOS: its kernel drops the
+/// connect, which then reads `no answer`.
 fn refused_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    use std::net::TcpListener;
+    loop {
+        let v4 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = v4.local_addr().unwrap().port();
+        if TcpListener::bind(format!("[::1]:{port}")).is_ok() {
+            return port;
+        }
+    }
 }
 
 /// An HTTP server on loopback that answers each request `204`, and its port.
@@ -333,10 +338,19 @@ async fn claude_code_lists_the_servers_a_conversation_loads_and_no_secret() {
     std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink("/usr/bin/true", &claude).unwrap();
     let refused = refused_port();
+    let failed = |endpoint: String| json!({"unreached": {"why": format!("connection failed at {endpoint}")}});
     for (address, reach) in [
         (
             format!("http://127.0.0.1:{refused}/v1/proxy?token=SECRET"),
-            json!({"unreached": {"why": format!("connection refused at http://127.0.0.1:{refused}")}}),
+            failed(format!("http://127.0.0.1:{refused}")),
+        ),
+        (
+            format!("http://user:SECRET@127.0.0.1:{refused}"),
+            failed(format!("http://127.0.0.1:{refused}")),
+        ),
+        (
+            format!("HTTP://[::1]:{refused}"),
+            failed(format!("http://[::1]:{refused}")),
         ),
         (format!("http://127.0.0.1:{}", live_port()), json!("reached")),
     ] {

@@ -58,9 +58,11 @@ pub(super) fn save_cached(steery_config: &Path, models: &[Model]) {
     }
 }
 
-/// The endpoint Antigravity's turns go to, as its settings (`<root>/settings.json`) say:
-/// with `modelProvider` `gemini`, a `GEMINI_API_KEY` to the Gemini API; else its own sign-in
-/// to Google's Code Assist service. None where the settings are there but unreadable.
+/// The endpoint Antigravity's turns go to, as its settings (`<root>/settings.json`) say
+/// (Antigravity's own changelog): with `modelProvider` `gemini`, a `GEMINI_API_KEY` to
+/// `GOOGLE_GEMINI_BASE_URL`, else the Gemini API; else its own sign-in to Google's Code
+/// Assist service. None with application default credentials (`AGY_ADC_AUTH`), whose
+/// address the driver does not know, and where the settings are there but unreadable.
 pub(super) fn endpoint(root: &Path) -> Option<steery_driver_common::access::Endpoint> {
     use steery_driver_common::access::{CODE_ASSIST, GEMINI_API, endpoint};
     let provider = match std::fs::read(root.join("settings.json")) {
@@ -72,10 +74,12 @@ pub(super) fn endpoint(root: &Path) -> Option<steery_driver_common::access::Endp
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => return None,
     };
-    endpoint(match provider.as_deref() {
-        Some("gemini") => GEMINI_API,
-        _ => CODE_ASSIST,
-    })
+    let var = |name: &str| std::env::var(name).ok().filter(|value| !value.trim().is_empty());
+    match provider.as_deref() {
+        Some("gemini") => endpoint(&var("GOOGLE_GEMINI_BASE_URL").unwrap_or_else(|| GEMINI_API.to_owned())),
+        _ if var("AGY_ADC_AUTH").is_some() => None,
+        _ => endpoint(CODE_ASSIST),
+    }
 }
 
 /// What `agy models` says where there is no sign-in, and where the key its settings ask for

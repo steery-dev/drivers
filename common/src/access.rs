@@ -37,7 +37,7 @@ pub fn of_provider(provider: &str, google: bool) -> Option<Access> {
 /// road of the service in [`SERVICES`] that serves its host, else the person's own. None
 /// where `address` names no host.
 pub fn at(address: &str, google: bool) -> Option<Access> {
-    let (_, host, _) = parts(address)?;
+    let (_, host, _, _) = parts(address)?;
     Some(
         SERVICES
             .iter()
@@ -179,9 +179,13 @@ impl fmt::Display for Endpoint {
 
 /// The endpoint of `address` (`https://user@Host/v1?key=k`: `https://host:443`), its port 80
 /// for `http` and 443 for `https` where it names none; none where it has no scheme, no host,
-/// a port that is no number, or no port and another scheme.
+/// a port that is no number, or no port and another scheme; none too where its path, query
+/// or fragment holds an `@`, a sign that a user's key with a `/` in it ends the host early.
 pub fn endpoint(address: &str) -> Option<Endpoint> {
-    let (scheme, host, port) = parts(address)?;
+    let (scheme, host, port, rest) = parts(address)?;
+    if rest.contains('@') {
+        return None;
+    }
     let scheme = scheme.to_ascii_lowercase();
     let port = match port {
         Some(port) => port.parse().ok()?,
@@ -194,11 +198,12 @@ pub fn endpoint(address: &str) -> Option<Endpoint> {
     Some(Endpoint { scheme, host, port })
 }
 
-/// The scheme, the host (lowercase) and the port of `address` (`https://user@Host:8443/v1`:
-/// `https`, `host`, `8443`); none where it has no scheme or no host.
-fn parts(address: &str) -> Option<(&str, String, Option<&str>)> {
+/// The scheme, the host (lowercase), the port and what follows the host of `address`
+/// (`https://user@Host:8443/v1`: `https`, `host`, `8443`, `/v1`); none where it has no
+/// scheme or no host.
+fn parts(address: &str) -> Option<(&str, String, Option<&str>, &str)> {
     let (scheme, rest) = address.trim().split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next()?;
+    let (authority, rest) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
     let authority = authority.rsplit('@').next()?;
     let (host, port) = match authority.strip_prefix('[') {
         Some(v6) => {
@@ -211,5 +216,5 @@ fn parts(address: &str) -> Option<(&str, String, Option<&str>)> {
         },
     };
     let port = port.filter(|port| !port.is_empty());
-    (!host.is_empty()).then(|| (scheme, host.to_ascii_lowercase(), port))
+    (!host.is_empty()).then(|| (scheme, host.to_ascii_lowercase(), port, rest))
 }

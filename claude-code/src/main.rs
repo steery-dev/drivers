@@ -171,7 +171,7 @@ impl Program for ClaudeCode {
         params: &wire::InitializeParams,
         protocol: u32,
     ) -> Result<wire::Initialized, Error> {
-        let store = root(&params.home).map(|root| Arc::new(transcripts::Store::new(root)));
+        let store = steery_driver_common::claude::root(&params.home).map(|root| Arc::new(transcripts::Store::new(root)));
         let place = Place {
             protocol,
             home: params.home.clone(),
@@ -446,26 +446,6 @@ fn info(protocol: u32) -> wire::HarnessInfo {
     }
 }
 
-/// Claude Code's configuration root: `CLAUDE_CONFIG_DIR`, else `~/.claude`.
-pub(crate) fn root(home: &Path) -> Result<PathBuf, String> {
-    match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
-        Some(dir) => {
-            let dir = PathBuf::from(dir);
-            if dir.is_absolute() {
-                Ok(dir)
-            } else {
-                Err(format!("{} must be an absolute path", dir.display()))
-            }
-        }
-        None => Ok(default_root(home)),
-    }
-}
-
-/// Claude Code's configuration root where no variable moves it.
-pub(crate) fn default_root(home: &Path) -> PathBuf {
-    home.join(".claude")
-}
-
 /// Claude Code's executable: the first `claude` on `PATH`, else the one its own installer
 /// writes, `~/.local/bin/claude`, which a shell that has not read its profile since may
 /// not have on `PATH`.
@@ -478,7 +458,7 @@ pub(crate) fn binary() -> Option<PathBuf> {
 /// `~/.claude.json`, or `.claude.json` inside the folder `CLAUDE_CONFIG_DIR` moves the root
 /// to. It also keeps the account a login signed in (`oauthAccount`), so a login rewrites it.
 pub(crate) fn state_file(home: &Path, root: &Path) -> PathBuf {
-    if root == default_root(home) {
+    if root == steery_driver_common::claude::default_root(home) {
         home.join(".claude.json")
     } else {
         root.join(".claude.json")

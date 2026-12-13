@@ -648,13 +648,12 @@ impl Drop for Private {
     }
 }
 
-/// Says on each of `models` whose road it is on, by its provider: one with an address in the
-/// harness's models file ([`addresses`]) is whose that address is
-/// ([`steery_driver_common::access::at`]: OpenRouter's or Copilot's is another company's,
-/// a company's gateway its own); else whose the built-in provider is
-/// ([`steery_driver_common::access::of_provider`]). A built-in provider the person only tuned
-/// there (its models, its key) keeps its own road. None where the models file is there but
-/// does not parse, and for a provider neither names.
+/// Says on each of `models` whose road it is on, by its provider: one with an address
+/// ([`address`]) is whose that address is ([`steery_driver_common::access::at`]:
+/// OpenRouter's or Copilot's is another company's, a company's gateway its own); else whose
+/// the built-in provider is ([`steery_driver_common::access::of_provider`]). A built-in
+/// provider the person only tuned there (its models, its key) keeps its own road. None where
+/// the models file is there but does not parse, and for a provider neither names.
 fn access(addresses: Option<&Addresses>, models: &mut [Model]) {
     use steery_driver_common::access::{at, google_made, of_provider};
     for model in models {
@@ -672,10 +671,56 @@ fn access(addresses: Option<&Addresses>, models: &mut [Model]) {
 /// Each provider's address in the harness's models file, by name ([`addresses`]).
 pub type Addresses = BTreeMap<String, String>;
 
-/// The address in `addresses` that the harness sends `model`'s turns to: its provider's;
-/// none for a provider the file gives none, such as a built-in one.
+/// The built-in providers whose own address the driver knows, as omp and pi name them.
+const BUILT_IN: [(&str, &str); 4] = [
+    ("anthropic", steery_driver_common::anthropic::API),
+    ("openai", "https://api.openai.com"),
+    ("google", steery_driver_common::access::GEMINI_API),
+    ("openrouter", "https://openrouter.ai"),
+];
+
+/// The address the harness sends `model`'s turns to: its provider's in `addresses`, else a
+/// built-in provider's own ([`BUILT_IN`]); none for any other provider.
 pub fn address<'a>(addresses: &'a Addresses, model: &Model) -> Option<&'a str> {
-    addresses.get(model.provider.as_deref()?).map(String::as_str)
+    let provider = model.provider.as_deref()?;
+    addresses.get(provider).map(String::as_str).or_else(|| {
+        BUILT_IN
+            .iter()
+            .find(|(name, _)| *name == provider)
+            .map(|(_, address)| *address)
+    })
+}
+
+/// The proxy variables the harness's turns get ([`steery_driver_common::reach::proxies`]):
+/// omp's environment, else the first of its `.env` files ([`env_files`]) that sets each, as
+/// omp loads them below its environment; pi's environment alone.
+pub fn proxies(harness: Harness, home: &Path, root: &Path) -> steery_driver_common::reach::Proxies {
+    let files: Vec<BTreeMap<String, String>> = env_files(harness, home, root)
+        .iter()
+        .filter_map(|file| Some(dotenvy::from_path_iter(file).ok()?.filter_map(Result::ok).collect()))
+        .collect();
+    steery_driver_common::reach::proxies(|name| {
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .or_else(|| files.iter().find_map(|file| file.get(name).cloned()))
+    })
+}
+
+/// The `.env` files the harness takes variables from: omp's in its agent folder, its config
+/// folder and home; none for pi.
+fn env_files(harness: Harness, home: &Path, root: &Path) -> Vec<PathBuf> {
+    match harness {
+        Harness::Omp => {
+            let mut files = vec![root.join(".env")];
+            if let Ok(base) = harness.base(home) {
+                files.push(base.join(".env"));
+            }
+            files.push(home.join(".env"));
+            files
+        }
+        Harness::Pi => Vec::new(),
+    }
 }
 
 /// Each provider that the harness's models file in `root` gives an address (`baseUrl`), by
@@ -731,15 +776,11 @@ fn watched(harness: Harness, home: &Path, root: &Path) -> Vec<PathBuf> {
                 "models.yml",
                 "models.yaml",
                 "models.json",
-                ".env",
             ]
             .iter()
             .map(|name| root.join(name))
             .collect();
-            if let Ok(base) = harness.base(home) {
-                files.push(base.join(".env"));
-            }
-            files.push(home.join(".env"));
+            files.extend(env_files(harness, home, root));
             files
         }
         Harness::Pi => [

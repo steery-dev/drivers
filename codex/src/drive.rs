@@ -885,7 +885,7 @@ impl Drive {
         let road = road(self.store.root());
         let (models, reach) = self
             .listed(picked, &road, |login| {
-                steery_driver_common::reach::at(road.endpoint(login))
+                steery_driver_common::reach::at(road.endpoint(login), &[])
             })
             .await?;
         Ok(steery_driver_common::capacity::of_models(
@@ -964,8 +964,11 @@ const CREDENTIALS: [&str; 2] = ["auth.json", "secrets/codex_auth.age"];
 enum Road {
     /// The same road for every model, at an address the driver does not know.
     Fixed(Option<Access>),
-    /// OpenAI's own service, at the address of Codex's sign-in.
-    OpenAi,
+    /// OpenAI's own service, at the address of Codex's sign-in; with a ChatGPT sign-in,
+    /// `chatgpt_base_url` where `config.toml` names one.
+    OpenAi { chatgpt: Option<String> },
+    /// A local server of the person's own (`oss`, `ollama`, `lmstudio`), at its default address.
+    Local(&'static str),
     /// An address, whose road hangs on the model.
     At(String),
 }
@@ -978,7 +981,8 @@ impl Road {
         use steery_driver_common::access::{at, google_made};
         match self {
             Road::Fixed(access) => *access,
-            Road::OpenAi => Some(Access::Maker),
+            Road::OpenAi { .. } => Some(Access::Maker),
+            Road::Local(_) => Some(Access::Configured),
             Road::At(url) => at(url, google_made(model)),
         }
     }
@@ -989,8 +993,11 @@ impl Road {
     fn endpoint(&self, login: Option<Login>) -> Option<steery_driver_common::access::Endpoint> {
         let address = match (self, login) {
             (Road::At(url), _) => url.as_str(),
-            (Road::OpenAi, Some(Login::ChatGpt)) => "https://chatgpt.com",
-            (Road::OpenAi, Some(Login::ApiKey)) => "https://api.openai.com",
+            (Road::Local(address), _) => *address,
+            (Road::OpenAi { chatgpt }, Some(Login::ChatGpt)) => {
+                chatgpt.as_deref().unwrap_or("https://chatgpt.com")
+            }
+            (Road::OpenAi { .. }, Some(Login::ApiKey)) => "https://api.openai.com",
             _ => return None,
         };
         steery_driver_common::access::endpoint(address)
@@ -1001,8 +1008,9 @@ impl Road {
 /// `model_provider` of its active `profile`, else its own, else `openai`. A provider the
 /// person defined (`[model_providers.<id>]`) at its `base_url`; `openai` at
 /// `OPENAI_BASE_URL` where that gives it another address, else OpenAI's own service; a local
-/// server (`oss`, `ollama`, `lmstudio`) the person's own. No road where `config.toml` is
-/// there but unreadable, or names a provider it does not define or one with no address.
+/// server (`oss` and `ollama` at `http://localhost:11434`, `lmstudio` at
+/// `http://localhost:1234`) the person's own. No road where `config.toml` is there but
+/// unreadable, or names a provider it does not define or one with no address.
 fn road(root: &Path) -> Road {
     let config = match std::fs::read_to_string(root.join("config.toml")) {
         Ok(text) => text.parse::<toml::Table>().ok(),
@@ -1031,9 +1039,15 @@ fn road(root: &Path) -> Road {
         match provider {
             "openai" => match std::env::var("OPENAI_BASE_URL") {
                 Ok(url) if !url.trim().is_empty() => Road::At(url),
-                _ => Road::OpenAi,
+                _ => Road::OpenAi {
+                    chatgpt: config
+                        .get("chatgpt_base_url")
+                        .and_then(toml::Value::as_str)
+                        .map(str::to_owned),
+                },
             },
-            "oss" | "ollama" | "lmstudio" => Road::Fixed(Some(Access::Configured)),
+            "oss" | "ollama" => Road::Local("http://localhost:11434"),
+            "lmstudio" => Road::Local("http://localhost:1234"),
             _ => Road::Fixed(None),
         }
     };
@@ -1099,11 +1113,16 @@ async fn login(codex: &Path, root: &Path) -> Option<Login> {
         }
     };
     match (answer.code, answer.said.as_str()) {
-        (Some(0), said) => Some(match said {
-            "Logged in using ChatGPT" => Login::ChatGpt,
-            said if said.starts_with("Logged in using an API key") => Login::ApiKey,
-            _ => Login::Other,
-        }),
+        (Some(0), _) => {
+            let said = |words: &str| answer.stderr.lines().any(|line| line.trim().starts_with(words));
+            Some(if said("Logged in using ChatGPT") {
+                Login::ChatGpt
+            } else if said("Logged in using an API key") {
+                Login::ApiKey
+            } else {
+                Login::Other
+            })
+        }
         (Some(1), "Not logged in") => {
             let provider = std::fs::read_to_string(root.join("config.toml"))
                 .ok()

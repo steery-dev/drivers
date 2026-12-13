@@ -176,13 +176,14 @@ async fn omp_and_pi_list_the_servers_a_conversation_loads_and_no_secret() {
 
     // `capacity`: each model of a provider that `models.yml` gives an address says whether
     // omp reaches it, naming only its scheme, host and port: never the path or the query,
-    // which can hold a key. A built-in provider, with no address there, says nothing.
+    // which can hold a key. A built-in provider whose address the driver does not know says
+    // nothing.
     let omp_binary = home.join(".local/bin/omp");
     std::fs::create_dir_all(omp_binary.parent().unwrap()).unwrap();
     let listed = json!({"models": [
         {"provider": "refused", "id": "m", "selector": "refused/m"},
         {"provider": "live", "id": "m", "selector": "live/m"},
-        {"provider": "anthropic", "id": "claude-x", "selector": "anthropic/claude-x"},
+        {"provider": "xai", "id": "grok-x", "selector": "xai/grok-x"},
     ]});
     std::fs::write(
         &omp_binary,
@@ -237,10 +238,10 @@ async fn omp_and_pi_list_the_servers_a_conversation_loads_and_no_secret() {
         [
             (
                 &json!("refused/m"),
-                &json!({"unreached": {"why": format!("connection refused at http://127.0.0.1:{refused}")}})
+                &json!({"unreached": {"why": format!("connection failed at http://127.0.0.1:{refused}")}})
             ),
             (&json!("live/m"), &json!("reached")),
-            (&json!("anthropic/claude-x"), &Value::Null),
+            (&json!("xai/grok-x"), &Value::Null),
         ],
         "{capacity}"
     );

@@ -293,7 +293,7 @@ fn bypass_accepted(home: &Path, root: &Path, place: &Path) -> bool {
         root.join("settings.json"),
         place.join(".claude/settings.local.json"),
     ];
-    settings.extend(crate::drive::managed_files());
+    settings.extend(steery_driver_common::claude::managed_files());
     settings
         .iter()
         .any(|file| set(file, "skipDangerousModePermissionPrompt"))
@@ -317,7 +317,7 @@ pub fn run(args: impl Iterator<Item = String>) -> std::process::ExitCode {
         let words = std::io::read_to_string(std::io::stdin())
             .map_err(|e| format!("cannot read the words: {e}"))?;
         let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
-        let root = crate::root(Path::new(&home))?;
+        let root = steery_driver_common::claude::root(Path::new(&home))?;
         let place = std::env::current_dir().map_err(|e| format!("cannot find the place: {e}"))?;
         let bypass = bypass_accepted(Path::new(&home), &root, &place);
         tokio::runtime::Builder::new_current_thread()

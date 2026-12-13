@@ -31,6 +31,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::{Map, Value};
+use steery_driver_common::access::Endpoint;
+use steery_driver_common::reach::Proxies;
 use steery_driver_common::{anthropic, claude, program};
 use steery_sdk::wire::harness::FailureKind;
 
@@ -155,6 +157,26 @@ impl Access {
             Family::Anthropic => CLAUDE,
             Family::Google => GEMINI,
         })
+    }
+
+    /// The endpoint that calls of `model` go to, and the proxy variables they go through: its
+    /// base URL ([`Self::base`]) from this process's environment; on a plan, Claude Code's own
+    /// road ([`claude::Settings`]). None with no access, or where Claude Code's settings are
+    /// unreadable.
+    pub fn road(&self, model: &str) -> (Option<Endpoint>, Proxies) {
+        if let Some(base) = self.base(model) {
+            return (steery_driver_common::access::endpoint(base), Proxies::new());
+        }
+        let (Family::Anthropic, Source::Plan(_)) = (Family::of(model), &self.claude) else {
+            return (None, Proxies::new());
+        };
+        let settings = std::env::var_os("HOME")
+            .and_then(|home| claude::root(std::path::Path::new(&home)).ok())
+            .and_then(|root| claude::Settings::read(&root, &claude::managed_files()));
+        match settings {
+            Some(settings) => (settings.road().endpoint(), settings.proxies()),
+            None => (None, Proxies::new()),
+        }
     }
 
     /// The base URL that calls of `model` go to; none on a plan, which Claude Code calls,

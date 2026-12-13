@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use steery_driver_common::access::{CODE_ASSIST, Endpoint, GEMINI_API};
 use steery_driver_common::program::{PROBE, helper};
+use steery_driver_common::reach::Proxies;
 use steery_sdk::wire::capacity::Reach;
 use steery_sdk::wire::harness::{Access, Model, Models};
 use steery_sdk::Error;
@@ -33,13 +34,14 @@ pub async fn list(root: &Path) -> Result<Models, Error> {
     listed(root, setup(root)).await
 }
 
-/// [`list`], and whether Gemini reaches the endpoint of its auth type ([`Address::endpoint`]),
-/// probed while Gemini lists.
+/// [`list`], and whether Gemini reaches the endpoint of its auth type ([`Address::endpoint`])
+/// through its own proxy, probed while Gemini lists.
 pub async fn capacity(root: &Path) -> Result<(Models, Option<Reach>), Error> {
     let setup = setup(root);
     let endpoint = setup.address.as_ref().and_then(Address::endpoint);
+    let proxies = setup.proxies.clone();
     tokio::try_join!(listed(root, setup), async {
-        Ok::<_, Error>(steery_driver_common::reach::at(endpoint).await)
+        Ok::<_, Error>(steery_driver_common::reach::at(endpoint, &proxies).await)
     })
 }
 
@@ -49,6 +51,8 @@ struct Setup {
     chosen: Option<String>,
     /// Where its models' turns go; none where that hangs on the folder it runs in.
     address: Option<Address>,
+    /// The proxy variables its turns get, from its environment and the user's `.env` file.
+    proxies: Proxies,
     signed_in: Option<bool>,
     watch: Vec<PathBuf>,
 }
@@ -110,6 +114,7 @@ fn setup(root: &Path) -> Setup {
     Setup {
         chosen,
         address,
+        proxies: steery_driver_common::reach::proxies(&env),
         signed_in: signed_in(auth, &env, root.join("oauth_creds.json").is_file()),
         watch: vec![
             defaults,
@@ -208,7 +213,7 @@ enum Address {
     /// The address the environment gives.
     Given(String),
     /// Google's own service, at its default address where the driver knows it.
-    Google(Option<&'static str>),
+    Google(Option<String>),
 }
 
 impl Address {
@@ -226,7 +231,7 @@ impl Address {
     fn endpoint(&self) -> Option<Endpoint> {
         match self {
             Address::Given(url) => steery_driver_common::access::endpoint(url),
-            Address::Google(default) => steery_driver_common::access::endpoint((*default)?),
+            Address::Google(default) => steery_driver_common::access::endpoint(default.as_ref()?),
         }
     }
 }
@@ -235,17 +240,19 @@ impl Address {
 /// AI and a gateway go to the address the environment `env` gives ([`GEMINI_BASE_URL`], for
 /// Vertex AI [`VERTEX_BASE_URL`]) where it gives one; else a key to the Gemini API, Vertex AI
 /// to Google's own, and a Google sign-in, Cloud Shell and the machine's Google Cloud
-/// credentials to Code Assist. None for a gateway with no address, any other type, and where
-/// none is picked.
+/// credentials to Code Assist, at `CODE_ASSIST_ENDPOINT` where that names one. None for a
+/// gateway with no address, any other type, and where none is picked.
 fn address(auth: Option<&str>, env: &dyn Fn(&str) -> Option<String>) -> Option<Address> {
     let given = |name: &str| env(name).map(Address::Given);
     match auth? {
-        "gemini-api-key" => given(GEMINI_BASE_URL).or(Some(Address::Google(Some(GEMINI_API)))),
+        "gemini-api-key" => {
+            given(GEMINI_BASE_URL).or(Some(Address::Google(Some(GEMINI_API.to_owned()))))
+        }
         "vertex-ai" => given(VERTEX_BASE_URL).or(Some(Address::Google(None))),
         "gateway" => given(GEMINI_BASE_URL),
-        "oauth-personal" | "cloud-shell" | "compute-default-credentials" => {
-            Some(Address::Google(Some(CODE_ASSIST)))
-        }
+        "oauth-personal" | "cloud-shell" | "compute-default-credentials" => Some(Address::Google(
+            Some(env("CODE_ASSIST_ENDPOINT").unwrap_or_else(|| CODE_ASSIST.to_owned())),
+        )),
         _ => None,
     }
 }

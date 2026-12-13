@@ -92,15 +92,15 @@ async fn listed(access: &Access, model: String) -> Models {
 /// runs it and its id the vendor's own (the canvas calls the vendor's API by it), and one
 /// identity at that vendor, signed in where the canvas reaches it. The canvas names no account
 /// and counts nothing, so the identity has no account and no bucket: it reads `unknown`. The
-/// model says whether the canvas reaches the base URL its calls go to ([`Access::base`]),
+/// model says whether the canvas reaches the endpoint its calls go to ([`Access::road`]),
 /// probed while it checks the access.
 pub async fn capacity() -> steery_sdk::wire::capacity::Capacity {
     let access = Access::read();
     let model = PLOTTER.model(&access);
-    let endpoint = access.base(&model).and_then(steery_driver_common::access::endpoint);
+    let (endpoint, proxies) = access.road(&model);
     let (listed, reach) = tokio::join!(
         listed(&access, model),
-        steery_driver_common::reach::at(endpoint)
+        steery_driver_common::reach::at(endpoint, &proxies)
     );
     let vendor = listed
         .models

@@ -149,7 +149,7 @@ impl Driver {
         use steery_sdk::wire::capacity::{Capacity, Identity, SignedIn};
         let endpoint = models::endpoint(&self.place()?.root);
         let (models, reach) = tokio::try_join!(self.list(), async {
-            Ok::<_, Error>(steery_driver_common::reach::at(endpoint).await)
+            Ok::<_, Error>(steery_driver_common::reach::at(endpoint, &[]).await)
         })?;
         let buckets = quota::buckets(&self.place()?.home, &models.models).await?;
         let signed_in = match &buckets {

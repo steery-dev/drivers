@@ -206,6 +206,8 @@ pub struct Answer {
     pub stdout: Vec<u8>,
     /// The first line standard error holds, trimmed; empty where it holds none.
     pub said: String,
+    /// All that standard error holds.
+    pub stderr: String,
 }
 
 /// `command` (a [`helper`], its arguments given) run to its end within [`PROBE`], its
@@ -228,15 +230,17 @@ pub async fn ask_within(mut command: Command, within: Duration) -> Result<Answer
     .await
     .map_err(|_| format!("did not answer within {} s", within.as_secs()))?
     .map_err(|error| format!("did not start: {error}"))?;
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     Ok(Answer {
         code: output.status.code(),
         stdout: output.stdout,
-        said: String::from_utf8_lossy(&output.stderr)
+        said: stderr
             .lines()
             .map(str::trim)
             .find(|line| !line.is_empty())
             .unwrap_or_default()
             .to_owned(),
+        stderr,
     })
 }
 

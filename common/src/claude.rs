@@ -432,6 +432,161 @@ fn refused(line: impl Into<String>) -> Error {
     crate::outcome::unclassified(line)
 }
 
+/// Claude Code's configuration root: `CLAUDE_CONFIG_DIR`, else `~/.claude`.
+pub fn root(home: &Path) -> Result<PathBuf, String> {
+    match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        Some(dir) => {
+            let dir = PathBuf::from(dir);
+            if dir.is_absolute() {
+                Ok(dir)
+            } else {
+                Err(format!("{} must be an absolute path", dir.display()))
+            }
+        }
+        None => Ok(default_root(home)),
+    }
+}
+
+/// Claude Code's configuration root where no variable moves it.
+pub fn default_root(home: &Path) -> PathBuf {
+    home.join(".claude")
+}
+
+/// Where an administrator's managed files are (https://code.claude.com/docs/en/managed-settings,
+/// "File-based"): `managed-settings.json`, then each `*.json` of `managed-settings.d/` in
+/// alphabetical order, merged in that order, and `managed-mcp.json`.
+pub fn managed_folder() -> &'static Path {
+    if cfg!(target_os = "macos") {
+        Path::new("/Library/Application Support/ClaudeCode")
+    } else {
+        Path::new("/etc/claude-code")
+    }
+}
+
+/// The managed settings files, in the order Claude Code merges them.
+pub fn managed_files() -> Vec<PathBuf> {
+    let folder = managed_folder();
+    let mut drop_ins: Vec<PathBuf> = std::fs::read_dir(folder.join("managed-settings.d"))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.extension().is_some_and(|ext| ext == "json")
+                && !path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with('.'))
+        })
+        .collect();
+    drop_ins.sort();
+    let mut files = vec![folder.join("managed-settings.json")];
+    files.extend(drop_ins);
+    files
+}
+
+/// The variables Claude Code's turns get: the `env` of the managed files, else of its user
+/// settings (`<root>/settings.json`), which Claude Code sets on itself over the environment
+/// it was started in.
+pub struct Settings(Vec<serde_json::Value>);
+
+impl Settings {
+    /// The settings in Claude Code's configuration root `root` and the `managed` files
+    /// ([`managed_files`]); none where a file is there but unreadable.
+    pub fn read(root: &Path, managed: &[PathBuf]) -> Option<Self> {
+        let mut settings = Vec::new();
+        for file in managed.iter().rev().chain([&root.join("settings.json")]) {
+            match std::fs::read(file) {
+                Ok(bytes) => settings.push(serde_json::from_slice(&bytes).ok()?),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return None,
+            }
+        }
+        Some(Self(settings))
+    }
+
+    /// The variable `name` as Claude Code's turns get it, trimmed, where it is not empty.
+    pub fn value(&self, name: &str) -> Option<String> {
+        self.0
+            .iter()
+            .find_map(|file| file.pointer(&format!("/env/{name}"))?.as_str().map(str::to_owned))
+            .or_else(|| std::env::var(name).ok())
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Whether the variable `name` is on: set, and neither `0` nor `false`.
+    fn on(&self, name: &str) -> bool {
+        self.value(name)
+            .is_some_and(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
+    }
+
+    /// Where Claude Code sends Claude's turns: another company's service where
+    /// `CLAUDE_CODE_USE_BEDROCK`, `_VERTEX` or `_FOUNDRY` is on, at the address its variable
+    /// names, else its default address in the region the variables name;
+    /// else the address `ANTHROPIC_BASE_URL` names; else the Claude API, on a Claude plan or
+    /// key.
+    pub fn road(&self) -> Road {
+        if self.on("CLAUDE_CODE_USE_BEDROCK") {
+            let region = self
+                .value("AWS_REGION")
+                .or_else(|| self.value("AWS_DEFAULT_REGION"));
+            return Road::ThirdParty(self.value("ANTHROPIC_BEDROCK_BASE_URL").or_else(|| {
+                region.map(|region| format!("https://bedrock-runtime.{region}.amazonaws.com"))
+            }));
+        }
+        if self.on("CLAUDE_CODE_USE_VERTEX") {
+            return Road::ThirdParty(self.value("ANTHROPIC_VERTEX_BASE_URL").or_else(|| {
+                self.value("CLOUD_ML_REGION").map(|region| match region.as_str() {
+                    "global" => "https://aiplatform.googleapis.com".to_owned(),
+                    region => format!("https://{region}-aiplatform.googleapis.com"),
+                })
+            }));
+        }
+        if self.on("CLAUDE_CODE_USE_FOUNDRY") {
+            return Road::ThirdParty(self.value("ANTHROPIC_FOUNDRY_BASE_URL"));
+        }
+        Road::At(
+            self.value(BASE_URL)
+                .unwrap_or_else(|| crate::anthropic::API.to_owned()),
+        )
+    }
+
+    /// The proxy variables Claude Code's turns get ([`crate::reach::proxies`]).
+    pub fn proxies(&self) -> crate::reach::Proxies {
+        crate::reach::proxies(|name| self.value(name))
+    }
+}
+
+/// Where Claude Code sends Claude's turns ([`Settings::road`]).
+pub enum Road {
+    /// Amazon Bedrock, Google Vertex AI or Microsoft Foundry
+    /// (https://code.claude.com/docs/en/third-party-integrations), at its address where the
+    /// driver knows it.
+    ThirdParty(Option<String>),
+    /// `ANTHROPIC_BASE_URL`, else the Claude API.
+    At(String),
+}
+
+impl Road {
+    /// Whose road it is: another company's for [`Road::ThirdParty`]; else whose its address
+    /// is ([`crate::access::at`]: OpenRouter's is another company's, a company's gateway its
+    /// own, the Claude API Anthropic's). None where it names no host.
+    pub fn access(&self) -> Option<steery_sdk::wire::harness::Access> {
+        match self {
+            Road::ThirdParty(_) => Some(steery_sdk::wire::harness::Access::ThirdParty),
+            Road::At(address) => crate::access::at(address, false),
+        }
+    }
+
+    /// The endpoint its turns go to; none for another company's service at no address.
+    pub fn endpoint(&self) -> Option<crate::access::Endpoint> {
+        match self {
+            Road::ThirdParty(address) => crate::access::endpoint(address.as_ref()?),
+            Road::At(address) => crate::access::endpoint(address),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
