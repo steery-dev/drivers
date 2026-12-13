@@ -1891,6 +1891,14 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
   /** When the turn running now began. */
   let began = kept.began;
   /**
+   * omp's runs started (`agent_start`) whose `agent_end` is still to come, and how many of
+   * those ends belong to a stretch an abort already ended ([`prepare`]): omp says an aborted
+   * run's `agent_end` only after it prepared, or even started, the run of the words left
+   * queued at the abort.
+   */
+  let openRuns = 0;
+  let endsOfOver = 0;
+  /**
    * The harness's line for the error the turn running now last stopped on, `""` where it
    * gave none, until an answer gets past it: the turn failed where it ends so.
    */
@@ -3628,6 +3636,16 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     // it says only once that turn's setup is over ([`droppedWith`]).
     const opener = preparation?.opener;
     if (opener !== undefined && !said.mine.some((one) => one.id === opener)) unprepared(ctx);
+    // A run that stopped on an abort takes no more words: omp drains the words left queued
+    // at the abort into a run of their own, and prepares it before it says the aborted run's
+    // end. That batch opens the next stretch, and the says of the aborted one end now
+    // (2026-12-12: a forced steer's run read finished 35 ms after the abort, while its agent
+    // worked on it for 2 minutes). pi says the end once, after its last run.
+    if (turning && stopped?.stop_reason === "aborted") {
+      settleStretch();
+      if (HARNESS === "omp") endsOfOver = openRuns;
+      turning = false;
+    }
     if (!turning) {
       opening = true;
       began = Date.now();
@@ -3666,6 +3684,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     started();
     begun();
     turning = true;
+    openRuns++;
     // A run starts only once omp's asked compaction is over, failed or not ([`askedCompaction`]).
     askedCompaction = false;
     began ??= Date.now();
@@ -4022,6 +4041,13 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
         // A transcript that cannot be written says only the error it holds.
       }
     }
+    openRuns = Math.max(0, openRuns - 1);
+    // The end of a run whose stretch an abort ended already: the next stretch runs.
+    if (endsOfOver > 0) {
+      endsOfOver--;
+      noteState();
+      return;
+    }
     if (event.willContinue === true) {
       if (jobs(ctx) === 0) {
         noteState();
@@ -4031,23 +4057,28 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     turnOver(ctx);
   });
   /**
+   * The stretch since `began` is over now: a turn Steery's words began says how it ended,
+   * for the run its say's aim reports.
+   */
+  const settleStretch = () => {
+    if (began === undefined || turnSays.size === 0) return;
+    settled.push({
+      began_at: began,
+      at: Date.now(),
+      says: [...turnSays],
+      failed: failure !== undefined,
+      ...(failure ? { error: failure } : {}),
+    });
+    settled.splice(0, settled.length - SETTLED_KEPT);
+  };
+  /**
    * The turn is over: it ran to its end, or the harness dropped it before its run started
    * ([`unprepared`]). Said to the runtime as its `Stop`.
    */
   const turnOver = (ctx: Context) => {
     begun();
     compacted();
-    // A turn Steery's words began says how it ended, for the run its say's aim reports.
-    if (began !== undefined && turnSays.size > 0) {
-      settled.push({
-        began_at: began,
-        at: Date.now(),
-        says: [...turnSays],
-        failed: failure !== undefined,
-        ...(failure ? { error: failure } : {}),
-      });
-      settled.splice(0, settled.length - SETTLED_KEPT);
-    }
+    settleStretch();
     const how = stopped ?? {};
     turnSays = new Set();
     failure = undefined;
