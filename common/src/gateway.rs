@@ -30,8 +30,10 @@ pub const CHECK: Duration = Duration::from_secs(8);
 const LINK: Duration = Duration::from_secs(5);
 /// How long past its bound `curl` has to end by itself before it is killed.
 const GRACE: Duration = Duration::from_secs(2);
-/// The most of a gateway's answer that is read: its head and the start of its body.
+/// The most of a gateway's answer that is read for a key check: its head and the start of its body.
 const READ: u64 = 16 * 1024;
+/// The most of a gateway's `/v1/models` answer that is read when listing models.
+const MODELS_READ: u64 = 256 * 1024;
 /// The longest line of a gateway's own words that is kept, in characters.
 const SAID: usize = 160;
 
@@ -68,12 +70,69 @@ pub async fn check_within(
     let Some(config) = config(&format!("{address}{path}"), headers) else {
         return Checked::Unchecked("the key or a header has a line break".into());
     };
-    let ran = tokio::time::timeout(within + GRACE, run(&curl, &config, within)).await;
+    let ran = tokio::time::timeout(within + GRACE, run(&curl, &config, within, READ)).await;
     match ran {
         Ok(Ok((status, body))) => judged(status, &body, key),
         Ok(Err(why)) => Checked::Unchecked(cut(&why, key)),
         Err(_) => Checked::Unchecked(timed_out(within)),
     }
+}
+
+/// Fetch model ids from `GET <address><path>` (such as `/v1/models`) with `headers`,
+/// stripping `key` from any error line. Reads standard OpenAI/Anthropic `{"data":[{"id":…}]}`
+/// or `{"models":[{"id":…}]}` payloads.
+pub async fn models(
+    address: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    key: &str,
+) -> Result<Vec<String>, String> {
+    models_within(address, path, headers, key, CHECK).await
+}
+
+/// [`models`] within `within`.
+pub async fn models_within(
+    address: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    key: &str,
+    within: Duration,
+) -> Result<Vec<String>, String> {
+    let curl = crate::program::on_path("curl")
+        .ok_or_else(|| "`curl` is not on PATH here".to_owned())?;
+    let config = config(&format!("{address}{path}"), headers)
+        .ok_or_else(|| "the key or a header has a line break".to_owned())?;
+    let ran = tokio::time::timeout(within + GRACE, run(&curl, &config, within, MODELS_READ))
+        .await
+        .map_err(|_| timed_out(within))?
+        .map_err(|why| cut(&why, key))?;
+    let (status, body) = ran;
+    if !(200..=299).contains(&status) {
+        return Err(match said(&body, key) {
+            Some(words) => format!("the gateway answered HTTP {status}: {words}"),
+            None => format!("the gateway answered HTTP {status}"),
+        });
+    }
+    let json: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|_| "the gateway's /v1/models did not return JSON".to_owned())?;
+    let rows = json
+        .get("data")
+        .or_else(|| json.get("models"))
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "the gateway's /v1/models had no data array".to_owned())?;
+    let mut ids = Vec::new();
+    for row in rows {
+        if let Some(id) = row
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            && !ids.iter().any(|kept| kept == id)
+        {
+            ids.push(id.to_owned());
+        }
+    }
+    Ok(ids)
 }
 
 fn timed_out(within: Duration) -> String {
@@ -107,9 +166,14 @@ fn quoted(word: &str) -> Option<String> {
     ))
 }
 
-/// Run `curl` on `config` for at most `within`: the status and the start of the body of the
-/// gateway's answer, or why there is none.
-async fn run(curl: &Path, config: &str, within: Duration) -> Result<(u16, String), String> {
+/// Run `curl` on `config` for at most `within`, reading up to `limit` bytes: the status and
+/// the body of the gateway's answer, or why there is none.
+async fn run(
+    curl: &Path,
+    config: &str,
+    within: Duration,
+    limit: u64,
+) -> Result<(u16, String), String> {
     let mut command = Command::new(curl);
     command
         // First, so no `.curlrc` of the person changes what is sent.
@@ -139,9 +203,9 @@ async fn run(curl: &Path, config: &str, within: Duration) -> Result<(u16, String
         .map_err(|e| format!("`curl` was not given its request: {e}"))?;
     drop(stdin);
     let mut out = Vec::new();
-    let _ = stdout.take(READ).read_to_end(&mut out).await;
+    let _ = stdout.take(limit).read_to_end(&mut out).await;
     // An answer past what is read is not waited for: its head is read already.
-    if out.len() as u64 >= READ {
+    if out.len() as u64 >= limit {
         let _ = child.kill().await;
     }
     let ended = child.wait().await.ok().and_then(|status| status.code());
