@@ -181,12 +181,69 @@ pub async fn start(
     })
 }
 
+/// Workspace config markers searched on directories strictly between `home` and a git
+/// repository's root. When any ancestor carries one, placing worktrees under
+/// `<parent>/.steery-wt/` preserves native upward discovery of org extensions, skills,
+/// MCP configs, and context files (for both `pi` and `omp`) without dirtying git.
+const ANCESTOR_MARKERS: &[&str] = &[
+    ".pi",
+    ".omp",
+    ".agents",
+    ".claude",
+    ".mcp.json",
+    "AGENTS.md",
+    "CLAUDE.md",
+];
+
+/// Directory name used beside a repository when an ancestor carries workspace config.
+const WORKTREE_DIR: &str = ".steery-wt";
+
+/// Returns a sibling worktree root `<parent>/.steery-wt` when a proper ancestor between
+/// `home` and `top` (excluding `home` itself) holds workspace config and `parent` is not
+/// itself inside another git repository. Reuses an existing `.steery-wt` when forking
+/// from a worktree already placed there so slots never nest.
+async fn ancestor_worktree_root(home: &Path, top: &Path) -> Option<PathBuf> {
+    let parent = top.parent()?;
+    let canon_home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+    let canon_parent = parent
+        .canonicalize()
+        .unwrap_or_else(|_| parent.to_path_buf());
+    if !canon_parent.starts_with(&canon_home) || canon_parent == canon_home {
+        return None;
+    }
+    let has_marker = canon_parent
+        .ancestors()
+        .take_while(|anc| *anc != canon_home.as_path())
+        .any(|anc| ANCESTOR_MARKERS.iter().any(|marker| anc.join(marker).exists()));
+    if !has_marker {
+        return None;
+    }
+    // Reuse the existing `.steery-wt` when forking from inside a worktree already placed there.
+    let target = match parent
+        .parent()
+        .filter(|grand| grand.file_name().is_some_and(|name| name == WORKTREE_DIR))
+    {
+        Some(existing) => existing.to_path_buf(),
+        None => parent.join(WORKTREE_DIR),
+    };
+    let check_dir = target.parent().unwrap_or(parent);
+    if git(check_dir, &["rev-parse", "--is-inside-work-tree"])
+        .await
+        .is_ok()
+    {
+        return None;
+    }
+    Some(target)
+}
+
 /// A new worktree of the repository `cwd` is in, detached at its `HEAD`, and the folder in
 /// it that `cwd` is (the worktree itself where that folder holds nothing the repository
 /// tracks); none where `cwd` is in no repository, which the turn then runs in itself. It is
 /// made where omp keeps the worktrees it makes for its tasks and `omp worktree`: under
-/// `OMP_WORKTREE_DIR` (absolute, or under `~/`), else `<base>/wt` — `~/.omp/wt`, and for pi,
-/// which makes none, `~/.pi/wt` — as `<4 hex>/<repository>`.
+/// `OMP_WORKTREE_DIR` (absolute, or under `~/`), else `<parent>/.steery-wt` when an ancestor
+/// workspace folder holds extensions/skills/context (preserving upward discovery), else
+/// `<base>/wt` — `~/.omp/wt`, and for pi, which makes none, `~/.pi/wt` — as
+/// `<4 hex>/<repository>`.
 async fn worktree(harness: Harness, home: &Path, cwd: &Path) -> Result<Option<PathBuf>, String> {
     let Ok(top) = git(cwd, &["rev-parse", "--show-toplevel"]).await else {
         return Ok(None);
@@ -199,7 +256,10 @@ async fn worktree(harness: Harness, home: &Path, cwd: &Path) -> Result<Option<Pa
     let root = match set.as_deref().map(str::trim) {
         Some(dir) if Path::new(dir).is_absolute() => PathBuf::from(dir),
         Some(dir) if dir.starts_with("~/") => home.join(&dir[2..]),
-        _ => harness.base(home)?.join("wt"),
+        _ => match ancestor_worktree_root(home, &top).await {
+            Some(inherited) => inherited,
+            None => harness.base(home)?.join("wt"),
+        },
     };
     let name = top.file_name().ok_or("the repository has no name")?;
     let seed = SystemTime::now()
@@ -1187,6 +1247,74 @@ mod tests {
         let outside = home.join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         assert_eq!(worktree(Harness::Pi, &home, &outside).await.unwrap(), None);
+
+        // When an org ancestor between `home` and the repo holds workspace config (such as
+        // `.pi/extensions` or `AGENTS.md`), worktrees live under `<parent>/.steery-wt/` so
+        // upward discovery inherits the org extensions and skills without nesting on fork.
+        let org = home.join("frak");
+        let org_repo = org.join("wallet");
+        std::fs::create_dir_all(org.join(".pi/extensions")).unwrap();
+        std::fs::write(org.join(".pi/extensions/librechat.ts"), "export default () => {};\n")
+            .unwrap();
+        std::fs::create_dir_all(org_repo.join("sub")).unwrap();
+        std::fs::write(org_repo.join("sub/f"), "f\n").unwrap();
+        for args in [&["init", "-q"][..], &["add", "."], &commit] {
+            git(&org_repo, args).await.unwrap();
+        }
+        let org_wt = worktree(Harness::Pi, &home, &org_repo.join("sub"))
+            .await
+            .unwrap()
+            .expect("org worktree");
+        assert_eq!(org_wt.file_name().unwrap(), "sub");
+        let org_wt_top = org_wt.parent().unwrap();
+        assert_eq!(org_wt_top.file_name().unwrap(), "wallet");
+        let steery_wt = org_wt_top.parent().unwrap().parent().unwrap();
+        let expected_org_wt = org.canonicalize().unwrap().join(".steery-wt");
+        assert_eq!(steery_wt, expected_org_wt);
+        assert!(
+            org_wt
+                .ancestors()
+                .any(|anc| anc.join(".pi/extensions/librechat.ts").exists()),
+            "worktree must remain under org root so upward discovery finds org extensions"
+        );
+        // Forking from inside an existing `.steery-wt` slot reuses `.steery-wt` without nesting.
+        let forked = worktree(Harness::Pi, &home, &org_wt)
+            .await
+            .unwrap()
+            .expect("forked worktree");
+        let forked_top = forked.parent().unwrap();
+        assert_ne!(forked_top, org_wt_top);
+        assert_eq!(
+            forked_top.parent().unwrap().parent().unwrap(),
+            expected_org_wt,
+            "forking a worktree must not nest .steery-wt"
+        );
+
+        // When the parent folder is itself inside an enclosing git repo, fall back to
+        // `<base>/wt` so the outer repository's working tree is never dirtied.
+        let outer = home.join("outer-git");
+        let inner = outer.join("inner");
+        std::fs::create_dir_all(outer.join(".pi")).unwrap();
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(outer.join("root.txt"), "root\n").unwrap();
+        for args in [&["init", "-q"][..], &["add", "root.txt"], &commit] {
+            git(&outer, args).await.unwrap();
+        }
+        std::fs::write(inner.join("inner.txt"), "inner\n").unwrap();
+        for args in [&["init", "-q"][..], &["add", "."], &commit] {
+            git(&inner, args).await.unwrap();
+        }
+        let nested_wt = worktree(Harness::Pi, &home, &inner)
+            .await
+            .unwrap()
+            .expect("nested repo worktree");
+        assert_eq!(
+            nested_wt.parent().unwrap().parent().unwrap(),
+            home.join(".pi/wt"),
+            "nested git repo must not create .steery-wt inside outer git repo"
+        );
+        assert!(!outer.join(".steery-wt").exists());
+
         std::fs::remove_dir_all(home).ok();
     }
 }
