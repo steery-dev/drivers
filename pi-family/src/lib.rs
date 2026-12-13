@@ -15,6 +15,7 @@ mod hooks;
 mod mcp;
 mod models;
 mod omp_gateway;
+mod pi_gateway;
 mod quota;
 mod setup;
 mod sign_in;
@@ -126,10 +127,22 @@ impl Program for Driver {
         });
         self.changes.picked(self.place()?.protocol);
         if let Ok(store) = self.store() {
-            // omp lists its models from this file, so the file is first. A file that cannot
-            // take the gateway is said in the plan.
-            let _ = omp_gateway::sync(harness, store.root());
-            self.catalog.warm(harness, store.root());
+            // The harness lists its models from its models file, so the gateway sync comes
+            // first. A file that cannot take the gateway is said in the plan.
+            match harness {
+                Harness::Omp => {
+                    let _ = omp_gateway::sync(harness, store.root());
+                    self.catalog.warm(harness, store.root());
+                }
+                Harness::Pi => {
+                    let root = store.root().to_owned();
+                    let catalog = self.catalog.clone();
+                    tokio::spawn(async move {
+                        let _ = pi_gateway::sync(harness, &root).await;
+                        catalog.warm(harness, &root);
+                    });
+                }
+            }
         }
         Ok(wire::Initialized {
             protocol: self.place()?.protocol,
@@ -157,11 +170,14 @@ impl Program for Driver {
                 // The person asked to give the sign-in again, at protocol 15 or newer.
                 let asking =
                     steery_driver_common::program::asks(place.protocol, &asked.ask, sign_in::NEED);
-                // The gateway's provider is in omp's file before omp is asked what it lists.
-                let unsynced = self
-                    .store()
-                    .ok()
-                    .and_then(|store| omp_gateway::sync(harness, store.root()).err());
+                // The gateway's provider is in the harness's models file before it is asked what it lists.
+                let unsynced = match self.store() {
+                    Ok(store) => match harness {
+                        Harness::Omp => omp_gateway::sync(harness, store.root()).err(),
+                        Harness::Pi => pi_gateway::sync(harness, store.root()).await.err(),
+                    },
+                    Err(_) => None,
+                };
                 // Whether the harness lists no model, asked beside the plan: only where the
                 // protocol has needs and the harness has a folder.
                 let lacking = async {
@@ -179,7 +195,10 @@ impl Program for Driver {
                 );
                 let mut planned = planned?;
                 planned.notes.extend(unsynced.map(|why| {
-                    format!("Steery could not add your company's gateway to omp: {why}.")
+                    format!(
+                        "Steery could not add your company's gateway to {}: {why}.",
+                        harness.label()
+                    )
                 }));
                 if planned.found.is_some() {
                     planned
@@ -241,11 +260,11 @@ impl Program for Driver {
             method::MODELS => {
                 let _: wire::Empty = steery_sdk::params(params)?;
                 let place = self.place()?;
-                result(
-                    self.catalog
-                        .list(harness, &place.home, self.store()?.root())
-                        .await?,
-                )
+                let root = self.store()?.root();
+                if harness == Harness::Pi {
+                    let _ = pi_gateway::sync(harness, root).await;
+                }
+                result(self.catalog.list(harness, &place.home, root).await?)
             }
             method::QUOTA if steery_driver_common::program::quota(self.place()?.protocol) => {
                 let _: wire::Empty = steery_sdk::params(params)?;

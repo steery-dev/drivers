@@ -853,6 +853,7 @@ fn listed(root: &Path, managed: &[PathBuf]) -> Vec<Model> {
             thinking: thinking(alias),
             cost: None,
             runs: families.iter().map(|&family| family.to_owned()).collect(),
+            access: None,
         })
         .collect();
     if let Some(chosen) = chosen {
@@ -865,6 +866,7 @@ fn listed(root: &Path, managed: &[PathBuf]) -> Vec<Model> {
                 label: None,
                 cost: None,
                 runs: Vec::new(),
+                access: None,
             },
         };
         models.insert(0, first);

@@ -210,27 +210,79 @@ pub fn unerrored(events: &mut [Event]) {
 /// omp's note after the results whose lines it cut.
 const CUT: &str = "[Some lines truncated to";
 
-/// The words of a failed result as its tool said them, without what omp wrote round them:
-/// from where omp kept them whole (a shell's trace, an MCP tool's raw content), else from
-/// the result's text without omp's prefix, its echo of the arguments, and its notes on a
-/// shell's time and status. None where the words are cut and no whole copy is kept.
+/// The words of a failed result as its tool said them, without what omp or pi wrote round
+/// them: from where the harness kept them whole (omp's shell trace/artifact, pi's
+/// `details.fullOutputPath`, omp's MCP raw content), else from the result's text without
+/// harness wrappers and truncation banners. None where omp's words are cut and no whole copy
+/// is kept.
 fn said_error(harness: Harness, file: &Path, message: &Value, said: &str) -> Option<String> {
     let details = message.get("details");
-    let words = if harness == Harness::Omp {
-        if text(message, "toolName") == Some("bash") {
-            Some(match kept_output(file, details) {
-                Some(whole) => shell_words(&whole),
-                None => mended(&shell_words(said), shell_output(details).as_deref()),
-            })
-        } else {
-            raw_words(details).or_else(|| omp_words(message, said))
+    let words = match harness {
+        Harness::Omp => {
+            if text(message, "toolName") == Some("bash") {
+                Some(match kept_output(file, details) {
+                    Some(whole) => shell_words(&whole),
+                    None => mended(&shell_words(said), shell_output(details).as_deref()),
+                })
+            } else {
+                raw_words(details).or_else(|| omp_words(message, said))
+            }
         }
-    } else {
-        Some(said.to_owned())
+        Harness::Pi => {
+            if text(message, "toolName") == Some("bash") {
+                Some(match pi_kept_output(details) {
+                    Some(whole) => pi_shell_words(&whole),
+                    None => pi_shell_words(said),
+                })
+            } else {
+                Some(said.to_owned())
+            }
+        }
     };
     words
         .map(|words| words.trim().to_owned())
         .filter(|words| !words.is_empty())
+}
+
+/// What a pi bash call wrote, whole, where pi saved truncated output to a temp file
+/// (`details.fullOutputPath`). Only reads an existing absolute path, capped at [`KEPT_OUTPUT`].
+fn pi_kept_output(details: Option<&Value>) -> Option<String> {
+    let path = details?
+        .get("fullOutputPath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty())?;
+    let path = Path::new(path);
+    if !path.is_absolute() {
+        return None;
+    }
+    ends(path, KEPT_OUTPUT)
+}
+
+/// A pi bash call's text without pi's trailing status line and `[Showing ...]` truncation
+/// banner. A call that wrote nothing is left with its status.
+fn pi_shell_words(said: &str) -> String {
+    let mut lines: Vec<&str> = said.trim_end().lines().collect();
+    let mut status = None;
+    while let Some(&last) = lines.last() {
+        if last.starts_with("Command exited with code ")
+            || last == "Command aborted"
+            || last.starts_with("Command timed out after ")
+            || last == "Command terminated without an exit code"
+        {
+            status = status.or(Some(last));
+        } else if !(last.trim().is_empty()
+            || (last.starts_with("[Showing ") && last.ends_with(']')))
+        {
+            break;
+        }
+        lines.pop();
+    }
+    let body = lines.join("\n");
+    match body.trim() {
+        "" | "(no output)" => status.unwrap_or_default().to_owned(),
+        _ => body,
+    }
 }
 
 /// The most of a shell call's whole output that its error carries: a longer one keeps its
@@ -1994,6 +2046,57 @@ mod tests {
             ),
             Some("Error: cannot index".to_owned())
         );
+    }
+
+    #[test]
+    fn pi_bash_errors_recover_full_output_and_strip_truncation_banners() {
+        let dir = std::env::temp_dir().join(format!("pi-bash-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let full = dir.join("pi-bash-full.log");
+        std::fs::write(&full, "line 1: root cause\nline 2: details\n").unwrap();
+        let truncated = format!(
+            "line 2: details\n\n[Showing lines 2-2 of 2 (50KB limit). Full output: {}]\n\nCommand exited with code 1",
+            full.display()
+        );
+        let message = refused(
+            "bash",
+            &truncated,
+            json!({"fullOutputPath": full.display().to_string()}),
+        );
+        assert_eq!(
+            said_error(
+                Harness::Pi,
+                Path::new("/nonexistent/t.jsonl"),
+                &message,
+                &truncated
+            ),
+            Some("line 1: root cause\nline 2: details".to_owned())
+        );
+        // When the temp file is gone, the truncation banner and exit footer are still stripped.
+        std::fs::remove_file(&full).unwrap();
+        assert_eq!(
+            said_error(
+                Harness::Pi,
+                Path::new("/nonexistent/t.jsonl"),
+                &message,
+                &truncated
+            ),
+            Some("line 2: details".to_owned())
+        );
+        // A bash error with no output keeps its exit status.
+        let empty = "(no output)\n\nCommand exited with code 2";
+        let empty_msg = refused("bash", empty, json!({}));
+        assert_eq!(
+            said_error(
+                Harness::Pi,
+                Path::new("/nonexistent/t.jsonl"),
+                &empty_msg,
+                empty
+            ),
+            Some("Command exited with code 2".to_owned())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
