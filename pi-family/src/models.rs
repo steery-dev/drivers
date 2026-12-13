@@ -187,7 +187,7 @@ async fn ask(harness: Harness, root: &Path) -> Result<Vec<Model>, String> {
     Ok(match harness {
         Harness::Omp => {
             let mut models =
-                omp_offers(&said(&binary, &["models", "--json"], LISTED_WITHIN).await?)?;
+                omp_models(&binary, crate::omp_gateway::is_configured()).await?;
             if let Some(enabled) = crate::harness::omp_list(root, "enabledModels") {
                 models = enabled_models(models, &enabled);
             }
@@ -222,6 +222,29 @@ async fn ask(harness: Harness, root: &Path) -> Result<Vec<Model>, String> {
             models
         }
     })
+}
+
+/// `omp`'s catalog: `omp models --json`, falling back to `omp models refresh --json`
+/// when Steery's company gateway is configured and missing from the cached list.
+///
+/// omp 19+ disables `!command` config value resolution in `omp models --json`, so the
+/// gateway's `!printenv STEERY_OMP_GATEWAY_KEY` provider lists no models until
+/// `omp models refresh --json` runs with command credentials enabled.
+async fn omp_models(binary: &Path, gateway_configured: bool) -> Result<Vec<Model>, String> {
+    let models = omp_offers(&said(binary, &["models", "--json"], LISTED_WITHIN).await?)?;
+    let has_gateway = models
+        .iter()
+        .any(|offer| offer.provider.as_deref() == Some(crate::omp_gateway::PROVIDER));
+    if gateway_configured
+        && !has_gateway
+        && let Ok(refreshed) = said(binary, &["models", "refresh", "--json"], LISTED_WITHIN)
+            .await
+            .and_then(|bytes| omp_offers(&bytes))
+        && !refreshed.is_empty()
+    {
+        return Ok(refreshed);
+    }
+    Ok(models)
 }
 
 /// What the harness prints on standard output for `args`, within `within`; an error
@@ -1080,5 +1103,74 @@ mod tests {
         let names: Vec<&str> = kept.iter().map(|m| m.model.as_str()).collect();
         assert_eq!(names, ["google/gemini-4", "anthropic/claude-opus-5"]);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// omp 19+ disables `!command` resolution in `omp models --json`; when the company
+    /// gateway is configured and absent from that output, `omp_models` runs
+    /// `omp models refresh --json` to discover the gateway's models.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn omp_refreshes_when_configured_gateway_is_missing_from_cached_list() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("omp-gw-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-omp");
+        let log = dir.join("calls.log");
+        let cached_flag = dir.join("cached");
+        let fail_refresh = dir.join("fail-refresh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 echo \"$*\" >> \"{}\"\n\
+                 if [ \"$1\" = \"models\" ] && [ \"$2\" = \"refresh\" ]; then\n\
+                   if [ -f \"{}\" ]; then exit 1; fi\n\
+                   printf '%s\\n' '{{\"models\":[{{\"provider\":\"claude-gateway\",\"id\":\"claude-opus-5-5\",\"selector\":\"claude-gateway/claude-opus-5-5\",\"name\":\"Claude Opus 5.5\"}}]}}'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ -f \"{}\" ]; then\n\
+                   printf '%s\\n' '{{\"models\":[{{\"provider\":\"claude-gateway\",\"id\":\"claude-opus-5-5\",\"selector\":\"claude-gateway/claude-opus-5-5\",\"name\":\"Claude Opus 5.5\"}}]}}'\n\
+                 else\n\
+                   printf '%s\\n' '{{\"models\":[]}}'\n\
+                 fi\n",
+                log.display(),
+                fail_refresh.display(),
+                cached_flag.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Gateway configured + empty cached list -> calls refresh and returns gateway model.
+        let models = omp_models(&script, true).await.unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].model, "claude-gateway/claude-opus-5-5");
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "models --json\nmodels refresh --json\n"
+        );
+
+        // Gateway NOT configured -> never calls refresh.
+        std::fs::write(&log, "").unwrap();
+        let models = omp_models(&script, false).await.unwrap();
+        assert!(models.is_empty());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "models --json\n");
+
+        // Gateway already present in cached list -> skips refresh.
+        std::fs::write(&cached_flag, "").unwrap();
+        std::fs::write(&log, "").unwrap();
+        let models = omp_models(&script, true).await.unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "models --json\n");
+
+        // Refresh fails (e.g. older omp) -> falls back to initial list without error.
+        std::fs::remove_file(&cached_flag).unwrap();
+        std::fs::write(&fail_refresh, "").unwrap();
+        let models = omp_models(&script, true).await.unwrap();
+        assert!(models.is_empty());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
