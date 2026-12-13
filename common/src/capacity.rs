@@ -1,4 +1,4 @@
-//! `capacity` (protocol 25): the models that a harness runs here and what each of its
+//! `capacity` (protocol 26): the models that a harness runs here and what each of its
 //! accounts has left. What the drivers share: the methods a driver declares, the hash of an
 //! account, and a bucket whose state rests only on counted windows: with no count it is
 //! `unknown`, never `ok`.
@@ -13,7 +13,7 @@ use steery_sdk::wire::harness::{self, QuotaWindow};
 
 use crate::quota::LOW_PCT;
 
-/// Each method of `answered`, at version 1: every method of protocol 25 is.
+/// Each method of `answered`, at version 1: every method of protocol 26 is.
 pub fn methods(answered: &[&str]) -> BTreeMap<String, u32> {
     answered
         .iter()
@@ -97,7 +97,7 @@ pub fn account(vendor: &str, ids: &[(&str, AccountKind)]) -> Option<Account> {
         .and_then(|(id, kind)| Account::of(vendor, id, kind).ok())
 }
 
-/// A window of 23's `quota` as 25 says it.
+/// A window of 23's `quota` as 26 says it.
 pub fn window(window: QuotaWindow) -> Window {
     Window {
         id: window.id,

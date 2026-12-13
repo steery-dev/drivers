@@ -88,7 +88,7 @@ async fn listed(access: &Access, model: String) -> Models {
     }
 }
 
-/// `capacity` (protocol 25): the plotter's model of [`models`], its vendor the family that
+/// `capacity` (protocol 26): the plotter's model of [`models`], its vendor the family that
 /// runs it and its id the vendor's own (the canvas calls the vendor's API by it), and one
 /// identity at that vendor, signed in where the canvas reaches it. The canvas names no account
 /// and counts nothing, so the identity has no account and no bucket: it reads `unknown`. The

@@ -1,4 +1,4 @@
-//! Whether a harness reaches the endpoints its own configuration names (protocol 25, a
+//! Whether a harness reaches the endpoints its own configuration names (protocol 26, a
 //! `capacity` Model's `reach`; PROTOCOL.md). Each distinct endpoint ([`Endpoint`]) gets one
 //! bare `HEAD /` through `curl`, as [`crate::gateway`] checks a gateway: all at once, each
 //! within [`WITHIN`], with no credential, no header and no `.curlrc` of the person's, through

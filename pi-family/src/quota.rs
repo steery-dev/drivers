@@ -47,7 +47,7 @@ pub async fn read(
     })
 }
 
-/// `capacity` (protocol 25) for `harness`, whose files are in `root`: every model `models`
+/// `capacity` (protocol 26) for `harness`, whose files are in `root`: every model `models`
 /// lists, each with its road, its provider as vendor and its id under that provider as the
 /// vendor's id; one identity per account that `omp usage` names (its organization's id, else
 /// its own), with a bucket for each allowance whose windows it counted; and one identity with

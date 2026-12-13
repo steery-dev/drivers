@@ -140,7 +140,7 @@ impl Driver {
         Ok(models)
     }
 
-    /// `capacity` (protocol 25): the models of [`Self::list`], each with the vendor its id
+    /// `capacity` (protocol 26): the models of [`Self::list`], each with the vendor its id
     /// names ([`vendor`]) and that id as the vendor's; and one Google identity, whose account
     /// `agy` never names, with the buckets `agy usage` counted ([`quota::buckets`]), kept for
     /// [`Self::spent`]. Signed out where `agy usage` or `agy models` says so. Each model says
@@ -295,9 +295,9 @@ fn vendor(model: &str) -> Option<&'static str> {
 
 impl Program for Driver {
     /// 4 to 14; 20 (`track_external`), 21 (taste), 22 (`quota`); 23 and 24, whose models
-    /// run themselves and say their road; 25 (`capacity`).
+    /// run themselves and say their road; 25 (OSC 7501 statuses); 26 (`capacity`).
     fn protocols(&self) -> &[u32] {
-        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 20, 21, 22, 23, 24, 25]
+        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 20, 21, 22, 23, 24, 25, 26]
     }
 
     fn initialize(

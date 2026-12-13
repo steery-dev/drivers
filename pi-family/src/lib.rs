@@ -108,9 +108,10 @@ impl Driver {
 
 impl Program for Driver {
     /// 4 to 17 (up to Steery's words), 19 (`call_ended`'s `error`), 20 (`track_external`), 22
-    /// (`quota`); 23, whose models run themselves; 24 (`access`); 25 (`capacity`).
+    /// (`quota`); 23, whose models run themselves; 24 (`access`); 25 (OSC 7501 statuses); 26
+    /// (`capacity`).
     fn protocols(&self) -> &[u32] {
-        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 22, 23, 24, 25]
+        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 22, 23, 24, 25, 26]
     }
 
     fn initialize(

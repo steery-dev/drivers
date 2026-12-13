@@ -877,7 +877,7 @@ impl Drive {
         Ok(models)
     }
 
-    /// `capacity` (protocol 25): the models of [`Self::models`], each by OpenAI's own id, and
+    /// `capacity` (protocol 26): the models of [`Self::models`], each by OpenAI's own id, and
     /// whether Codex reaches the endpoint of its road ([`Road::endpoint`]), probed once
     /// `codex login status` has said its sign-in, while the app server lists. Codex names no
     /// account here.

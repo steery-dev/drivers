@@ -57,7 +57,7 @@ async fn start(home: &Path, claude: &[(String, String)]) -> Client {
         .await
         .unwrap();
     let offered = wire::InitializeParams {
-        protocol: vec![23, 24, 25],
+        protocol: vec![23, 24, 25, 26],
         runtime: wire::Runtime {
             release: "7.0.0".into(),
             os: std::env::consts::OS.into(),
@@ -69,7 +69,7 @@ async fn start(home: &Path, claude: &[(String, String)]) -> Client {
         methods: None,
     };
     let initialized = client.initialize(&offered).await.unwrap();
-    assert_eq!(initialized.protocol, 25);
+    assert_eq!(initialized.protocol, 26);
     let harness = initialized.harness.unwrap();
     assert_eq!(harness.levels.last(), Some(&wire::Level::Live));
     assert_eq!(harness.facts.door, Some(wire::harness::LiveDoor::Plugin));
@@ -468,7 +468,7 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
                "line": format!("Your Claude gateway at {} answered HTTP 401: invalid x-api-key.",
                    mock.base)})
     );
-    // `turn/read` at 25 types that end once: `signed-out`, the harness's layer, its own line.
+    // `turn/read` at 26 types that end once: `signed-out`, the harness's layer, its own line.
     let read = call(
         &driver,
         method::TURN_READ,

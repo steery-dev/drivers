@@ -771,7 +771,7 @@ fn catalog(home: &Path, root: &Path) -> (Vec<Model>, Vec<PathBuf>, Option<Settin
     (models, watch, settings)
 }
 
-/// `capacity` (protocol 25): the models of [`models`], each Anthropic's, with the vendor's id
+/// `capacity` (protocol 26): the models of [`models`], each Anthropic's, with the vendor's id
 /// only where the model is one (`claude-opus-5-5`, not the alias `opus`, which resolves to
 /// the newest of its family; an alias's families are no vendor ids, so it says no `runs`).
 /// One identity: the account `claude auth status --json` names by its `orgId` (an

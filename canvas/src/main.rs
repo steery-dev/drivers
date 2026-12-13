@@ -104,9 +104,9 @@ impl Canvas {
 
 impl Program for Canvas {
     /// 4 to 19 (up to `call_ended`'s `error`); 23 and 24, whose plotter model runs itself and
-    /// says no road; 25 (`capacity`).
+    /// says no road; 25 (OSC 7501 statuses); 26 (`capacity`).
     fn protocols(&self) -> &[u32] {
-        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 23, 24, 25]
+        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 23, 24, 25, 26]
     }
 
     fn initialize(

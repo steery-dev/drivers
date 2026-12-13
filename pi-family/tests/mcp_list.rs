@@ -16,7 +16,7 @@ fn write(path: &Path, value: Value) {
 }
 
 /// The driver `binary`, in an environment holding only `HOME`, and started with protocols
-/// 23 to 25 offered, of which it picks 25.
+/// 23 to 26 offered, of which it picks 26.
 async fn start(binary: &str, home: &Path) -> Client {
     start_with(binary, home, &[]).await
 }
@@ -30,7 +30,7 @@ async fn start_with(binary: &str, home: &Path, env: &[&str]) -> Client {
         .await
         .unwrap();
     let offered = wire::InitializeParams {
-        protocol: vec![23, 24, 25],
+        protocol: vec![23, 24, 25, 26],
         runtime: wire::Runtime {
             release: "7.0.0".into(),
             os: std::env::consts::OS.into(),
@@ -41,7 +41,7 @@ async fn start_with(binary: &str, home: &Path, env: &[&str]) -> Client {
         settings: Default::default(),
         methods: None,
     };
-    assert_eq!(client.initialize(&offered).await.unwrap().protocol, 25);
+    assert_eq!(client.initialize(&offered).await.unwrap().protocol, 26);
     client
 }
 

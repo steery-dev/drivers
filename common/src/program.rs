@@ -60,7 +60,7 @@ pub fn quota(picked: u32) -> bool {
 }
 
 /// Whether the protocol `picked` has `capacity` in place of `models` and `quota`, outcomes,
-/// and the methods a driver declares: 25 or newer.
+/// and the methods a driver declares: 26 or newer.
 pub fn capacity(picked: u32) -> bool {
     picked >= steery_sdk::CAPACITY
 }

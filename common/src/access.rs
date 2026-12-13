@@ -5,7 +5,7 @@
 //! company that resells or routes the model is `third_party` even at an address the person
 //! typed, and any other address the person named is `configured` (their own gateway, a local
 //! proxy). One table ([`SERVICES`]) holds each known service's provider ids and hosts. The
-//! same address gives the endpoint that protocol 25's `reach` probes ([`endpoint`]).
+//! same address gives the endpoint that protocol 26's `reach` probes ([`endpoint`]).
 
 use std::fmt;
 

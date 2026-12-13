@@ -147,10 +147,10 @@ async fn claude_code_lists_the_servers_a_conversation_loads_and_no_secret() {
 
     let driver = start(&home).await;
     let initialized = driver
-        .initialize(&offer(vec![23, 24, 25], &home))
+        .initialize(&offer(vec![23, 24, 25, 26], &home))
         .await
         .unwrap();
-    assert_eq!(initialized.protocol, 25);
+    assert_eq!(initialized.protocol, 26);
     let methods = &initialized.harness.as_ref().unwrap().methods;
     assert_eq!(methods.get(method::CAPACITY), Some(&1), "{methods:?}");
     assert!(!methods.contains_key(method::MODELS) && !methods.contains_key(method::QUOTA));
@@ -301,7 +301,7 @@ async fn claude_code_lists_the_servers_a_conversation_loads_and_no_secret() {
         panic!("{refused:?}");
     };
     assert_eq!(speaks.protocols.first(), Some(&4));
-    assert_eq!(speaks.protocols.last(), Some(&25));
+    assert_eq!(speaks.protocols.last(), Some(&26));
     old.shutdown().await.unwrap();
     let plugged = start(&home).await;
     plugged.initialize(&offer(vec![23], &home)).await.unwrap();
@@ -359,7 +359,7 @@ async fn claude_code_lists_the_servers_a_conversation_loads_and_no_secret() {
             json!({"env": {"ANTHROPIC_BASE_URL": address}}),
         );
         let driver = start_with(&home, &["PATH=/usr/bin:/bin"]).await;
-        driver.initialize(&offer(vec![25], &home)).await.unwrap();
+        driver.initialize(&offer(vec![26], &home)).await.unwrap();
         let capacity = ask(&driver, method::CAPACITY, json!({})).await;
         let reaches: Vec<&Value> = capacity["models"]
             .as_array()

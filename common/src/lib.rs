@@ -17,7 +17,7 @@
 //! refusal for quota ([`quota`]), whose road an address a harness sends turns to is
 //! ([`access`]), whether a harness reaches the endpoints its configuration names ([`reach`]),
 //! what a driver keeps from one line of a run to the next ([`runs`]), and
-//! protocol 25's `capacity` ([`capacity`]) and typed outcomes, with the one classifier of a
+//! protocol 26's `capacity` ([`capacity`]) and typed outcomes, with the one classifier of a
 //! harness's failure line ([`outcome`]).
 
 pub mod access;
