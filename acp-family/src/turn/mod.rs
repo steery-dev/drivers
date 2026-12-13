@@ -387,6 +387,9 @@ async fn open(
     let lock = host.opened(&session).map_err(failed)?;
     for (option, value) in [("model", &asked.model), (host.thinking(), &asked.thinking)] {
         if let Some(value) = value {
+            if current_option(&opened, option) == Some(value.as_str()) {
+                continue;
+            }
             let (method, params) = host.pick(&session, option, value);
             let set = acp.call(method, params).await?;
             if let Some(options) = set.get("configOptions") {
@@ -397,6 +400,25 @@ async fn open(
         }
     }
     Ok((session, opened, lock))
+}
+
+/// The current value ACP already selected for `option` on `opened`, if reported.
+fn current_option<'a>(opened: &'a Value, option: &str) -> Option<&'a str> {
+    if let Some(options) = opened.get("configOptions").and_then(Value::as_array)
+        && let Some(found) = options.iter().find(|entry| {
+            entry.get("id").and_then(Value::as_str) == Some(option)
+                || (option == "model"
+                    && entry.get("category").and_then(Value::as_str) == Some("model"))
+        })
+    {
+        return found.get("currentValue").and_then(Value::as_str);
+    }
+    if option == "model" {
+        return opened
+            .pointer("/models/currentModelId")
+            .and_then(Value::as_str);
+    }
+    None
 }
 
 /// Open the conversation in the harness's ACP server, or stop cleanly if SIGTERM/SIGINT

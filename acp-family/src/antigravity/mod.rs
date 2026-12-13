@@ -415,12 +415,37 @@ impl Program for Driver {
             }
             method::IDLE => result(drive::idle(self.place()?, &steery_sdk::params(params)?)),
             method::START => {
+                let start: harness::Start = steery_sdk::params(params)?;
+                let place = self.place()?;
+                let kept = self.cached_listed();
+                // Use the disk-preloaded model list immediately on cold start so `start`
+                // never blocks ~8s on `agy models` + `agy acp` when the cache already knows
+                // the pick. Fall back to a live refresh only when the cache is empty or does
+                // not recognize the requested model or thinking level.
+                if !kept.is_empty() {
+                    match drive::start(
+                        place,
+                        &kept,
+                        self.signed_out.load(Ordering::Relaxed),
+                        start.clone(),
+                    ) {
+                        Ok(launch) => return result(launch),
+                        Err(Error::Refused(ref outcome))
+                            if !self.refreshed.load(Ordering::Relaxed)
+                                && matches!(
+                                    outcome.word,
+                                    steery_sdk::refusal::Word::ModelMissing
+                                        | steery_sdk::refusal::Word::SelectionUnsupported
+                                ) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
                 let listed = self.listed().await;
                 result(drive::start(
-                    self.place()?,
+                    place,
                     &listed,
                     self.signed_out.load(Ordering::Relaxed),
-                    steery_sdk::params(params)?,
+                    start,
                 )?)
             }
             method::TURN_READ => {
