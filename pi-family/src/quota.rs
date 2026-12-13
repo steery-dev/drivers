@@ -27,7 +27,7 @@ use steery_sdk::wire::capacity::{
 use steery_sdk::wire::harness::{Model, Quota, QuotaGroup, QuotaState, QuotaWindow};
 
 use crate::harness::Harness;
-use crate::models::Catalog;
+use crate::models::{self, Catalog};
 
 const HOUR: u64 = 3_600_000;
 
@@ -53,15 +53,27 @@ pub async fn read(
 /// its own), with a bucket for each allowance whose windows it counted; and one identity with
 /// no account and no bucket for each other provider of the list. pi has no usage command, so
 /// all its identities read `unknown`. A refusal for quota is the turn's `limited` outcome, not
-/// a bucket.
+/// a bucket. Each model whose provider the models file gives an address says whether the
+/// harness reaches it ([`models::address`]); every address there is probed while the harness
+/// lists and counts.
 pub async fn capacity(
     harness: Harness,
     home: &Path,
     root: &Path,
     catalog: &Catalog,
 ) -> Result<Capacity, Error> {
+    use steery_driver_common::access::endpoint;
     let binary = harness.need_binary()?;
-    let (usage, listed) = tokio::join!(usage(harness, &binary), catalog.list(harness, home, root));
+    let addresses = models::addresses(harness, root);
+    let endpoints = addresses
+        .iter()
+        .flat_map(|addresses| addresses.values())
+        .filter_map(|address| endpoint(address));
+    let (usage, listed, reaches) = tokio::join!(
+        usage(harness, &binary),
+        catalog.list_at(harness, home, root, addresses.as_ref()),
+        steery_driver_common::reach::of(endpoints.collect::<Vec<_>>()),
+    );
     let (usage, listed) = (usage?, listed?);
     let identities = identities(usage.as_ref(), &listed.models);
     Ok(Capacity {
@@ -73,7 +85,11 @@ pub async fn capacity(
                 let id = provider
                     .as_deref()
                     .and_then(|provider| vendor_model(provider, &model.model));
-                steery_driver_common::capacity::model(model, provider, id)
+                let reach = addresses
+                    .as_ref()
+                    .and_then(|addresses| endpoint(models::address(addresses, &model)?))
+                    .and_then(|endpoint| reaches.get(&endpoint).cloned());
+                steery_driver_common::capacity::model(model, provider, id, reach)
             })
             .collect(),
         identities,

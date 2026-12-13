@@ -6,8 +6,8 @@
 use std::collections::BTreeMap;
 
 use steery_sdk::wire::capacity::{
-    Account, AccountKind, Bucket, BucketModels, BucketState, Capacity, Identity, Model, SignedIn,
-    Window,
+    Account, AccountKind, Bucket, BucketModels, BucketState, Capacity, Identity, Model, Reach,
+    SignedIn, Window,
 };
 use steery_sdk::wire::harness::{self, QuotaWindow};
 
@@ -21,9 +21,15 @@ pub fn methods(answered: &[&str]) -> BTreeMap<String, u32> {
         .collect()
 }
 
-/// A model that `models` of 23 and 24 listed, with its label and its road, and its vendor and
-/// the vendor's id where the driver knows them.
-pub fn model(listed: harness::Model, vendor: Option<String>, vendor_model: Option<String>) -> Model {
+/// A model that `models` of 23 and 24 listed, with its label and its road, its vendor and
+/// the vendor's id where the driver knows them, and whether the harness reaches its endpoint
+/// ([`crate::reach`]).
+pub fn model(
+    listed: harness::Model,
+    vendor: Option<String>,
+    vendor_model: Option<String>,
+    reach: Option<Reach>,
+) -> Model {
     Model {
         model: listed.model,
         label: listed.label,
@@ -33,6 +39,7 @@ pub fn model(listed: harness::Model, vendor: Option<String>, vendor_model: Optio
         runs: listed.runs,
         cost: listed.cost,
         access: listed.access,
+        reach,
     }
 }
 
@@ -40,12 +47,13 @@ pub fn model(listed: harness::Model, vendor: Option<String>, vendor_model: Optio
 /// serves and which counts nothing here: each model with `vendor` and the vendor's id that
 /// `vendor_model` reads in its harness id, and one identity at `vendor`, signed in as
 /// `models` says, on `account` (none: unknown), with no bucket, so its allowance reads
-/// `unknown`.
+/// `unknown`. Every model goes to one endpoint, which the harness reaches as `reach` says.
 pub fn of_models(
     listed: harness::Models,
     vendor: &str,
     vendor_model: impl Fn(&str) -> Option<String>,
     account: Option<Account>,
+    reach: Option<Reach>,
 ) -> Capacity {
     let signed_in = signed_in(listed.signed_in);
     Capacity {
@@ -54,7 +62,7 @@ pub fn of_models(
             .into_iter()
             .map(|listed| {
                 let id = vendor_model(&listed.model);
-                model(listed, Some(vendor.to_owned()), id)
+                model(listed, Some(vendor.to_owned()), id, reach.clone())
             })
             .collect(),
         identities: vec![Identity {

@@ -18,17 +18,41 @@ fn write(path: &Path, value: Value) {
 
 /// The driver, in an environment holding only `HOME`.
 async fn start(home: &Path) -> Client {
-    Client::spawn(
-        Path::new("/usr/bin/env"),
-        &[
-            "-i".into(),
-            format!("HOME={}", home.display()),
-            env!("CARGO_BIN_EXE_steery-driver-claude-code").into(),
-        ],
-        None,
-    )
-    .await
-    .unwrap()
+    start_with(home, &[]).await
+}
+
+/// The driver, in an environment holding only `HOME` and `env`.
+async fn start_with(home: &Path, env: &[&str]) -> Client {
+    let mut argv = vec!["-i".into(), format!("HOME={}", home.display())];
+    argv.extend(env.iter().map(|&var| var.to_owned()));
+    argv.push(env!("CARGO_BIN_EXE_steery-driver-claude-code").into());
+    Client::spawn(Path::new("/usr/bin/env"), &argv, None)
+        .await
+        .unwrap()
+}
+
+/// A port on loopback where nothing listens: bound, then let go.
+fn refused_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// An HTTP server on loopback that answers each request `204`, and its port.
+fn live_port() -> u16 {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut head = [0; 4096];
+            let _ = stream.read(&mut head);
+            let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n");
+        }
+    });
+    port
 }
 
 fn offer(protocol: Vec<u32>, home: &Path) -> wire::InitializeParams {
@@ -300,6 +324,39 @@ async fn claude_code_lists_the_servers_a_conversation_loads_and_no_secret() {
             .map(|model| &model["access"])
             .collect();
         assert!(!roads.is_empty() && roads.iter().all(|said| **said == road), "{models}");
+        driver.shutdown().await.unwrap();
+    }
+
+    // `capacity` says whether Claude Code reaches the address of its settings, naming only
+    // its scheme, host and port: never the path or the query, which can hold a key.
+    let claude = home.join(".local/bin/claude");
+    std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/true", &claude).unwrap();
+    let refused = refused_port();
+    for (address, reach) in [
+        (
+            format!("http://127.0.0.1:{refused}/v1/proxy?token=SECRET"),
+            json!({"unreached": {"why": format!("connection refused at http://127.0.0.1:{refused}")}}),
+        ),
+        (format!("http://127.0.0.1:{}", live_port()), json!("reached")),
+    ] {
+        write(
+            &home.join(".claude/settings.json"),
+            json!({"env": {"ANTHROPIC_BASE_URL": address}}),
+        );
+        let driver = start_with(&home, &["PATH=/usr/bin:/bin"]).await;
+        driver.initialize(&offer(vec![25], &home)).await.unwrap();
+        let capacity = ask(&driver, method::CAPACITY, json!({})).await;
+        let reaches: Vec<&Value> = capacity["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|model| &model["reach"])
+            .collect();
+        assert!(
+            !reaches.is_empty() && reaches.iter().all(|said| **said == reach),
+            "{capacity}"
+        );
         driver.shutdown().await.unwrap();
     }
 

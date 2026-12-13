@@ -11,6 +11,8 @@ use steery_sdk::Error;
 pub const WAY: &str = "api-key";
 /// The variable the key is given as.
 pub const VARIABLE: &str = "ANTHROPIC_API_KEY";
+/// The Claude API, where a key goes unless a base URL names another address.
+pub const API: &str = "https://api.anthropic.com";
 /// The field the key is typed in.
 const KEY: &str = "key";
 /// How a Claude API key starts, as https://platform.claude.com/docs/en/manage-claude/authentication

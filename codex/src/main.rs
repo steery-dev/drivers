@@ -254,16 +254,10 @@ impl Program for Codex {
                 let picked = self.protocol.get().copied().unwrap_or_default();
                 result(self.drive()?.models(picked).await?)
             }
-            // Codex's ids are OpenAI's own model ids; its account is not named here.
             method::CAPACITY if self.capacity() => {
                 let _: wire::Empty = steery_sdk::params(params)?;
                 let picked = self.protocol.get().copied().unwrap_or_default();
-                result(steery_driver_common::capacity::of_models(
-                    self.drive()?.models(picked).await?,
-                    drive::VENDOR,
-                    |model| Some(model.to_owned()),
-                    None,
-                ))
+                result(self.drive()?.capacity(picked).await?)
             }
             method::QUOTA
                 if steery_driver_common::program::quota(

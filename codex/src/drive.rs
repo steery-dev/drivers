@@ -9,8 +9,9 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use steery_driver_common::receipt::{DELIVERED, marked};
+use steery_sdk::wire::capacity::Capacity;
 use steery_sdk::wire::harness::{
-    Act, Beyond, Door, Ended, Execution, Failure, FailureKind, Held, HeldBy, Holder, HolderStop, Launch,
+    Access, Act, Beyond, Door, Ended, Execution, Failure, FailureKind, Held, HeldBy, Holder, HolderStop, Launch,
     Look, Looked, Marked, Model, Models, Pick, Picked, ReadAs, Reader, ReaderPlan, ReaderRead,
     ReaderTools, Receipt, ReceiptFind, ReceiptMark, Said, Sampled, Say, SayMode, Start, Stdin,
     Stop, Stopped, Stream, Terminal, TerminalCommand, Text, TurnLine, TurnRead, TurnState,
@@ -869,8 +870,41 @@ impl Drive {
     /// `models`: what Codex's own app server lists (`model/list`), the default first, and
     /// whether Codex is signed in ([`signed_in`]); signed in, under the protocol `picked` 18
     /// or newer, also when ([`signed_in_at`]). Each model also says whose road Codex reaches
-    /// it by ([`access`]), which `serve` drops from a pick older than 24.
+    /// it by ([`Road::access`]), which `serve` drops from a pick older than 24.
     pub async fn models(&self, picked: u32) -> Result<Models, Error> {
+        let road = road(self.store.root());
+        let (models, ()) = self.listed(picked, &road, |_| std::future::ready(())).await?;
+        Ok(models)
+    }
+
+    /// `capacity` (protocol 25): the models of [`Self::models`], each by OpenAI's own id, and
+    /// whether Codex reaches the endpoint of its road ([`Road::endpoint`]), probed once
+    /// `codex login status` has said its sign-in, while the app server lists. Codex names no
+    /// account here.
+    pub async fn capacity(&self, picked: u32) -> Result<Capacity, Error> {
+        let road = road(self.store.root());
+        let (models, reach) = self
+            .listed(picked, &road, |login| {
+                steery_driver_common::reach::at(road.endpoint(login))
+            })
+            .await?;
+        Ok(steery_driver_common::capacity::of_models(
+            models,
+            VENDOR,
+            |model| Some(model.to_owned()),
+            None,
+            reach,
+        ))
+    }
+
+    /// [`Self::models`] on `road`, and what `then` gives once `codex login status` has said
+    /// Codex's sign-in, while the app server lists.
+    async fn listed<T, F: Future<Output = T>>(
+        &self,
+        picked: u32,
+        road: &Road,
+        then: impl FnOnce(Option<Login>) -> F,
+    ) -> Result<(Models, T), Error> {
         let codex = binary()?;
         let root = self.store.root();
         let ask = tokio::time::timeout(std::time::Duration::from_secs(25), async {
@@ -883,7 +917,10 @@ impl Drive {
             server.close().await;
             listed
         });
-        let (listed, signed_in) = tokio::join!(ask, signed_in(&codex, root));
+        let (listed, (signed_in, then)) = tokio::join!(ask, async {
+            let login = login(&codex, root).await;
+            (login.map(|login| login != Login::Out), then(login).await)
+        });
         let signed_in_at =
             match signed_in == Some(true) && steery_driver_common::program::signed_in_at(picked) {
                 true => signed_in_at(root).await,
@@ -894,7 +931,9 @@ impl Drive {
                 Error::refused(steery_sdk::refusal::Word::NoAnswer, "Codex did not list its models in time")
             })?
             .map_err(steery_driver_common::outcome::failed)?;
-        access(root, &mut listed);
+        for model in &mut listed {
+            model.access = road.access(&model.model);
+        }
         let mut watch: Vec<PathBuf> = ["config.toml", "models_cache.json"]
             .iter()
             .map(|name| root.join(name))
@@ -903,13 +942,16 @@ impl Drive {
         watch.extend(
             ["/etc/codex/config.toml", "/etc/codex/managed_config.toml"].map(PathBuf::from),
         );
-        Ok(Models {
-            models: listed,
-            unlisted: None,
-            watch,
-            signed_in,
-            signed_in_at,
-        })
+        Ok((
+            Models {
+                models: listed,
+                unlisted: None,
+                watch,
+                signed_in,
+                signed_in_at,
+            },
+            then,
+        ))
     }
 }
 
@@ -918,26 +960,55 @@ impl Drive {
 /// `secret_auth_storage`; codex-rs `secrets/src/local.rs`).
 const CREDENTIALS: [&str; 2] = ["auth.json", "secrets/codex_auth.age"];
 
-/// Says on each of `models` whose road Codex reaches it by here, as its `config.toml` in `root`
-/// says it: the `model_provider` of its active `profile`, else its own, else `openai`. A
-/// provider the person defined (`[model_providers.<id>]`) is whose its `base_url` is
-/// ([`steery_driver_common::access::at`]: Azure's is another company's, a company's gateway
-/// its own); `openai` is OpenAI's own unless `OPENAI_BASE_URL` gives it another address; a
-/// local server (`oss`, `ollama`, `lmstudio`) is the person's own. None where `config.toml` is
+/// Where Codex sends its models' turns here ([`road`]).
+enum Road {
+    /// The same road for every model, at an address the driver does not know.
+    Fixed(Option<Access>),
+    /// OpenAI's own service, at the address of Codex's sign-in.
+    OpenAi,
+    /// An address, whose road hangs on the model.
+    At(String),
+}
+
+impl Road {
+    /// Whose road Codex reaches `model` by: OpenAI's own for [`Road::OpenAi`]; whose an
+    /// address is ([`steery_driver_common::access::at`]: Azure's is another company's, a
+    /// company's gateway its own).
+    fn access(&self, model: &str) -> Option<Access> {
+        use steery_driver_common::access::{at, google_made};
+        match self {
+            Road::Fixed(access) => *access,
+            Road::OpenAi => Some(Access::Maker),
+            Road::At(url) => at(url, google_made(model)),
+        }
+    }
+
+    /// The endpoint Codex's turns go to, signed in as `login` says: an address's; for
+    /// OpenAI's own service, ChatGPT's backend with a ChatGPT sign-in and OpenAI's API with
+    /// an API key, as Codex's own defaults are. None where neither tells it.
+    fn endpoint(&self, login: Option<Login>) -> Option<steery_driver_common::access::Endpoint> {
+        let address = match (self, login) {
+            (Road::At(url), _) => url.as_str(),
+            (Road::OpenAi, Some(Login::ChatGpt)) => "https://chatgpt.com",
+            (Road::OpenAi, Some(Login::ApiKey)) => "https://api.openai.com",
+            _ => return None,
+        };
+        steery_driver_common::access::endpoint(address)
+    }
+}
+
+/// Where Codex sends its models' turns here, as its `config.toml` in `root` says it: the
+/// `model_provider` of its active `profile`, else its own, else `openai`. A provider the
+/// person defined (`[model_providers.<id>]`) at its `base_url`; `openai` at
+/// `OPENAI_BASE_URL` where that gives it another address, else OpenAI's own service; a local
+/// server (`oss`, `ollama`, `lmstudio`) the person's own. No road where `config.toml` is
 /// there but unreadable, or names a provider it does not define or one with no address.
-fn access(root: &Path, models: &mut [Model]) {
-    use steery_driver_common::access::{at, google_made};
-    use steery_sdk::wire::harness::Access;
+fn road(root: &Path) -> Road {
     let config = match std::fs::read_to_string(root.join("config.toml")) {
         Ok(text) => text.parse::<toml::Table>().ok(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(toml::Table::new()),
         Err(_) => None,
     };
-    /// A road that is the same for every model, or an address whose road hangs on the model.
-    enum Road {
-        Fixed(Option<Access>),
-        At(String),
-    }
     let road = |config: &toml::Table| {
         let Some(provider) = config
             .get("profile")
@@ -960,19 +1031,13 @@ fn access(root: &Path, models: &mut [Model]) {
         match provider {
             "openai" => match std::env::var("OPENAI_BASE_URL") {
                 Ok(url) if !url.trim().is_empty() => Road::At(url),
-                _ => Road::Fixed(Some(Access::Maker)),
+                _ => Road::OpenAi,
             },
             "oss" | "ollama" | "lmstudio" => Road::Fixed(Some(Access::Configured)),
             _ => Road::Fixed(None),
         }
     };
-    let road = config.as_ref().map_or(Road::Fixed(None), road);
-    for model in models {
-        model.access = match &road {
-            Road::Fixed(access) => *access,
-            Road::At(url) => at(url, google_made(&model.model)),
-        };
-    }
+    config.as_ref().map_or(Road::Fixed(None), road)
 }
 
 /// When Codex last wrote its login's credentials in its home `root`: the latest of
@@ -1006,6 +1071,24 @@ async fn signed_in_at(root: &Path) -> Option<u64> {
 /// its environment, which `login status` never counts, so its `Not logged in` says nothing
 /// of that provider. Run in Codex's home, as `models` is.
 pub(crate) async fn signed_in(codex: &Path, root: &Path) -> Option<bool> {
+    login(codex, root).await.map(|login| login != Login::Out)
+}
+
+/// How Codex is signed in here, as `codex login status` says it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Login {
+    /// `Logged in using ChatGPT`.
+    ChatGpt,
+    /// `Logged in using an API key - sk-…`.
+    ApiKey,
+    /// Signed in some other way.
+    Other,
+    /// Not signed in.
+    Out,
+}
+
+/// [`signed_in`], with how Codex is signed in.
+async fn login(codex: &Path, root: &Path) -> Option<Login> {
     let mut command = steery_driver_common::program::helper(codex);
     command.args(["login", "status"]).env("CODEX_HOME", root);
     let answer = match steery_driver_common::program::ask(command).await {
@@ -1016,7 +1099,11 @@ pub(crate) async fn signed_in(codex: &Path, root: &Path) -> Option<bool> {
         }
     };
     match (answer.code, answer.said.as_str()) {
-        (Some(0), _) => Some(true),
+        (Some(0), said) => Some(match said {
+            "Logged in using ChatGPT" => Login::ChatGpt,
+            said if said.starts_with("Logged in using an API key") => Login::ApiKey,
+            _ => Login::Other,
+        }),
         (Some(1), "Not logged in") => {
             let provider = std::fs::read_to_string(root.join("config.toml"))
                 .ok()
@@ -1031,7 +1118,7 @@ pub(crate) async fn signed_in(codex: &Path, root: &Path) -> Option<bool> {
                     );
                     None
                 }
-                None => Some(false),
+                None => Some(Login::Out),
             }
         }
         (code, said) => {
@@ -1880,7 +1967,7 @@ mod tests {
         ]})).unwrap();
         assert!(next.is_none());
         listed.sort_by_key(|(default, _)| !*default);
-        let mut listed: Vec<Model> = listed.into_iter().map(|(_, model)| model).collect();
+        let listed: Vec<Model> = listed.into_iter().map(|(_, model)| model).collect();
         assert_eq!(
             listed.iter().map(|m| m.model.as_str()).collect::<Vec<_>>(),
             ["gpt-6-astra", "gpt-6-sol"]
@@ -1890,12 +1977,12 @@ mod tests {
         assert_eq!(listed[1].thinking, ["low", "ultra"]);
         let root = std::env::temp_dir().join(format!("codex-access-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
-        let mut road = |config: &str| {
+        let road = |config: &str| {
             std::fs::write(root.join("config.toml"), config).unwrap();
-            access(&root, &mut listed);
+            let road = road(&root);
             listed
                 .iter()
-                .map(|model| serde_json::to_value(model.access).unwrap())
+                .map(|model| serde_json::to_value(road.access(&model.model)).unwrap())
                 .collect::<Vec<_>>()
         };
         assert_eq!(

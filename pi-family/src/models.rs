@@ -64,11 +64,23 @@ impl Catalog {
     /// refused with why. Always asked afresh: the runtime asks when what decides the list
     /// changed.
     pub async fn list(&self, harness: Harness, home: &Path, root: &Path) -> Result<Models, Error> {
+        self.list_at(harness, home, root, addresses(harness, root).as_ref())
+            .await
+    }
+
+    /// [`Self::list`], with the providers' `addresses` read already ([`addresses`]).
+    pub async fn list_at(
+        &self,
+        harness: Harness,
+        home: &Path,
+        root: &Path,
+        addresses: Option<&Addresses>,
+    ) -> Result<Models, Error> {
         harness.need_binary()?;
         let mut models = answer(self.asking(harness, root, true))
             .await
             .map_err(steery_driver_common::outcome::failed)?;
-        access(harness, root, &mut models);
+        access(addresses, &mut models);
         Ok(Models {
             models,
             unlisted: None,
@@ -643,14 +655,13 @@ impl Drop for Private {
 /// ([`steery_driver_common::access::of_provider`]). A built-in provider the person only tuned
 /// there (its models, its key) keeps its own road. None where the models file is there but
 /// does not parse, and for a provider neither names.
-fn access(harness: Harness, root: &Path, models: &mut [Model]) {
+fn access(addresses: Option<&Addresses>, models: &mut [Model]) {
     use steery_driver_common::access::{at, google_made, of_provider};
-    let addresses = addresses(harness, root);
     for model in models {
-        model.access = addresses.as_ref().and_then(|addresses| {
+        model.access = addresses.and_then(|addresses| {
             let provider = model.provider.as_deref()?;
             let google = google_made(&model.model);
-            match addresses.get(provider) {
+            match address(addresses, model) {
                 Some(address) => at(address, google),
                 None => of_provider(provider, google),
             }
@@ -658,11 +669,20 @@ fn access(harness: Harness, root: &Path, models: &mut [Model]) {
     }
 }
 
+/// Each provider's address in the harness's models file, by name ([`addresses`]).
+pub type Addresses = BTreeMap<String, String>;
+
+/// The address in `addresses` that the harness sends `model`'s turns to: its provider's;
+/// none for a provider the file gives none, such as a built-in one.
+pub fn address<'a>(addresses: &'a Addresses, model: &Model) -> Option<&'a str> {
+    addresses.get(model.provider.as_deref()?).map(String::as_str)
+}
+
 /// Each provider that the harness's models file in `root` gives an address (`baseUrl`), by
 /// name: omp's `models.yml`, else `models.yaml`, else `models.json`, the one it reads; pi's
 /// `models.json`. `{"providers": {"<name>": {"baseUrl": …}}}`, in YAML with its merge keys.
 /// Empty where there is no file; none where one is there but unreadable or does not parse.
-fn addresses(harness: Harness, root: &Path) -> Option<BTreeMap<String, String>> {
+pub fn addresses(harness: Harness, root: &Path) -> Option<Addresses> {
     let names: &[&str] = match harness {
         Harness::Omp => &["models.yml", "models.yaml", "models.json"],
         Harness::Pi => &["models.json"],
@@ -897,7 +917,7 @@ mod tests {
         .map(|(provider, id)| json!({"provider": provider, "selector": format!("{provider}/{id}")}));
         let mut models = omp_offers(json!({"models": rows}).to_string().as_bytes()).unwrap();
         let roads = |models: &mut [Model]| {
-            access(Harness::Omp, &root, models);
+            access(addresses(Harness::Omp, &root).as_ref(), models);
             models
                 .iter()
                 .map(|model| serde_json::to_value(model.access).unwrap())

@@ -45,12 +45,8 @@ Gemini.";
 pub const CHECK: Duration = Duration::from_secs(8);
 /// A call that sends nothing back by then fails, in its service's words: never a silent hang.
 pub const FIRST_BYTE: Duration = Duration::from_secs(20);
-/// The Claude API, where a key alone goes.
-const API: &str = "https://api.anthropic.com";
 /// The service a plan's failure names.
 pub const CLAUDE: &str = "claude";
-/// The Gemini API, where a Google key goes.
-const GOOGLE_API: &str = "https://generativelanguage.googleapis.com";
 /// The variables of a Google key, in the order they are read.
 pub const GOOGLE_KEYS: [&str; 2] = ["GEMINI_API_KEY", "GOOGLE_API_KEY"];
 /// The variable that names another address for the Gemini API.
@@ -114,7 +110,7 @@ impl Google {
         let base = var(GOOGLE_BASE_URL)
             .map(|base| base.trim_end_matches('/').to_owned())
             .filter(|base| !base.is_empty())
-            .unwrap_or_else(|| GOOGLE_API.to_owned());
+            .unwrap_or_else(|| steery_driver_common::access::GEMINI_API.to_owned());
         Self { base, key }
     }
 
@@ -152,11 +148,24 @@ impl Access {
         matches!(self.claude, Source::Direct(_))
     }
 
-    /// Where calls of `model` go, as a failure names it.
+    /// Where calls of `model` go, as a failure names it: its base URL ([`Self::base`]), else
+    /// `claude` or `gemini`.
     pub fn service(&self, model: &str) -> &str {
+        self.base(model).unwrap_or(match Family::of(model) {
+            Family::Anthropic => CLAUDE,
+            Family::Google => GEMINI,
+        })
+    }
+
+    /// The base URL that calls of `model` go to; none on a plan, which Claude Code calls,
+    /// and with no access.
+    pub fn base(&self, model: &str) -> Option<&str> {
         match Family::of(model) {
-            Family::Anthropic => self.claude.service(),
-            Family::Google => self.google.as_ref().map_or(GEMINI, |google| &google.base),
+            Family::Anthropic => match &self.claude {
+                Source::Direct(direct) => Some(&direct.base),
+                Source::Plan(_) | Source::None => None,
+            },
+            Family::Google => self.google.as_ref().map(|google| google.base.as_str()),
         }
     }
 
@@ -204,7 +213,7 @@ impl Source {
         let direct = match (base, token, key) {
             (Some(base), Some(token), _) => Some((true, base, true, token)),
             (Some(base), None, Some(key)) => Some((true, base, false, key)),
-            (None, _, Some(key)) => Some((false, API.to_owned(), false, key)),
+            (None, _, Some(key)) => Some((false, anthropic::API.to_owned(), false, key)),
             _ => None,
         };
         match direct {
@@ -215,14 +224,6 @@ impl Source {
                 key,
             }),
             None => program::on_path(CLAUDE).map_or(Self::None, Self::Plan),
-        }
-    }
-
-    /// Where calls go, as a failure names it: the base URL, or `claude`.
-    pub fn service(&self) -> &str {
-        match self {
-            Self::Direct(direct) => &direct.base,
-            Self::Plan(_) | Self::None => CLAUDE,
         }
     }
 
@@ -249,7 +250,7 @@ impl Direct {
     pub fn key(key: String) -> Self {
         Self {
             gateway: false,
-            base: API.to_owned(),
+            base: anthropic::API.to_owned(),
             bearer: false,
             key,
         }

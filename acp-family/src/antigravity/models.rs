@@ -58,6 +58,26 @@ pub(super) fn save_cached(steery_config: &Path, models: &[Model]) {
     }
 }
 
+/// The endpoint Antigravity's turns go to, as its settings (`<root>/settings.json`) say:
+/// with `modelProvider` `gemini`, a `GEMINI_API_KEY` to the Gemini API; else its own sign-in
+/// to Google's Code Assist service. None where the settings are there but unreadable.
+pub(super) fn endpoint(root: &Path) -> Option<steery_driver_common::access::Endpoint> {
+    use steery_driver_common::access::{CODE_ASSIST, GEMINI_API, endpoint};
+    let provider = match std::fs::read(root.join("settings.json")) {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()?
+            .get("modelProvider")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
+    endpoint(match provider.as_deref() {
+        Some("gemini") => GEMINI_API,
+        _ => CODE_ASSIST,
+    })
+}
+
 /// What `agy models` says where there is no sign-in, and where the key its settings ask for
 /// is not in the environment.
 const SIGNED_OUT: [&str; 2] = ["Please sign in", "environment variable is not set"];

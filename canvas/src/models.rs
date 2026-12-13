@@ -65,12 +65,16 @@ pub const SIMPLIFIER: Role = Role {
 /// ([`crate::drive::start`]).
 pub async fn models() -> Models {
     let access = Access::read();
-    let model = PLOTTER.model(&access);
+    listed(&access, PLOTTER.model(&access)).await
+}
+
+/// [`models`] on `access`, its plotter's model `model`.
+async fn listed(access: &Access, model: String) -> Models {
     let signed_in = access.check(&model).await.is_none();
     Models {
         models: vec![Model {
             provider: Some(Family::of(&model).provider().into()),
-            label: Some(label(&model, &SKETCHER.model(&access))),
+            label: Some(label(&model, &SKETCHER.model(access))),
             model,
             thinking: Vec::new(),
             cost: None,
@@ -87,15 +91,29 @@ pub async fn models() -> Models {
 /// `capacity` (protocol 25): the plotter's model of [`models`], its vendor the family that
 /// runs it and its id the vendor's own (the canvas calls the vendor's API by it), and one
 /// identity at that vendor, signed in where the canvas reaches it. The canvas names no account
-/// and counts nothing, so the identity has no account and no bucket: it reads `unknown`.
+/// and counts nothing, so the identity has no account and no bucket: it reads `unknown`. The
+/// model says whether the canvas reaches the base URL its calls go to ([`Access::base`]),
+/// probed while it checks the access.
 pub async fn capacity() -> steery_sdk::wire::capacity::Capacity {
-    let listed = models().await;
+    let access = Access::read();
+    let model = PLOTTER.model(&access);
+    let endpoint = access.base(&model).and_then(steery_driver_common::access::endpoint);
+    let (listed, reach) = tokio::join!(
+        listed(&access, model),
+        steery_driver_common::reach::at(endpoint)
+    );
     let vendor = listed
         .models
         .first()
         .and_then(|model| model.provider.clone())
         .unwrap_or_else(|| Family::Anthropic.provider().to_owned());
-    steery_driver_common::capacity::of_models(listed, &vendor, |model| Some(model.to_owned()), None)
+    steery_driver_common::capacity::of_models(
+        listed,
+        &vendor,
+        |model| Some(model.to_owned()),
+        None,
+        reach,
+    )
 }
 
 /// `<plotter> (<sketcher> sketches)`, within Steery's 64 characters: the defaults read 45 and

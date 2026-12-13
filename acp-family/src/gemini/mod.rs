@@ -259,13 +259,14 @@ impl Program for Driver {
             // Gemini CLI runs Google's models by Google's own ids; it names no account.
             method::CAPACITY if steery_driver_common::program::capacity(self.place()?.protocol) => {
                 let _: wire::Empty = steery_sdk::params(params)?;
-                let models = models::list(&self.place()?.root).await?;
+                let (models, reach) = models::capacity(&self.place()?.root).await?;
                 *self.listed.lock().unwrap_or_else(|e| e.into_inner()) = models.models.clone();
                 result(steery_driver_common::capacity::of_models(
                     models,
                     VENDOR,
                     vendor_model,
                     None,
+                    reach,
                 ))
             }
             method::QUOTA if steery_driver_common::program::quota(self.place()?.protocol) => {

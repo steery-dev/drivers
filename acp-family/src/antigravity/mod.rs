@@ -143,10 +143,14 @@ impl Driver {
     /// `capacity` (protocol 25): the models of [`Self::list`], each with the vendor its id
     /// names ([`vendor`]) and that id as the vendor's; and one Google identity, whose account
     /// `agy` never names, with the buckets `agy usage` counted ([`quota::buckets`]), kept for
-    /// [`Self::spent`]. Signed out where `agy usage` or `agy models` says so.
+    /// [`Self::spent`]. Signed out where `agy usage` or `agy models` says so. Each model says
+    /// whether Antigravity reaches its endpoint ([`models::endpoint`]), probed while it lists.
     async fn capacity(&self) -> Result<steery_sdk::wire::capacity::Capacity, Error> {
         use steery_sdk::wire::capacity::{Capacity, Identity, SignedIn};
-        let models = self.list().await?;
+        let endpoint = models::endpoint(&self.place()?.root);
+        let (models, reach) = tokio::try_join!(self.list(), async {
+            Ok::<_, Error>(steery_driver_common::reach::at(endpoint).await)
+        })?;
         let buckets = quota::buckets(&self.place()?.home, &models.models).await?;
         let signed_in = match &buckets {
             None => SignedIn::No,
@@ -169,7 +173,7 @@ impl Driver {
                 .map(|model| {
                     let vendor = vendor(&model.model).map(str::to_owned);
                     let id = vendor.as_ref().map(|_| model.model.clone());
-                    steery_driver_common::capacity::model(model, vendor, id)
+                    steery_driver_common::capacity::model(model, vendor, id, reach.clone())
                 })
                 .collect(),
         })

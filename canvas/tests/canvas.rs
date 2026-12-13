@@ -275,7 +275,8 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
         capacity["models"],
         json!([{"model": "claude-sonnet-5-5",
                 "label": "claude-sonnet-5-5 (claude-haiku-5-5 sketches)",
-                "vendor": "anthropic", "vendor_model": "claude-sonnet-5-5", "levels": []}]),
+                "vendor": "anthropic", "vendor_model": "claude-sonnet-5-5", "levels": [],
+                "reach": "reached"}]),
         "{capacity}"
     );
     assert_eq!(

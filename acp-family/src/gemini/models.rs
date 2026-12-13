@@ -14,10 +14,12 @@
 //! credentials. Gemini can keep a key or a Google sign-in in the macOS Keychain, which no
 //! driver reads without a prompt: where only the Keychain can tell, the answer is none.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+use steery_driver_common::access::{CODE_ASSIST, Endpoint, GEMINI_API};
 use steery_driver_common::program::{PROBE, helper};
+use steery_sdk::wire::capacity::Reach;
 use steery_sdk::wire::harness::{Access, Model, Models};
 use steery_sdk::Error;
 
@@ -25,13 +27,64 @@ use super::mcp::{last, settings, system};
 
 /// `models` for Gemini in its root `root`: `no-binary` where Gemini is not here, refused
 /// with why where `gemini models list` gave no list. Each model says whose road its auth type
-/// is ([`access`]), as the environment and the user's own `.env` file give it ([`user_env`]).
+/// is ([`Address::access`]), as the environment and the user's own `.env` file give it
+/// ([`user_env`]).
 pub async fn list(root: &Path) -> Result<Models, Error> {
+    listed(root, setup(root)).await
+}
+
+/// [`list`], and whether Gemini reaches the endpoint of its auth type ([`Address::endpoint`]),
+/// probed while Gemini lists.
+pub async fn capacity(root: &Path) -> Result<(Models, Option<Reach>), Error> {
+    let setup = setup(root);
+    let endpoint = setup.address.as_ref().and_then(Address::endpoint);
+    tokio::try_join!(listed(root, setup), async {
+        Ok::<_, Error>(steery_driver_common::reach::at(endpoint).await)
+    })
+}
+
+/// What Gemini's settings and environment say before it runs ([`setup`]).
+struct Setup {
+    /// The model its settings name.
+    chosen: Option<String>,
+    /// Where its models' turns go; none where that hangs on the folder it runs in.
+    address: Option<Address>,
+    signed_in: Option<bool>,
+    watch: Vec<PathBuf>,
+}
+
+/// [`list`] in `root`, as `setup` says.
+async fn listed(root: &Path, setup: Setup) -> Result<Models, Error> {
     let binary = super::binary()
         .ok_or_else(|| Error::refused(steery_sdk::refusal::Word::NoBinary, "gemini is not installed here"))?;
     let out = printed(&binary, root)
         .await
         .map_err(|why| steery_driver_common::outcome::unclassified(why))?;
+    let mut models = models(&out).map_err(|why| steery_driver_common::outcome::unclassified(why))?;
+    // The model the settings name is Gemini's default; else the first it lists, `auto`.
+    if let Some(chosen) = setup.chosen
+        && let Some(at) = models.iter().position(|model| model.model == chosen)
+    {
+        let model = models.remove(at);
+        models.insert(0, model);
+    }
+    let access = setup.address.as_ref().and_then(Address::access);
+    for model in &mut models {
+        model.access = access;
+    }
+    Ok(Models {
+        models,
+        unlisted: None,
+        watch: setup.watch,
+        signed_in: setup.signed_in,
+        signed_in_at: None,
+    })
+}
+
+/// What Gemini's settings and environment in its root `root` say: the model they name, where
+/// its auth type sends turns ([`address`]), whether it has what that type needs, and the
+/// files whose change changes them.
+fn setup(root: &Path) -> Setup {
     let (system, defaults) = system();
     let scopes = [
         settings(&defaults),
@@ -39,14 +92,9 @@ pub async fn list(root: &Path) -> Result<Models, Error> {
         settings(&system),
     ];
     let scopes: Vec<&Value> = scopes.iter().collect();
-    let mut models = models(&out).map_err(|why| steery_driver_common::outcome::unclassified(why))?;
-    // The model the settings name is Gemini's default; else the first it lists, `auto`.
-    if let Some(chosen) = last(&scopes, "/model/name").and_then(Value::as_str)
-        && let Some(at) = models.iter().position(|model| model.model == chosen)
-    {
-        let model = models.remove(at);
-        models.insert(0, model);
-    }
+    let chosen = last(&scopes, "/model/name")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let process = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
     let home = root.parent().unwrap_or(root);
     let user = user_env(home, trust(&scopes, &process));
@@ -55,16 +103,14 @@ pub async fn list(root: &Path) -> Result<Models, Error> {
         last(&scopes, "/security/auth/selectedType").and_then(Value::as_str),
         &env,
     );
-    let access = match user.unsure.iter().any(|&name| process(name).is_none()) {
+    let address = match user.unsure.iter().any(|&name| process(name).is_none()) {
         true => None,
-        false => access(auth, &env),
+        false => address(auth, &env),
     };
-    for model in &mut models {
-        model.access = access;
-    }
-    Ok(Models {
-        models,
-        unlisted: None,
+    Setup {
+        chosen,
+        address,
+        signed_in: signed_in(auth, &env, root.join("oauth_creds.json").is_file()),
         watch: vec![
             defaults,
             root.join("settings.json"),
@@ -73,9 +119,7 @@ pub async fn list(root: &Path) -> Result<Models, Error> {
             root.join(".env"),
             home.join(".env"),
         ],
-        signed_in: signed_in(auth, &env, root.join("oauth_creds.json").is_file()),
-        signed_in_at: None,
-    })
+    }
 }
 
 /// `gemini models list -o json`, its home the parent of `root`, within [`PROBE`]: what it
@@ -159,19 +203,49 @@ const GEMINI_BASE_URL: &str = "GOOGLE_GEMINI_BASE_URL";
 /// The variable that gives Vertex AI another address.
 const VERTEX_BASE_URL: &str = "GOOGLE_VERTEX_BASE_URL";
 
-/// Whose road Gemini reaches its models, every one Google's, by with the auth type `auth`.
-/// A Gemini API key, Vertex AI and a gateway go to the address the environment `env` gives
-/// ([`GEMINI_BASE_URL`], for Vertex AI [`VERTEX_BASE_URL`]) where it gives one, whose that
-/// is ([`steery_driver_common::access::at`]); else Google's own, as a Google sign-in, Cloud
-/// Shell and the machine's Google Cloud credentials always are. None for a gateway with no
-/// address, any other type, and where none is picked.
-fn access(auth: Option<&str>, env: &dyn Fn(&str) -> Option<String>) -> Option<Access> {
-    let address = |name: &str| env(name).map(|url| steery_driver_common::access::at(&url, true));
+/// Where Gemini sends its models' turns ([`address`]).
+enum Address {
+    /// The address the environment gives.
+    Given(String),
+    /// Google's own service, at its default address where the driver knows it.
+    Google(Option<&'static str>),
+}
+
+impl Address {
+    /// Whose road Gemini reaches its models, every one Google's, by: whose a given address is
+    /// ([`steery_driver_common::access::at`]), else Google's own. None where it names no host.
+    fn access(&self) -> Option<Access> {
+        match self {
+            Address::Given(url) => steery_driver_common::access::at(url, true),
+            Address::Google(_) => Some(Access::Maker),
+        }
+    }
+
+    /// The endpoint the turns go to; none for Google's service at an address that hangs on
+    /// more than the driver reads (Vertex AI's region).
+    fn endpoint(&self) -> Option<Endpoint> {
+        match self {
+            Address::Given(url) => steery_driver_common::access::endpoint(url),
+            Address::Google(default) => steery_driver_common::access::endpoint((*default)?),
+        }
+    }
+}
+
+/// Where Gemini sends its models' turns with the auth type `auth`. A Gemini API key, Vertex
+/// AI and a gateway go to the address the environment `env` gives ([`GEMINI_BASE_URL`], for
+/// Vertex AI [`VERTEX_BASE_URL`]) where it gives one; else a key to the Gemini API, Vertex AI
+/// to Google's own, and a Google sign-in, Cloud Shell and the machine's Google Cloud
+/// credentials to Code Assist. None for a gateway with no address, any other type, and where
+/// none is picked.
+fn address(auth: Option<&str>, env: &dyn Fn(&str) -> Option<String>) -> Option<Address> {
+    let given = |name: &str| env(name).map(Address::Given);
     match auth? {
-        "gemini-api-key" => address(GEMINI_BASE_URL).unwrap_or(Some(Access::Maker)),
-        "vertex-ai" => address(VERTEX_BASE_URL).unwrap_or(Some(Access::Maker)),
-        "gateway" => address(GEMINI_BASE_URL).flatten(),
-        "oauth-personal" | "cloud-shell" | "compute-default-credentials" => Some(Access::Maker),
+        "gemini-api-key" => given(GEMINI_BASE_URL).or(Some(Address::Google(Some(GEMINI_API)))),
+        "vertex-ai" => given(VERTEX_BASE_URL).or(Some(Address::Google(None))),
+        "gateway" => given(GEMINI_BASE_URL),
+        "oauth-personal" | "cloud-shell" | "compute-default-credentials" => {
+            Some(Address::Google(Some(CODE_ASSIST)))
+        }
         _ => None,
     }
 }
@@ -317,7 +391,8 @@ mod tests {
                     .find(|(var, _)| *var == name)
                     .map(|(_, value)| (*value).to_owned())
             };
-            serde_json::to_value(access(auth(selected, &env), &env)).unwrap()
+            serde_json::to_value(address(auth(selected, &env), &env).and_then(|at| at.access()))
+                .unwrap()
         };
         assert_eq!(road(Some("oauth-personal"), &[]), "maker");
         assert_eq!(road(None, &[("GEMINI_API_KEY", "k")]), "maker");

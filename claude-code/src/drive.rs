@@ -751,9 +751,9 @@ pub(crate) async fn signed_in(key: bool) -> Option<bool> {
 /// a login while `claude auth status` said yes all along (a revoked token) lifts it too.
 /// Each alias also says the families it runs ([`ALIASES`]), so the server reads `opusplan` as
 /// no Opus and `opus[1m]` as the same Opus as `opus`, and each model whose road Claude Code
-/// reaches it by ([`access`]); `serve` drops either from a pick that lacks it.
+/// reaches it by ([`Road::access`]); `serve` drops either from a pick that lacks it.
 pub async fn models(home: &Path, root: &Path, picked: u32) -> Models {
-    let (models, watch) = catalog(home, root);
+    let (models, watch, _) = catalog(home, root);
     let signed_in = signed_in(true).await;
     let signed_in_at =
         match signed_in == Some(true) && steery_driver_common::program::signed_in_at(picked) {
@@ -782,11 +782,13 @@ pub fn vendor_model(model: &str) -> Option<String> {
 }
 
 /// What [`models`] lists here ([`listed`]), each with whose road Claude Code reaches it by
-/// ([`access`]), and the files a login, a model choice and a policy change rewrite.
-fn catalog(home: &Path, root: &Path) -> (Vec<Model>, Vec<PathBuf>) {
+/// ([`Road::access`]), the files a login, a model choice and a policy change rewrite, and
+/// the road ([`road`]).
+fn catalog(home: &Path, root: &Path) -> (Vec<Model>, Vec<PathBuf>, Option<Road>) {
     let managed = managed_files();
     let mut models = listed(root, &managed);
-    let access = access(root, &managed);
+    let road = road(root, &managed);
+    let access = road.as_ref().and_then(Road::access);
     for model in &mut models {
         model.access = access;
     }
@@ -797,7 +799,7 @@ fn catalog(home: &Path, root: &Path) -> (Vec<Model>, Vec<PathBuf>) {
         root.join(".credentials.json"),
     ];
     watch.extend(managed);
-    (models, watch)
+    (models, watch, road)
 }
 
 /// `capacity` (protocol 25): the models of [`models`], each Anthropic's, with the vendor's id
@@ -806,7 +808,8 @@ fn catalog(home: &Path, root: &Path) -> (Vec<Model>, Vec<PathBuf>) {
 /// One identity: the account `claude auth status --json` names by its `orgId` (an
 /// organization), signed in as it says. Claude Code counts nothing here, so the identity has
 /// no bucket: its allowance reads `unknown`, never `ok`. A limit it hits is the `limited`
-/// outcome of the turn.
+/// outcome of the turn. Each model says whether Claude Code reaches its road's endpoint
+/// ([`Road::endpoint`]), probed while `claude auth status` runs.
 pub async fn capacity(home: &Path, root: &Path) -> Result<Capacity, Error> {
     if crate::binary().is_none() {
         return Err(Error::refused(
@@ -814,8 +817,12 @@ pub async fn capacity(home: &Path, root: &Path) -> Result<Capacity, Error> {
             "claude is not installed here",
         ));
     }
-    let (models, watch) = catalog(home, root);
-    let status = crate::quota::status().await;
+    let (models, watch, road) = catalog(home, root);
+    let endpoint = road.as_ref().and_then(Road::endpoint);
+    let (status, reach) = tokio::join!(
+        crate::quota::status(),
+        steery_driver_common::reach::at(endpoint)
+    );
     let said = status
         .as_ref()
         .and_then(|status| status.get("loggedIn")?.as_bool());
@@ -833,7 +840,12 @@ pub async fn capacity(home: &Path, root: &Path) -> Result<Capacity, Error> {
             .map(|mut model| {
                 let vendor_model = vendor_model(&model.model);
                 model.runs.clear();
-                steery_driver_common::capacity::model(model, Some(VENDOR.into()), vendor_model)
+                steery_driver_common::capacity::model(
+                    model,
+                    Some(VENDOR.into()),
+                    vendor_model,
+                    reach.clone(),
+                )
             })
             .collect(),
         identities: vec![Identity {
@@ -848,22 +860,49 @@ pub async fn capacity(home: &Path, root: &Path) -> Result<Capacity, Error> {
 }
 
 /// The variables that send Claude Code's turns through another company's service: Amazon
-/// Bedrock, Google Vertex AI and Microsoft Foundry
-/// (https://code.claude.com/docs/en/third-party-integrations).
-const THIRD_PARTY: [&str; 3] = [
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
-    "CLAUDE_CODE_USE_FOUNDRY",
+/// Bedrock, Google Vertex AI and Microsoft Foundry, each with the variable that names its
+/// address (https://code.claude.com/docs/en/third-party-integrations).
+const THIRD_PARTY: [(&str, &str); 3] = [
+    ("CLAUDE_CODE_USE_BEDROCK", "ANTHROPIC_BEDROCK_BASE_URL"),
+    ("CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_VERTEX_BASE_URL"),
+    ("CLAUDE_CODE_USE_FOUNDRY", "ANTHROPIC_FOUNDRY_BASE_URL"),
 ];
 
-/// Whose road Claude Code reaches Claude by here, as the variables of its turns say it: the
+/// Where Claude Code sends Claude's turns here.
+enum Road {
+    /// Another company's service ([`THIRD_PARTY`]), at the address its variable names, if any.
+    ThirdParty(Option<String>),
+    /// `ANTHROPIC_BASE_URL`, else the Claude API.
+    At(String),
+}
+
+impl Road {
+    /// Whose road it is: another company's for [`Road::ThirdParty`]; else whose its address
+    /// is ([`steery_driver_common::access::at`]: OpenRouter's is another company's, a
+    /// company's gateway its own, the Claude API Anthropic's). None where it names no host.
+    fn access(&self) -> Option<Access> {
+        match self {
+            Road::ThirdParty(_) => Some(Access::ThirdParty),
+            Road::At(address) => steery_driver_common::access::at(address, false),
+        }
+    }
+
+    /// The endpoint its turns go to; none for another company's service that names none.
+    fn endpoint(&self) -> Option<steery_driver_common::access::Endpoint> {
+        match self {
+            Road::ThirdParty(address) => steery_driver_common::access::endpoint(address.as_ref()?),
+            Road::At(address) => steery_driver_common::access::endpoint(address),
+        }
+    }
+}
+
+/// Where Claude Code sends Claude's turns here, as the variables of its turns say it: the
 /// `env` of the `managed` files, else of its user settings (`<root>/settings.json`), which
 /// Claude Code sets on itself over this driver's own environment, which its turns get.
-/// Another company's where one of [`THIRD_PARTY`] is on; else where `ANTHROPIC_BASE_URL`
-/// names an address, whose that is ([`steery_driver_common::access::at`]: OpenRouter's is
-/// another company's, a company's gateway its own); else Anthropic's own, on a Claude plan or
-/// key. None where a settings file is there but unreadable, or its address names no host.
-fn access(root: &Path, managed: &[PathBuf]) -> Option<Access> {
+/// Another company's service where one of [`THIRD_PARTY`] is on; else the address
+/// `ANTHROPIC_BASE_URL` names; else the Claude API, on a Claude plan or key. None where a
+/// settings file is there but unreadable.
+fn road(root: &Path, managed: &[PathBuf]) -> Option<Road> {
     let mut settings = Vec::new();
     for file in managed.iter().rev().chain([&root.join("settings.json")]) {
         match std::fs::read(file) {
@@ -880,16 +919,16 @@ fn access(root: &Path, managed: &[PathBuf]) -> Option<Access> {
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
     };
-    let on = |name: &&str| {
+    let on = |name: &str| {
         value(name).is_some_and(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
     };
-    if THIRD_PARTY.iter().any(on) {
-        return Some(Access::ThirdParty);
+    if let Some((_, address)) = THIRD_PARTY.iter().find(|(flag, _)| on(flag)) {
+        return Some(Road::ThirdParty(value(address)));
     }
-    match value(steery_driver_common::claude::BASE_URL) {
-        Some(address) => steery_driver_common::access::at(&address, false),
-        None => Some(Access::Maker),
-    }
+    Some(Road::At(
+        value(steery_driver_common::claude::BASE_URL)
+            .unwrap_or_else(|| steery_driver_common::anthropic::API.to_owned()),
+    ))
 }
 
 /// When Claude Code last wrote its login's credentials here: the later of `.credentials.json`
@@ -1416,7 +1455,7 @@ mod tests {
         assert!(chosen[0].runs.is_empty(), "a concrete id runs itself");
         let road = |settings: &str| {
             std::fs::write(root.join("settings.json"), settings).unwrap();
-            serde_json::to_value(access(root, &[])).unwrap()
+            serde_json::to_value(road(root, &[]).and_then(|road| road.access())).unwrap()
         };
         assert_eq!(
             road(r#"{"env": {"ANTHROPIC_BASE_URL": "https://llm.example.com/anthropic"}}"#),
