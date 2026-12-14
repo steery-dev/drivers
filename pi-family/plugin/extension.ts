@@ -29,6 +29,7 @@
 // conversation's last moments as it closes — a failure is swallowed, and a Steery that
 // is gone leaves the harness exactly as it would be without this file.
 
+import { randomBytes } from "node:crypto";
 import {
   closeSync,
   constants,
@@ -388,10 +389,46 @@ type Usage = { tokens?: number | null; contextWindow?: number } | undefined;
 /** A model as both harnesses hold one; Steery names it `<provider>/<id>`. */
 type Model = { provider: string; id: string; /** The wire its provider speaks. */ api?: string };
 
-/** The session's own input line, where it has one: the same in pi's terminal and its RPC clients. */
+/** Options passed by pi extensions to `ctx.ui` dialog methods. */
+type DialogOptions = { signal?: AbortSignal; timeout?: number };
+
+/** A harness UI dialog prompt relayed over the door (`PluginFrame::Dialog`). */
+type DialogPrompt =
+  | { kind: "select"; title: string; options: string[] }
+  | { kind: "confirm"; title: string; message?: string }
+  | { kind: "input"; title: string; placeholder?: string }
+  | { kind: "editor"; title: string; prefill?: string };
+
+/** The runtime's answer to a relayed dialog (`RuntimeFrame::Dialog`). */
+type DialogReply =
+  | { outcome: "value"; value: string }
+  | { outcome: "confirmed"; confirmed: boolean }
+  | { outcome: "cancelled"; why?: string };
+
+/** The session's own input line and dialog methods, where it has them. */
 type Ui = {
   getEditorText?(): string;
+  select?(title: string, options: string[], opts?: DialogOptions): Promise<string | undefined>;
+  confirm?(title: string, message: string, opts?: DialogOptions): Promise<boolean>;
+  input?(title: string, placeholder?: string, opts?: DialogOptions): Promise<string | undefined>;
+  editor?(title: string, prefill?: string): Promise<string | undefined>;
 };
+
+/** Generate an RFC 9562 UUIDv7 so the runtime can use the dialog id directly as its card id. */
+function uuidv7(): string {
+  const bytes = randomBytes(16);
+  const ms = BigInt(Date.now());
+  bytes[0] = Number((ms >> 40n) & 0xffn);
+  bytes[1] = Number((ms >> 32n) & 0xffn);
+  bytes[2] = Number((ms >> 24n) & 0xffn);
+  bytes[3] = Number((ms >> 16n) & 0xffn);
+  bytes[4] = Number((ms >> 8n) & 0xffn);
+  bytes[5] = Number(ms & 0xffn);
+  bytes[6] = (bytes[6] & 0x0f) | 0x70;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
 
 type Context = {
   cwd: string;
@@ -2515,6 +2552,34 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
   let welcomed = false;
   /** The runtime welcomed this door with `program_status: true`: it reads `LiveState.statuses`. */
   let takesProgramStatus = false;
+  /** The runtime welcomed this door with `dialog: true`: it relays extension UI dialogs as cards. */
+  let takesDialog = false;
+  /** How long a dialog waits for a connecting door's welcome before falling back. */
+  const DIALOG_WELCOME_WAIT_MS = 2_000;
+  /** Waiters notified when the door welcomes or becomes unheard. */
+  const welcomeWaiters = new Set<() => void>();
+  type PendingDialog = {
+    id: string;
+    kind: Dialog["kind"];
+    title: string;
+    since: number;
+    prompt: DialogPrompt;
+    timeoutMs: number | undefined;
+    settle: (reply: DialogReply) => void;
+    cancel: () => void;
+  };
+  /** Extension UI dialogs currently waiting for a card answer over the door. */
+  const pendingDialogs = new Map<string, PendingDialog>();
+  /** Wrapped `ctx.ui` target and its original methods, restored on stop/shutdown. */
+  let wrappedUi:
+    | {
+        target: Ui;
+        select: Ui["select"];
+        confirm: Ui["confirm"];
+        input: Ui["input"];
+        editor: Ui["editor"];
+      }
+    | undefined;
   /** In pi, PreToolUse cues stashed by `toolCallId` and delivered on `tool_result`. */
   const pendingPreCues = new Map<string, string>();
   /** Unsubscribe handle for the process-global OSC 7501 stdout tap. */
@@ -3102,18 +3167,242 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     }, 0);
   };
 
+  const notifyWelcomeWaiters = () => {
+    for (const wake of [...welcomeWaiters]) wake();
+    welcomeWaiters.clear();
+  };
+
+  const syncPendingDialogState = () => {
+    const active = pendingDialogs.values().next().value;
+    dialog = active ? { kind: active.kind, title: active.title, since: active.since } : null;
+    noteState();
+  };
+
+  const cancelPendingDialogs = () => {
+    for (const one of [...pendingDialogs.values()]) {
+      send({ t: "dialog_cancel", id: one.id });
+      one.cancel();
+    }
+    pendingDialogs.clear();
+  };
+
+  const restoreUi = () => {
+    if (!wrappedUi) return;
+    const { target, select, confirm, input, editor } = wrappedUi;
+    target.select = select;
+    target.confirm = confirm;
+    target.input = input;
+    target.editor = editor;
+    wrappedUi = undefined;
+  };
+
+  const waitForDialogCapability = async (signal?: AbortSignal): Promise<boolean> => {
+    if (welcomed) return takesDialog;
+    if (!wanted || unheard || ending || signal?.aborted) return false;
+    return await new Promise<boolean>((resolve) => {
+      let done = false;
+      const finish = (ok: boolean) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        welcomeWaiters.delete(onWake);
+        resolve(ok);
+      };
+      const onWake = () => finish(welcomed && takesDialog);
+      const onAbort = () => finish(false);
+      const timer = setTimeout(() => finish(welcomed && takesDialog), DIALOG_WELCOME_WAIT_MS);
+      timer.unref?.();
+      welcomeWaiters.add(onWake);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  };
+
+  /**
+   * Relay a headless Steery-started pi extension dialog (`select`, `confirm`, `input`, `editor`)
+   * over the plugin door so Steery shows a card and returns the person's answer.
+   */
+  const relayDialog = async <T>(
+    ctx: Context,
+    kind: Dialog["kind"],
+    prompt: DialogPrompt,
+    defaultValue: T,
+    opts: DialogOptions | undefined,
+    parseReply: (reply: DialogReply) => T,
+    fallback: () => Promise<T>,
+  ): Promise<T> => {
+    if (HARNESS !== "pi" || ctx.mode !== "rpc" || !process.env.STEERY_STARTED?.trim()) {
+      return fallback();
+    }
+    if (ending || opts?.signal?.aborted) return defaultValue;
+    if (!(await waitForDialogCapability(opts?.signal))) {
+      if (ending || opts?.signal?.aborted) return defaultValue;
+      return fallback();
+    }
+    if (ending || opts?.signal?.aborted) return defaultValue;
+
+    const id = uuidv7();
+    const timeoutMs =
+      typeof opts?.timeout === "number" && Number.isFinite(opts.timeout) && opts.timeout > 0
+        ? Math.floor(opts.timeout)
+        : undefined;
+    const since = Date.now();
+
+    return await new Promise<T>((resolve) => {
+      let finished = false;
+      let timer: NodeJS.Timeout | undefined;
+      const cleanup = () => {
+        if (timer) clearTimeout(timer);
+        opts?.signal?.removeEventListener("abort", onAbort);
+        pendingDialogs.delete(id);
+        syncPendingDialogState();
+      };
+      const finish = (value: T) => {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        resolve(value);
+      };
+      const onAbort = () => {
+        send({ t: "dialog_cancel", id });
+        finish(defaultValue);
+      };
+      opts?.signal?.addEventListener("abort", onAbort, { once: true });
+      if (timeoutMs !== undefined) {
+        timer = setTimeout(() => {
+          send({ t: "dialog_cancel", id });
+          finish(defaultValue);
+        }, timeoutMs);
+        timer.unref?.();
+      }
+      pendingDialogs.set(id, {
+        id,
+        kind,
+        title: prompt.title,
+        since,
+        prompt,
+        timeoutMs,
+        settle: (reply) => finish(parseReply(reply)),
+        cancel: () => finish(defaultValue),
+      });
+      syncPendingDialogState();
+      send({
+        t: "dialog",
+        id,
+        prompt,
+        ...(timeoutMs !== undefined ? { timeout_ms: timeoutMs } : {}),
+      });
+    });
+  };
+
+  /**
+   * Wrap pi's shared `ctx.ui` dialog methods when Steery launched this process in headless RPC
+   * mode (`STEERY_STARTED` set). Non-RPC and non-Steery runs pass straight through untouched.
+   */
+  const attachUi = (ctx: Context) => {
+    if (HARNESS !== "pi" || ctx.mode !== "rpc" || !process.env.STEERY_STARTED?.trim()) return;
+    let ui: Ui | undefined;
+    try {
+      ui = ctx.ui;
+    } catch {
+      return;
+    }
+    if (!ui || typeof ui !== "object") return;
+    if (wrappedUi?.target === ui) return;
+    restoreUi();
+    const origSelect = ui.select?.bind(ui);
+    const origConfirm = ui.confirm?.bind(ui);
+    const origInput = ui.input?.bind(ui);
+    const origEditor = ui.editor?.bind(ui);
+    wrappedUi = {
+      target: ui,
+      select: ui.select,
+      confirm: ui.confirm,
+      input: ui.input,
+      editor: ui.editor,
+    };
+    ui.select = (title, options, opts) =>
+      relayDialog(
+        ctx,
+        "select",
+        {
+          kind: "select",
+          title: str(title),
+          options: Array.isArray(options) ? options.map((opt) => str(opt)) : [],
+        },
+        undefined,
+        opts,
+        (reply) => (reply.outcome === "value" && typeof reply.value === "string" ? reply.value : undefined),
+        () => (origSelect ? origSelect(title, options, opts) : Promise.resolve(undefined)),
+      );
+    ui.confirm = (title, message, opts) =>
+      relayDialog(
+        ctx,
+        "confirm",
+        {
+          kind: "confirm",
+          title: str(title),
+          ...(typeof message === "string" && message ? { message } : {}),
+        },
+        false,
+        opts,
+        (reply) => (reply.outcome === "confirmed" && typeof reply.confirmed === "boolean" ? reply.confirmed : false),
+        () => (origConfirm ? origConfirm(title, message, opts) : Promise.resolve(false)),
+      );
+    ui.input = (title, placeholder, opts) =>
+      relayDialog(
+        ctx,
+        "input",
+        {
+          kind: "input",
+          title: str(title),
+          ...(typeof placeholder === "string" && placeholder ? { placeholder } : {}),
+        },
+        undefined,
+        opts,
+        (reply) => (reply.outcome === "value" && typeof reply.value === "string" ? reply.value : undefined),
+        () => (origInput ? origInput(title, placeholder, opts) : Promise.resolve(undefined)),
+      );
+    ui.editor = (title, prefill) =>
+      relayDialog(
+        ctx,
+        "editor",
+        {
+          kind: "editor",
+          title: str(title),
+          ...(typeof prefill === "string" ? { prefill } : {}),
+        },
+        undefined,
+        undefined,
+        (reply) => (reply.outcome === "value" && typeof reply.value === "string" ? reply.value : undefined),
+        () => (origEditor ? origEditor(title, prefill) : Promise.resolve(undefined)),
+      );
+  };
+
   /**
    * The runtime accepted this copy: what was kept goes, then what the conversation is
    * doing, again, then, where the runtime takes them (`entries`), the entries after the
    * last one it holds; and, where it takes them (`live`), the agent's messages as they are
    * written from now on.
    */
-  const welcome = (entries: unknown, relays: unknown, programStatus: unknown) => {
+  const welcome = (entries: unknown, relays: unknown, programStatus: unknown, acceptsDialog: unknown) => {
     welcomed = true;
     takesLive = relays === true;
     takesProgramStatus = programStatus === true;
+    takesDialog = acceptsDialog === true;
+    notifyWelcomeWaiters();
     backoff = REDIAL_MIN_MS;
     for (const one of moments().queue.splice(0)) post(one);
+    if (takesDialog) {
+      for (const one of pendingDialogs.values()) {
+        send({
+          t: "dialog",
+          id: one.id,
+          prompt: one.prompt,
+          ...(one.timeoutMs !== undefined ? { timeout_ms: one.timeoutMs } : {}),
+        });
+      }
+    }
     if (ending) return;
     if (!stopOsc) stopOsc = osc7501().subscribe(() => noteState());
     stateSent = "";
@@ -3146,6 +3435,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     entriesTimer = undefined;
     takesLive = false;
     takesProgramStatus = false;
+    takesDialog = false;
     speaking = undefined;
     clearTimeout(liveTimer);
     liveTimer = undefined;
@@ -3165,8 +3455,13 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     const said = frame as Frame;
     switch (said.t) {
       case "welcome":
-        if (said.door === DOOR_VERSION && !welcomed) welcome(said.entries, said.live, said.program_status);
+        if (said.door === DOOR_VERSION && !welcomed) welcome(said.entries, said.live, said.program_status, said.dialog);
         return;
+      case "dialog": {
+        if (typeof said.id !== "string" || !said.reply || typeof said.reply !== "object") return;
+        pendingDialogs.get(said.id)?.settle(said.reply as DialogReply);
+        return;
+      }
       case "answer": {
         if (typeof said.id !== "string" || !said.ok || typeof said.ok !== "object") return;
         inflight.delete(said.id);
@@ -3977,7 +4272,10 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       leading = self;
       process.env[LEAD] = marker(ctx);
     }
-    if (HARNESS === "pi") signals();
+    if (HARNESS === "pi") {
+      signals();
+      attachUi(ctx);
+    }
     register(ctx);
     if (wanted || (led(ctx) && !leadOf(ctx))) return;
     wanted = true;
@@ -4082,6 +4380,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     live = ctx;
     sessionId = ctx.sessionManager.getSessionId();
     hold(ctx);
+    if (HARNESS === "pi") attachUi(ctx);
     if (leading === self) process.env[LEAD] = marker(ctx);
     const gone = typeof event.previousSessionFile === "string" ? basename(event.previousSessionFile, ".jsonl") : "";
     const at = gone.lastIndexOf("_");
@@ -4677,6 +4976,8 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       clearBackground();
       unheld = true;
       unhold();
+      restoreUi();
+      notifyWelcomeWaiters();
       stopOsc?.();
       stopOsc = undefined;
       pendingPreCues.clear();
@@ -4718,6 +5019,9 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     }
     ending = true;
     clearBackground();
+    cancelPendingDialogs();
+    restoreUi();
+    notifyWelcomeWaiters();
     live = ctx;
     if (!led(ctx)) osc7501().onExit();
     stopOsc?.();
