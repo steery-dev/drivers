@@ -30,8 +30,10 @@ pub const HEADER: &str = "STEERY_PI_GATEWAY_HEADER";
 /// The three, for an `unset`.
 pub const VARIABLES: [&str; 3] = [URL, KEY, HEADER];
 
-/// The provider's name in `models.json`: pi names its models `claude-gateway/<id>`.
+/// The Anthropic provider's name in `models.json`: pi names its models `claude-gateway/<id>`.
 const PROVIDER: &str = "claude-gateway";
+/// The OpenAI Responses provider's name in `models.json`: pi names its models `openai-gateway/<id>`.
+const OPENAI_PROVIDER: &str = "openai-gateway";
 /// The env interpolation written into `models.json` instead of the secret.
 const KEY_REF: &str = "$STEERY_PI_GATEWAY_KEY";
 /// The `anthropic-version` sent when discovering models from the gateway.
@@ -39,6 +41,9 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// Default context window / output limit for discovered Anthropic gateway models.
 const DEFAULT_CONTEXT_WINDOW: u64 = 200_000;
 const DEFAULT_MAX_TOKENS: u64 = 16_384;
+/// Default context window / output limit for discovered OpenAI Responses gateway models.
+const OPENAI_CONTEXT_WINDOW: u64 = 272_000;
+const OPENAI_MAX_TOKENS: u64 = 128_000;
 
 /// The variables of a `done` for what the gateway took.
 pub fn env(accepted: &Accepted) -> BTreeMap<String, String> {
@@ -75,7 +80,7 @@ async fn sync_named(root: &Path, wanted: Option<(String, String, Header)>) -> Re
         Header::Bearer => ("Authorization", format!("Bearer {key}")),
         Header::XApiKey => ("x-api-key", key.clone()),
     };
-    let fetched = gateway::models(
+    let fetched = gateway::catalog(
         &url,
         "/v1/models",
         &[
@@ -85,27 +90,32 @@ async fn sync_named(root: &Path, wanted: Option<(String, String, Header)>) -> Re
         &key,
     )
     .await;
-    let existing = existing_models(root);
-    let models = match fetched {
-        Ok(ids) if !ids.is_empty() => ids,
-        Ok(_) if !existing.is_empty() => existing,
+    let existing_claude = existing_models(root, PROVIDER);
+    let existing_openai = existing_models(root, OPENAI_PROVIDER);
+    let (claude_models, openai_models) = match fetched {
+        Ok(entries) if !entries.is_empty() => gateway::split_models(&entries),
+        Ok(_) if !existing_claude.is_empty() || !existing_openai.is_empty() => {
+            (existing_claude, existing_openai)
+        }
         Ok(_) => return Err("the gateway's /v1/models listed no models".into()),
-        Err(_) if !existing.is_empty() => existing,
+        Err(_) if !existing_claude.is_empty() || !existing_openai.is_empty() => {
+            (existing_claude, existing_openai)
+        }
         Err(why) => return Err(why),
     };
-    sync_with(root, Some((&url, header, &models)))
+    sync_with(root, Some((&url, header, &claude_models, &openai_models)))
 }
 
-/// Model ids already stored inside Steery's own `claude-gateway` entry in `models.json`,
+/// Model ids already stored inside Steery's own `provider` entry in `models.json`,
 /// kept as a fallback if `/v1/models` is temporarily unreachable.
-fn existing_models(root: &Path) -> Vec<String> {
+fn existing_models(root: &Path, provider: &str) -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(root.join("models.json")) else {
         return Vec::new();
     };
     let Ok(doc) = serde_json::from_str::<Value>(&text) else {
         return Vec::new();
     };
-    let Some(entry) = doc.pointer(&format!("/providers/{PROVIDER}")) else {
+    let Some(entry) = doc.pointer(&format!("/providers/{provider}")) else {
         return Vec::new();
     };
     if !is_ours(entry) {
@@ -122,7 +132,7 @@ fn existing_models(root: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Whether `entry` in `models.json` is the `claude-gateway` provider Steery wrote.
+/// Whether `entry` in `models.json` is a gateway provider Steery wrote.
 fn is_ours(entry: &Value) -> bool {
     entry.get("apiKey").and_then(Value::as_str) == Some(KEY_REF)
 }
@@ -151,22 +161,55 @@ fn provider_entry(url: &str, header: Header, models: &[String]) -> Value {
     Value::Object(entry)
 }
 
+fn openai_provider_entry(url: &str, header: Header, models: &[String]) -> Value {
+    let rows: Vec<Value> = models
+        .iter()
+        .map(|id| {
+            json!({
+                "id": id,
+                "reasoning": true,
+                "input": ["text", "image"],
+                "contextWindow": OPENAI_CONTEXT_WINDOW,
+                "maxTokens": OPENAI_MAX_TOKENS,
+            })
+        })
+        .collect();
+    let mut entry = Map::new();
+    entry.insert("baseUrl".into(), Value::String(format!("{url}/v1")));
+    entry.insert("api".into(), Value::String("openai-responses".into()));
+    entry.insert("apiKey".into(), Value::String(KEY_REF.into()));
+    if header == Header::XApiKey {
+        entry.insert("headers".into(), json!({ "X-Api-Key": KEY_REF }));
+    }
+    entry.insert("models".into(), Value::Array(rows));
+    Value::Object(entry)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Merged {
     Write(String),
     Remove,
 }
 
-fn sync_with(root: &Path, wanted: Option<(&str, Header, &[String])>) -> Result<(), String> {
+fn sync_with(
+    root: &Path,
+    wanted: Option<(&str, Header, &[String], &[String])>,
+) -> Result<(), String> {
     let path = root.join("models.json");
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
-    let entry = wanted.map(|(url, header, models)| provider_entry(url, header, models));
-    let Some(merged) =
-        merged(text.as_deref(), entry).map_err(|why| format!("{} {why}", path.display()))?
+    let (claude_entry, openai_entry) = match wanted {
+        Some((url, header, claude, openai)) => (
+            (!claude.is_empty()).then(|| provider_entry(url, header, claude)),
+            (!openai.is_empty()).then(|| openai_provider_entry(url, header, openai)),
+        ),
+        None => (None, None),
+    };
+    let Some(merged) = merged_both(text.as_deref(), claude_entry, openai_entry)
+        .map_err(|why| format!("{} {why}", path.display()))?
     else {
         return Ok(());
     };
@@ -180,7 +223,16 @@ fn sync_with(root: &Path, wanted: Option<(&str, Header, &[String])>) -> Result<(
     }
 }
 
+#[cfg(test)]
 fn merged(text: Option<&str>, entry: Option<Value>) -> Result<Option<Merged>, String> {
+    merged_both(text, entry, None)
+}
+
+fn merged_both(
+    text: Option<&str>,
+    claude: Option<Value>,
+    openai: Option<Value>,
+) -> Result<Option<Merged>, String> {
     let mut root = match text {
         None => Map::new(),
         Some(raw) => {
@@ -196,7 +248,7 @@ fn merged(text: Option<&str>, entry: Option<Value>) -> Result<Option<Merged>, St
         Some(Value::Object(map)) => map,
         Some(_) => return Err("has a non-object `providers` field".into()),
         None => {
-            if entry.is_none() {
+            if claude.is_none() && openai.is_none() {
                 return Ok(None);
             }
             root.insert("providers".into(), Value::Object(Map::new()));
@@ -205,31 +257,37 @@ fn merged(text: Option<&str>, entry: Option<Value>) -> Result<Option<Merged>, St
                 .expect("inserted")
         }
     };
-    if let Some(existing) = providers.get(PROVIDER)
-        && !is_ours(existing)
-    {
-        return match entry {
-            Some(_) => Err(format!("has a provider named {PROVIDER} of its own")),
-            None => Ok(None),
-        };
+    let mut changed = false;
+    for (name, desired) in [(PROVIDER, claude), (OPENAI_PROVIDER, openai)] {
+        if let Some(existing) = providers.get(name)
+            && !is_ours(existing)
+        {
+            if desired.is_some() {
+                return Err(format!("has a provider named {name} of its own"));
+            }
+            continue;
+        }
+        match desired {
+            Some(next) => {
+                if providers.get(name) != Some(&next) {
+                    providers.insert(name.into(), next);
+                    changed = true;
+                }
+            }
+            None => {
+                if providers.remove(name).is_some() {
+                    changed = true;
+                }
+            }
+        }
     }
-    match entry {
-        Some(next) => {
-            if providers.get(PROVIDER) == Some(&next) {
-                return Ok(None);
-            }
-            providers.insert(PROVIDER.into(), next);
-        }
-        None => {
-            if providers.remove(PROVIDER).is_none() {
-                return Ok(None);
-            }
-            let empty_providers = providers.is_empty();
-            let only_providers = root.keys().all(|k| k == "providers" || k == "$schema");
-            if empty_providers && only_providers {
-                return Ok(Some(Merged::Remove));
-            }
-        }
+    if !changed {
+        return Ok(None);
+    }
+    let empty_providers = providers.is_empty();
+    let only_providers = root.keys().all(|k| k == "providers" || k == "$schema");
+    if empty_providers && only_providers {
+        return Ok(Some(Merged::Remove));
     }
     let formatted = serde_json::to_string_pretty(&Value::Object(root))
         .map_err(|e| format!("could not format JSON: {e}"))?
@@ -313,11 +371,12 @@ mod tests {
     #[test]
     fn preserves_other_providers_and_removes_file_when_alone() {
         let own = r#"{"providers":{"ollama":{"baseUrl":"http://localhost:11434/v1","api":"openai-completions","apiKey":"ollama","models":[{"id":"qwen"}]}}}"#;
-        let Merged::Write(with) =
-            merged(Some(own), Some(provider_entry(URL_GIVEN, Header::Bearer, &models())))
-                .unwrap()
-                .unwrap()
-        else {
+        let Merged::Write(with) = merged(
+            Some(own),
+            Some(provider_entry(URL_GIVEN, Header::Bearer, &models())),
+        )
+        .unwrap()
+        .unwrap() else {
             panic!("expected write");
         };
         let doc: Value = serde_json::from_str(&with).unwrap();
@@ -340,11 +399,12 @@ mod tests {
         assert!(doc.pointer("/providers/ollama").is_some());
         assert!(doc.pointer("/providers/claude-gateway").is_none());
         // Alone in the file: removing deletes the file.
-        let Merged::Write(alone) =
-            merged(None, Some(provider_entry(URL_GIVEN, Header::XApiKey, &models())))
-                .unwrap()
-                .unwrap()
-        else {
+        let Merged::Write(alone) = merged(
+            None,
+            Some(provider_entry(URL_GIVEN, Header::XApiKey, &models())),
+        )
+        .unwrap()
+        .unwrap() else {
             panic!("expected write");
         };
         assert_eq!(merged(Some(&alone), None).unwrap(), Some(Merged::Remove));
@@ -382,9 +442,12 @@ mod tests {
         });
         let root = std::env::temp_dir().join(format!("pi-gateway-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        sync_named(&root, Some((address.clone(), "secret-key".into(), Header::Bearer)))
-            .await
-            .unwrap();
+        sync_named(
+            &root,
+            Some((address.clone(), "secret-key".into(), Header::Bearer)),
+        )
+        .await
+        .unwrap();
         let path = root.join("models.json");
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -395,6 +458,68 @@ mod tests {
         assert!(!text.contains("secret-key"), "{text}");
         sync_named(&root, None).await.unwrap();
         assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn sync_splits_mixed_anthropic_and_openai_models_into_two_providers() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n\
+                      {\"data\":[{\"id\":\"claude-opus-5-5\",\"owned_by\":\"anthropic\"},{\"id\":\"gpt-6.3-astra\",\"owned_by\":\"openai\"},{\"id\":\"gpt-image-2.6\",\"owned_by\":\"openai\"}]}",
+                )
+                .unwrap();
+        });
+        let root = std::env::temp_dir().join(format!("pi-gateway-mixed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        sync_named(
+            &root,
+            Some((address.clone(), "secret-key".into(), Header::Bearer)),
+        )
+        .await
+        .unwrap();
+        let doc: Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("models.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            doc.pointer("/providers/claude-gateway/api").unwrap(),
+            "anthropic-messages"
+        );
+        assert_eq!(
+            doc.pointer("/providers/claude-gateway/models/0/id")
+                .unwrap(),
+            "claude-opus-5-5"
+        );
+        assert_eq!(
+            doc.pointer("/providers/openai-gateway/api").unwrap(),
+            "openai-responses"
+        );
+        assert_eq!(
+            doc.pointer("/providers/openai-gateway/baseUrl").unwrap(),
+            &Value::String(format!("{address}/v1"))
+        );
+        assert_eq!(
+            doc.pointer("/providers/openai-gateway/models/0/id")
+                .unwrap(),
+            "gpt-6.3-astra"
+        );
+        assert_eq!(
+            doc.pointer("/providers/openai-gateway/models")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        sync_named(&root, None).await.unwrap();
+        assert!(!root.join("models.json").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

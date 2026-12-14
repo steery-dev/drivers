@@ -122,20 +122,19 @@ impl Program for Driver {
         if let Ok(store) = self.store() {
             // The harness lists its models from its models file, so the gateway sync comes
             // first. A file that cannot take the gateway is said in the plan.
-            match harness {
-                Harness::Omp => {
-                    let _ = omp_gateway::sync(harness, store.root());
-                    self.catalog.warm(harness, store.root());
-                }
-                Harness::Pi => {
-                    let root = store.root().to_owned();
-                    let catalog = self.catalog.clone();
-                    tokio::spawn(async move {
+            let root = store.root().to_owned();
+            let catalog = self.catalog.clone();
+            tokio::spawn(async move {
+                match harness {
+                    Harness::Omp => {
+                        let _ = omp_gateway::sync(harness, &root).await;
+                    }
+                    Harness::Pi => {
                         let _ = pi_gateway::sync(harness, &root).await;
-                        catalog.warm(harness, &root);
-                    });
+                    }
                 }
-            }
+                catalog.warm(harness, &root);
+            });
         }
         Ok(wire::Initialized {
             protocol: self.place()?.protocol,
@@ -166,7 +165,7 @@ impl Program for Driver {
                 // The gateway's provider is in the harness's models file before it is asked what it lists.
                 let unsynced = match self.store() {
                     Ok(store) => match harness {
-                        Harness::Omp => omp_gateway::sync(harness, store.root()).err(),
+                        Harness::Omp => omp_gateway::sync(harness, store.root()).await.err(),
                         Harness::Pi => pi_gateway::sync(harness, store.root()).await.err(),
                     },
                     Err(_) => None,
@@ -218,23 +217,25 @@ impl Program for Driver {
             method::SESSIONS_LIST => {
                 let asked: wire::harness::List = steery_sdk::params(params)?;
                 let after = asked.after.clone();
-                result(
-                    self.changes.answer(
-                        after.as_deref(),
-                        steery_driver_common::wire::sanitize_listed(self.store()?.list(asked)),
-                    ),
-                )
+                result(self.changes.answer(
+                    after.as_deref(),
+                    steery_driver_common::wire::sanitize_listed(self.store()?.list(asked)),
+                ))
             }
-            method::SESSIONS_LOCATE => result(steery_driver_common::wire::sanitize_located(self.store()?.locate(steery_sdk::params(params)?)?)),
+            method::SESSIONS_LOCATE => result(steery_driver_common::wire::sanitize_located(
+                self.store()?.locate(steery_sdk::params(params)?)?,
+            )),
             method::SESSIONS_READ => {
                 let mut read = self.store()?.read(steery_sdk::params(params)?)?;
-                self.refusals.note(&read.events, steery_driver_common::quota::is_quota);
+                self.refusals
+                    .note(&read.events, steery_driver_common::quota::is_quota);
                 self.older(&mut read.events)?;
                 result(read)
             }
             method::SESSIONS_FOLD => {
                 let mut fold = self.store()?.fold(steery_sdk::params(params)?)?;
-                self.refusals.note(&fold.events, steery_driver_common::quota::is_quota);
+                self.refusals
+                    .note(&fold.events, steery_driver_common::quota::is_quota);
                 self.older(&mut fold.events)?;
                 result(fold)
             }
@@ -254,8 +255,13 @@ impl Program for Driver {
                 let _: wire::Empty = steery_sdk::params(params)?;
                 let place = self.place()?;
                 let root = self.store()?.root();
-                if harness == Harness::Pi {
-                    let _ = pi_gateway::sync(harness, root).await;
+                match harness {
+                    Harness::Omp => {
+                        let _ = omp_gateway::sync(harness, root).await;
+                    }
+                    Harness::Pi => {
+                        let _ = pi_gateway::sync(harness, root).await;
+                    }
                 }
                 result(self.catalog.list(harness, &place.home, root).await?)
             }
