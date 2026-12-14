@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "check": "tsc -p ."
+    "check": "tsc -p .",
+    "test": "node --test extension.test.ts"
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "1.1.0",

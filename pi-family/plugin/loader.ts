@@ -92,6 +92,7 @@ async function within<T>(promise: Promise<T> | T, ms: number): Promise<T | undef
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<undefined>((resolve) => {
     timer = setTimeout(() => resolve(undefined), ms);
+    timer.unref?.();
   });
   try {
     return await Promise.race([Promise.resolve(promise), late]);
@@ -214,6 +215,7 @@ export default async function steery(pi: Api): Promise<void> {
     }
   });
   pi.on("session_shutdown", () => {
+    session.ctx = undefined;
     const at = sessions.indexOf(session);
     if (at >= 0) sessions.splice(at, 1);
     if (sessions.length === 0) {

@@ -13,5 +13,5 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "files": ["extension.ts", "loader.ts"]
+  "files": ["extension.ts", "loader.ts", "extension.test.ts"]
 }

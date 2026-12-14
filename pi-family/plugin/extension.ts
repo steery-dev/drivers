@@ -484,9 +484,15 @@ function signIn(provider: string): string {
  * provider has no credentials is `signed-out`.
  */
 async function unstartable(ctx: Context): Promise<Unready | undefined> {
-  const model = ctx.model;
+  let model: Model | undefined;
+  let registry: Context["modelRegistry"];
+  try {
+    model = ctx.model;
+    registry = ctx.modelRegistry;
+  } catch {
+    return undefined;
+  }
   if (!model) return { word: "model-missing", error: `${HARNESS} has no model selected` };
-  const registry = ctx.modelRegistry;
   if (!registry?.hasConfiguredAuth) return undefined;
   const signedOut = (why: string): Unready => ({
     word: "signed-out",
@@ -528,6 +534,7 @@ async function reread(ctx: Context): Promise<boolean> {
   if (!registry?.refresh) return false;
   const { promise: late, resolve } = Promise.withResolvers<void>();
   const timer = setTimeout(resolve, REREAD_MS);
+  timer.unref?.();
   try {
     const read = HARNESS === "pi" ? registry.refresh({ signal: AbortSignal.timeout(REREAD_MS) }) : registry.refresh();
     await Promise.race([Promise.resolve(read).catch(() => undefined), late]);
@@ -2079,9 +2086,42 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
   // omp mutates its SessionManager in place before announcing a switch. Keep the
   // identity this copy took up, not another read through that mutable object.
   let sessionId: string | undefined;
+  const sessionIdOf = (ctx: Context | undefined): string | undefined => {
+    try {
+      return ctx?.sessionManager.getSessionId();
+    } catch {
+      return undefined;
+    }
+  };
   const inSession = (id: string | undefined): boolean =>
-    id !== undefined && sessionId === id && live?.sessionManager.getSessionId() === id;
+    !ending && id !== undefined && sessionId === id && sessionIdOf(live) === id;
   const self = {};
+  /** Pending background timers and immediates owned by this copy: cancelled on shutdown, stop, or switch. */
+  const bgTimers = new Set<ReturnType<typeof setTimeout>>();
+  const bgImmediates = new Set<ReturnType<typeof setImmediate>>();
+  const bgTimeout = (fn: () => void, ms: number): ReturnType<typeof setTimeout> => {
+    const timer = setTimeout(() => {
+      bgTimers.delete(timer);
+      fn();
+    }, ms);
+    timer.unref?.();
+    bgTimers.add(timer);
+    return timer;
+  };
+  const bgClearTimeout = (timer: ReturnType<typeof setTimeout> | undefined) => {
+    if (!timer) return;
+    clearTimeout(timer);
+    bgTimers.delete(timer);
+  };
+  const bgImmediate = (fn: () => void): ReturnType<typeof setImmediate> => {
+    const immediate = setImmediate(() => {
+      bgImmediates.delete(immediate);
+      fn();
+    });
+    immediate.unref?.();
+    bgImmediates.add(immediate);
+    return immediate;
+  };
 
   /**
    * Words handed over through the door, until the harness is seen holding them: the throw
@@ -2109,7 +2149,10 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
   // and are refused `harness-busy` if it is not done in time ([`HELD_WITHIN_MS`]). Words
   // wait the same while Steery's own compaction runs in either harness ([`compact`]).
   let compacting: PromiseWithResolvers<void> | undefined;
+  let compactTimer: ReturnType<typeof setTimeout> | undefined;
   const compacted = () => {
+    bgClearTimeout(compactTimer);
+    compactTimer = undefined;
     compacting?.resolve();
     compacting = undefined;
   };
@@ -2121,13 +2164,31 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
    * that run, and is over at once.
    */
   const piCompacted = (ctx: Context, reason: unknown) => {
+    if (reason === "threshold" || reason === "overflow") {
+      compacted();
+      return;
+    }
     const gate = compacting;
+    if (!gate) return;
+    bgClearTimeout(compactTimer);
+    compactTimer = undefined;
     const over = (late: boolean) => {
-      if (compacting !== gate) return;
-      if (reason === "threshold" || reason === "overflow" || ctx.isIdle?.() !== false) {
+      compactTimer = undefined;
+      if (ending || compacting !== gate || live !== ctx) return;
+      let idleNow: boolean | undefined;
+      try {
+        idleNow = ctx.isIdle?.();
+      } catch {
+        // The harness retired this context on session replacement or reload.
+        compacted();
+        return;
+      }
+      if (idleNow !== false) {
         compacted();
         if (late) noteState();
-      } else setTimeout(() => over(true), 10);
+      } else {
+        compactTimer = bgTimeout(() => over(true), 10);
+      }
     };
     over(false);
   };
@@ -2372,7 +2433,12 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
    * pick's answer as read back. A field the harness does not say is absent.
    */
   const current = (ctx: Context): { model?: string; thinking?: string } => {
-    const model = ctx.models?.current?.() ?? ctx.model;
+    let model: Model | undefined;
+    try {
+      model = ctx.models?.current?.() ?? ctx.model;
+    } catch {
+      // A retired context says nothing of its model.
+    }
     let thinking: string | undefined;
     try {
       thinking = pi.getThinkingLevel?.() ?? undefined;
@@ -2507,6 +2573,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       waiting.delete(id);
       resolve(undefined);
     }, ms);
+    timer.unref?.();
     waiting.set(id, (frame) => {
       clearTimeout(timer);
       waiting.delete(id);
@@ -2605,15 +2672,28 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     return true;
   };
 
+  /** Cancel all background polling timers and immediates so no stale ctx callback can fire. */
+  const clearBackground = () => {
+    for (const timer of bgTimers) clearTimeout(timer);
+    bgTimers.clear();
+    for (const immediate of bgImmediates) clearImmediate(immediate);
+    bgImmediates.clear();
+    compactTimer = undefined;
+    clearInterval(looking);
+    looking = undefined;
+    clearTimeout(stateTimer);
+    stateTimer = undefined;
+  };
+
   /** Send what the conversation is doing, where it changed since it was last sent. */
   const sendState = () => {
     stateTimer = undefined;
     const ctx = live;
-    if (!welcomed || !ctx) return;
-    dropping(ctx);
-    strand(ctx);
+    if (ending || !welcomed || !ctx) return;
     let state: string;
     try {
+      dropping(ctx);
+      strand(ctx);
       state = JSON.stringify(stateNow(ctx));
     } catch {
       // A context the harness already retired says nothing more.
@@ -2671,6 +2751,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
 
   /** Something the state says may have changed: sent within [`STATE_EVERY_MS`]. */
   const noteState = () => {
+    if (ending) return;
     hold(live);
     noteEntries();
     if (stateTimer || !welcomed) return;
@@ -2682,6 +2763,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
    * in once `calls` reads empty, so a call's end is read as it happens.
    */
   const sendStateNow = () => {
+    if (ending) return;
     hold(live);
     noteEntries();
     clearTimeout(stateTimer);
@@ -2693,7 +2775,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     if (!stream || entriesTimer) return;
     entriesTimer = setTimeout(() => {
       entriesTimer = undefined;
-      void sendEntries();
+      void sendEntries().catch(() => {});
     }, 0);
     entriesTimer.unref?.();
   };
@@ -2735,7 +2817,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
   const sendOnce = async (one: NonNullable<typeof stream>): Promise<void> => {
     const ctx = live;
     // A session that moved to another conversation sends nothing more on this door.
-    if (!ctx || ctx.sessionManager.getSessionId() !== one.session) return;
+    if (!ctx || sessionIdOf(ctx) !== one.session) return;
     let entries: unknown[] | undefined;
     try {
       entries = ctx.sessionManager.getEntries?.();
@@ -2794,7 +2876,8 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       one.sent = from;
       one.opened = true;
       const { promise, resolve } = Promise.withResolvers<void>();
-      setTimeout(resolve, 0);
+      const yieldTimer = setTimeout(resolve, 0);
+      yieldTimer.unref?.();
       await promise;
       if (stream !== one) return;
     }
@@ -3014,7 +3097,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     } catch {
       return;
     }
-    setTimeout(() => {
+    bgTimeout(() => {
       if (live && !ending) register(live);
     }, 0);
   };
@@ -3029,9 +3112,10 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     welcomed = true;
     takesLive = relays === true;
     takesProgramStatus = programStatus === true;
-    if (!stopOsc) stopOsc = osc7501().subscribe(() => noteState());
     backoff = REDIAL_MIN_MS;
     for (const one of moments().queue.splice(0)) post(one);
+    if (ending) return;
+    if (!stopOsc) stopOsc = osc7501().subscribe(() => noteState());
     stateSent = "";
     sendState();
     clearInterval(looking);
@@ -3040,10 +3124,11 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     if (registers() && missed && !reached(pi)) reconnect();
     missed = false;
     const ctx = live;
-    if (ctx && entries && typeof entries === "object") {
+    const sid = sessionIdOf(ctx);
+    if (ctx && sid !== undefined && entries && typeof entries === "object") {
       const after = "after" in entries && typeof entries.after === "string" ? entries.after : undefined;
-      stream = { session: ctx.sessionManager.getSessionId(), after, sent: 0, sending: false, again: false, opened: false };
-      void sendEntries();
+      stream = { session: sid, after, sent: 0, sending: false, again: false, opened: false };
+      void sendEntries().catch(() => {});
     }
   };
 
@@ -3091,7 +3176,9 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       case "ask": {
         const id = said.id;
         if (typeof id !== "string" || !id || typeof said.op !== "string") return;
-        void addressed(id, said).then((reply) => send({ t: "answer", id, ...reply }));
+        void addressed(id, said)
+          .catch((error: unknown): Said => ({ refused: "refused", error: String(error) }))
+          .then((reply) => send({ t: "answer", id, ...reply }));
         return;
       }
       default:
@@ -3282,6 +3369,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       () => one.answer(one.handed ? { refused: "no-answer" } : { refused: "harness-busy" }),
       HELD_WITHIN_MS,
     );
+    timer.unref?.();
     pending.push(one);
     if (before) {
       if (before.queued_at !== undefined) one.answer(saidOf(before));
@@ -3344,16 +3432,20 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
           // it takes them where it finds no model or credentials after all: nothing went in.
           // It throws too where it dropped them before a run took them ([`droppedWith`]).
           sent.catch(async (error: unknown) => {
-            if (droppedWith(ctx, say, error) || say.taken_at !== undefined) return;
-            if (running) {
-              if (pending.includes(one)) one.answer({ refused: "no-answer", error: String(error) });
-              return;
+            try {
+              if (droppedWith(ctx, say, error) || say.taken_at !== undefined) return;
+              if (running) {
+                if (pending.includes(one)) one.answer({ refused: "no-answer", error: String(error) });
+                return;
+              }
+              const why = await unstarted(ctx, error);
+              if (say.taken_at !== undefined) return;
+              if (!pending.includes(one)) return lost(say, why.word, why.error);
+              if (says.includes(say)) says.splice(says.indexOf(say), 1);
+              one.answer({ refused: why.word, error: why.error });
+            } catch {
+              if (pending.includes(one)) one.answer({ refused: "ending" });
             }
-            const why = await unstarted(ctx, error);
-            if (say.taken_at !== undefined) return;
-            if (!pending.includes(one)) return lost(say, why.word, why.error);
-            if (says.includes(say)) says.splice(says.indexOf(say), 1);
-            one.answer({ refused: why.word, error: why.error });
           });
         }
       } catch (error) {
@@ -3375,10 +3467,17 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       else say.starting = Date.now();
       let tries = 0;
       const look = () => {
-        if (say.queued_at !== undefined || !says.includes(say)) return;
-        const idleNow = running ? undefined : ctx.isIdle?.();
-        if (!running && idleNow === undefined) return;
-        const held = running ? ctx.hasPendingMessages?.() !== false : idleNow === false;
+        if (ending || live !== ctx || !here() || say.queued_at !== undefined || !says.includes(say)) return;
+        let idleNow: boolean | undefined;
+        let held: boolean;
+        try {
+          idleNow = running ? undefined : ctx.isIdle?.();
+          if (!running && idleNow === undefined) return;
+          held = running ? ctx.hasPendingMessages?.() !== false : idleNow === false;
+        } catch {
+          // The harness retired this context on session replacement or reload.
+          return;
+        }
         if (held) {
           if (!running && preparation?.opener === id) preparation.busy = true;
           queued(say);
@@ -3386,14 +3485,18 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
         }
         tries += 1;
         if (tries === 1) queueMicrotask(look);
-        else if (tries === 2) setImmediate(look);
-        else setTimeout(look, tries <= 6 ? 2 : 10);
+        else if (tries === 2) bgImmediate(look);
+        else bgTimeout(look, tries <= 6 ? 2 : 10);
       };
       look();
     };
     void (async () => {
-      while (starting || compacting) await (starting ?? compacting)?.promise;
-      await send();
+      try {
+        while (!ending && (starting || compacting)) await (starting ?? compacting)?.promise;
+        await send();
+      } catch {
+        if (pending.includes(one)) one.answer({ refused: "ending" });
+      }
     })();
     return promise;
   };
@@ -3557,7 +3660,8 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     };
     while (inSession(session) && stopping() && Date.now() < deadline) {
       const { promise, resolve } = Promise.withResolvers<void>();
-      setTimeout(resolve, 50);
+      const wait = setTimeout(resolve, 50);
+      wait.unref?.();
       await promise;
     }
     if (!inSession(session)) return { refused: "no-answer", error: "the session moved before its turn stopped" };
@@ -3603,7 +3707,8 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     const settled = () => one.taken_at !== undefined || (!running() && idle(ctx) === true);
     while (inSession(session) && !settled() && Date.now() < deadline) {
       const { promise, resolve } = Promise.withResolvers<void>();
-      setTimeout(resolve, 50);
+      const wait = setTimeout(resolve, 50);
+      wait.unref?.();
       await promise;
     }
     if (!inSession(session)) return { refused: "no-answer", error: "the session moved before its turn stopped" };
@@ -3616,9 +3721,13 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
         const sent = pi.sendUserMessage(handed(one.words));
         if (sent instanceof Promise) {
           sent.catch(async (error: unknown) => {
-            if (droppedWith(ctx, one, error) || one.taken_at !== undefined) return;
-            const why = await unstarted(ctx, error);
-            if (one.taken_at === undefined) lost(one, why.word, why.error);
+            try {
+              if (droppedWith(ctx, one, error) || one.taken_at !== undefined) return;
+              const why = await unstarted(ctx, error);
+              if (one.taken_at === undefined) lost(one, why.word, why.error);
+            } catch {
+              // Context became stale before the late rejection was handled.
+            }
           });
         }
       } catch (error) {
@@ -3691,6 +3800,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       () => late.reject(new Error(`${HARNESS} did not compact within ${COMPACTED_WITHIN_MS / 1000} s`)),
       COMPACTED_WITHIN_MS,
     );
+    timer.unref?.();
     const failed = await Promise.race([done, late.promise]).then(
       () => undefined,
       (error: unknown) => (error instanceof Error ? error.message : String(error)),
@@ -3792,7 +3902,13 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       }
       if ("ok" in one || one.refused !== "no-answer" || now === undefined) return one;
       const unwritten = says.filter((one) => idsOf(one).includes(id));
-      if (unwritten.length === 0 || !live || !inSession(session) || idle(live) !== true || compacting) return one;
+      let idleNow: boolean | undefined;
+      try {
+        idleNow = live ? idle(live) : undefined;
+      } catch {
+        return one;
+      }
+      if (unwritten.length === 0 || !live || !inSession(session) || idleNow !== true || compacting) return one;
       for (const gone of unwritten) says.splice(says.indexOf(gone), 1);
       return ask();
     });
@@ -3814,6 +3930,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
   /** Stop taking words, answer the ones waiting, and let those answers go out on the door. */
   const release = async () => {
     ending = true;
+    clearBackground();
     begun();
     compacted();
     refuseWaiting();
@@ -3825,6 +3942,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
   /** Close the door for good. */
   const shut = () => {
     wanted = false;
+    clearBackground();
     clearTimeout(redial);
     redial = undefined;
     cut();
@@ -3933,6 +4051,10 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       process.exit(1);
     }
     const id = ctx.sessionManager.getSessionId();
+    if (sessionId !== undefined && sessionId !== id) {
+      clearBackground();
+      compacted();
+    }
     const stood = HARNESS === "pi" && event.reason === "reload" ? reloading().get(id) : undefined;
     reloading().delete(id);
     if (stood) {
@@ -3985,6 +4107,8 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       // Until the door opens again, asks the old door carries are refused `ending`; the
       // refusals go out on it before it closes.
       ending = true;
+      clearBackground();
+      compacted();
       refuseWaiting();
       says.splice(0, says.length);
       ours = new Set();
@@ -3994,7 +4118,8 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       // The conversation moved to is told what its own answers say.
       untold = false;
       const { promise, resolve } = Promise.withResolvers<void>();
-      setTimeout(resolve, 0);
+      const yieldTimer = setTimeout(resolve, 0);
+      yieldTimer.unref?.();
       await promise;
       if (!wanted) return;
       ending = false;
@@ -4548,12 +4673,15 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
      * next copy's.
      */
     async stop() {
+      ending = true;
+      clearBackground();
       unheld = true;
       unhold();
       stopOsc?.();
       stopOsc = undefined;
       pendingPreCues.clear();
       await letGo();
+      live = undefined;
       return {
         reminded,
         turning,
@@ -4583,16 +4711,20 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     // pi's `/reload` builds this copy again over the same conversation, which goes on:
     // nothing ended, and the copy built next takes up where it stood and says it started.
     if (HARNESS === "pi" && event.reason === "reload") {
-      reloading().set(ctx.sessionManager.getSessionId(), await running.stop());
+      const id = sessionIdOf(ctx);
+      const stood = await running.stop();
+      if (id !== undefined) reloading().set(id, stood);
       return;
     }
+    ending = true;
+    clearBackground();
     live = ctx;
     if (!led(ctx)) osc7501().onExit();
     stopOsc?.();
     stopOsc = undefined;
     pendingPreCues.clear();
     // The conversation's last entries go before the door closes with it.
-    await sendEntries();
+    await sendEntries().catch(() => {});
     unheld = true;
     unhold();
     await release();
@@ -4606,7 +4738,9 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     if (wanted && !door) dial();
     await awaited(id, FLUSH_MS);
     shut();
-    forgotten(ctx.sessionManager.getSessionId());
+    live = undefined;
+    const closedId = sessionIdOf(ctx);
+    if (closedId !== undefined) forgotten(closedId);
   });
 
   // A session already under way that the loader moved onto this copy begins here, with
