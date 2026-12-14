@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url));
-const SOURCE = readFileSync(join(PLUGIN_DIR, "extension.ts"), "utf8");
+const EXTENSION = join(PLUGIN_DIR, "extension");
 
 type Handler = (event: Record<string, unknown>, ctx: FakeCtx) => unknown;
 type Running = { stop(): Promise<unknown> };
@@ -165,13 +165,16 @@ class FakeWebSocket {
 
 async function loadExtension(harness: "pi" | "omp"): Promise<{ mod: ExtensionModule; cleanup: () => void }> {
   const dir = mkdtempSync(join(tmpdir(), `steery-ext-${harness}-`));
-  const file = join(dir, `${harness}.ts`);
-  const rendered = SOURCE.replaceAll("__STEERY_HARNESS__", harness)
+  cpSync(EXTENSION, dir, { recursive: true });
+  const config = join(dir, "config.ts");
+  const rendered = readFileSync(config, "utf8")
+    .replaceAll("__STEERY_HARNESS__", harness)
     .replaceAll("__STEERY_SKILL__", "")
     .replaceAll("__STEERY_WORDS__", "yes")
     .replaceAll("__STEERY_DOOR__", "ws://127.0.0.1:1/door")
     .replaceAll("__STEERY_MCP__", "{}");
-  writeFileSync(file, rendered, "utf8");
+  writeFileSync(config, rendered, "utf8");
+  const file = join(dir, "index.ts");
   const mod = (await import(pathToFileURL(file).href)) as ExtensionModule;
   return {
     mod,

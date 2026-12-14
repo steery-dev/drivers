@@ -19,10 +19,13 @@ use steery_sdk::wire::harness::{Entry, Format, Found, Part, Planned, Setup};
 
 use crate::Harness;
 
-/// Steery's extension, as Steery writes it into the harness: the module that dials the
-/// runtime's door and says what the conversation is doing. What is this machine's sits in
-/// placeholders inside string literals, so the source stays valid as it stands.
-const EXTENSION: &str = include_str!("../plugin/extension.ts");
+/// Steery's extension, as Steery writes it into the harness: the modules that dial the
+/// runtime's door and say what the conversation is doing, by file name, `index.ts` the one
+/// the loader runs (`build.rs`). What is this machine's sits in placeholders inside string
+/// literals of `config.ts` alone, so the source stays valid as it stands.
+const EXTENSION: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/extension.rs"));
+/// The module of the extension that holds the placeholders.
+const CONFIG: &str = "config.ts";
 /// The file the harness loads: it runs the copy of the extension named in one file of the
 /// runtime's, and moves every session onto a newer copy once one is named there.
 const LOADER: &str = include_str!("../plugin/loader.ts");
@@ -118,11 +121,17 @@ pub async fn plan(
         .join("extension")
         .join(format!("{}-SKILL.md", harness.id()));
     let extension = extension(harness, &setup, &skill, picked)?;
-    let digest = Sha256::digest(extension.as_bytes());
-    let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    let mut digest = Sha256::new();
+    for (name, text) in &extension {
+        digest.update(name.as_bytes());
+        digest.update([0]);
+        digest.update(text.as_bytes());
+        digest.update([0]);
+    }
+    let digest: String = digest.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
     let copy = config
         .join("extension")
-        .join(format!("{}-{}.ts", harness.id(), &digest[..16]));
+        .join(format!("{}-{}", harness.id(), &digest[..16]));
     let loader = LOADER.replace("__STEERY_CURRENT__", literal(&named)?);
     let external = steery_driver_common::program::should_track_external(picked, setup.track_external);
     let omp_mcp = json!({ "type": "http", "url": setup.mcp_url, "timeout": 0 });
@@ -139,20 +148,20 @@ pub async fn plan(
             path: named.clone(),
             format: Format::Text,
             at: None,
-            value: json!(format!("{}\n", literal(&copy)?)),
+            value: json!(format!("{}\n", literal(&copy.join("index.ts"))?)),
             carries: vec![Part::Plugin],
         },
-        Entry {
-            path: copy,
-            format: Format::Text,
-            at: None,
-            value: json!(extension),
-            carries: match harness {
-                Harness::Omp => vec![Part::Plugin],
-                Harness::Pi => vec![Part::Plugin, Part::Mcp],
-            },
-        },
     ]);
+    entries.extend(extension.into_iter().map(|(name, text)| Entry {
+        path: copy.join(name),
+        format: Format::Text,
+        at: None,
+        value: json!(text),
+        carries: match (harness, name == CONFIG) {
+            (Harness::Pi, true) => vec![Part::Plugin, Part::Mcp],
+            _ => vec![Part::Plugin],
+        },
+    }));
     match harness {
         Harness::Omp => {
             entries.push(Entry {
@@ -252,7 +261,12 @@ fn pi_entry(setup: &Setup) -> Value {
 /// from its own `mcp.json`; the skill's file, which goes into every turn's system prompt;
 /// and whether the protocol `picked` has Steery's words fitted to the harness (17), which
 /// shapes the turn's end the plugin says.
-fn extension(harness: Harness, setup: &Setup, skill: &Path, picked: u32) -> Result<String, Error> {
+fn extension(
+    harness: Harness,
+    setup: &Setup,
+    skill: &Path,
+    picked: u32,
+) -> Result<Vec<(&'static str, String)>, Error> {
     let door = setup.door.as_str();
     if door.is_empty() || door.contains(['"', '\\', '\n', '\r']) {
         return Err(Error::invalid(format!(
@@ -269,12 +283,21 @@ fn extension(harness: Harness, setup: &Setup, skill: &Path, picked: u32) -> Resu
         true => "yes",
         false => "no",
     };
+    let skill = literal(skill)?;
     Ok(EXTENSION
-        .replace("__STEERY_HARNESS__", harness.id())
-        .replace("__STEERY_DOOR__", door)
-        .replace("__STEERY_MCP__", &mcp)
-        .replace("__STEERY_SKILL__", literal(skill)?)
-        .replace("__STEERY_WORDS__", words))
+        .iter()
+        .map(|&(name, text)| match name == CONFIG {
+            true => (
+                name,
+                text.replace("__STEERY_HARNESS__", harness.id())
+                    .replace("__STEERY_DOOR__", door)
+                    .replace("__STEERY_MCP__", &mcp)
+                    .replace("__STEERY_SKILL__", skill)
+                    .replace("__STEERY_WORDS__", words),
+            ),
+            false => (name, text.to_owned()),
+        })
+        .collect())
 }
 
 /// The `mcp.json` files pi reads that hold a `steery` server of a person's own, which
@@ -438,20 +461,45 @@ pub(crate) mod tests {
             .find(|entry| entry.carries == [Part::Skill])
             .expect("the skill");
         assert_eq!(skill.path, dir.join("config/extension/omp-SKILL.md"));
-        let copy = planned
+        let config = planned
             .entries
             .iter()
             .find(|entry| {
-                entry.path.extension().is_some_and(|ext| ext == "ts")
-                    && entry.path.starts_with(dir.join("config"))
+                entry.path.file_name().is_some_and(|name| name == CONFIG)
+                    && entry.path.starts_with(dir.join("config/extension"))
                     && entry
                         .path
-                        .file_name()
+                        .parent()
+                        .and_then(|copy| copy.file_name())
                         .and_then(|name| name.to_str())
                         .is_some_and(|name| name.starts_with("omp-"))
             })
             .expect("the plugin's copy");
-        let source = copy.value.as_str().unwrap();
+        let copy = config.path.parent().unwrap();
+        let named = planned
+            .entries
+            .iter()
+            .find(|entry| entry.path == dir.join("config/extension/omp"))
+            .expect("the copy's name");
+        assert_eq!(
+            named.value.as_str().unwrap(),
+            format!("{}\n", copy.join("index.ts").display())
+        );
+        assert!(
+            planned
+                .entries
+                .iter()
+                .any(|entry| entry.path == copy.join("index.ts"))
+        );
+        assert!(
+            planned
+                .entries
+                .iter()
+                .filter(|entry| entry.path.starts_with(copy))
+                .all(|entry| !entry.value.as_str().unwrap().contains("__STEERY_")),
+            "every placeholder is filled"
+        );
+        let source = config.value.as_str().unwrap();
         assert!(source.contains(&format!(
             "const SKILL: string = \"{}\";",
             skill.path.display()

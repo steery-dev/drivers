@@ -11,7 +11,10 @@
     "noFallthroughCasesInSwitch": true,
     "exactOptionalPropertyTypes": false,
     "skipLibCheck": true,
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "erasableSyntaxOnly": true,
     "noEmit": true
   },
-  "files": ["extension.ts", "loader.ts", "extension.test.ts"]
+  "include": ["extension/*.ts", "loader.ts", "extension.test.ts"]
 }
