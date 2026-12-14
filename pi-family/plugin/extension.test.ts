@@ -634,15 +634,18 @@ test("pi observer writes a turn's lines through Steery's MCP entry, not the sess
         pi.appendEntry = ((customType: string, data: unknown) => {
           branch.push({ type: "custom", customType, data, id: `mark-${branch.length}` });
         }) as FakeApi["appendEntry"];
-        // The observer's model: the first answer opens a line. The second concludes the line
-        // in too many words, and the third, told Steery's refusal, in few enough.
+        // The observer's model: the first answer opens a line. At the run's end, the second
+        // answer concludes nothing, the third concludes in too many words, and the fourth,
+        // told Steery's refusal, in few enough.
         const answers = [
           { open: { text: "Reading the retry code in queue.ts.", work: "read-code", chapter: "Map the retry queue" } },
+          {},
           { conclude: { text: `The retry queue drops jobs after 3 tries.${" More.".repeat(20)}` } },
           { conclude: { text: "The retry queue drops jobs after 3 tries." } },
         ];
         const asked: string[] = [];
         const systems: string[] = [];
+        const told: string[] = [];
         const ctx = makeCtx("pi-observer");
         ctx.mode = "rpc";
         ctx.sessionManager.getBranch = () => branch;
@@ -659,6 +662,7 @@ test("pi observer writes a turn's lines through Steery's MCP entry, not the sess
                 return { content: [], stopReason: "error", errorMessage: "Cannot read properties of undefined" };
               }
               asked.push(context.messages[0].content);
+              if (context.messages.length > 1) told.push(String(context.messages.at(-1)?.content));
               systems.push(context.systemPrompt);
               const next = answers.shift();
               const text = JSON.stringify(next ?? {});
@@ -694,6 +698,8 @@ test("pi observer writes a turn's lines through Steery's MCP entry, not the sess
         await pi.emit("agent_settled", { aborted: false }, ctx);
         await until(() => described.length === 2);
         assert.equal(refused.length, 1);
+        assert.match(told[0], /Trigger "end" concludes the line in hand/);
+        assert.match(told[1], /Steery refused that describe: .*at most 120/);
         assert.deepEqual(described[1]?.fields, { text: "The retry queue drops jobs after 3 tries.", done: true });
         // The second run reads only what came after the line opened.
         assert.doesNotMatch(asked[1], /PERSON:/);

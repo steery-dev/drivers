@@ -24,6 +24,9 @@ const REST_MS = 5 * 60_000;
 /** The most tokens of one answer. */
 const ANSWER_TOKENS = 2048;
 
+/** The most answers of one run: a refused or unfit answer is asked again. */
+const ATTEMPTS = 3;
+
 /** How long the conversation's end waits for the observer's last describe. */
 const LAST_MS = 5000;
 
@@ -256,7 +259,7 @@ export function observer(host: Host): Observer {
     const systemPrompt = [host.skill() ?? "", rules(told)].filter(Boolean).join("\n\n");
     // The model's own answers go back whole: a provider reads their usage and signatures.
     const messages: unknown[] = [{ role: "user", content: state, timestamp: Date.now() }];
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
       if (began !== epoch) return;
       let answer: { content?: unknown; stopReason?: string; provider?: string; model?: string; usage?: unknown };
       try {
@@ -288,16 +291,28 @@ export function observer(host: Host): Observer {
         rest();
         return;
       }
-      const said = answerText(answer);
-      const decision = decided(said);
+      const last = attempt === ATTEMPTS;
+      const again = (reason: string) =>
+        messages.push(answer, { role: "user", content: `${reason}\nAnswer again, fixed.`, timestamp: Date.now() });
+      // A run's end opens nothing and must conclude the line in hand: asked again for the
+      // line's result, and at the last attempt concluded in the line's own words.
+      const ends = why === "end" && line !== undefined;
+      let decision = decided(answerText(answer));
+      if (!decision && !last) {
+        again("That answer was not one JSON object of the shape asked.");
+        continue;
+      }
+      if (why === "end" && decision) delete decision.open;
+      if (ends && !decision?.conclude) {
+        if (!last) {
+          again('Trigger "end" concludes the line in hand: give `conclude` with what came of its work.');
+          continue;
+        }
+        decision = { ...decision, conclude: { text: line.text } };
+      }
       if (!decision) {
         rest();
         return;
-      }
-      // A run's end opens nothing, and concludes the line in hand, in its own words where the model gave none.
-      if (why === "end") {
-        delete decision.open;
-        if (line && !decision.conclude) decision.conclude = { text: line.text };
       }
       const made = fieldsOf(decision, line);
       if (!made) return;
@@ -317,11 +332,7 @@ export function observer(host: Host): Observer {
         }
         return;
       }
-      messages.push(answer, {
-        role: "user",
-        content: `Steery refused that describe: ${answered.why}\nAnswer again, fixed.`,
-        timestamp: Date.now(),
-      });
+      if (!last) again(`Steery refused that describe: ${answered.why}`);
     }
     rest();
   };
