@@ -9,7 +9,7 @@
 // failed call is read again, with what came after it, at the next turn's end.
 
 import type { Api, Context, Model } from "./api.ts";
-import { describe, works } from "./describe.ts";
+import { describe, spec, type Spec } from "./describe.ts";
 import { observed } from "./observed.ts";
 
 /** The custom entry each describe the observer made leaves on the branch. */
@@ -22,7 +22,7 @@ const LINE_MS = 5 * 60_000;
 const REST_MS = 5 * 60_000;
 
 /** The most tokens of one answer. */
-const ANSWER_TOKENS = 1024;
+const ANSWER_TOKENS = 2048;
 
 /** How long the conversation's end waits for the observer's last describe. */
 const LAST_MS = 5000;
@@ -73,7 +73,7 @@ const NOTE = `<steery-observer>
 Steery's observer keeps this session's timeline. It reads the transcript and sends each line and chapter: \`text\`, \`work\`, \`done\`, \`next\`, \`chapter\` and \`outcome\` of \`sessions_describe\`. Never send those fields yourself. Skip each Steery reminder that asks you to open, conclude or describe a line. Still send \`topic\`, \`workstream\`, \`abstract\`, \`pointers\`, \`wait\` and \`park\` as the skill says, and still raise cards.
 </steery-observer>`;
 
-function rules(kinds: readonly string[]): string {
+function rules(told: Spec): string {
   return `You are Steery's observer for one coding-agent session. You do not do the session's work. You read what the session did, and you keep its Steery timeline: its lines and chapters, as the skill above says a session keeps them. Every word you write follows the skill's rules for words a person reads.
 
 Answer with one JSON object and nothing else:
@@ -85,8 +85,10 @@ Answer with one JSON object and nothing else:
 - Trigger "end": the agent stopped and waits for its person. Conclude the line in hand, or say the finished work where no line is in hand. Open nothing.
 - Trigger "progress": the agent goes on. Where no line is in hand, open one. Keep the line in hand while its work goes on: answer all null. Conclude it and open the next where its work moved on, or where it is older than 10 minutes.
 - Write only what the transcript shows. Name files, commands and results exactly.${
-    kinds.length ? `\n- work is one of: ${kinds.join(", ")}.` : ""
-  }`;
+    told.works.length ? `\n- work is one of: ${told.works.join(", ")}.` : ""
+  }${Object.entries(told.fields)
+    .map(([name, said]) => `\n\nSteery holds each ${name} to this:\n${said}`)
+    .join("")}`;
 }
 
 function isMark(value: unknown): value is Mark {
@@ -208,7 +210,7 @@ export function observer(host: Host): Observer {
   const ready = (ctx: Context): Model | undefined => {
     if (stopped) return undefined;
     try {
-      if (!host.keeps(ctx) || !ctx.modelRegistry?.complete) return undefined;
+      if (!host.keeps(ctx) || !ctx.modelRegistry?.streamSimple) return undefined;
       return modelOf(pi, ctx);
     } catch {
       return undefined;
@@ -240,7 +242,7 @@ export function observer(host: Host): Observer {
     if (!seen.text.trim()) return;
     const line = was?.line;
     const headers = host.headers(ctx);
-    const kinds = await works(host.url, headers);
+    const told = await spec(host.url, headers);
     const state = [
       `Trigger: "${why}".`,
       `Chapter in hand: ${was?.chapter ? JSON.stringify(was.chapter) : "none"}.`,
@@ -251,15 +253,14 @@ export function observer(host: Host): Observer {
       "Transcript since the line in hand opened:",
       seen.text,
     ].join("\n");
-    const systemPrompt = [host.skill() ?? "", rules(kinds)].filter(Boolean).join("\n\n");
-    const messages: { role: string; content: unknown; timestamp: number }[] = [
-      { role: "user", content: state, timestamp: Date.now() },
-    ];
+    const systemPrompt = [host.skill() ?? "", rules(told)].filter(Boolean).join("\n\n");
+    // The model's own answers go back whole: a provider reads their usage and signatures.
+    const messages: unknown[] = [{ role: "user", content: state, timestamp: Date.now() }];
     for (let attempt = 0; attempt < 2; attempt++) {
       if (began !== epoch) return;
       let answer: { content?: unknown; stopReason?: string; provider?: string; model?: string; usage?: unknown };
       try {
-        answer = await ctx.modelRegistry!.complete!(
+        answer = await ctx.modelRegistry!.streamSimple!(
           model,
           { systemPrompt, messages },
           {
@@ -267,7 +268,7 @@ export function observer(host: Host): Observer {
             signal,
             sessionId: `steery-observer:${session}`,
           },
-        );
+        ).result();
       } catch {
         rest();
         return;
@@ -316,14 +317,11 @@ export function observer(host: Host): Observer {
         }
         return;
       }
-      messages.push(
-        { role: "assistant", content: [{ type: "text", text: said }], timestamp: Date.now() },
-        {
-          role: "user",
-          content: `Steery refused that describe: ${answered.why}\nAnswer again, fixed.`,
-          timestamp: Date.now(),
-        },
-      );
+      messages.push(answer, {
+        role: "user",
+        content: `Steery refused that describe: ${answered.why}\nAnswer again, fixed.`,
+        timestamp: Date.now(),
+      });
     }
     rest();
   };

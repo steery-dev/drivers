@@ -71,27 +71,43 @@ export async function describe(
   return { ok: false, why: said || "refused" };
 }
 
-/**
- * The kinds of work a line names, as Steery's MCP entry lists them in `sessions_describe`'s
- * schema: asked once per URL, none where the entry does not say them.
- */
-const kinds = new Map<string, Promise<string[]>>();
+/** What Steery says of `sessions_describe`'s fields: the kinds of work, and each field the observer writes. */
+export type Spec = {
+  works: string[];
+  /** Steery's own description of `text`, `chapter` and `outcome`: the rules each one is held to. */
+  fields: Record<string, string>;
+};
 
-export function works(url: string, headers: Record<string, string>): Promise<string[]> {
-  let known = kinds.get(url);
+const WRITTEN = ["text", "chapter", "outcome"];
+
+/** `sessions_describe`'s schema, as Steery's MCP entry lists it: asked once per URL, empty where the entry fails. */
+const specs = new Map<string, Promise<Spec>>();
+
+export function spec(url: string, headers: Record<string, string>): Promise<Spec> {
+  let known = specs.get(url);
   if (!known) {
     known = call(url, headers, "tools/list", {}, undefined).then((called) => {
       if ("why" in called) {
-        kinds.delete(url);
-        return [];
+        specs.delete(url);
+        return { works: [], fields: {} };
       }
       const tools = Array.isArray(called.result.tools) ? called.result.tools : [];
       const tool = tools.find((one: { name?: unknown }) => one?.name === "sessions_describe") as
-        { inputSchema?: { properties?: { work?: { enum?: unknown } } } } | undefined;
-      const listed = tool?.inputSchema?.properties?.work?.enum;
-      return Array.isArray(listed) ? listed.filter((one): one is string => typeof one === "string") : [];
+        | { inputSchema?: { properties?: Record<string, { enum?: unknown; description?: unknown } | undefined> } }
+        | undefined;
+      const properties = tool?.inputSchema?.properties ?? {};
+      const listed = properties.work?.enum;
+      const fields: Record<string, string> = {};
+      for (const name of WRITTEN) {
+        const said = properties[name]?.description;
+        if (typeof said === "string" && said.trim()) fields[name] = said.trim();
+      }
+      return {
+        works: Array.isArray(listed) ? listed.filter((one): one is string => typeof one === "string") : [],
+        fields,
+      };
     });
-    kinds.set(url, known);
+    specs.set(url, known);
   }
   return known;
 }

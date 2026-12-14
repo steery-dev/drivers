@@ -86,12 +86,17 @@ export type Context = {
      * omp watches its `config.yml` itself.
      */
     refresh?(options?: { signal?: AbortSignal }): Promise<unknown>;
-    /** pi: one call of a model, apart from the session's, awaited whole. */
-    complete?(
+    /**
+     * pi: one call of a model, apart from the session's, with provider-neutral options:
+     * no `reasoning` asks for no thinking, where `complete` lets a model think by default.
+     */
+    streamSimple?(
       model: Model,
       context: { systemPrompt?: string; messages: unknown[] },
       options?: { maxTokens?: number; signal?: AbortSignal; sessionId?: string },
-    ): Promise<{ content?: unknown; stopReason?: string; provider?: string; model?: string; usage?: unknown }>;
+    ): {
+      result(): Promise<{ content?: unknown; stopReason?: string; provider?: string; model?: string; usage?: unknown }>;
+    };
   };
 };
 

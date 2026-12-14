@@ -593,16 +593,26 @@ async function until(done: () => boolean): Promise<void> {
 }
 
 test("pi observer writes a turn's lines through Steery's MCP entry, not the session's model", async () => {
-  // Steery's MCP entry: answers tools/list with the kinds of work, records each describe.
+  // Steery's MCP entry: answers tools/list with the kinds of work and the rule for a line,
+  // refuses a line over 120 characters, and records each describe it takes.
   const described: { headers: Record<string, unknown>; fields: Record<string, unknown> }[] = [];
+  const refused: string[] = [];
   const server = createServer((req, res) => {
     let body = "";
     req.on("data", (chunk) => (body += chunk));
     req.on("end", () => {
       const call = JSON.parse(body) as { method: string; params: { name?: string; arguments?: Record<string, unknown> } };
+      const text = String(call.params.arguments?.text ?? "");
+      if (call.method === "tools/call" && text.length > 120) {
+        refused.push(text);
+        res.statusCode = 400;
+        res.end(JSON.stringify({ error: "invalid", why: `a line reads ${text.length} characters, at most 120` }));
+        return;
+      }
+      const properties = { work: { enum: ["read-code", "fix-bug"] }, text: { description: "At most 120 characters." } };
       const result =
         call.method === "tools/list"
-          ? { tools: [{ name: "sessions_describe", inputSchema: { properties: { work: { enum: ["read-code", "fix-bug"] } } } }] }
+          ? { tools: [{ name: "sessions_describe", inputSchema: { properties } }] }
           : (described.push({ headers: req.headers, fields: call.params.arguments ?? {} }), { content: [{ type: "text", text: "{}" }] });
       res.setHeader("content-type", "text/event-stream");
       res.end(`data: ${JSON.stringify({ jsonrpc: "2.0", id: 1, result })}\n\n`);
@@ -624,23 +634,37 @@ test("pi observer writes a turn's lines through Steery's MCP entry, not the sess
         pi.appendEntry = ((customType: string, data: unknown) => {
           branch.push({ type: "custom", customType, data, id: `mark-${branch.length}` });
         }) as FakeApi["appendEntry"];
-        // The observer's model: the first answer opens a line, the second concludes it.
+        // The observer's model: the first answer opens a line. The second concludes the line
+        // in too many words, and the third, told Steery's refusal, in few enough.
         const answers = [
           { open: { text: "Reading the retry code in queue.ts.", work: "read-code", chapter: "Map the retry queue" } },
+          { conclude: { text: `The retry queue drops jobs after 3 tries.${" More.".repeat(20)}` } },
           { conclude: { text: "The retry queue drops jobs after 3 tries." } },
         ];
         const asked: string[] = [];
+        const systems: string[] = [];
         const ctx = makeCtx("pi-observer");
         ctx.mode = "rpc";
         ctx.sessionManager.getBranch = () => branch;
         const fake = { provider: "fake", id: "observer" };
         Object.assign(ctx.modelRegistry, {
           find: () => fake,
-          complete: async (_model: unknown, context: { messages: { content: string }[] }) => {
-            asked.push(context.messages[0].content);
-            const next = answers.shift();
-            return { content: [{ type: "text", text: JSON.stringify(next ?? {}) }], stopReason: "stop" };
-          },
+          streamSimple: (
+            _model: unknown,
+            context: { systemPrompt: string; messages: { role: string; content: string; usage?: unknown }[] },
+          ) => ({
+            result: async () => {
+              // As a provider does: an answer of the model goes back with its usage, or the call fails.
+              if (context.messages.some((one) => one.role === "assistant" && !one.usage)) {
+                return { content: [], stopReason: "error", errorMessage: "Cannot read properties of undefined" };
+              }
+              asked.push(context.messages[0].content);
+              systems.push(context.systemPrompt);
+              const next = answers.shift();
+              const text = JSON.stringify(next ?? {});
+              return { role: "assistant", content: [{ type: "text", text }], stopReason: "stop", usage: { totalTokens: 1 } };
+            },
+          }),
         });
         const running = mod.default(pi);
         await pi.emit("session_start", { reason: "startup" }, ctx);
@@ -664,10 +688,12 @@ test("pi observer writes a turn's lines through Steery's MCP entry, not the sess
         ]);
         assert.equal(described[0].headers["steery-external-id"], "pi-observer");
         assert.match(asked[0], /PERSON: Why do jobs vanish\?/);
+        assert.match(systems[0], /Steery holds each text to this:\nAt most 120 characters\./);
 
         branch.push({ type: "message", id: "a2", message: { role: "assistant", content: [{ type: "text", text: "Jobs drop after 3 tries." }] } });
         await pi.emit("agent_settled", { aborted: false }, ctx);
         await until(() => described.length === 2);
+        assert.equal(refused.length, 1);
         assert.deepEqual(described[1]?.fields, { text: "The retry queue drops jobs after 3 tries.", done: true });
         // The second run reads only what came after the line opened.
         assert.doesNotMatch(asked[1], /PERSON:/);
