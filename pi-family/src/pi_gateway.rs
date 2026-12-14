@@ -16,7 +16,7 @@ use std::io::Write as _;
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
-use steery_driver_common::claude::{Accepted, Header};
+use steery_driver_common::claude::{self, Accepted, Header};
 use steery_driver_common::gateway;
 
 use crate::Harness;
@@ -36,8 +36,6 @@ const PROVIDER: &str = "claude-gateway";
 const OPENAI_PROVIDER: &str = "openai-gateway";
 /// The env interpolation written into `models.json` instead of the secret.
 const KEY_REF: &str = "$STEERY_PI_GATEWAY_KEY";
-/// The `anthropic-version` sent when discovering models from the gateway.
-const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// Default context window / output limit for discovered Anthropic gateway models.
 const DEFAULT_CONTEXT_WINDOW: u64 = 200_000;
 const DEFAULT_MAX_TOKENS: u64 = 16_384;
@@ -76,20 +74,7 @@ async fn sync_named(root: &Path, wanted: Option<(String, String, Header)>) -> Re
     let Some((url, key, header)) = wanted else {
         return sync_with(root, None);
     };
-    let auth = match header {
-        Header::Bearer => ("Authorization", format!("Bearer {key}")),
-        Header::XApiKey => ("x-api-key", key.clone()),
-    };
-    let fetched = gateway::catalog(
-        &url,
-        "/v1/models",
-        &[
-            (auth.0, auth.1.as_str()),
-            ("anthropic-version", ANTHROPIC_VERSION),
-        ],
-        &key,
-    )
-    .await;
+    let fetched = claude::gateway_models(&url, &key, header).await;
     let existing_claude = existing_models(root, PROVIDER);
     let existing_openai = existing_models(root, OPENAI_PROVIDER);
     let (claude_models, openai_models) = match fetched {
@@ -466,10 +451,12 @@ mod tests {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut buf = [0u8; 1024];
-            let _ = stream.read(&mut buf);
+            let read = stream.read(&mut buf).unwrap_or(0);
+            let _ = tx.send(String::from_utf8_lossy(&buf[..read]).into_owned());
             stream
                 .write_all(
                     b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n\
@@ -485,6 +472,8 @@ mod tests {
         )
         .await
         .unwrap();
+        let head = rx.recv().unwrap().to_ascii_lowercase();
+        assert!(!head.contains("anthropic-version:"), "{head}");
         let doc: Value =
             serde_json::from_str(&std::fs::read_to_string(root.join("models.json")).unwrap())
                 .unwrap();

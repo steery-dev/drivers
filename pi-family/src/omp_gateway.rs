@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use steery_driver_common::claude::{Accepted, Header};
+use steery_driver_common::claude::{self, Accepted, Header};
 use steery_driver_common::gateway;
 
 use crate::Harness;
@@ -44,8 +44,6 @@ pub const VARIABLES: [&str; 3] = [URL, KEY, HEADER];
 pub(crate) const PROVIDER: &str = "claude-gateway";
 /// The OpenAI Responses provider's name in `models.yml`: omp names its models `openai-gateway/<id>`.
 pub(crate) const OPENAI_PROVIDER: &str = "openai-gateway";
-/// The `anthropic-version` sent when discovering models from the gateway.
-const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// Context window and output limit written for discovered gateway models.
 const CLAUDE_CONTEXT_WINDOW: u64 = 1_000_000;
 const CLAUDE_MAX_TOKENS: u64 = 128_000;
@@ -94,21 +92,7 @@ async fn sync_named(root: &Path, wanted: Option<(String, String, Header)>) -> Re
     let Some((url, key, header)) = wanted else {
         return sync_with(root, None);
     };
-    let auth = match header {
-        Header::Bearer => ("Authorization", format!("Bearer {key}")),
-        Header::XApiKey => ("x-api-key", key.clone()),
-    };
-    let (claude_models, openai_models) = match gateway::catalog(
-        &url,
-        "/v1/models",
-        &[
-            (auth.0, auth.1.as_str()),
-            ("anthropic-version", ANTHROPIC_VERSION),
-        ],
-        &key,
-    )
-    .await
-    {
+    let (claude_models, openai_models) = match claude::gateway_models(&url, &key, header).await {
         Ok(entries) => gateway::split_models(&entries),
         Err(_) => (
             existing_models(root, PROVIDER),
@@ -546,5 +530,43 @@ mod tests {
             "{with}"
         );
         assert_eq!(merged(&with, None).unwrap(), Some(Merged::Remove));
+    }
+
+    /// Mixed gateways (such as CLIProxyAPI) return cloaked reversed OpenAI ids when
+    /// `anthropic-version` is sent on `GET /v1/models`; `sync_named` omits that header
+    /// so `openai-gateway` gets clean model ids and excludes non-chat image endpoints.
+    #[tokio::test]
+    async fn sync_fetches_uncloaked_mixed_models_without_anthropic_version() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let read = stream.read(&mut buf).unwrap_or(0);
+            let _ = tx.send(String::from_utf8_lossy(&buf[..read]).into_owned());
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n\
+                      {\"data\":[{\"id\":\"claude-opus-5-5\",\"owned_by\":\"anthropic\"},{\"id\":\"gpt-6.3-astra\",\"owned_by\":\"openai\"},{\"id\":\"gpt-image-2.6\",\"owned_by\":\"openai\"}]}",
+                )
+                .unwrap();
+        });
+        let root = std::env::temp_dir().join(format!("omp-gateway-mixed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        sync_named(
+            &root,
+            Some((address.clone(), "secret-key".into(), Header::Bearer)),
+        )
+        .await
+        .unwrap();
+        let head = rx.recv().unwrap().to_ascii_lowercase();
+        assert!(!head.contains("anthropic-version:"), "{head}");
+        let text = std::fs::read_to_string(root.join("models.yml")).unwrap();
+        assert!(text.contains("- id: \"claude-opus-5-5\""), "{text}");
+        assert!(text.contains("- id: \"gpt-6.3-astra\""), "{text}");
+        assert!(!text.contains("gpt-image-2.6"), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
