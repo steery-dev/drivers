@@ -598,6 +598,8 @@ type Event = {
 
 type Api = {
   on(event: string, handler: (event: Event, ctx: Context) => unknown): void;
+  /** pi: inter-extension event bus (`pi.events`); `on` returns an unsubscribe function. */
+  events?: { on?(channel: string, handler: (data: unknown) => void): (() => void) | void };
   getAllTools(): unknown[];
   /**
    * pi returns nothing; omp a promise that settles when the turn the words start ends. Both
@@ -1719,6 +1721,67 @@ type Dialog = { kind: (typeof DIALOG_KINDS)[number]; title: string; since: numbe
  */
 type Settled = { began_at: number; at: number; says: string[]; failed: boolean; error?: string };
 
+/** An async child run announced on pi's event bus (`pi-subagents`), kept until completion or process exit. */
+type AsyncRun = { id: string; label?: string; pid?: number; sessionId?: string };
+
+/** Upper bound on tracked async runs per session so missed completions cannot grow unboundedly. */
+const ASYNC_RUNS_MAX = 256;
+
+const BACKGROUND_WORK_REGISTRY_KEY = "pi-subagents.background-work.v1";
+
+/**
+ * Whether a tracked child process is still alive: `kill(pid, 0)` throws `ESRCH` once the
+ * kernel reaps it, while `EPERM` means it still runs under another user.
+ */
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code !== "ESRCH";
+  }
+}
+
+/**
+ * Active background work registered in the process-global `pi-subagents.background-work.v1`
+ * protocol for `sessionIds`, read-only and never throwing.
+ */
+function registeredBackgroundWork(sessionIds: string[]): { id: string; label?: string }[] {
+  if (sessionIds.length === 0) return [];
+  const raw = (globalThis as unknown as Record<symbol, unknown>)[Symbol.for(BACKGROUND_WORK_REGISTRY_KEY)];
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+  const registry = raw as { version?: unknown; providers?: unknown };
+  if (registry.version !== 1 || !(registry.providers instanceof Map)) return [];
+  const accepted = new Set(sessionIds);
+  const nowMs = Date.now();
+  const seen = new Set<string>();
+  const out: { id: string; label?: string }[] = [];
+  for (const [key, value] of registry.providers) {
+    if (!value || typeof value !== "object") continue;
+    const provider = value as { name?: unknown; listActiveWork?: unknown };
+    if (typeof provider.listActiveWork !== "function") continue;
+    const name = typeof provider.name === "string" && provider.name ? provider.name : String(key);
+    let active: unknown;
+    try {
+      active = provider.listActiveWork({ sessionId: sessionIds[0], sessionIds: [...sessionIds], nowMs });
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(active)) continue;
+    for (const item of active) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as { id?: unknown; sessionId?: unknown };
+      if (typeof rec.id !== "string" || !rec.id) continue;
+      if (typeof rec.sessionId !== "string" || !accepted.has(rec.sessionId)) continue;
+      const identity = `${name}\0${rec.id}`;
+      if (seen.has(identity)) continue;
+      seen.add(identity);
+      out.push({ id: rec.id, label: name });
+    }
+  }
+  return out;
+}
+
 /**
  * Where a session stands in its turn, as one copy hands it to the copy that takes the
  * session over: read field by field, so a field this copy does not know is left behind
@@ -1745,6 +1808,8 @@ type Kept = {
   dialog: Dialog | null;
   /** The runtime said this session is told nothing of Steery: no skill block goes in. */
   untold: boolean;
+  /** Async child runs still in flight across a copy swap or `/reload`. */
+  asyncRuns: AsyncRun[];
 };
 
 /**
@@ -1775,6 +1840,7 @@ function restored(kept: unknown): Kept {
   const preparation = field("preparation");
   const began = field("began");
   const retry = field("retry");
+  const asyncRuns = field("asyncRuns");
   return {
     reminded: field("reminded") === true,
     turning,
@@ -1792,7 +1858,20 @@ function restored(kept: unknown): Kept {
     ended: Array.isArray(ended) ? ended.filter(isEnded).slice(-ENDED_KEPT) : [],
     dialog: isDialog(dialog) ? dialog : null,
     untold: field("untold") === true,
+    asyncRuns: Array.isArray(asyncRuns) ? asyncRuns.filter(isAsyncRun).slice(-ASYNC_RUNS_MAX) : [],
   };
+}
+
+function isAsyncRun(one: unknown): one is AsyncRun {
+  if (!one || typeof one !== "object") return false;
+  const run = one as Record<string, unknown>;
+  return (
+    typeof run.id === "string" &&
+    run.id.length > 0 &&
+    (run.label === undefined || typeof run.label === "string") &&
+    (run.pid === undefined || (typeof run.pid === "number" && Number.isInteger(run.pid) && run.pid > 0)) &&
+    (run.sessionId === undefined || typeof run.sessionId === "string")
+  );
 }
 
 function isSay(one: unknown): one is Say {
@@ -2451,6 +2530,61 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     };
   };
 
+  /** Async child runs announced on pi's event bus (`pi-subagents`) that outlive the parent turn. */
+  const asyncRuns = new Map<string, AsyncRun>(kept.asyncRuns.map((run) => [run.id, run]));
+  /** Unsubscribe handles for `pi.events` listeners, torn down on stop or shutdown. */
+  const stopEvents: (() => void)[] = [];
+  const unsubEvents = () => {
+    for (const unsub of stopEvents.splice(0)) {
+      try {
+        unsub();
+      } catch {
+        // Ignore teardown errors from an already-disposed event bus.
+      }
+    }
+  };
+
+  /** Session identifiers (transcript path and session id) used by pi extensions to scope async runs. */
+  const sessionScope = (ctx: Context): string[] => {
+    const out: string[] = [];
+    try {
+      const file = ctx.sessionManager.getSessionFile?.();
+      if (typeof file === "string" && file) out.push(file);
+    } catch {
+      // Stale ctx on replacement or reload.
+    }
+    const sid = sessionIdOf(ctx);
+    if (sid && !out.includes(sid)) out.push(sid);
+    return out;
+  };
+
+  /**
+   * Active async subagent runs and registered background-work items for this session.
+   * Detached child PIDs that have already exited are pruned on read via `kill(pid, 0)`,
+   * so a missed completion event never pins `LiveState.jobs` above zero.
+   */
+  const activeAsyncWork = (ctx: Context): { id: string; label?: string }[] => {
+    const scope = sessionScope(ctx);
+    const scopeSet = new Set(scope);
+    const seen = new Set<string>();
+    const active: { id: string; label?: string }[] = [];
+    for (const [id, run] of asyncRuns) {
+      if (run.pid !== undefined && run.pid !== process.pid && !pidAlive(run.pid)) {
+        asyncRuns.delete(id);
+        continue;
+      }
+      if (run.sessionId !== undefined && scopeSet.size > 0 && !scopeSet.has(run.sessionId)) continue;
+      seen.add(id);
+      active.push({ id, label: run.label });
+    }
+    for (const item of registeredBackgroundWork(scope)) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      active.push(item);
+    }
+    return active;
+  };
+
   /** What the harness runs past a turn now; nothing from one that cannot say. */
   const snapshot = (ctx: Context) => {
     try {
@@ -2467,11 +2601,11 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
    */
   const jobs = (ctx: Context): number => {
     const now = snapshot(ctx);
-    return (
+    const harnessJobs =
       (Array.isArray(now?.running) ? now.running.length : 0) +
       (now?.delivery?.queued ?? 0) +
-      (now?.delivery?.delivering ? 1 : 0)
-    );
+      (now?.delivery?.delivering ? 1 : 0);
+    return harnessJobs + activeAsyncWork(ctx).length;
   };
 
   /** What the conversation is doing now: a LiveState (§4.3), its unknowns absent. */
@@ -3615,13 +3749,15 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
 
   /**
    * What the harness keeps running past a turn's stop, by name: an abort ends the turn and
-   * leaves these going ([`Context.getAsyncJobSnapshot`]). None from a harness that has none.
+   * leaves these going ([`Context.getAsyncJobSnapshot`] and tracked async subagent runs).
    */
   const background = (ctx: Context): string[] => {
     const running = snapshot(ctx)?.running;
-    return Array.isArray(running)
+    const fromHarness = Array.isArray(running)
       ? running.map((job) => job?.label || job?.type || job?.id || "a job")
       : [];
+    const fromAsync = activeAsyncWork(ctx).map((run) => run.label || run.id);
+    return [...fromHarness, ...fromAsync];
   };
 
   /**
@@ -4114,6 +4250,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       ours = new Set();
       turnSays = new Set();
       settled.splice(0, settled.length);
+      asyncRuns.clear();
       continued = undefined;
       // The conversation moved to is told what its own answers say.
       untold = false;
@@ -4665,6 +4802,55 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     if (INHERITED === undefined) delete process.env[LEAD];
     else process.env[LEAD] = INHERITED;
   };
+  // Headless RPC pi sessions disable OSC 7501 stdout reporters (`!hasUI || !isTTY`), so
+  // listen directly to pi's inter-extension event bus for async subagent lifecycle events
+  // and fold active runs into `LiveState.jobs` before the parent turn settles.
+  if (typeof pi.events?.on === "function") {
+    const sub = (channel: string, handler: (data: unknown) => void) => {
+      try {
+        const unsub = pi.events?.on?.(channel, handler);
+        if (typeof unsub === "function") stopEvents.push(unsub);
+      } catch {
+        // Ignore unavailable event bus implementations.
+      }
+    };
+    const eventRunId = (data: unknown): string | undefined => {
+      if (!data || typeof data !== "object") return undefined;
+      const rec = data as { runId?: unknown; id?: unknown };
+      if (typeof rec.runId === "string" && rec.runId) return rec.runId;
+      if (typeof rec.id === "string" && rec.id) return rec.id;
+      return undefined;
+    };
+    sub("subagent:async-started", (data) => {
+      if (!data || typeof data !== "object") return;
+      const rec = data as { id?: unknown; pid?: unknown; description?: unknown; agent?: unknown; mode?: unknown; sessionId?: unknown };
+      if (typeof rec.id !== "string" || !rec.id) return;
+      const pid = typeof rec.pid === "number" && Number.isInteger(rec.pid) && rec.pid > 0 ? rec.pid : undefined;
+      const label =
+        (typeof rec.description === "string" && rec.description) ||
+        (typeof rec.agent === "string" && rec.agent) ||
+        (typeof rec.mode === "string" && rec.mode) ||
+        undefined;
+      const runSessionId = typeof rec.sessionId === "string" && rec.sessionId ? rec.sessionId : undefined;
+      asyncRuns.delete(rec.id);
+      asyncRuns.set(rec.id, { id: rec.id, ...(label ? { label } : {}), ...(pid ? { pid } : {}), ...(runSessionId ? { sessionId: runSessionId } : {}) });
+      while (asyncRuns.size > ASYNC_RUNS_MAX) {
+        const oldest = asyncRuns.keys().next().value;
+        if (oldest === undefined) break;
+        asyncRuns.delete(oldest);
+      }
+      sendStateNow();
+    });
+    const finishAsync = (data: unknown) => {
+      const id = eventRunId(data);
+      if (!id || !asyncRuns.delete(id)) return;
+      noteState();
+    };
+    sub("subagent:async-complete", finishAsync);
+    sub("subagent:process-terminal", finishAsync);
+    sub("subagent:jobs-changed", () => noteState());
+  }
+
   const running: Running = {
     /**
      * The loader moves this session onto a newer copy, or pi reloads: this one lets go of
@@ -4679,6 +4865,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       unhold();
       stopOsc?.();
       stopOsc = undefined;
+      unsubEvents();
       pendingPreCues.clear();
       await letGo();
       live = undefined;
@@ -4699,6 +4886,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
         ended: [...ended],
         dialog,
         untold,
+        asyncRuns: [...asyncRuns.values()],
       };
     },
   };
@@ -4722,6 +4910,8 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     if (!led(ctx)) osc7501().onExit();
     stopOsc?.();
     stopOsc = undefined;
+    unsubEvents();
+    asyncRuns.clear();
     pendingPreCues.clear();
     // The conversation's last entries go before the door closes with it.
     await sendEntries().catch(() => {});

@@ -39,6 +39,11 @@ type FakeCtx = {
 type FakeApi = {
   on(event: string, handler: Handler): void;
   emit(event: string, payload: Record<string, unknown>, ctx: FakeCtx): Promise<unknown[]>;
+  events: {
+    on(channel: string, handler: (data: unknown) => void): () => void;
+    emit(channel: string, data: unknown): void;
+    listenerCount(channel: string): number;
+  };
   getAllTools(): unknown[];
   sendUserMessage(content: unknown, options?: { deliverAs: string }): void;
   getThinkingLevel(): string;
@@ -48,7 +53,10 @@ type FakeApi = {
   appendEntry(): void;
 };
 
-function makeCtx(sessionId: string, opts: { idle?: boolean; pending?: boolean } = {}): FakeCtx {
+function makeCtx(
+  sessionId: string,
+  opts: { idle?: boolean; pending?: boolean; sessionFile?: string } = {},
+): FakeCtx {
   let active = true;
   let idle = opts.idle ?? false;
   let pending = opts.pending ?? false;
@@ -69,7 +77,7 @@ function makeCtx(sessionId: string, opts: { idle?: boolean; pending?: boolean } 
     hasUI: false,
     sessionManager: {
       getSessionId: () => sessionId,
-      getSessionFile: () => undefined,
+      getSessionFile: () => opts.sessionFile,
       getEntries: () => [],
       getBranch: () => [],
     },
@@ -107,6 +115,7 @@ function makeCtx(sessionId: string, opts: { idle?: boolean; pending?: boolean } 
 
 function makeApi(): FakeApi {
   const handlers = new Map<string, Handler[]>();
+  const bus = new Map<string, Set<(data: unknown) => void>>();
   return {
     on(event, handler) {
       const list = handlers.get(event) ?? [];
@@ -119,6 +128,22 @@ function makeApi(): FakeApi {
         results.push(await handler(payload, ctx));
       }
       return results;
+    },
+    events: {
+      on(channel, handler) {
+        let set = bus.get(channel);
+        if (!set) bus.set(channel, (set = new Set()));
+        set.add(handler);
+        return () => {
+          set.delete(handler);
+        };
+      },
+      emit(channel, data) {
+        for (const handler of [...(bus.get(channel) ?? [])]) handler(data);
+      },
+      listenerCount(channel) {
+        return bus.get(channel)?.size ?? 0;
+      },
     },
     getAllTools: () => [],
     sendUserMessage: () => {},
@@ -172,7 +197,15 @@ async function loadExtension(harness: "pi" | "omp"): Promise<{ mod: ExtensionMod
     .replaceAll("__STEERY_DOOR__", "ws://127.0.0.1:1/door")
     .replaceAll("__STEERY_MCP__", "{}");
   writeFileSync(file, rendered, "utf8");
-  const mod = (await import(pathToFileURL(file).href)) as ExtensionModule;
+  const prevLead = process.env.STEERY_LEAD;
+  delete process.env.STEERY_LEAD;
+  let mod: ExtensionModule;
+  try {
+    mod = (await import(pathToFileURL(file).href)) as ExtensionModule;
+  } finally {
+    if (prevLead === undefined) delete process.env.STEERY_LEAD;
+    else process.env.STEERY_LEAD = prevLead;
+  }
   return {
     mod,
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
@@ -420,6 +453,102 @@ test("omp session_switch stops polling timers bound to the previous session ctx"
       assert.deepEqual(ctx1.staleCalls(), []);
       await running.stop();
     } finally {
+      cleanup();
+    }
+  });
+});
+
+test("pi rpc reports active async subagents and background-work providers in LiveState.jobs", async () => {
+  await withFakeWebSocket(async () => {
+    const { mod, cleanup } = await loadExtension("pi");
+    const bgKey = Symbol.for("pi-subagents.background-work.v1");
+    const globals = globalThis as unknown as Record<symbol, unknown>;
+    const prevRegistry = globals[bgKey];
+    try {
+      const sessionFile = "/tmp/pi-rpc-subagent-test.jsonl";
+      const pi = makeApi();
+      const ctx = makeCtx("pi-async-jobs", { idle: true, pending: false, sessionFile });
+      ctx.mode = "rpc";
+      const running = mod.default(pi);
+      await pi.emit("session_start", { reason: "startup" }, ctx);
+      const ws = FakeWebSocket.instances.at(-1);
+      assert.ok(ws);
+      ws.open();
+      ws.receive({ t: "welcome", door: 1 });
+
+      const lastState = (sock: FakeWebSocket) =>
+        [...sock.sent].reverse().find((frame) => frame.t === "state")?.state as
+          | Record<string, unknown>
+          | undefined;
+
+      // Idle session with no async subagents omits `jobs`.
+      assert.equal(lastState(ws)?.jobs, undefined);
+
+      // Async workflow start immediately pushes `LiveState.jobs = 1` even while parent is idle.
+      pi.events.emit("subagent:async-started", {
+        id: "run-wf-1",
+        pid: process.pid,
+        mode: "workflow",
+        agent: "workflow",
+        description: "Split extension closure",
+        sessionId: sessionFile,
+      });
+      assert.equal(lastState(ws)?.jobs, 1);
+
+      // Abort/stop while idle reports the active async subagent in `running`.
+      ws.receive({ t: "ask", id: "stop-1", op: "stop" });
+      await delay(10);
+      const stopAnswer = ws.sent.find((frame) => frame.t === "answer" && frame.id === "stop-1") as
+        | { ok?: { stopped?: boolean; running?: string[] } }
+        | undefined;
+      assert.equal(stopAnswer?.ok?.stopped, false);
+      assert.deepEqual(stopAnswer?.ok?.running, ["Split extension closure"]);
+
+      // A run whose detached child PID already exited is pruned on read without pinning `jobs`.
+      pi.events.emit("subagent:async-started", {
+        id: "run-dead-pid",
+        pid: 2_147_483_000,
+        agent: "worker",
+        sessionId: sessionFile,
+      });
+      assert.equal(lastState(ws)?.jobs, 1);
+
+      // Registered `pi-subagents.background-work.v1` providers count only this session's items.
+      const providers = new Map<string, unknown>();
+      providers.set("custom-bg", {
+        name: "custom-bg",
+        listActiveWork: () => [
+          { id: "bg-ours", sessionId: sessionFile },
+          { id: "bg-other", sessionId: "/tmp/some-other-session.jsonl" },
+        ],
+      });
+      globals[bgKey] = { version: 1, providers };
+      pi.events.emit("subagent:jobs-changed", { version: 1 });
+      await delay(300);
+      assert.equal(lastState(ws)?.jobs, 2);
+
+      // Hot-reload preserves in-flight async runs via `Kept` and unsubscribes old bus listeners.
+      const kept = await running.stop();
+      assert.equal(pi.events.listenerCount("subagent:async-started"), 0);
+      const pi2 = makeApi();
+      const running2 = mod.default(pi2, { ctx, kept });
+      const ws2 = FakeWebSocket.instances.at(-1);
+      assert.ok(ws2);
+      ws2.open();
+      ws2.receive({ t: "welcome", door: 1 });
+      assert.equal(lastState(ws2)?.jobs, 2);
+
+      // Clearing provider and completing the workflow returns `jobs` to absent.
+      providers.clear();
+      pi2.events.emit("subagent:async-complete", { runId: "run-wf-1", id: "run-wf-1" });
+      await delay(300);
+      assert.equal(lastState(ws2)?.jobs, undefined);
+
+      await running2.stop();
+      assert.equal(pi2.events.listenerCount("subagent:async-started"), 0);
+    } finally {
+      if (prevRegistry === undefined) delete globals[bgKey];
+      else globals[bgKey] = prevRegistry;
       cleanup();
     }
   });
