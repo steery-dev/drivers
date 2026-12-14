@@ -180,6 +180,7 @@ impl Harness {
             },
             hooks: self.hooks(protocol),
             bare: steery_driver_common::program::bare(protocol),
+            bare_tools: steery_driver_common::program::bare_tools(protocol),
         }
     }
 

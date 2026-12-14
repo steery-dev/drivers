@@ -1,0 +1,1173 @@
+//! A kept Codex turn behind Steery's plugin door (`Stdin::Held`, PROTOCOL.md §4.4):
+//! keeps one `codex app-server` warm across turns, disables all tools under
+//! `BareTools::None`, streams `item/agentMessage/delta` and reasoning deltas over
+//! `PluginFrame::Live`, and applies `Ask::Pick` model and thinking overrides natively on
+//! every `turn/start`.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use steery_driver_common::live::LiveStream;
+use steery_sdk::refusal;
+use steery_sdk::start::{Command, Stdio};
+use steery_sdk::wire::door::{
+    self, Ask, DoorCompacted, DoorMode, DoorSaid, DoorSayMode, DoorStopped, LiveStop, PluginFrame,
+    RuntimeFrame,
+};
+use steery_sdk::wire::harness::{BareTools, LiveSettled, LiveState, LiveTurn, Picked, Voice};
+use tokio::net::TcpStream;
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+use crate::appserver::{self, AppServer};
+use crate::turn::{Asked, opening, turn_start};
+
+const STOP_WITHIN: Duration = Duration::from_millis(2500);
+const DIAL_WITHIN: Duration = Duration::from_secs(5);
+const STATE_EVERY: Duration = Duration::from_millis(15);
+const REDIAL_FIRST: Duration = Duration::from_millis(250);
+const REDIAL_MOST: Duration = Duration::from_secs(2);
+const REDIAL_OLD: Duration = Duration::from_secs(5);
+const ANSWERS_KEPT: usize = 256;
+const SETTLED_KEPT: usize = 16;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+struct ActiveTurn {
+    id: String,
+    began_at: u64,
+    says: Vec<String>,
+    cancelled: bool,
+    live: LiveStream,
+}
+
+#[derive(Clone, Copy)]
+enum Said {
+    Held(u64),
+    Taken(u64, u64),
+    Dropped,
+}
+
+enum Heard {
+    Ask(Ask),
+    Gone(String),
+}
+
+struct Hello {
+    session: String,
+    cwd: PathBuf,
+}
+
+enum Closed {
+    Ours,
+    Never(String),
+    Later,
+    Dropped { welcomed: bool },
+}
+
+struct Copy {
+    thread: String,
+    model: Option<String>,
+    thinking: Option<String>,
+    began: u64,
+    turn: Option<ActiveTurn>,
+    held: Vec<(String, String)>,
+    said: HashMap<String, Said>,
+    throws: HashMap<String, String>,
+    aliases: HashMap<String, String>,
+    owed: Vec<(String, String)>,
+    stops: Vec<(String, Instant)>,
+    answers: VecDeque<(String, PluginFrame)>,
+    settled: VecDeque<LiveSettled>,
+    parked: bool,
+    ending: bool,
+    live_welcomed: Arc<AtomicBool>,
+    out: mpsc::UnboundedSender<String>,
+    state: watch::Sender<LiveState>,
+}
+
+impl Copy {
+    fn new(
+        thread: String,
+        model: Option<String>,
+        thinking: Option<String>,
+        began: u64,
+        live_welcomed: Arc<AtomicBool>,
+        out: mpsc::UnboundedSender<String>,
+        state: watch::Sender<LiveState>,
+    ) -> Self {
+        Self {
+            thread,
+            model,
+            thinking,
+            began,
+            turn: None,
+            held: Vec::new(),
+            said: HashMap::new(),
+            throws: HashMap::new(),
+            aliases: HashMap::new(),
+            owed: Vec::new(),
+            stops: Vec::new(),
+            answers: VecDeque::new(),
+            settled: VecDeque::new(),
+            parked: false,
+            ending: false,
+            live_welcomed,
+            out,
+            state,
+        }
+    }
+
+    fn idle(&self) -> bool {
+        self.turn.is_none() && self.held.is_empty()
+    }
+
+    fn say<'a>(&'a self, id: &'a str) -> &'a str {
+        self.aliases.get(id).map_or(id, String::as_str)
+    }
+
+    fn streams_live(&self) -> bool {
+        self.live_welcomed.load(Ordering::Relaxed)
+    }
+
+    fn send_frame(&self, frame: PluginFrame) {
+        if let Ok(text) = serde_json::to_string(&frame) {
+            let _ = self.out.send(text);
+        }
+    }
+
+    fn live_flush_at(&self) -> Option<Instant> {
+        self.streams_live()
+            .then(|| {
+                self.turn
+                    .as_ref()
+                    .and_then(|t| t.live.next_flush_at())
+                    .map(Instant::from_std)
+            })
+            .flatten()
+    }
+
+    fn flush_live(&mut self) {
+        if !self.streams_live() {
+            return;
+        }
+        let frame = self
+            .turn
+            .as_mut()
+            .and_then(|t| t.live.flush(now_ms(), std::time::Instant::now()));
+        if let Some(frame) = frame {
+            self.send_frame(frame);
+        }
+    }
+
+    fn publish(&self) {
+        let state = LiveState {
+            turn: self.turn.as_ref().map(|t| LiveTurn {
+                began_at: t.began_at,
+                says: t.says.clone(),
+            }),
+            idle: Some(self.idle()),
+            pending: (!self.held.is_empty()).then_some(true),
+            typing: Some(false),
+            model: self.model.clone(),
+            thinking: self.thinking.clone(),
+            settled: self.settled.iter().cloned().collect(),
+            ..LiveState::default()
+        };
+        self.state.send_if_modified(|sent| {
+            let changed = *sent != state;
+            *sent = state;
+            changed
+        });
+    }
+
+    fn reply(&mut self, id: &str, answer: Result<Value, (&'static str, String)>) {
+        let kept = match &answer {
+            Ok(_) => true,
+            Err((word, _)) => *word == refusal::NO_ANSWER,
+        };
+        let frame = match answer {
+            Ok(ok) => PluginFrame::Answer {
+                id: id.to_owned(),
+                ok: Some(ok),
+                refused: None,
+                error: None,
+            },
+            Err((word, line)) => PluginFrame::Answer {
+                id: id.to_owned(),
+                ok: None,
+                refused: Some(word.to_owned()),
+                error: Some(line),
+            },
+        };
+        if let Ok(text) = serde_json::to_string(&frame) {
+            let _ = self.out.send(text);
+        }
+        if kept {
+            self.answers.push_back((id.to_owned(), frame));
+            if self.answers.len() > ANSWERS_KEPT {
+                self.answers.pop_front();
+            }
+        }
+    }
+
+    fn taken(queued: u64, taken: u64) -> Value {
+        json!(DoorSaid {
+            queued_at: Some(queued),
+            taken_at: Some(taken),
+        })
+    }
+
+    async fn start_turn(
+        &mut self,
+        server: &mut AppServer,
+        says: Vec<(String, String)>,
+    ) -> Result<(), String> {
+        let words = says
+            .iter()
+            .map(|(_, w)| w.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let started = server
+            .call(
+                "turn/start",
+                turn_start(
+                    &self.thread,
+                    &words,
+                    self.model.as_deref(),
+                    self.thinking.as_deref(),
+                ),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let turn_id = started
+            .pointer("/turn/id")
+            .and_then(Value::as_str)
+            .ok_or("codex app-server named no turn")?
+            .to_owned();
+        let at = now_ms();
+        let ids: Vec<String> = says.into_iter().map(|(id, _)| id).collect();
+        for id in &ids {
+            let queued = match self.said.get(id) {
+                Some(Said::Held(q)) => *q,
+                _ => at,
+            };
+            self.said.insert(id.clone(), Said::Taken(queued, at));
+        }
+        for (ask, say) in std::mem::take(&mut self.owed) {
+            match self.said.get(&say) {
+                Some(Said::Taken(q, t)) => {
+                    let answer = Self::taken(*q, *t);
+                    self.reply(&ask, Ok(answer));
+                }
+                _ => self.owed.push((ask, say)),
+            }
+        }
+        self.turn = Some(ActiveTurn {
+            live: LiveStream::new(format!("codex-{turn_id}")),
+            id: turn_id,
+            began_at: at,
+            says: ids,
+            cancelled: false,
+        });
+        self.parked = false;
+        self.publish();
+        Ok(())
+    }
+
+    async fn interrupt(&mut self, server: &mut AppServer) -> Result<bool, String> {
+        let Some(turn) = self.turn.as_mut().filter(|t| !t.cancelled) else {
+            return Ok(false);
+        };
+        turn.cancelled = true;
+        let _ = server
+            .call(
+                "turn/interrupt",
+                json!({"threadId": self.thread, "turnId": turn.id}),
+            )
+            .await;
+        Ok(true)
+    }
+
+    fn drop_held(&mut self) {
+        for (id, _) in std::mem::take(&mut self.held) {
+            self.said.insert(id, Said::Dropped);
+        }
+        for (ask, say) in std::mem::take(&mut self.owed) {
+            let line = "the conversation let the words go before they went in".to_owned();
+            match self.said.get(&say) {
+                Some(Said::Dropped) => self.reply(&ask, Err((door::refusal::NOT_TAKEN, line))),
+                _ => self.owed.push((ask, say)),
+            }
+        }
+    }
+
+    async fn end(&mut self, server: &mut AppServer) -> Result<bool, String> {
+        self.ending = true;
+        self.drop_held();
+        self.publish();
+        self.interrupt(server).await
+    }
+
+    async fn message(&mut self, server: &mut AppServer, message: Value) -> Result<(), String> {
+        let method = message.get("method").and_then(Value::as_str);
+        let params = message.get("params");
+        if params
+            .and_then(|p| p.get("threadId"))
+            .and_then(Value::as_str)
+            .is_some_and(|tid| tid != self.thread)
+        {
+            return Ok(());
+        }
+        match method {
+            Some("item/started") => {
+                if let Some(turn) = self.turn.as_mut()
+                    && params.and_then(|p| p.pointer("/item/type")).and_then(Value::as_str)
+                        == Some("agentMessage")
+                    && let Some(item_id) =
+                        params.and_then(|p| p.pointer("/item/id")).and_then(Value::as_str)
+                {
+                    turn.live.set_message(item_id);
+                }
+            }
+            Some("item/agentMessage/delta") => {
+                if self.streams_live()
+                    && let Some(delta) = params.and_then(|p| p.get("delta")).and_then(Value::as_str)
+                {
+                    let item_id = params.and_then(|p| p.get("itemId")).and_then(Value::as_str);
+                    let frame = self.turn.as_mut().and_then(|turn| {
+                        if let Some(id) = item_id {
+                            turn.live.set_message(id);
+                        }
+                        turn.live
+                            .push(Voice::Agent, delta, now_ms(), std::time::Instant::now())
+                    });
+                    if let Some(frame) = frame {
+                        self.send_frame(frame);
+                    }
+                }
+            }
+            Some("item/reasoning/summaryTextDelta" | "item/reasoning/textDelta") => {
+                if self.streams_live()
+                    && let Some(delta) = params.and_then(|p| p.get("delta")).and_then(Value::as_str)
+                {
+                    let frame = self.turn.as_mut().and_then(|turn| {
+                        turn.live
+                            .push(Voice::Thought, delta, now_ms(), std::time::Instant::now())
+                    });
+                    if let Some(frame) = frame {
+                        self.send_frame(frame);
+                    }
+                }
+            }
+            Some("turn/completed") => {
+                let done_id = params
+                    .and_then(|p| p.pointer("/turn/id"))
+                    .and_then(Value::as_str);
+                if self
+                    .turn
+                    .as_ref()
+                    .is_some_and(|t| done_id.is_none() || done_id == Some(t.id.as_str()))
+                {
+                    let mut turn = self.turn.take().expect("checked");
+                    let status = params
+                        .and_then(|p| p.pointer("/turn/status"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("completed");
+                    let error = params
+                        .and_then(|p| p.pointer("/turn/error/message"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let (failed, stop) = match status {
+                        "completed" => (false, LiveStop::Stop),
+                        "interrupted" => (false, LiveStop::Aborted),
+                        _ => (true, LiveStop::Error),
+                    };
+                    let at = now_ms();
+                    if self.streams_live()
+                        && let Some(frame) =
+                            turn.live.finish(stop, at, std::time::Instant::now())
+                    {
+                        self.send_frame(frame);
+                    }
+                    self.settled.push_back(LiveSettled {
+                        began_at: turn.began_at,
+                        at,
+                        says: turn.says,
+                        failed,
+                        error,
+                    });
+                    if self.settled.len() > SETTLED_KEPT {
+                        self.settled.pop_front();
+                    }
+                    let stopped = json!(DoorStopped {
+                        stopped: true,
+                        running: Vec::new(),
+                    });
+                    for (ask, _) in std::mem::take(&mut self.stops) {
+                        self.reply(&ask, Ok(stopped.clone()));
+                    }
+                    if self.parked || self.ending {
+                        self.drop_held();
+                    } else if !self.held.is_empty() {
+                        let held = std::mem::take(&mut self.held);
+                        self.start_turn(server, held).await?;
+                    }
+                    self.publish();
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn unstopped(&mut self) {
+        let now = Instant::now();
+        let (late, waits): (Vec<_>, Vec<_>) = std::mem::take(&mut self.stops)
+            .into_iter()
+            .partition(|(_, at)| *at <= now);
+        self.stops = waits;
+        for (ask, _) in late {
+            self.reply(&ask, Err((refusal::NO_ANSWER, "a turn still runs".into())));
+        }
+    }
+
+    async fn ask(&mut self, server: &mut AppServer, ask: Ask) -> Result<(), String> {
+        let id = match &ask {
+            Ask::Say { id, .. }
+            | Ask::Pick { id, .. }
+            | Ask::Stop { id, .. }
+            | Ask::Force { id, .. }
+            | Ask::Compact { id, .. } => id.clone(),
+        };
+        if !matches!(ask, Ask::Say { .. })
+            && let Some((_, frame)) = self.answers.iter().find(|(kept, _)| *kept == id)
+        {
+            if let Ok(text) = serde_json::to_string(frame) {
+                let _ = self.out.send(text);
+            }
+            return Ok(());
+        }
+        if self.ending {
+            self.reply(
+                &id,
+                Err((door::refusal::ENDING, "the copy lets the conversation go".into())),
+            );
+            return Ok(());
+        }
+        match ask {
+            Ask::Say {
+                words,
+                mode,
+                idle,
+                throw,
+                ..
+            } => {
+                if let Some(first) = throw.as_ref().and_then(|t| self.throws.get(t))
+                    && *first != id
+                {
+                    self.aliases.insert(id.clone(), first.clone());
+                }
+                let say = self.say(&id).to_owned();
+                match self.said.get(&say).copied() {
+                    Some(Said::Taken(q, t)) => self.reply(&id, Ok(Self::taken(q, t))),
+                    Some(Said::Held(_)) => self.owed.push((id, say)),
+                    Some(Said::Dropped) => self.reply(
+                        &id,
+                        Err((
+                            door::refusal::NOT_TAKEN,
+                            "the conversation let the words go before they went in".into(),
+                        )),
+                    ),
+                    None if words.is_empty() => self.reply(
+                        &id,
+                        Err((refusal::REFUSED, "the copy remembers no say of this id".into())),
+                    ),
+                    None if idle && !self.idle() => self.reply(
+                        &id,
+                        Err((refusal::HARNESS_BUSY, "Codex runs a turn of the conversation".into())),
+                    ),
+                    None => {
+                        if let Some(throw) = throw {
+                            self.throws.insert(throw, id.clone());
+                        }
+                        if self.turn.is_none() {
+                            self.start_turn(server, vec![(id.clone(), words)]).await?;
+                            if let Some(Said::Taken(q, t)) = self.said.get(&id).copied() {
+                                self.reply(&id, Ok(Self::taken(q, t)));
+                            }
+                        } else if mode == DoorSayMode::Steer
+                            && let Some(turn) = self.turn.as_mut().filter(|t| !t.cancelled)
+                        {
+                            if server
+                                .call(
+                                    "turn/steer",
+                                    json!({
+                                        "threadId": self.thread,
+                                        "expectedTurnId": turn.id,
+                                        "input": appserver::said(&words),
+                                    }),
+                                )
+                                .await
+                                .is_ok()
+                            {
+                                let at = now_ms();
+                                self.said.insert(id.clone(), Said::Taken(at, at));
+                                turn.says.push(id.clone());
+                                self.reply(&id, Ok(Self::taken(at, at)));
+                                self.publish();
+                                return Ok(());
+                            }
+                            let at = now_ms();
+                            self.held.push((id.clone(), words));
+                            self.said.insert(id.clone(), Said::Held(at));
+                            self.reply(
+                                &id,
+                                Ok(json!(DoorSaid {
+                                    queued_at: Some(at),
+                                    taken_at: None,
+                                })),
+                            );
+                            self.publish();
+                        } else {
+                            let at = now_ms();
+                            self.held.push((id.clone(), words));
+                            self.said.insert(id.clone(), Said::Held(at));
+                            self.reply(
+                                &id,
+                                Ok(json!(DoorSaid {
+                                    queued_at: Some(at),
+                                    taken_at: None,
+                                })),
+                            );
+                            self.publish();
+                        }
+                    }
+                }
+            }
+            Ask::Pick {
+                model, thinking, ..
+            } => {
+                if let Some(m) = model {
+                    self.model = Some(m);
+                }
+                if let Some(t) = thinking {
+                    self.thinking = Some(t);
+                }
+                self.publish();
+                self.reply(
+                    &id,
+                    Ok(json!(Picked {
+                        model: self.model.clone(),
+                        thinking: self.thinking.clone(),
+                    })),
+                );
+            }
+            Ask::Stop { say, .. } => {
+                let Some(turn) = &self.turn else {
+                    self.reply(
+                        &id,
+                        Ok(json!(DoorStopped {
+                            stopped: false,
+                            running: Vec::new(),
+                        })),
+                    );
+                    return Ok(());
+                };
+                if let Some(say) = &say
+                    && !turn.says.iter().any(|b| b == self.say(say))
+                {
+                    self.reply(
+                        &id,
+                        Err((
+                            refusal::OTHER_TURN,
+                            "the running turn is not one that the say began".into(),
+                        )),
+                    );
+                    return Ok(());
+                }
+                if say.is_none() {
+                    self.parked = true;
+                }
+                self.stops.push((id, Instant::now() + STOP_WITHIN));
+                self.interrupt(server).await?;
+            }
+            Ask::Force { say, .. } => {
+                let say = self.say(&say).to_owned();
+                let Some(at) = self.held.iter().position(|(held, _)| *held == say) else {
+                    let answer = match self.said.get(&say) {
+                        Some(Said::Taken(..)) => Ok(json!(DoorStopped {
+                            stopped: false,
+                            running: Vec::new(),
+                        })),
+                        _ => Err((refusal::REFUSED, "no words of that say wait here".into())),
+                    };
+                    self.reply(&id, answer);
+                    return Ok(());
+                };
+                let forced = self.held.remove(at);
+                self.held.insert(0, forced);
+                self.parked = false;
+                if self.turn.is_none() {
+                    let held = std::mem::take(&mut self.held);
+                    self.start_turn(server, held).await?;
+                    self.reply(
+                        &id,
+                        Ok(json!(DoorStopped {
+                            stopped: false,
+                            running: Vec::new(),
+                        })),
+                    );
+                } else {
+                    self.stops.push((id, Instant::now() + STOP_WITHIN));
+                    self.interrupt(server).await?;
+                }
+            }
+            Ask::Compact { .. } => {
+                let answer = match self.turn {
+                    Some(_) => Err((
+                        refusal::HARNESS_BUSY,
+                        "Codex runs a turn of the conversation".into(),
+                    )),
+                    None => Ok(json!(DoorCompacted {
+                        from: self.began,
+                        forgot: 0,
+                    })),
+                };
+                self.reply(&id, answer);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub async fn keep(asked: Asked) -> Result<(), String> {
+    let url = asked.door.clone().unwrap_or_default();
+    let cwd =
+        std::env::current_dir().map_err(|e| format!("cannot read where the turn runs: {e}"))?;
+    let mut terms = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
+    let mut interrupts = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
+    let bare_system = asked.bare_system()?;
+    let mut command = Command::new(&asked.codex);
+    command.stderr(Stdio::null());
+    let mut server = AppServer::open(command, false)
+        .await
+        .map_err(|e| e.to_string())?;
+    let sandbox = match (bare_system.is_some(), asked.bare_tools) {
+        (true, BareTools::None) => Some("read-only"),
+        (true, BareTools::Shell) => Some("workspace-write"),
+        (false, _) => None,
+    };
+    let bare = match &bare_system {
+        Some(system) => Some((
+            system.as_str(),
+            crate::drive::bare_config(&asked.codex, &cwd, asked.bare_tools)
+                .await
+                .map_err(|e| e.to_string())?,
+        )),
+        None => None,
+    };
+    let (method, params) = opening(&asked.act, asked.id.as_deref(), &cwd, sandbox, bare, None)?;
+    let opened = server
+        .call(method, params)
+        .await
+        .map_err(|e| e.to_string())?;
+    let thread = opened
+        .pointer("/thread/id")
+        .and_then(Value::as_str)
+        .ok_or("codex app-server named no thread")?
+        .to_owned();
+    let began = now_ms();
+    let (out, outgoing) = mpsc::unbounded_channel();
+    let (state, watched) = watch::channel(LiveState::default());
+    let (told, mut heard) = mpsc::unbounded_channel();
+    let live_welcomed = Arc::new(AtomicBool::new(false));
+    let mut copy = Copy::new(
+        thread.clone(),
+        asked.model,
+        asked.thinking,
+        began,
+        Arc::clone(&live_welcomed),
+        out,
+        state,
+    );
+    copy.publish();
+    let linked = tokio::spawn(link(
+        url,
+        Hello {
+            session: thread,
+            cwd,
+        },
+        watched,
+        outgoing,
+        told,
+        Arc::clone(&live_welcomed),
+    ));
+    let mut ending: Option<Instant> = None;
+    let outcome = loop {
+        if ending.is_some() && copy.turn.is_none() {
+            break Ok(());
+        }
+        let stops = async {
+            match copy.stops.iter().map(|(_, at)| *at).min() {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        let live_flush = async {
+            match copy.live_flush_at() {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        let ended = async {
+            match ending {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            msg = server.recv() => match msg {
+                Ok(msg) => copy.message(&mut server, msg).await?,
+                Err(e) => break Err(e.to_string()),
+            },
+            heard = heard.recv() => match heard {
+                Some(Heard::Ask(ask)) => copy.ask(&mut server, ask).await?,
+                Some(Heard::Gone(why)) => break Err(format!("{}: the door closed: {why}", refusal::REFUSED)),
+                None => break Err(format!("{}: the door's link ended", refusal::REFUSED)),
+            },
+            () = stops => copy.unstopped(),
+            () = live_flush => copy.flush_live(),
+            _ = terms.recv() => match ending {
+                Some(_) => break Ok(()),
+                None => {
+                    ending = Some(Instant::now() + Duration::from_secs(15));
+                    copy.end(&mut server).await?;
+                }
+            },
+            _ = interrupts.recv() => match ending {
+                Some(_) => break Ok(()),
+                None => {
+                    ending = Some(Instant::now() + Duration::from_secs(15));
+                    copy.end(&mut server).await?;
+                }
+            },
+            () = ended => break Ok(()),
+        }
+    };
+    drop(copy);
+    let _ = tokio::time::timeout(DIAL_WITHIN, linked).await;
+    server.close().await;
+    outcome
+}
+
+async fn link(
+    url: String,
+    hello: Hello,
+    mut state: watch::Receiver<LiveState>,
+    mut outgoing: mpsc::UnboundedReceiver<String>,
+    told: mpsc::UnboundedSender<Heard>,
+    live_welcomed: Arc<AtomicBool>,
+) {
+    let mut wait = REDIAL_FIRST;
+    loop {
+        if let Some(socket) = dial(&url).await {
+            match talk(
+                socket,
+                &hello,
+                &mut state,
+                &mut outgoing,
+                &told,
+                &live_welcomed,
+            )
+            .await
+            {
+                Closed::Ours => return,
+                Closed::Never(why) => {
+                    let _ = told.send(Heard::Gone(why));
+                    return;
+                }
+                Closed::Later => wait = REDIAL_OLD,
+                Closed::Dropped { welcomed: true } => wait = REDIAL_FIRST,
+                Closed::Dropped { welcomed: false } => {}
+            }
+        }
+        let pause = tokio::time::sleep(wait);
+        tokio::pin!(pause);
+        loop {
+            tokio::select! {
+                () = &mut pause => break,
+                frame = outgoing.recv() => if frame.is_none() { return; },
+            }
+        }
+        wait = if wait != REDIAL_OLD {
+            (wait * 2).min(REDIAL_MOST)
+        } else {
+            REDIAL_FIRST
+        };
+    }
+}
+
+async fn dial(url: &str) -> Option<WebSocketStream<TcpStream>> {
+    let authority = url.strip_prefix("ws://")?.split('/').next()?;
+    let request = url.into_client_request().ok()?;
+    let stream = tokio::time::timeout(DIAL_WITHIN, TcpStream::connect(authority))
+        .await
+        .ok()?
+        .ok()?;
+    let _ = stream.set_nodelay(true);
+    let (socket, _) = tokio::time::timeout(
+        DIAL_WITHIN,
+        tokio_tungstenite::client_async(request, stream),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    Some(socket)
+}
+
+fn closed(frame: Option<CloseFrame>, welcomed: bool) -> Closed {
+    match frame.map(|f| (u16::from(f.code), f.reason.to_string())) {
+        Some((4400, why)) => Closed::Never(format!("4400 {why}")),
+        Some((4410, why)) => Closed::Never(format!("4410 {why}")),
+        Some((4409, _)) => Closed::Later,
+        _ => Closed::Dropped { welcomed },
+    }
+}
+
+async fn talk(
+    socket: WebSocketStream<TcpStream>,
+    hello: &Hello,
+    state: &mut watch::Receiver<LiveState>,
+    outgoing: &mut mpsc::UnboundedReceiver<String>,
+    told: &mpsc::UnboundedSender<Heard>,
+    live_welcomed: &AtomicBool,
+) -> Closed {
+    let (mut sink, mut source) = socket.split();
+    let frame = PluginFrame::Hello {
+        door: door::DOOR,
+        harness: "codex".into(),
+        pid: std::process::id(),
+        session_id: hello.session.clone(),
+        mode: DoorMode::Rpc,
+        lead: None,
+        state: Some(state.borrow_and_update().clone()),
+        cwd: Some(hello.cwd.clone()),
+    };
+    if send(&mut sink, &frame).await.is_err() {
+        return Closed::Dropped { welcomed: false };
+    }
+    let welcome = tokio::time::timeout(DIAL_WITHIN, async {
+        loop {
+            match source.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    if let Ok(RuntimeFrame::Welcome {
+                        door,
+                        entries,
+                        live,
+                        ..
+                    }) = serde_json::from_str::<RuntimeFrame>(text.as_str())
+                    {
+                        return Ok((door == door::DOOR, entries.is_some(), live));
+                    }
+                }
+                Some(Ok(Message::Close(frame))) => return Err(closed(frame, false)),
+                Some(Ok(_)) => {}
+                _ => return Err(Closed::Dropped { welcomed: false }),
+            }
+        }
+    })
+    .await;
+    let (speaks, entries, live) = match welcome {
+        Ok(Ok(w)) => w,
+        Ok(Err(c)) => return c,
+        Err(_) => return Closed::Dropped { welcomed: false },
+    };
+    live_welcomed.store(speaks && live, Ordering::Relaxed);
+    if speaks && entries {
+        let lost = PluginFrame::Lost {
+            why: "the copy keeps no records: the harness's transcript has them".into(),
+        };
+        if send(&mut sink, &lost).await.is_err() {
+            return Closed::Dropped { welcomed: true };
+        }
+    }
+    let mut sent_at: Option<Instant> = None;
+    let mut watching = speaks;
+    if speaks {
+        state.mark_changed();
+    }
+    loop {
+        tokio::select! {
+            biased;
+            frame = outgoing.recv() => match frame {
+                Some(text) if speaks => {
+                    if sink.send(Message::text(text)).await.is_err() {
+                        return Closed::Dropped { welcomed: true };
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    let close = CloseFrame { code: CloseCode::Normal, reason: "".into() };
+                    let _ = sink.send(Message::Close(Some(close))).await;
+                    let _ = sink.close().await;
+                    return Closed::Ours;
+                }
+            },
+            message = source.next() => match message {
+                Some(Ok(Message::Text(text))) if speaks => {
+                    if let Ok(RuntimeFrame::Ask(ask)) = serde_json::from_str::<RuntimeFrame>(text.as_str()) {
+                        let _ = told.send(Heard::Ask(ask));
+                    }
+                }
+                Some(Ok(Message::Close(frame))) => return closed(frame, true),
+                Some(Ok(_)) => {}
+                _ => return Closed::Dropped { welcomed: true },
+            },
+            changed = state.changed(), if watching => {
+                if changed.is_err() {
+                    watching = false;
+                    continue;
+                }
+                if let Some(at) = sent_at {
+                    tokio::time::sleep_until(at + STATE_EVERY).await;
+                }
+                while let Ok(text) = outgoing.try_recv() {
+                    if speaks && sink.send(Message::text(text)).await.is_err() {
+                        return Closed::Dropped { welcomed: true };
+                    }
+                }
+                let frame = PluginFrame::State { state: state.borrow_and_update().clone() };
+                if send(&mut sink, &frame).await.is_err() {
+                    return Closed::Dropped { welcomed: true };
+                }
+                sent_at = Some(Instant::now());
+            }
+        }
+    }
+}
+
+async fn send(
+    sink: &mut futures_util::stream::SplitSink<WebSocketStream<TcpStream>, Message>,
+    frame: &PluginFrame,
+) -> Result<(), ()> {
+    let text = serde_json::to_string(frame).map_err(drop)?;
+    sink.send(Message::text(text)).await.map_err(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::net::TcpListener;
+
+    /// A kept tool-less Codex door disables shell tools, streams `item/agentMessage/delta`
+    /// over `PluginFrame::Live` with the rollout item id before `State { settled }`, and
+    /// applies `Ask::Pick` model/thinking overrides natively on the next `turn/start`.
+    #[tokio::test]
+    async fn kept_door_streams_live_deltas_and_applies_pick() {
+        let dir = std::env::temp_dir().join(format!("steery-codex-door-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let codex = dir.join("fake-codex");
+        let bare_file = dir.join("bare-system.txt");
+        let turns_log = dir.join("turns.log");
+        let thread_log = dir.join("thread.log");
+        std::fs::write(&bare_file, "Draw JSON strokes only.").unwrap();
+        std::fs::write(
+            &codex,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+
+if len(sys.argv) > 1 and sys.argv[1] == "features":
+    print("shell_tool stable true")
+    print("unified_exec stable true")
+    sys.exit(0)
+if "mcp" in sys.argv[1:]:
+    print("[]")
+    sys.exit(0)
+
+turns_log = {turns_log:?}
+thread_log = {thread_log:?}
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        send({{"id": mid, "result": {{"userAgent": "fake-codex"}}}})
+    elif method == "config/read":
+        send({{"id": mid, "result": {{"config": {{"features": {{"shell_tool": True, "unified_exec": True}}}}}}}})
+    elif method == "thread/start":
+        with open(thread_log, "w") as f:
+            json.dump(params, f)
+        send({{"id": mid, "result": {{"thread": {{"id": "thr-bare-1"}}}}}})
+    elif method == "turn/start":
+        with open(turns_log, "a") as f:
+            f.write(json.dumps(params) + "\n")
+        tid = "turn-1"
+        send({{"id": mid, "result": {{"turn": {{"id": tid}}}}}})
+        send({{"method": "item/started", "params": {{"threadId": "thr-bare-1", "item": {{"id": "msg_codex_1", "type": "agentMessage"}}}}}})
+        send({{"method": "item/agentMessage/delta", "params": {{"threadId": "thr-bare-1", "itemId": "msg_codex_1", "delta": "{{\"op\":\"shape\"}}\n"}}}})
+        send({{"method": "turn/completed", "params": {{"threadId": "thr-bare-1", "turn": {{"id": tid, "status": "completed"}}}}}})
+"#,
+                turns_log = turns_log,
+                thread_log = thread_log,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://{addr}/door");
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let first = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let hello: PluginFrame = serde_json::from_str(first.as_str()).unwrap();
+            assert!(matches!(
+                hello,
+                PluginFrame::Hello {
+                    ref harness,
+                    ref session_id,
+                    mode: DoorMode::Rpc,
+                    ..
+                } if harness == "codex" && session_id == "thr-bare-1"
+            ));
+            let welcome = RuntimeFrame::Welcome {
+                door: door::DOOR,
+                entries: None,
+                live: true,
+                program_status: false,
+                dialog: false,
+            };
+            ws.send(Message::text(serde_json::to_string(&welcome).unwrap()))
+                .await
+                .unwrap();
+
+            // Pick a model before saying anything; Codex applies it natively on turn/start.
+            let pick = RuntimeFrame::Ask(Ask::Pick {
+                id: "p1".into(),
+                model: Some("gpt-5.4-mini".into()),
+                thinking: Some("low".into()),
+            });
+            ws.send(Message::text(serde_json::to_string(&pick).unwrap()))
+                .await
+                .unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                if let PluginFrame::Answer { id, ok, .. } = serde_json::from_str(text.as_str()).unwrap()
+                    && id == "p1"
+                {
+                    assert_eq!(ok.unwrap()["model"], "gpt-5.4-mini");
+                    break;
+                }
+            }
+
+            let say = RuntimeFrame::Ask(Ask::Say {
+                id: "s1".into(),
+                words: "draw a box".into(),
+                mode: DoorSayMode::Steer,
+                idle: false,
+                throw: Some("t1".into()),
+            });
+            ws.send(Message::text(serde_json::to_string(&say).unwrap()))
+                .await
+                .unwrap();
+
+            let mut live_message = None;
+            let mut live_text = String::new();
+            let mut live_stop = None;
+            let mut settled = false;
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                match serde_json::from_str::<PluginFrame>(text.as_str()).unwrap() {
+                    PluginFrame::Live(live) => {
+                        live_message = Some(live.message);
+                        for p in live.parts {
+                            if p.voice == Voice::Agent {
+                                live_text.push_str(&p.text);
+                            }
+                        }
+                        if let Some(end) = live.end {
+                            live_stop = Some(end.stop);
+                        }
+                    }
+                    PluginFrame::State { state } if !state.settled.is_empty() => {
+                        settled = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(settled);
+            assert_eq!(live_message.as_deref(), Some("msg_codex_1"));
+            assert_eq!(live_text, "{\"op\":\"shape\"}\n");
+            assert_eq!(live_stop, Some(LiveStop::Stop));
+
+            let close = CloseFrame {
+                code: CloseCode::from(4410),
+                reason: "done".into(),
+            };
+            let _ = ws.send(Message::Close(Some(close))).await;
+        });
+
+        let asked = Asked {
+            codex,
+            act: "new".into(),
+            id: None,
+            worktree: false,
+            model: Some("gpt-5.4".into()),
+            thinking: None,
+            bare: None,
+            bare_file: Some(bare_file),
+            bare_tools: BareTools::None,
+            inbox: None,
+            door: Some(url),
+            steery_config: None,
+        };
+        let _ = keep(asked).await;
+        server.await.unwrap();
+
+        let thread: Value =
+            serde_json::from_str(&std::fs::read_to_string(&thread_log).unwrap()).unwrap();
+        assert_eq!(thread["sandbox"], "read-only");
+        assert_eq!(thread["config"]["features.shell_tool"], false);
+        assert_eq!(thread["config"]["features.unified_exec"], false);
+        let turn: Value = serde_json::from_str(
+            std::fs::read_to_string(&turns_log)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(turn["model"], "gpt-5.4-mini");
+        assert_eq!(turn["effort"], "low");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

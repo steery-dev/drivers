@@ -11,6 +11,7 @@
 mod agents;
 mod calls;
 mod context;
+mod door;
 mod drive;
 mod events;
 mod hooks;
@@ -389,6 +390,7 @@ fn info(protocol: u32) -> wire::HarnessInfo {
         },
         hooks: hooks::table(protocol),
         bare: steery_driver_common::program::bare(protocol),
+        bare_tools: steery_driver_common::program::bare_tools(protocol),
     }
 }
 
@@ -473,6 +475,7 @@ mod tests {
             steery_sdk::BARE,
             steery_sdk::WORDS,
             steery_sdk::TRACK_EXTERNAL,
+            steery_sdk::BARE_TOOLS,
         ] {
             let initialized = steery_sdk::wire::Initialized {
                 protocol,

@@ -37,7 +37,7 @@ use serde_json::{Value, json};
 use steery_driver_common::kernel;
 use steery_sdk::refusal;
 use steery_sdk::start::{AsyncChild as Child, Command, Stdio};
-use steery_sdk::wire::harness::HEARD;
+use steery_sdk::wire::harness::{BareTools, HEARD};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::net::unix::pipe::{Receiver as ChildStdout, Sender as ChildStdin};
@@ -138,6 +138,11 @@ pub trait Host {
     /// The arguments that start the harness's ACP server.
     fn serves(&self) -> &'static [&'static str] {
         &["acp"]
+    }
+
+    /// Arguments starting the ACP server for a bare turn (`Some(tools)`) or a normal turn (`None`).
+    fn serves_for(&self, _bare: Option<BareTools>) -> Vec<&'static str> {
+        self.serves().to_vec()
     }
 
     /// The repeatable flag that grants the ACP server read access to an extra directory
@@ -251,6 +256,10 @@ pub struct Asked {
     /// Extra folders outside `cwd` that the turn may read (`Start.reads`, e.g. handoff
     /// context and source transcripts).
     pub reads: Vec<PathBuf>,
+    /// Path to the bare system prompt file written in the turn's folder (`start.bare`).
+    pub bare: Option<PathBuf>,
+    /// Tool policy for a bare turn (`BareTools::Shell` or `BareTools::None`).
+    pub bare_tools: BareTools,
 }
 
 impl Asked {
@@ -282,6 +291,14 @@ impl Asked {
             args.push("--reads".into());
             args.push(folder.to_string_lossy().into_owned());
         }
+        if let Some(bare) = &self.bare {
+            args.push("--bare".into());
+            args.push(bare.to_string_lossy().into_owned());
+            if self.bare_tools == BareTools::None {
+                args.push("--bare-tools".into());
+                args.push("none".into());
+            }
+        }
         args
     }
 
@@ -297,6 +314,14 @@ impl Asked {
                 "--hook" => asked.hook = Some(value("--hook")?),
                 "--door" => asked.door = Some(value("--door")?),
                 "--reads" => asked.reads.push(PathBuf::from(value("--reads")?)),
+                "--bare" => asked.bare = Some(PathBuf::from(value("--bare")?)),
+                "--bare-tools" => {
+                    asked.bare_tools = match value("--bare-tools")?.as_str() {
+                        "shell" => BareTools::Shell,
+                        "none" => BareTools::None,
+                        other => return Err(format!("unexpected --bare-tools {other}")),
+                    };
+                }
                 _ if asked.act.is_empty() => asked.act = arg,
                 _ if asked.id.is_none() => asked.id = Some(arg),
                 other => return Err(format!("unexpected argument {other}")),
@@ -469,7 +494,16 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
     let cwd = std::env::current_dir().map_err(failed)?;
     let mut terms = signal(SignalKind::terminate()).map_err(failed)?;
     let mut interrupts = signal(SignalKind::interrupt()).map_err(failed)?;
-    let mut acp = Acp::open(host, &asked.binary, &asked.reads)
+    let bare_mode = asked.bare.as_ref().map(|_| asked.bare_tools);
+    let no_tools = bare_mode == Some(BareTools::None);
+    if asked.act == "new"
+        && let Some(path) = &asked.bare
+        && let Ok(system) = std::fs::read_to_string(path)
+        && !system.trim().is_empty()
+    {
+        words = format!("{system}\n\n{words}");
+    }
+    let mut acp = Acp::open(host, &asked.binary, &asked.reads, bare_mode)
         .await
         .map_err(failed)?;
     let mut held = None;
@@ -527,16 +561,20 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
                     continue;
                 };
                 let params = request.get("params").cloned().unwrap_or(Value::Null);
-                match (&asked.hook, cancelled) {
-                    (Some(hook), None) => {
-                        waiting.push(id.clone());
-                        asking.spawn(ask(hook.clone(), id, params));
-                    }
-                    (None, None) => {
+                match (&asked.hook, cancelled, no_tools) {
+                    (_, _, true) => {
                         let rejection = json!({"outcome": rejected(params.get("options"))});
                         acp.answer(&id, rejection).await?;
                     }
-                    (_, Some(_)) => acp.answer(&id, CANCELLED.clone()).await?,
+                    (Some(hook), None, false) => {
+                        waiting.push(id.clone());
+                        asking.spawn(ask(hook.clone(), id, params));
+                    }
+                    (None, None, false) => {
+                        let rejection = json!({"outcome": rejected(params.get("options"))});
+                        acp.answer(&id, rejection).await?;
+                    }
+                    (_, Some(_), false) => acp.answer(&id, CANCELLED.clone()).await?,
                 }
             }
             let deadline = async {
@@ -792,10 +830,11 @@ impl Acp {
         host: &impl Host,
         binary: &std::path::Path,
         reads: &[PathBuf],
+        bare: Option<BareTools>,
     ) -> std::io::Result<Self> {
         let label = host.harness().label();
         let mut command = Command::new(binary);
-        command.args(host.serves());
+        command.args(host.serves_for(bare));
         if let Some(flag) = host.read_flag() {
             for folder in reads {
                 command.arg(flag).arg(folder);
@@ -1161,6 +1200,8 @@ mod tests {
             hook: Some("'/opt/steery/bin/steery' hook antigravity".into()),
             door: Some("ws://127.0.0.1:7777/door".into()),
             reads: vec!["/tmp/carry".into(), "/tmp/source-transcripts".into()],
+            bare: Some("/tmp/t/bare-system.txt".into()),
+            bare_tools: BareTools::None,
         };
         assert_eq!(Asked::parse(asked.args().into_iter()), Ok(asked));
         let new = |args: &[&str]| Asked::parse(args.iter().map(|arg| (*arg).to_owned()));
@@ -1287,7 +1328,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let mut acp = Acp::open(&StubHost, &script, &[]).await.unwrap();
+        let mut acp = Acp::open(&StubHost, &script, &[], None).await.unwrap();
         let asked = Asked {
             binary: script.clone(),
             act: "new".into(),
@@ -1320,7 +1361,7 @@ mod tests {
         }
         let mut terms = signal(SignalKind::terminate()).unwrap();
         let mut interrupts = signal(SignalKind::interrupt()).unwrap();
-        let mut acp = Acp::open(&StubHost, &script, &[]).await.unwrap();
+        let mut acp = Acp::open(&StubHost, &script, &[], None).await.unwrap();
         let asked = Asked {
             binary: script.clone(),
             act: "new".into(),

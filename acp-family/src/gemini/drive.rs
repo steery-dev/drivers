@@ -191,7 +191,11 @@ pub fn start(
         })?;
     let hook = shared::hook(&super::setup::staged_hook_file(config))
         .or_else(|| shared::hook(&super::setup::hook_file(root)));
-    let env = launch_env(config, Some(&start.folder));
+    let env = if start.bare.is_some() {
+        bare_env(&start.folder)
+    } else {
+        launch_env(config, Some(&start.folder))
+    };
     shared::launch(
         "Gemini CLI",
         super::binary().as_deref(),
@@ -201,6 +205,21 @@ pub fn start(
         Some(door),
         env,
     )
+}
+
+/// Environment for a bare Gemini CLI turn: points `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` at an
+/// empty MCP/hooks configuration so no external MCP servers or extensions load.
+fn bare_env(turn_folder: &Path) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    let _ = std::fs::create_dir_all(turn_folder);
+    let out = turn_folder.join("gemini-bare-defaults.json");
+    if std::fs::write(&out, b"{\"mcpServers\":{}}\n").is_ok() {
+        env.insert(
+            "GEMINI_CLI_SYSTEM_DEFAULTS_PATH".into(),
+            out.to_string_lossy().into_owned(),
+        );
+    }
+    env
 }
 
 /// Environment variables injected into a Steery-started Gemini CLI process when running in
