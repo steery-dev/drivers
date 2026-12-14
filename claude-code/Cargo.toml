@@ -6,7 +6,7 @@ license = "MIT"
 description = "Steery's driver for Claude Code: it reads Claude Code's conversations, plans its setup, answers its hooks, and starts, reads, reaches and stops its turns."
 
 [dependencies]
-steery-sdk = { git = "https://github.com/steery-dev/sdk", rev = "48d6b6588d485e4f4bb0b38c8105e7f156ee4219" }
+steery-sdk = { git = "https://github.com/steery-dev/sdk", rev = "08ddaafbb7143604e6fd8f20e5c9403f065fb6ba" }
 steery-driver-common = { path = "../common" }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std", "now"] }
