@@ -1966,4 +1966,33 @@ mod tests {
         assert_eq!(s4.state, Execution::Finished);
         assert!(s4.error.is_none());
     }
+
+    #[test]
+    fn planner_response_tokens_add_cache_reads_into_total_input() {
+        let tmp = TempRoot::new("tokens-cache-split");
+        let id = "tok-1";
+        let path = tmp.write_transcript(
+            id,
+            &[
+                r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-13T16:49:01Z","content":"<USER_REQUEST>hi</USER_REQUEST>"}"#,
+                r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-13T16:49:05Z","input_tokens":19983,"cache_read_tokens":0,"output_tokens":849,"content":"step one"}"#,
+                r#"{"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-13T16:49:10Z","input_tokens":10397,"cache_read_tokens":19984,"output_tokens":363,"content":"step two"}"#,
+            ],
+        );
+        let read = events::read(&path, None, None, None, events::Settle::Ended).unwrap();
+        let tokens: Vec<(u64, u64, u64)> = read
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Tokens {
+                    input,
+                    cached,
+                    output,
+                    ..
+                } => Some((*input, *cached, *output)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tokens, vec![(19983, 0, 849), (30381, 19984, 363)]);
+    }
 }

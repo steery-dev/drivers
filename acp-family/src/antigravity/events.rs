@@ -6,8 +6,8 @@
 //!
 //! - `USER_INPUT`: `content`, the person's prompt inside `<USER_REQUEST>`, then metadata.
 //! - `PLANNER_RESPONSE`: the model's `thinking`, its `content` and `tool_calls`
-//!   (`[{name, args}]`, no ids), and `input_tokens` (the cached part counted in it),
-//!   `cache_read_tokens` and `output_tokens`.
+//!   (`[{name, args}]`, no ids), and `input_tokens` (fresh input, excluding
+//!   `cache_read_tokens`), `cache_read_tokens` and `output_tokens`.
 //! - `GENERIC`: a call's result, one step per call in the order the response named them;
 //!   `status` `ERROR` with its `error` where the call failed.
 //! - `ERROR_MESSAGE`: the model service's `error`, once per attempt the harness went on
@@ -407,14 +407,17 @@ impl Fold<'_> {
             });
         }
         let count = |key: &str| step[key].as_u64().unwrap_or(0);
-        if step.get("input_tokens").is_some() {
+        if step.get("input_tokens").is_some() || step.get("cache_read_tokens").is_some() {
+            // Antigravity writes uncached fresh input in `input_tokens` separately from
+            // `cache_read_tokens`; Steery's `Tokens.input` is total input including cache reads.
+            let cached = count("cache_read_tokens");
             self.events.push(Event::Tokens {
                 at,
                 count: Count::Response,
                 response: Some(id.clone()),
                 model: None,
-                input: count("input_tokens"),
-                cached: count("cache_read_tokens"),
+                input: count("input_tokens").saturating_add(cached),
+                cached,
                 cache_write: None,
                 output: count("output_tokens"),
                 reasoning: 0,
