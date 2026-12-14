@@ -230,5 +230,6 @@ fn info() -> wire::HarnessInfo {
         },
         hooks: Vec::new(),
         bare: false,
+        bare_tools: false,
     }
 }

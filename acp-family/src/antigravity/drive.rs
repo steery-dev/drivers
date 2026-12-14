@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use steery_sdk::wire::harness::{
-    Act, Event, Held, HeldBy, Holder, Launch, Look, Looked, Marked, Model, Receipt, ReceiptFind,
-    ReceiptMark, Sampled, Start, Terminal, TerminalCommand, Voice,
+    Act, BareTools, Event, Held, HeldBy, Holder, Launch, Look, Looked, Marked, Model, Receipt,
+    ReceiptFind, ReceiptMark, Sampled, Start, Terminal, TerminalCommand, Voice,
 };
 use steery_sdk::{Error, refusal};
 
@@ -51,6 +51,16 @@ impl crate::turn::Host for Turns {
 
     fn serves(&self) -> &'static [&'static str] {
         &["acp", SKIP]
+    }
+
+    fn serves_for(&self, bare: Option<BareTools>) -> Vec<&'static str> {
+        match bare {
+            None => vec!["acp", SKIP],
+            Some(BareTools::Shell) => vec!["acp", SKIP, "--include-default-customizations=false"],
+            // Drop `--dangerously-skip-permissions` so any tool attempt triggers
+            // `session/request_permission` and the driver rejects it immediately.
+            Some(BareTools::None) => vec!["acp", "--include-default-customizations=false"],
+        }
     }
 
     fn read_flag(&self) -> Option<&'static str> {

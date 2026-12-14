@@ -130,7 +130,8 @@ impl Driver {
                         .filter(|hook| hook.event == crate::turn::hooks::PERMISSION),
                 )
                 .collect(),
-            bare: false,
+            bare: steery_driver_common::program::bare(protocol),
+            bare_tools: steery_driver_common::program::bare_tools(protocol),
         }
     }
 }

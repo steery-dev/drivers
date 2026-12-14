@@ -10,10 +10,10 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use steery_driver_common::receipt::{DELIVERED, marked};
 use steery_sdk::wire::harness::{
-    Act, Beyond, Door, Ended, Execution, FailureKind, Held, HeldBy, Holder, HolderStop, Launch,
-    Look, Looked, Marked, Model, Models, Pick, Picked, ReadAs, Reader, ReaderPlan, ReaderRead,
-    ReaderTools, Receipt, ReceiptFind, ReceiptMark, Said, Sampled, Say, SayMode, Start, Stdin,
-    Stop, Stopped, Stream, Terminal, TerminalCommand, Text, TurnLine, TurnRead, TurnState,
+    Act, BareTools, Beyond, Door, Ended, Execution, FailureKind, Held, HeldBy, Holder, HolderStop,
+    Launch, Look, Looked, Marked, Model, Models, Pick, Picked, ReadAs, Reader, ReaderPlan,
+    ReaderRead, ReaderTools, Receipt, ReceiptFind, ReceiptMark, Said, Sampled, Say, SayMode, Start,
+    Stdin, Stop, Stopped, Stream, Terminal, TerminalCommand, Text, TurnLine, TurnRead, TurnState,
 };
 use steery_sdk::{Error, refusal};
 
@@ -284,6 +284,43 @@ impl Drive {
                 format!("cannot find this driver's own path: {e}"),
             )
         })?;
+        let (bare, bare_file, bare_tools) = match start.bare {
+            Some(bare) => {
+                if bare.tools == BareTools::None {
+                    std::fs::create_dir_all(&start.folder).map_err(|e| {
+                        Error::refused(
+                            refusal::START_FAILED,
+                            format!("cannot create turn folder {}: {e}", start.folder.display()),
+                        )
+                    })?;
+                    let file = start.folder.join("bare-system.txt");
+                    std::fs::write(&file, &bare.system).map_err(|e| {
+                        Error::refused(
+                            refusal::START_FAILED,
+                            format!("cannot write {}: {e}", file.display()),
+                        )
+                    })?;
+                    (None, Some(file), bare.tools)
+                } else {
+                    (Some(bare.system), None, bare.tools)
+                }
+            }
+            None => (None, None, BareTools::Shell),
+        };
+        let door = (bare_tools == BareTools::None)
+            .then(|| {
+                std::fs::read_to_string(crate::setup::door_file(&self.config))
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        std::env::var("STEERY_DOOR")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                    })
+            })
+            .flatten();
+        let held = door.is_some();
         let asked = crate::turn::Asked {
             codex,
             act: act.to_owned(),
@@ -293,8 +330,11 @@ impl Drive {
             worktree: start.worktree && start.act != Act::Continue,
             model: start.model,
             thinking: start.thinking,
-            inbox: Some(start.folder.join("inbox")),
-            bare: start.bare.map(|bare| bare.system),
+            inbox: (!held).then(|| start.folder.join("inbox")),
+            bare,
+            bare_file,
+            bare_tools,
+            door,
             steery_config: Some(self.config.clone()),
         };
         let mut argv = vec![program.to_string_lossy().into_owned(), "turn".to_owned()];
@@ -303,8 +343,8 @@ impl Drive {
             argv,
             env: BTreeMap::new(),
             cwd: start.cwd,
-            stdin: Stdin::Words,
-            inbox: true,
+            stdin: if held { Stdin::Held } else { Stdin::Words },
+            inbox: !held,
         })
     }
 
@@ -1453,9 +1493,17 @@ const BARE_TAKEN: &[&str] = &[
 /// skills or their instructions, no web search, each feature
 /// of [`BARE_TAKEN`] this Codex knows taken away, every MCP server it would reach turned
 /// off ([`servers`]), and the network kept for `steery` in a `workspace-write` sandbox.
-pub(crate) async fn bare_config(codex: &Path, cwd: &Path) -> Result<Value, Error> {
+pub(crate) async fn bare_config(
+    codex: &Path,
+    cwd: &Path,
+    tools: BareTools,
+) -> Result<Value, Error> {
     let known = features(codex).await?;
-    let off: Vec<&str> = BARE_TAKEN
+    let list = match tools {
+        BareTools::Shell => BARE_TAKEN,
+        BareTools::None => TAKEN,
+    };
+    let off: Vec<&str> = list
         .iter()
         .copied()
         .filter(|feature| known.iter().any(|known| known == feature))
@@ -1466,11 +1514,13 @@ pub(crate) async fn bare_config(codex: &Path, cwd: &Path) -> Result<Value, Error
         ("skills.bundled.enabled".to_owned(), Value::from(false)),
         ("skills.include_instructions".to_owned(), Value::from(false)),
         ("web_search".to_owned(), Value::from("disabled")),
-        (
+    ]);
+    if tools == BareTools::Shell {
+        config.insert(
             "sandbox_workspace_write.network_access".to_owned(),
             Value::from(true),
-        ),
-    ]);
+        );
+    }
     for server in servers(codex, cwd, &off).await? {
         config.insert(format!("mcp_servers.{server}.enabled"), Value::from(false));
     }

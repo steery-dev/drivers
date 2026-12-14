@@ -8,6 +8,7 @@
 
 mod appserver;
 mod calls;
+mod door;
 mod drive;
 mod events;
 mod home;
@@ -348,5 +349,6 @@ fn info(protocol: u32) -> wire::HarnessInfo {
         },
         hooks: hooks::declared(protocol),
         bare: steery_driver_common::program::bare(protocol),
+        bare_tools: steery_driver_common::program::bare_tools(protocol),
     }
 }

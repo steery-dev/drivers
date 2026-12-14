@@ -22,12 +22,12 @@ pub fn executable(path: PathBuf) -> Option<PathBuf> {
         .then_some(path)
 }
 
-/// The program protocols the drivers speak, newest first: every version from 25 down to 4.
+/// The program protocols the drivers speak, newest first: every version from 26 down to 4.
 /// Every runtime Steery supports offers 4 (it came in runtime 7.0.130; the oldest supported
 /// is later), so no driver answers an older one. Each driver keeps the version it picked and
 /// guards optional fields and methods against older runtimes with the predicates below.
-pub const PROTOCOLS: [u32; 22] = [
-    25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4,
+pub const PROTOCOLS: [u32; 23] = [
+    26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4,
 ];
 
 /// The first protocol with needs: `setup/plan`'s `needs` and `needs/give`.
@@ -48,6 +48,11 @@ pub fn protocol(offered: &[u32]) -> Option<u32> {
 /// `bare: true` in `initialize` only then; the runtime sends an older one no `bare`.
 pub fn bare(picked: u32) -> bool {
     picked >= steery_sdk::BARE
+}
+
+/// Whether the protocol `picked` has `bare.tools` and `harness.bare_tools`: 26 or newer.
+pub fn bare_tools(picked: u32) -> bool {
+    picked >= steery_sdk::BARE_TOOLS
 }
 
 /// Whether the protocol `picked` has Steery's words fitted to the harness: 17 or newer. A

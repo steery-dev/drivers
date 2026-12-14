@@ -194,7 +194,8 @@ impl Driver {
                 .into_iter()
                 .chain(crate::turn::hooks::table(protocol))
                 .collect(),
-            bare: false,
+            bare: steery_driver_common::program::bare(protocol),
+            bare_tools: steery_driver_common::program::bare_tools(protocol),
         }
     }
 }

@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use steery_driver_common::receipt::{DELIVERED, marked};
 use steery_sdk::wire::harness::{
-    Act, Ended, Launch, Model, Receipt, Start, Stdin, Stop, Stopped, Stream, TurnLine, TurnRead,
-    TurnState,
+    Act, BareTools, Ended, Launch, Model, Receipt, Start, Stdin, Stop, Stopped, Stream, TurnLine,
+    TurnRead, TurnState,
 };
 use steery_sdk::{Error, refusal};
 
@@ -115,6 +115,25 @@ pub fn launch(
             format!("cannot find this driver's own path: {e}"),
         )
     })?;
+    let (bare, bare_tools) = match start.bare {
+        Some(bare) => {
+            std::fs::create_dir_all(&start.folder).map_err(|e| {
+                Error::refused(
+                    refusal::START_FAILED,
+                    format!("cannot create turn folder {}: {e}", start.folder.display()),
+                )
+            })?;
+            let file = start.folder.join("bare-system.txt");
+            std::fs::write(&file, &bare.system).map_err(|e| {
+                Error::refused(
+                    refusal::START_FAILED,
+                    format!("cannot write {}: {e}", file.display()),
+                )
+            })?;
+            (Some(file), bare.tools)
+        }
+        None => (None, BareTools::Shell),
+    };
     let held = door.is_some();
     let asked = Asked {
         binary: binary.to_path_buf(),
@@ -123,9 +142,11 @@ pub fn launch(
         model: start.model,
         thinking: start.thinking,
         inbox: (!held).then(|| start.folder.join("inbox")),
-        hook,
+        hook: (bare_tools != BareTools::None).then_some(hook).flatten(),
         door,
         reads: start.reads,
+        bare,
+        bare_tools,
     };
     let mut argv = vec![program.to_string_lossy().into_owned(), "turn".to_owned()];
     argv.extend(asked.args());
