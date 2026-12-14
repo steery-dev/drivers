@@ -104,11 +104,8 @@ impl Canvas {
 
 impl Program for Canvas {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_driver_common::program::protocol_call_error(
-            &params.protocol,
-            steery_driver_common::program::protocol_signed_in_at,
-        )
-        .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
+        let protocol = steery_driver_common::program::protocol(&params.protocol)
+            .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
         let protocol = *self.protocol.get_or_init(|| protocol);
         let _ = self.home.set(params.home.clone());
         Ok(wire::Initialized {

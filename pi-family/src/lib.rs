@@ -104,15 +104,8 @@ impl Driver {
 
 impl Program for Driver {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_driver_common::program::protocol_quota(&params.protocol, |offered| {
-            steery_driver_common::program::protocol_track_external(offered, |offered| {
-                steery_driver_common::program::protocol_call_error(
-                    offered,
-                    steery_driver_common::program::protocol_words,
-                )
-            })
-        })
-        .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
+        let protocol = steery_driver_common::program::protocol(&params.protocol)
+            .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
         let harness = self.harness;
         let _ = self.place.set(Place {
             protocol,
