@@ -18,17 +18,46 @@ fn write(path: &Path, value: Value) {
 
 /// The driver, in an environment holding only `HOME`.
 async fn start(home: &Path) -> Client {
-    Client::spawn(
-        Path::new("/usr/bin/env"),
-        &[
-            "-i".into(),
-            format!("HOME={}", home.display()),
-            env!("CARGO_BIN_EXE_steery-driver-claude-code").into(),
-        ],
-        None,
-    )
-    .await
-    .unwrap()
+    start_with(home, &[]).await
+}
+
+/// The driver, in an environment holding only `HOME` and `env`.
+async fn start_with(home: &Path, env: &[&str]) -> Client {
+    let mut argv = vec!["-i".into(), format!("HOME={}", home.display())];
+    argv.extend(env.iter().map(|&var| var.to_owned()));
+    argv.push(env!("CARGO_BIN_EXE_steery-driver-claude-code").into());
+    Client::spawn(Path::new("/usr/bin/env"), &argv, None)
+        .await
+        .unwrap()
+}
+
+/// A port free on loopback, IPv4 and IPv6, where nothing listens: bound on both, then let go.
+/// A socket held bound with no listener does not refuse on macOS: its kernel drops the
+/// connect, which then reads `no answer`.
+fn refused_port() -> u16 {
+    use std::net::TcpListener;
+    loop {
+        let v4 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = v4.local_addr().unwrap().port();
+        if TcpListener::bind(format!("[::1]:{port}")).is_ok() {
+            return port;
+        }
+    }
+}
+
+/// An HTTP server on loopback that answers each request `204`, and its port.
+fn live_port() -> u16 {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut head = [0; 4096];
+            let _ = stream.read(&mut head);
+            let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n");
+        }
+    });
+    port
 }
 
 fn offer(protocol: Vec<u32>, home: &Path) -> wire::InitializeParams {
@@ -42,6 +71,7 @@ fn offer(protocol: Vec<u32>, home: &Path) -> wire::InitializeParams {
         home: home.to_owned(),
         config: home.join(".config/steery"),
         settings: Default::default(),
+        methods: None,
     }
 }
 
@@ -63,7 +93,9 @@ async fn list(client: &Client, params: Value) -> Value {
 /// input and output by its name alone, an entry Claude Code skips left out. In a trusted
 /// folder, its local-scope server and the one `.mcp.json` server approved come first, and
 /// the server the folder turns off is gone; in a folder never trusted, its own approval of
-/// its `.mcp.json` counts for nothing. A runtime offering 3 alone is refused. Cursor runs
+/// its `.mcp.json` counts for nothing. A runtime offering 3 alone gets the SDK's one answer
+/// with every version Claude Code speaks. `models` at 23
+/// says no road; at 24 each model says Claude Code's own, from its settings' `env`. Cursor runs
 /// the hooks of Claude Code's settings under its own chat id, its sign-in token in the
 /// hook's environment: none of its documents is a moment, and none is answered.
 #[tokio::test]
@@ -114,8 +146,15 @@ async fn claude_code_lists_the_servers_a_conversation_loads_and_no_secret() {
     );
 
     let driver = start(&home).await;
-    let initialized = driver.initialize(&offer(vec![3, 4], &home)).await.unwrap();
-    assert_eq!(initialized.protocol, 4);
+    let initialized = driver
+        .initialize(&offer(vec![23, 24, 25, 26, 27], &home))
+        .await
+        .unwrap();
+    assert_eq!(initialized.protocol, 27);
+    let methods = &initialized.harness.as_ref().unwrap().methods;
+    assert_eq!(methods.get(method::CAPACITY), Some(&1), "{methods:?}");
+    assert!(!methods.contains_key(method::MODELS) && !methods.contains_key(method::QUOTA));
+    assert!(!initialized.harness.as_ref().unwrap().preset);
     let everywhere = list(&driver, json!({})).await;
     let user = json!([
         {"server": "files"},
@@ -257,12 +296,83 @@ async fn claude_code_lists_the_servers_a_conversation_loads_and_no_secret() {
         json!({"enabledPlugins": {"tools@market": true}}),
     );
     let old = start(&home).await;
-    assert!(old.initialize(&offer(vec![3], &home)).await.is_err());
+    let refused = old.initialize(&offer(vec![3], &home)).await;
+    let Err(steery_sdk::client::CallError::NoCommonProtocol(speaks)) = refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(speaks.protocols.first(), Some(&4));
+    assert_eq!(speaks.protocols.last(), Some(&27));
     old.shutdown().await.unwrap();
     let plugged = start(&home).await;
-    plugged.initialize(&offer(vec![3, 4], &home)).await.unwrap();
+    plugged.initialize(&offer(vec![23], &home)).await.unwrap();
     assert_eq!(list(&plugged, json!({})).await["complete"], false);
     plugged.shutdown().await.unwrap();
+    for (offered, env, road) in [
+        (vec![23], json!({}), Value::Null),
+        (vec![23, 24], json!({}), json!("maker")),
+        (
+            vec![23, 24],
+            json!({"ANTHROPIC_BASE_URL": "https://gateway.example.com"}),
+            json!("configured"),
+        ),
+    ] {
+        write(&home.join(".claude/settings.json"), json!({ "env": env }));
+        let driver = start(&home).await;
+        let picked = *offered.last().unwrap();
+        let initialized = driver.initialize(&offer(offered, &home)).await.unwrap();
+        assert_eq!(initialized.protocol, picked);
+        let models = ask(&driver, method::MODELS, json!({})).await;
+        let roads: Vec<&Value> = models["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|model| &model["access"])
+            .collect();
+        assert!(!roads.is_empty() && roads.iter().all(|said| **said == road), "{models}");
+        driver.shutdown().await.unwrap();
+    }
+
+    // `capacity` says whether Claude Code reaches the address of its settings, naming only
+    // its scheme, host and port: never the path or the query, which can hold a key.
+    let claude = home.join(".local/bin/claude");
+    std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/true", &claude).unwrap();
+    let refused = refused_port();
+    let failed = |endpoint: String| json!({"unreached": {"why": format!("connection failed at {endpoint}")}});
+    for (address, reach) in [
+        (
+            format!("http://127.0.0.1:{refused}/v1/proxy?token=SECRET"),
+            failed(format!("http://127.0.0.1:{refused}")),
+        ),
+        (
+            format!("http://user:SECRET@127.0.0.1:{refused}"),
+            failed(format!("http://127.0.0.1:{refused}")),
+        ),
+        (
+            format!("HTTP://[::1]:{refused}"),
+            failed(format!("http://[::1]:{refused}")),
+        ),
+        (format!("http://127.0.0.1:{}", live_port()), json!("reached")),
+    ] {
+        write(
+            &home.join(".claude/settings.json"),
+            json!({"env": {"ANTHROPIC_BASE_URL": address}}),
+        );
+        let driver = start_with(&home, &["PATH=/usr/bin:/bin"]).await;
+        driver.initialize(&offer(vec![27], &home)).await.unwrap();
+        let capacity = ask(&driver, method::CAPACITY, json!({})).await;
+        let reaches: Vec<&Value> = capacity["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|model| &model["reach"])
+            .collect();
+        assert!(
+            !reaches.is_empty() && reaches.iter().all(|said| **said == reach),
+            "{capacity}"
+        );
+        driver.shutdown().await.unwrap();
+    }
 
     let _ = std::fs::remove_dir_all(&home);
 }

@@ -71,6 +71,8 @@ pub fn idle(store: &Store, held: Held) -> Sampled {
             model: None,
             thinking: None,
             error: None,
+            account: None,
+            vendor_model: None,
             vacant: true,
             if_unheld: true,
         }),
@@ -106,14 +108,11 @@ pub async fn start(
             if let Some(cwd) = transcripts::head(&file).cwd
                 && !cwd.is_dir()
             {
-                return Err(Error::refused(
-                    refusal::NO_PLACE,
-                    format!(
-                        "{} is gone, and {} can resume the conversation only there",
-                        cwd.display(),
-                        harness.id()
-                    ),
-                ));
+                return Err(Error::refused(steery_sdk::refusal::Word::NoPlace, format!(
+                    "{} is gone, and {} can resume the conversation only there",
+                    cwd.display(),
+                    harness.id()
+                )));
             }
             let flag = match harness {
                 Harness::Omp => "--resume",
@@ -132,10 +131,7 @@ pub async fn start(
         }
         (Act::New, _) => None,
         (Act::Hand, _) => {
-            return Err(Error::refused(
-                refusal::SELECTION_UNSUPPORTED,
-                format!("{} does not take a handed-over conversation", harness.id()),
-            ));
+            return Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, format!("{} does not take a handed-over conversation", harness.id())));
         }
     };
     if let Some(model) = &start.model {
@@ -143,18 +139,18 @@ pub async fn start(
             Ok(true) => {}
             Ok(false) => {
                 return Err(Error::refused(
-                    refusal::MODEL_MISSING,
+                    steery_sdk::refusal::Word::ModelMissing,
                     format!("{} does not list the model {model} here", harness.id()),
                 ));
             }
-            Err(why) => return Err(Error::refused(refusal::START_FAILED, why)),
+            Err(why) => return Err(Error::refused(steery_sdk::refusal::Word::StartFailed, why)),
         }
     }
     // Made once nothing is left to refuse, so a turn refused leaves no worktree behind.
     let cwd = match start.worktree && start.act != Act::Continue {
         true => worktree(harness, home, &start.cwd)
             .await
-            .map_err(|why| Error::refused(refusal::START_FAILED, why))?
+            .map_err(|why| Error::refused(steery_sdk::refusal::Word::StartFailed, why))?
             .unwrap_or(start.cwd),
         false => start.cwd,
     };
@@ -167,9 +163,9 @@ pub async fn start(
             &bare.system,
             bare.tools,
         )
-        .map_err(|why| Error::refused(refusal::START_FAILED, why))?,
+        .map_err(|why| Error::refused(steery_sdk::refusal::Word::StartFailed, why))?,
         None => isolated_extension(harness, store.root(), config)
-            .map_err(|why| Error::refused(refusal::START_FAILED, why))?,
+            .map_err(|why| Error::refused(steery_sdk::refusal::Word::StartFailed, why))?,
     };
     let mut argv: Vec<String> = vec![binary.to_string_lossy().into_owned()];
     argv.extend(args(
@@ -518,9 +514,9 @@ struct Mark {
 /// tool boundary, often after the door stopped waiting; the transcript says whether they
 /// did. No owner apart from the conversation takes them.
 pub fn mark(store: &Store, mark: ReceiptMark) -> Result<Marked, Error> {
-    let unsupported = |line: String| Error::refused(refusal::SELECTION_UNSUPPORTED, line);
+    let unsupported = |line: String| Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, line);
     let path = store.find(&mark.external_id).map_err(|e| match e {
-        Error::Refused { line, .. } => unsupported(line.unwrap_or_default()),
+        Error::Refused(outcome) => unsupported(outcome.evidence.line),
         other => other,
     })?;
     let end = receipt::end(&path).map_err(|e| unsupported(format!("{}: {e}", path.display())))?;
@@ -546,7 +542,7 @@ pub fn find(find: ReceiptFind) -> Result<Receipt, Error> {
         bytes: mark.bytes,
     };
     let found = receipt::found(&mark.path, &end, &find.delivery, input_carries)
-        .map_err(|line| Error::refused(refusal::REFUSED, line))?;
+        .map_err(|line| steery_driver_common::outcome::unclassified(line))?;
     Ok(Receipt { found, owner: None })
 }
 
@@ -591,7 +587,7 @@ fn steery_refused(said: &str) -> Option<&'static str> {
         SIGNED_OUT => SIGNED_OUT,
         LIMITED => LIMITED,
         refusal::NO_PLACE => refusal::NO_PLACE,
-        refusal::NOT_FOUND => refusal::NOT_FOUND,
+        refusal::NOT_FOUND | refusal::GONE => refusal::GONE,
         _ => refusal::SELECTION_UNSUPPORTED,
     })
 }
@@ -623,7 +619,7 @@ fn omp_refused(said: &str) -> Option<&'static str> {
     } else if says(MODEL) || NO_MODEL.iter().any(|line| said.contains(line)) {
         Some(refusal::MODEL_MISSING)
     } else if says(SESSION) {
-        Some(refusal::NOT_FOUND)
+        Some(refusal::GONE)
     } else {
         None
     }
@@ -643,7 +639,7 @@ fn pi_refused(said: &str) -> Option<&'static str> {
     } else if NO_SIGN_IN.iter().any(|line| said.contains(line)) {
         Some(SIGNED_OUT)
     } else if said.contains("Cannot fork: source session ") {
-        Some(refusal::NOT_FOUND)
+        Some(refusal::GONE)
     } else if said.contains("\" not found. Use --list-models")
         || said.contains("\" is ambiguous across providers: ")
     {
@@ -773,10 +769,7 @@ pub fn terminal(home: &Path, store: &Store, terminal: Terminal) -> Result<Termin
     let harness = store.harness();
     let id = &terminal.external_id;
     if !plain_id(id) {
-        return Err(Error::refused(
-            refusal::NOT_FOUND,
-            format!("{} has no conversation {id} here", harness.id()),
-        ));
+        return Err(Error::refused(steery_sdk::refusal::Word::Gone, format!("{} has no conversation {id} here", harness.id())));
     }
     store.find(id)?;
     if !terminal.cwd.is_absolute() {
@@ -1022,11 +1015,11 @@ mod tests {
         );
         assert_eq!(
             refused_by(Harness::Pi, "Cannot fork: source session /x.jsonl"),
-            Some(refusal::NOT_FOUND)
+            Some(refusal::GONE)
         );
         assert_eq!(
             refused_by(Harness::Omp, "Session \"abc\" not found."),
-            Some(refusal::NOT_FOUND)
+            Some(refusal::GONE)
         );
         assert_eq!(
             refused_by(Harness::Omp, "Cannot fork: source session"),

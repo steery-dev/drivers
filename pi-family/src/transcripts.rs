@@ -27,7 +27,7 @@ use steery_driver_common::tree::{Cursor, Trees};
 use steery_sdk::wire::harness::{
     self, Events, Fold, Folded, List, Listed, Locate, Located, Read, Session, SubAgent,
 };
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 
 use crate::Harness;
 use crate::events::{self, Reading, millis, text};
@@ -149,10 +149,7 @@ impl Store {
         let session = self
             .session(&locate.external_id, &file, None, &mut stats)
             .ok_or_else(|| {
-                Error::refused(
-                    refusal::REFUSED,
-                    format!("the driver cannot read {}", file.display()),
-                )
+                steery_driver_common::outcome::unclassified(format!("the driver cannot read {}", file.display()))
             })?;
         Ok(Located { session })
     }
@@ -228,7 +225,7 @@ impl Store {
         };
         let reading = match self.reading(&fold.external_id, fold.sub_agent.as_deref()) {
             Ok((_, reading)) => reading,
-            Err(Error::Refused { word, .. }) if word == refusal::NOT_FOUND => {
+            Err(Error::Refused(outcome)) if outcome.word == steery_sdk::refusal::Word::Gone => {
                 return Ok(Folded {
                     cursor: unchanged(),
                     events: Vec::new(),
@@ -303,7 +300,7 @@ impl Store {
                     })
                     .collect()
             })
-            .map_err(|why| Error::refused(refusal::REFUSED, why))
+            .map_err(|why| steery_driver_common::outcome::unclassified(why))
     }
 
     /// The lead's transcript, and what reading the conversation, or one of its sub-agents,
@@ -321,10 +318,7 @@ impl Store {
                         found.external_id == *agent || found.name.as_deref() == Some(agent)
                     })
                     .ok_or_else(|| {
-                        Error::refused(
-                            refusal::NOT_FOUND,
-                            format!("{} has no sub-agent {agent} in {id}", self.harness.id(),),
-                        )
+                        Error::refused(steery_sdk::refusal::Word::Gone, format!("{} has no sub-agent {agent} in {id}", self.harness.id(),))
                     })?;
                 found.transcripts.into_iter().next().unwrap_or(lead.clone())
             }
@@ -350,18 +344,12 @@ impl Store {
     pub fn find(&self, id: &str) -> Result<PathBuf, Error> {
         let mut files = self.transcripts(id);
         match files.len() {
-            0 => Err(Error::refused(
-                refusal::NOT_FOUND,
-                format!("{} has no conversation {id} here", self.harness.id()),
-            )),
+            0 => Err(Error::refused(steery_sdk::refusal::Word::Gone, format!("{} has no conversation {id} here", self.harness.id()))),
             1 => Ok(files.remove(0)),
-            _ => Err(Error::refused(
-                refusal::REFUSED,
-                format!(
-                    "more than one {} transcript has the id {id}",
-                    self.harness.id()
-                ),
-            )),
+            _ => Err(steery_driver_common::outcome::unclassified(format!(
+                "more than one {} transcript has the id {id}",
+                self.harness.id()
+            ))),
         }
     }
 
@@ -1418,7 +1406,7 @@ fn read_from(
                     .map(str::to_owned),
             })
         })
-        .map_err(|why| Error::refused(refusal::REFUSED, why))
+        .map_err(|why| steery_driver_common::outcome::unclassified(why))
 }
 
 /// How many bytes of JSON `records` hold.

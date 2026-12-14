@@ -17,7 +17,7 @@ use steery_driver_common::login::{self, Login, Waiting};
 use steery_driver_common::program::{helper, terminal_helper};
 use steery_sdk::start::Stdio;
 use steery_sdk::wire::harness::{Field, Give, Given, Need, NeedLink, Way};
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 use tokio::io::AsyncWriteExt as _;
 
 /// The need, by its id in every plan.
@@ -110,7 +110,7 @@ impl SignIns {
     /// `needs/give`, for Codex in its home `root`.
     pub async fn give(&self, root: &Path, give: Give) -> Result<Given, Error> {
         if give.need != NEED {
-            return Err(gone(format!("Codex has no need {} here", give.need)));
+            return Err(no_way(format!("Codex has no need {} here", give.need)));
         }
         let value = |name: &str| give.values.get(name).map_or("", |value| value.trim());
         match give.way.as_str() {
@@ -125,7 +125,7 @@ impl SignIns {
                 self.0.give(way, value(ADDRESS), "Codex").await?;
                 Ok(done("Codex is signed in on this host"))
             }
-            way => Err(gone(format!("Codex has no sign-in way {way}"))),
+            way => Err(no_way(format!("Codex has no sign-in way {way}"))),
         }
     }
 
@@ -251,7 +251,7 @@ async fn api_key(root: &Path, key: &str) -> Result<(), Error> {
         return Ok(());
     }
     let said = String::from_utf8_lossy(&ended.stderr);
-    Err(refused(
+    Err(steery_driver_common::outcome::failed(
         said.lines()
             .map(str::trim)
             .rfind(|line| !line.is_empty())
@@ -264,7 +264,7 @@ async fn api_key(root: &Path, key: &str) -> Result<(), Error> {
 
 /// Why a started login gave no link: its own last line, where it printed one.
 fn unprinted(running: &Login) -> Error {
-    refused(running.last_line().unwrap_or_else(|| {
+    steery_driver_common::outcome::failed(running.last_line().unwrap_or_else(|| {
         format!(
             "codex login printed no sign-in link within {} s",
             LINK_WITHIN.as_secs()
@@ -280,12 +280,13 @@ fn done(line: &str) -> Given {
     }
 }
 
-fn gone(line: impl Into<String>) -> Error {
-    Error::refused(refusal::NOT_FOUND, line)
+/// A need or way that the harness does not offer here: the person picked what it cannot do.
+fn no_way(line: impl Into<String>) -> Error {
+    Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, line)
 }
 
 fn refused(line: impl Into<String>) -> Error {
-    Error::refused(refusal::REFUSED, line)
+    steery_driver_common::outcome::unclassified(line)
 }
 
 #[cfg(test)]

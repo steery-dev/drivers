@@ -21,7 +21,7 @@ use serde_json::Value;
 use steery_driver_common::quota::{self, Refusals};
 use steery_driver_common::signed::AGAIN;
 use steery_sdk::wire::harness::{Failure, Quota, QuotaGroup, QuotaState};
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 
 /// The one group of Claude Code: every model it runs spends the account that it is signed in
 /// to.
@@ -41,16 +41,10 @@ pub fn counts(failure: &Failure) -> bool {
 /// driver read of the refusals of conversations.
 pub async fn read(root: &Path, refusals: &Refusals) -> Result<Quota, Error> {
     if crate::binary().is_none() {
-        return Err(Error::refused(
-            refusal::NO_BINARY,
-            "claude is not installed here",
-        ));
+        return Err(Error::refused(steery_sdk::refusal::Word::NoBinary, "claude is not installed here"));
     }
     let status = status().await.ok_or_else(|| {
-        Error::refused(
-            refusal::REFUSED,
-            "claude auth status gave no answer about its sign-in",
-        )
+        steery_driver_common::outcome::unclassified("claude auth status gave no answer about its sign-in")
     })?;
     let standing = refusals.standing(quota::now()).map(|limit| limit.retry_at);
     Ok(Quota {
@@ -60,7 +54,7 @@ pub async fn read(root: &Path, refusals: &Refusals) -> Result<Quota, Error> {
 
 /// What `claude auth status --json` says. It says not signed in only where it says so
 /// twice: it did once while Claude Code was signed in (`steery_driver_common::signed`).
-async fn status() -> Option<Value> {
+pub(crate) async fn status() -> Option<Value> {
     let first = crate::drive::auth_status(true).await?;
     if first.get("loggedIn").and_then(Value::as_bool) != Some(false) {
         return Some(first);

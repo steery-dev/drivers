@@ -7,9 +7,10 @@
 //! reads as the words and never as a flag or a file), and follows it through `claude agents
 //! --json` to where its turn stopped. Every change in how the session is listed goes to
 //! standard output as `{"listed": <entry>}`, and the entry that settles the turn as
-//! `{"settled": <entry>}`, each with `"took"`: whether the session's transcript holds the
-//! person's input carrying the words' delivery marker yet (null for words carrying none);
-//! what Claude Code refused, in its own words, goes to standard error, and the mode exits 1.
+//! `{"settled": <entry>, "model": <the model asked>}`, each with `"took"`: whether the
+//! session's transcript holds the person's input carrying the words' delivery marker yet
+//! (null for words carrying none); what Claude Code refused, in its own words, goes to
+//! standard error, and the mode exits 1.
 //!
 //! Where the listing leaves a question — whether a stop it shows is this turn's, and what
 //! went wrong — the session's own `Stop` and `StopFailure` hooks answer it: the launch
@@ -43,7 +44,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use steery_driver_common::{anthropic, receipt};
 use steery_sdk::wire::harness::{
-    Act, BareTools, Ended, FailureKind, Stream, TurnLine, TurnRead, TurnState,
+    Act, BareTools, FailureKind, Stream, TurnLine, TurnRead, TurnState,
 };
 
 use crate::agents::{self, Follow, RUNNING};
@@ -332,7 +333,7 @@ fn bypass_accepted(home: &Path, root: &Path, place: &Path) -> bool {
         root.join("settings.json"),
         place.join(".claude/settings.local.json"),
     ];
-    settings.extend(crate::drive::managed_files());
+    settings.extend(steery_driver_common::claude::managed_files());
     settings
         .iter()
         .any(|file| set(file, "skipDangerousModePermissionPrompt"))
@@ -363,7 +364,7 @@ pub fn run(args: impl Iterator<Item = String>) -> std::process::ExitCode {
         let words = std::io::read_to_string(std::io::stdin())
             .map_err(|e| format!("cannot read the words: {e}"))?;
         let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
-        let root = crate::root(Path::new(&home))?;
+        let root = steery_driver_common::claude::root(Path::new(&home))?;
         let place = std::env::current_dir().map_err(|e| format!("cannot find the place: {e}"))?;
         let bypass = bypass_accepted(Path::new(&home), &root, &place);
         tokio::runtime::Builder::new_current_thread()
@@ -641,7 +642,7 @@ async fn follow(
                     if mismatched {
                         discard(&turn.binary, &short).await;
                     }
-                    return say(out, json!({ "settled": entry, "took": took }));
+                    return say(out, json!({ "settled": entry, "took": took, "model": turn.model }));
                 }
                 if mismatched && !taking.took {
                     let since = *mismatched_since.get_or_insert_with(tokio::time::Instant::now);
@@ -1355,13 +1356,16 @@ pub fn read(read: TurnRead) -> TurnLine {
     } else {
         agents::named(entry)
     };
+    let mut ended = agents::end(entry)
+        .unwrap_or(steery_driver_common::outcome::ended(TurnState::Interrupted, None));
+    ended.vendor_model = line
+        .get("model")
+        .and_then(Value::as_str)
+        .and_then(crate::drive::vendor_model);
     TurnLine {
         named,
         took,
-        ended: Some(agents::end(entry).unwrap_or(Ended {
-            state: TurnState::Interrupted,
-            error: None,
-        })),
+        ended: Some(ended),
         refused,
         ..TurnLine::default()
     }
@@ -1624,10 +1628,10 @@ mod tests {
         ));
         assert_eq!(
             failed.ended,
-            Some(Ended {
-                state: TurnState::Failed,
-                error: Some("Credit balance is too low".into()),
-            })
+            Some(steery_driver_common::outcome::ended(
+                TurnState::Failed,
+                Some("Credit balance is too low".into()),
+            ))
         );
         let stopped = read(line(
             json!({"settled": {"kind": "background", "sessionId": "s-1", "state": "stopped"}}),
@@ -2117,10 +2121,10 @@ mod tests {
         assert_eq!(parsed.took, Some(false));
         assert_eq!(
             parsed.ended,
-            Some(Ended {
-                state: TurnState::Failed,
-                error: Some("Login expired · Please run /login".into()),
-            })
+            Some(steery_driver_common::outcome::ended(
+                TurnState::Failed,
+                Some("Login expired · Please run /login".into()),
+            ))
         );
         assert_eq!(
             std::fs::read_to_string(dir.path().join("discarded")).unwrap(),

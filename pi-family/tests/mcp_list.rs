@@ -16,21 +16,21 @@ fn write(path: &Path, value: Value) {
 }
 
 /// The driver `binary`, in an environment holding only `HOME`, and started with protocols
-/// 3 and 4 offered, of which it picks 4.
+/// 23 to 27 offered, of which it picks 27.
 async fn start(binary: &str, home: &Path) -> Client {
-    let client = Client::spawn(
-        Path::new("/usr/bin/env"),
-        &[
-            "-i".into(),
-            format!("HOME={}", home.display()),
-            binary.into(),
-        ],
-        None,
-    )
-    .await
-    .unwrap();
+    start_with(binary, home, &[]).await
+}
+
+/// [`start`], with `env` in its environment too.
+async fn start_with(binary: &str, home: &Path, env: &[&str]) -> Client {
+    let mut argv = vec!["-i".into(), format!("HOME={}", home.display())];
+    argv.extend(env.iter().map(|&var| var.to_owned()));
+    argv.push(binary.into());
+    let client = Client::spawn(Path::new("/usr/bin/env"), &argv, None)
+        .await
+        .unwrap();
     let offered = wire::InitializeParams {
-        protocol: vec![3, 4],
+        protocol: vec![23, 24, 25, 26, 27],
         runtime: wire::Runtime {
             release: "7.0.0".into(),
             os: std::env::consts::OS.into(),
@@ -39,8 +39,9 @@ async fn start(binary: &str, home: &Path) -> Client {
         home: home.to_owned(),
         config: home.join(".config/steery"),
         settings: Default::default(),
+        methods: None,
     };
-    assert_eq!(client.initialize(&offered).await.unwrap().protocol, 4);
+    assert_eq!(client.initialize(&offered).await.unwrap().protocol, 27);
     client
 }
 
@@ -172,6 +173,79 @@ async fn omp_and_pi_list_the_servers_a_conversation_loads_and_no_secret() {
     );
     assert_eq!(servers(&pi, json!({"cwd": other})).await, user);
     pi.shutdown().await.unwrap();
+
+    // `capacity`: each model of a provider that `models.yml` gives an address says whether
+    // omp reaches it, naming only its scheme, host and port: never the path or the query,
+    // which can hold a key. A built-in provider whose address the driver does not know says
+    // nothing.
+    let omp_binary = home.join(".local/bin/omp");
+    std::fs::create_dir_all(omp_binary.parent().unwrap()).unwrap();
+    let listed = json!({"models": [
+        {"provider": "refused", "id": "m", "selector": "refused/m"},
+        {"provider": "live", "id": "m", "selector": "live/m"},
+        {"provider": "xai", "id": "grok-x", "selector": "xai/grok-x"},
+    ]});
+    std::fs::write(
+        &omp_binary,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\n  models) echo '{listed}' ;;\n  usage) echo '{{}}' ;;\n  *) echo 'omp/99.0.0' ;;\nesac\n"
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&omp_binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let refused = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let live = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let live_port = live.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for mut stream in live.incoming().flatten() {
+            let mut head = [0; 4096];
+            let _ = stream.read(&mut head);
+            let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n");
+        }
+    });
+    std::fs::write(
+        home.join(".omp/agent/models.yml"),
+        format!(
+            "providers:\n  refused:\n    baseUrl: \"http://127.0.0.1:{refused}/v1/proxy?key=SECRET\"\n  live:\n    baseUrl: \"http://127.0.0.1:{live_port}\"\n"
+        ),
+    )
+    .unwrap();
+    let omp = start_with(
+        env!("CARGO_BIN_EXE_steery-driver-omp"),
+        &home,
+        &["PATH=/usr/bin:/bin"],
+    )
+    .await;
+    let capacity = omp
+        .call(method::CAPACITY, json!({}), Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(!capacity.to_string().contains("SECRET"), "{capacity}");
+    let reaches: Vec<(&Value, &Value)> = capacity["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|model| (&model["model"], &model["reach"]))
+        .collect();
+    assert_eq!(
+        reaches,
+        [
+            (
+                &json!("refused/m"),
+                &json!({"unreached": {"why": format!("connection failed at http://127.0.0.1:{refused}")}})
+            ),
+            (&json!("live/m"), &json!("reached")),
+            (&json!("xai/grok-x"), &Value::Null),
+        ],
+        "{capacity}"
+    );
+    omp.shutdown().await.unwrap();
 
     let _ = std::fs::remove_dir_all(&home);
 }

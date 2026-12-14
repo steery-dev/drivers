@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
@@ -202,7 +202,7 @@ impl Waiting {
             .held()
             .take_if(|login| login.way == way)
             .ok_or_else(|| {
-                gone(format!(
+                refused(format!(
                     "No {label} sign-in waits on this host now. Start the sign-in again."
                 ))
             })?;
@@ -247,7 +247,7 @@ impl Waiting {
                 let _ =
                     tokio::time::timeout(Duration::from_secs(1), said.wait_for(|_| false)).await;
                 let own = own_line(&said.borrow(), before, echo);
-                Err(refused(own.unwrap_or_else(|| {
+                Err(crate::outcome::failed(own.unwrap_or_else(|| {
                     format!("{label}'s sign-in ended with {status}")
                 })))
             }
@@ -272,7 +272,7 @@ impl Waiting {
                     }
                 };
                 self.put_back(login);
-                Err(refused(line))
+                Err(crate::outcome::failed(line))
             }
         }
     }
@@ -552,10 +552,6 @@ unsafe extern "C" {
 #[cfg(not(target_vendor = "apple"))]
 use libc::ptsname_r;
 
-fn gone(line: impl Into<String>) -> Error {
-    Error::refused(refusal::NOT_FOUND, line)
-}
-
 fn refused(line: impl Into<String>) -> Error {
-    Error::refused(refusal::REFUSED, line)
+    crate::outcome::unclassified(line)
 }

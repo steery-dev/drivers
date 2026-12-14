@@ -291,6 +291,20 @@ fn merged(text: &str, provider: Option<&str>) -> Result<Option<Merged>, String> 
             (true, false) => Some(Merged::Write(lines.concat())),
         });
     };
+    // What the person's own file says, as omp reads it.
+    let own = crate::harness::yaml(&lines.concat())
+        .ok_or("does not parse as YAML; Steery cannot add to it")?;
+    for name in [PROVIDER, OPENAI_PROVIDER] {
+        if name == OPENAI_PROVIDER && !provider.contains(&format!("{OPENAI_PROVIDER}:")) {
+            continue;
+        }
+        if own.get(name).is_some() {
+            return Err(format!("has a key named {name} of its own"));
+        }
+        if own.pointer(&format!("/providers/{name}")).is_some() {
+            return Err(format!("has a provider named {name} of its own"));
+        }
+    }
     // The provider's lines `indent` columns in.
     let indented = |indent: usize| -> String {
         provider
@@ -309,23 +323,11 @@ fn merged(text: &str, provider: Option<&str>) -> Result<Option<Merged>, String> 
             if !rest.is_empty() && !rest.starts_with('#') {
                 return Err("has `providers` in a form that Steery cannot add to".into());
             }
-            let children = lines[at + 1..]
+            let indent = lines[at + 1..]
                 .iter()
                 .take_while(|line| bare(line) || line.starts_with([' ', '\t']))
-                .filter(|line| !bare(line));
-            let indent = children
-                .clone()
-                .next()
+                .find(|line| !bare(line))
                 .map_or(2, |line| line.len() - line.trim_start().len());
-            for name in [PROVIDER, OPENAI_PROVIDER] {
-                if name == OPENAI_PROVIDER && !provider.contains(&format!("{OPENAI_PROVIDER}:")) {
-                    continue;
-                }
-                let mine = format!("{}{name}:", " ".repeat(indent));
-                if children.clone().any(|line| line.trim_end() == mine) {
-                    return Err(format!("has a provider named {name} of its own"));
-                }
-            }
             if !out[at].ends_with('\n') {
                 out[at].push('\n');
             }
@@ -336,12 +338,6 @@ fn merged(text: &str, provider: Option<&str>) -> Result<Option<Merged>, String> 
             );
         }
         None => {
-            if lines
-                .iter()
-                .any(|line| line.starts_with(&format!("{PROVIDER}:")))
-            {
-                return Err(format!("has a key named {PROVIDER} of its own"));
-            }
             if let Some(last) = out.last_mut()
                 && !last.ends_with('\n')
             {
@@ -351,6 +347,29 @@ fn merged(text: &str, provider: Option<&str>) -> Result<Option<Merged>, String> 
         }
     }
     let merged = out.concat();
+    // As omp reads it, the file gives the block as a provider and keeps every provider and
+    // key it gave before: a key the text above missed (a quoted `"providers"`) is not given
+    // twice, where the last would hide the first.
+    let after = crate::harness::yaml(&merged);
+    let kept = |file: &serde_json::Value| {
+        let keys = |file: &serde_json::Value, at: &str| -> Vec<String> {
+            file.pointer(at)
+                .and_then(serde_json::Value::as_object)
+                .map(|map| map.keys().cloned().collect())
+                .unwrap_or_default()
+        };
+        let providers = keys(file, "/providers");
+        let added = [PROVIDER, OPENAI_PROVIDER]
+            .into_iter()
+            .filter(|name| provider.contains(&format!("{name}:")))
+            .all(|name| file.pointer(&format!("/providers/{name}/baseUrl")).is_some());
+        added
+            && keys(&own, "/providers").iter().all(|name| providers.contains(name))
+            && keys(&own, "").iter().all(|key| file.get(key).is_some())
+    };
+    if !after.as_ref().is_some_and(kept) {
+        return Err("has `providers` in a form that Steery cannot add to".into());
+    }
     Ok((merged != text).then_some(Merged::Write(merged)))
 }
 
@@ -443,7 +462,8 @@ mod tests {
     }
 
     /// A file that has no `providers` gets them at its end; one that held only the block is
-    /// removed with it.
+    /// removed with it. A key given twice and a key that is a number, which omp reads, take
+    /// the block too.
     #[test]
     fn a_file_made_for_the_block_goes_with_it() {
         let with = merge("other: 1", Header::Bearer);
@@ -454,16 +474,24 @@ mod tests {
         let alone = merge("", Header::Bearer);
         assert_eq!(merged(&alone, None).unwrap(), Some(Merged::Remove));
         assert_eq!(merged("other: 1\n", None).unwrap(), None);
+        let loose = merge("8080: port\nother: 1\nother: 2\n", Header::Bearer);
+        assert!(loose.contains("\nproviders:\n  claude-gateway:\n"), "{loose}");
     }
 
-    /// A file that Steery cannot add to is refused in one line, and not changed.
+    /// A file that Steery cannot add to is refused in one line, and not changed: a provider
+    /// of that name also as a quoted key in a flow map, a quoted `providers` key a second
+    /// block would repeat, a file that does not parse.
     #[test]
     fn a_file_that_cannot_take_the_block_is_refused() {
         let own = format!("providers:\n  {PROVIDER}:\n    baseUrl: http://x\n");
+        let flow = format!("providers:\n  local: {{baseUrl: http://y}}\n  \"{PROVIDER}\": {{baseUrl: http://x}}\n");
         for text in [
             "providers: {}\n",
             "{\"providers\": {}}",
             own.as_str(),
+            flow.as_str(),
+            "\"providers\":\n  local:\n    baseUrl: http://y\n",
+            "providers:\n  local: [unclosed\n",
             format!("{BEGIN}\nproviders:\n").as_str(),
         ] {
             assert!(
