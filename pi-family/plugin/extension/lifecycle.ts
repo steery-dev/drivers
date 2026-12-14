@@ -154,6 +154,7 @@ export function lifecycle(s: Session): Lifecycle {
         s.door.stopOsc?.();
         s.door.stopOsc = undefined;
         s.turns.pendingPreCues.clear();
+        await s.observer.stop();
         await lifecycle.letGo();
         s.live = undefined;
         return {

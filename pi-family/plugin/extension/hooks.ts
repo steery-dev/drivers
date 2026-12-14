@@ -87,6 +87,7 @@ export function hooks(s: Session): void {
       for (const call of stood.calls) s.turns.calls.set(call.id, call);
     }
     s.lifecycle.begin(ctx);
+    s.observer.restore(ctx);
     s.lifecycle.moved(event, ctx);
     s.door.moment("SessionStart", document(ctx, startOf(event.reason, event.previousSessionFile)));
     // Only the process's first start finds the ask: nothing it starts may inherit it.
@@ -147,10 +148,11 @@ export function hooks(s: Session): void {
     // An answer that did not come in time leaves the session as it was.
     if (s.turns.quietOf(answer)) s.turns.untold = true;
     const line = s.turns.sayOf(answer);
+    const note = s.observer.note(ctx);
     const systemPrompt =
       s.turns.skill === undefined || s.turns.untold || s.mcp.bare() || s.lifecycle.led(ctx)
         ? undefined
-        : skilled(event.systemPrompt, s.turns.skill);
+        : skilled(event.systemPrompt, note ? `${s.turns.skill}\n\n${note}` : s.turns.skill);
     if (!line && systemPrompt === undefined) return undefined;
     return {
       ...(systemPrompt === undefined ? {} : { systemPrompt }),
@@ -232,9 +234,15 @@ export function hooks(s: Session): void {
   // The assistant message as omp writes it, piece by piece (`live` frames).
   pi.on("message_update", (event) => s.relay.wrote(event.message));
   pi.on("turn_start", s.turns.changed);
-  pi.on("turn_end", s.turns.changed);
+  pi.on("turn_end", (event, ctx) => {
+    s.turns.changed(event, ctx);
+    s.observer.turn(ctx);
+  });
   // A move along the conversation's tree: the same conversation, from another entry.
-  pi.on("session_tree", s.turns.changed);
+  pi.on("session_tree", (event, ctx) => {
+    s.turns.changed(event, ctx);
+    s.observer.restore(ctx);
+  });
   pi.on("tool_execution_start", (event, ctx) => {
     s.live = ctx;
     const id = str(event.toolCallId);
@@ -518,6 +526,7 @@ export function hooks(s: Session): void {
       }
     }
     s.turns.turnOver(ctx);
+    s.observer.settled(ctx);
   });
   // Both harnesses wait for this handler before tearing the session down, and pi's RPC
   // mode ends the process straight after: the conversation's end is said before it goes,
@@ -546,6 +555,7 @@ export function hooks(s: Session): void {
     await s.feed.sendEntries().catch(() => {});
     s.feed.unheld = true;
     s.feed.unhold();
+    await s.observer.stop();
     await s.lifecycle.release();
     unlead(s.self);
     // pi's own signal handler can reach here inside the dispatch of the signal, before

@@ -24,6 +24,9 @@ import { lifecycle } from "./lifecycle.ts";
 import type { Lifecycle } from "./lifecycle.ts";
 import { dialogs } from "./dialogs.ts";
 import type { Dialogs } from "./dialogs.ts";
+import { observer } from "./observer.ts";
+import type { Observer } from "./observer.ts";
+import { HARNESS, MCP } from "./config.ts";
 
 export class Session {
   readonly pi: Api;
@@ -87,6 +90,8 @@ export class Session {
   readonly lifecycle: Lifecycle;
   /** pi: extension dialogs asked as cards over the door. */
   readonly dialogs: Dialogs;
+  /** pi: the model apart from the session's that keeps its Steery timeline, where one is named. */
+  readonly observer: Observer;
 
   constructor(pi: Api, carried: Carried) {
     this.pi = pi;
@@ -102,5 +107,17 @@ export class Session {
     this.ops = ops(this);
     this.lifecycle = lifecycle(this);
     this.dialogs = dialogs(this);
+    this.observer = observer({
+      pi,
+      url: typeof MCP.url === "string" ? MCP.url : "",
+      headers: (ctx) => this.mcp.callerHeaders(ctx),
+      skill: () => this.turns.skill,
+      keeps: (ctx) =>
+        HARNESS === "pi" &&
+        typeof MCP.url === "string" &&
+        this.mcp.registers() &&
+        !this.turns.untold &&
+        !this.lifecycle.led(ctx),
+    });
   }
 }

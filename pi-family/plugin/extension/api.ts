@@ -86,6 +86,12 @@ export type Context = {
      * omp watches its `config.yml` itself.
      */
     refresh?(options?: { signal?: AbortSignal }): Promise<unknown>;
+    /** pi: one call of a model, apart from the session's, awaited whole. */
+    complete?(
+      model: Model,
+      context: { systemPrompt?: string; messages: unknown[] },
+      options?: { maxTokens?: number; signal?: AbortSignal; sessionId?: string },
+    ): Promise<{ content?: unknown; stopReason?: string; provider?: string; model?: string; usage?: unknown }>;
   };
 };
 
@@ -158,6 +164,10 @@ export type Api = {
   registerMcpServer?(name: string, config: Record<string, unknown>): void;
   /** A custom entry written into the conversation's own transcript, never sent to its model. */
   appendEntry?(customType: string, data?: unknown): void;
+  /** pi: what a model apart from the session's spent, counted in the session's cost. */
+  appendUsage?(record: { kind: string; provider?: string; model?: string; usage?: unknown; note?: string }): void;
+  /** pi: the person's settings, global and project merged. */
+  getSettings?(): unknown;
   unregisterMcpServer?(name: string): void;
 };
 

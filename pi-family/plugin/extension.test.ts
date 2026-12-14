@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -42,6 +44,10 @@ type FakeCtx = {
   setPending(pending: boolean): void;
   staleCalls(): string[];
 };
+
+// A lead inherited from the shell (tests run inside a Steery session) would make every
+// conversation here a sub-agent's: each copy reads it once per process.
+delete process.env.STEERY_LEAD;
 
 type FakeApi = {
   on(event: string, handler: Handler): void;
@@ -170,16 +176,19 @@ class FakeWebSocket {
   }
 }
 
-async function loadExtension(harness: "pi" | "omp"): Promise<{ mod: ExtensionModule; cleanup: () => void }> {
+async function loadExtension(
+  harness: "pi" | "omp",
+  given: { mcp?: Record<string, unknown>; skill?: string } = {},
+): Promise<{ mod: ExtensionModule; cleanup: () => void }> {
   const dir = mkdtempSync(join(tmpdir(), `steery-ext-${harness}-`));
   cpSync(EXTENSION, dir, { recursive: true });
   const config = join(dir, "config.ts");
   const rendered = readFileSync(config, "utf8")
     .replaceAll("__STEERY_HARNESS__", harness)
-    .replaceAll("__STEERY_SKILL__", "")
+    .replaceAll("__STEERY_SKILL__", given.skill ?? "")
     .replaceAll("__STEERY_WORDS__", "yes")
     .replaceAll("__STEERY_DOOR__", "ws://127.0.0.1:1/door")
-    .replaceAll("__STEERY_MCP__", "{}");
+    .replaceAll("__STEERY_MCP__", JSON.stringify(given.mcp ?? {}).replaceAll("\\", "\\\\").replaceAll('"', '\\"'));
   writeFileSync(config, rendered, "utf8");
   const file = join(dir, "index.ts");
   const mod = (await import(pathToFileURL(file).href)) as ExtensionModule;
@@ -576,4 +585,102 @@ test("pi Steery-started RPC relays ctx.ui dialogs over the door with cancel, rec
       cleanup();
     }
   });
+});
+
+/** Wait until `done` holds, for at most 2 s. */
+async function until(done: () => boolean): Promise<void> {
+  for (let waited = 0; !done() && waited < 2000; waited += 10) await delay(10);
+}
+
+test("pi observer writes a turn's lines through Steery's MCP entry, not the session's model", async () => {
+  // Steery's MCP entry: answers tools/list with the kinds of work, records each describe.
+  const described: { headers: Record<string, unknown>; fields: Record<string, unknown> }[] = [];
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => (body += chunk));
+    req.on("end", () => {
+      const call = JSON.parse(body) as { method: string; params: { name?: string; arguments?: Record<string, unknown> } };
+      const result =
+        call.method === "tools/list"
+          ? { tools: [{ name: "sessions_describe", inputSchema: { properties: { work: { enum: ["read-code", "fix-bug"] } } } }] }
+          : (described.push({ headers: req.headers, fields: call.params.arguments ?? {} }), { content: [{ type: "text", text: "{}" }] });
+      res.setHeader("content-type", "text/event-stream");
+      res.end(`data: ${JSON.stringify({ jsonrpc: "2.0", id: 1, result })}\n\n`);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`;
+  const skillDir = mkdtempSync(join(tmpdir(), "steery-skill-"));
+  const skill = join(skillDir, "SKILL.md");
+  writeFileSync(skill, "---\nname: steery\n---\nKeep the record.\n");
+  try {
+    await withFakeWebSocket(async () => {
+      const { mod, cleanup } = await loadExtension("pi", { mcp: { url, type: "http" }, skill });
+      try {
+        const pi = makeApi() as FakeApi & { getSettings(): unknown; appendUsage(): void };
+        const branch: Record<string, unknown>[] = [];
+        pi.getSettings = () => ({ steery: { observer: { model: "fake/observer" } } });
+        pi.appendUsage = () => {};
+        pi.appendEntry = ((customType: string, data: unknown) => {
+          branch.push({ type: "custom", customType, data, id: `mark-${branch.length}` });
+        }) as FakeApi["appendEntry"];
+        // The observer's model: the first answer opens a line, the second concludes it.
+        const answers = [
+          { open: { text: "Reading the retry code in queue.ts.", work: "read-code", chapter: "Map the retry queue" } },
+          { conclude: { text: "The retry queue drops jobs after 3 tries." } },
+        ];
+        const asked: string[] = [];
+        const ctx = makeCtx("pi-observer");
+        ctx.mode = "rpc";
+        ctx.sessionManager.getBranch = () => branch;
+        const fake = { provider: "fake", id: "observer" };
+        Object.assign(ctx.modelRegistry, {
+          find: () => fake,
+          complete: async (_model: unknown, context: { messages: { content: string }[] }) => {
+            asked.push(context.messages[0].content);
+            const next = answers.shift();
+            return { content: [{ type: "text", text: JSON.stringify(next ?? {}) }], stopReason: "stop" };
+          },
+        });
+        const running = mod.default(pi);
+        await pi.emit("session_start", { reason: "startup" }, ctx);
+
+        // The session's own model reads that the observer keeps its lines.
+        const [prepared] = (await pi.emit("before_agent_start", { prompt: "Why do jobs vanish?", systemPrompt: "sys" }, ctx)) as {
+          systemPrompt?: string;
+        }[];
+        assert.match(prepared?.systemPrompt ?? "", /<steery-observer>/);
+
+        branch.push({ type: "message", id: "u1", message: { role: "user", content: "Why do jobs vanish?" } });
+        branch.push({
+          type: "message",
+          id: "a1",
+          message: { role: "assistant", content: [{ type: "toolCall", name: "read", arguments: { path: "queue.ts" } }] },
+        });
+        await pi.emit("turn_end", { turnIndex: 0 }, ctx);
+        await until(() => described.length === 1);
+        assert.deepEqual(described.map((one) => one.fields), [
+          { text: "Reading the retry code in queue.ts.", work: "read-code", chapter: "Map the retry queue" },
+        ]);
+        assert.equal(described[0].headers["steery-external-id"], "pi-observer");
+        assert.match(asked[0], /PERSON: Why do jobs vanish\?/);
+
+        branch.push({ type: "message", id: "a2", message: { role: "assistant", content: [{ type: "text", text: "Jobs drop after 3 tries." }] } });
+        await pi.emit("agent_settled", { aborted: false }, ctx);
+        await until(() => described.length === 2);
+        assert.deepEqual(described[1]?.fields, { text: "The retry queue drops jobs after 3 tries.", done: true });
+        // The second run reads only what came after the line opened.
+        assert.doesNotMatch(asked[1], /PERSON:/);
+        assert.match(asked[1], /AGENT: Jobs drop after 3 tries\./);
+
+        await pi.emit("session_shutdown", { reason: "exit" }, ctx);
+        await running.stop();
+      } finally {
+        cleanup();
+      }
+    });
+  } finally {
+    rmSync(skillDir, { recursive: true, force: true });
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
