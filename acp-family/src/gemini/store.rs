@@ -21,7 +21,7 @@ use serde_json::Value;
 use steery_driver_common::follow::Followed;
 use steery_driver_common::lines::RECORD;
 use steery_sdk::wire::harness::{Events, List, Listed, Locate, Located, Read, Session, SubAgent};
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 
 use super::events;
 
@@ -592,10 +592,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn not_found(id: &str) -> Error {
-    Error::refused(
-        refusal::NOT_FOUND,
-        format!("Gemini CLI keeps no conversation `{id}` that a person ran here"),
-    )
+    Error::refused(steery_sdk::refusal::Word::Gone, format!("Gemini CLI keeps no conversation `{id}` that a person ran here"))
 }
 
 #[cfg(test)]

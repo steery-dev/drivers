@@ -15,8 +15,8 @@
 use std::path::{Path, PathBuf};
 
 use steery_driver_common::program::{PROBE, helper};
-use steery_sdk::wire::harness::{Model, Models};
-use steery_sdk::{Error, refusal};
+use steery_sdk::wire::harness::{Access, Model, Models};
+use steery_sdk::Error;
 
 use crate::listing;
 
@@ -58,20 +58,45 @@ pub(super) fn save_cached(steery_config: &Path, models: &[Model]) {
     }
 }
 
+/// The endpoint Antigravity's turns go to, as its settings (`<root>/settings.json`) say
+/// (Antigravity's own changelog): with `modelProvider` `gemini`, a `GEMINI_API_KEY` to
+/// `GOOGLE_GEMINI_BASE_URL`, else the Gemini API; else its own sign-in to Google's Code
+/// Assist service. None with application default credentials (`AGY_ADC_AUTH`), whose
+/// address the driver does not know, and where the settings are there but unreadable.
+pub(super) fn endpoint(root: &Path) -> Option<steery_driver_common::access::Endpoint> {
+    use steery_driver_common::access::{CODE_ASSIST, GEMINI_API, endpoint};
+    let provider = match std::fs::read(root.join("settings.json")) {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()?
+            .get("modelProvider")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
+    let var = |name: &str| std::env::var(name).ok().filter(|value| !value.trim().is_empty());
+    match provider.as_deref() {
+        Some("gemini") => endpoint(&var("GOOGLE_GEMINI_BASE_URL").unwrap_or_else(|| GEMINI_API.to_owned())),
+        _ if var("AGY_ADC_AUTH").is_some() => None,
+        _ => endpoint(CODE_ASSIST),
+    }
+}
+
 /// What `agy models` says where there is no sign-in, and where the key its settings ask for
 /// is not in the environment.
 const SIGNED_OUT: [&str; 2] = ["Please sign in", "environment variable is not set"];
 
 /// `models` for Antigravity in the person's home `home`: `no-binary` where `agy` is not
 /// here, refused with why where `agy models` gave no list and no sign-in answer, or `agy acp`
-/// listed nothing.
+/// listed nothing. Antigravity is Google's service: the maker's own road for a model Google
+/// made, another company's for the rest (Claude, GPT-OSS).
 pub async fn list(home: &Path, root: &Path) -> Result<Models, Error> {
     let binary = super::binary(home)
-        .ok_or_else(|| Error::refused(refusal::NO_BINARY, "agy is not installed here"))?;
+        .ok_or_else(|| Error::refused(steery_sdk::refusal::Word::NoBinary, "agy is not installed here"))?;
     let watch = vec![root.join("settings.json")];
     if !signed_in(&binary, home)
         .await
-        .map_err(|why| Error::refused(refusal::REFUSED, why))?
+        .map_err(steery_driver_common::outcome::failed)?
     {
         return Ok(Models {
             models: Vec::new(),
@@ -91,17 +116,19 @@ pub async fn list(home: &Path, root: &Path) -> Result<Models, Error> {
     .await?;
     if let Some(error) = opened.answer.get("error") {
         let said = error["message"].as_str().unwrap_or("refused");
-        return Err(Error::refused(
-            refusal::REFUSED,
-            format!("`agy acp` opened no session: {said}"),
-        ));
+        return Err(steery_driver_common::outcome::failed(format!("`agy acp` opened no session: {said}")));
     }
-    let models = opened.models(super::drive::THINKING);
+    let mut models = opened.models(super::drive::THINKING);
+    for model in &mut models {
+        model.access = Some(
+            match steery_driver_common::access::google_made(&model.model) {
+                true => Access::Maker,
+                false => Access::ThirdParty,
+            },
+        );
+    }
     if models.is_empty() {
-        return Err(Error::refused(
-            refusal::REFUSED,
-            "`agy acp` listed no models",
-        ));
+        return Err(steery_driver_common::outcome::unclassified("`agy acp` listed no models"));
     }
     Ok(Models {
         models,

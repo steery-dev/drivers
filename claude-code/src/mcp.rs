@@ -31,8 +31,8 @@ use steery_sdk::wire::harness::{McpList, McpServers};
 pub fn list(home: &Path, root: &Path, asked: McpList) -> McpServers {
     let state_file = crate::state_file(home, root);
     let state = mcp::json(&state_file).unwrap_or(Value::Null);
-    let exclusive = crate::drive::managed_folder().join("managed-mcp.json");
-    let managed = crate::drive::managed_files();
+    let exclusive = steery_driver_common::claude::managed_folder().join("managed-mcp.json");
+    let managed = steery_driver_common::claude::managed_files();
     let mut watch = vec![state_file, root.join("settings.json"), exclusive.clone()];
     watch.extend(managed.iter().cloned());
     let administered = managed.iter().any(|file| file.exists());

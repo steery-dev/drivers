@@ -23,7 +23,7 @@ use steery_driver_common::login::{self, Login, Waiting};
 use steery_driver_common::program::terminal_helper;
 use steery_driver_common::{anthropic, claude, gateway};
 use steery_sdk::wire::harness::{Field, Give, Given, Need, NeedLink, Way};
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 
 use crate::{Harness, omp_gateway, pi_gateway};
 
@@ -318,7 +318,7 @@ impl SignIns {
     pub async fn give(&self, harness: Harness, give: Give, unsets: bool) -> Result<Given, Error> {
         let label = harness.label();
         if give.need != NEED {
-            return Err(gone(format!("{label} has no need {} here", give.need)));
+            return Err(no_way(format!("{label} has no need {} here", give.need)));
         }
         if give.way == anthropic::WAY {
             self.0.end();
@@ -361,7 +361,7 @@ impl SignIns {
             self.0.give(&give.way, given, label).await?;
             return Ok(signed_in(label));
         }
-        Err(gone(format!(
+        Err(no_way(format!(
             "{label} has no need {} with the way {} here",
             give.need, give.way
         )))
@@ -374,7 +374,12 @@ impl SignIns {
         let label = harness.label();
         let binary = harness
             .binary()
-            .ok_or_else(|| gone(format!("{label} is not installed here")))?;
+            .ok_or_else(|| {
+                Error::refused(
+                    steery_sdk::refusal::Word::NoBinary,
+                    format!("{label} is not installed here"),
+                )
+            })?;
         let mut command = terminal_helper(&binary);
         let cmd_name = match harness {
             Harness::Omp => {
@@ -462,7 +467,7 @@ impl SignIns {
 
 /// Why a started login gave no link: its own last line, where it printed one.
 fn unprinted(cmd_name: &str, running: &Login) -> Error {
-    refused(running.last_line().unwrap_or_else(|| {
+    steery_driver_common::outcome::failed(running.last_line().unwrap_or_else(|| {
         format!(
             "{cmd_name} printed no sign-in link within {} s",
             LINK_WITHIN.as_secs()
@@ -470,12 +475,13 @@ fn unprinted(cmd_name: &str, running: &Login) -> Error {
     }))
 }
 
-fn gone(line: impl Into<String>) -> Error {
-    Error::refused(refusal::NOT_FOUND, line)
+/// A need or way that the harness does not offer here: the person picked what it cannot do.
+fn no_way(line: impl Into<String>) -> Error {
+    Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, line)
 }
 
 fn refused(line: impl Into<String>) -> Error {
-    Error::refused(refusal::REFUSED, line)
+    steery_driver_common::outcome::unclassified(line)
 }
 
 #[cfg(test)]
@@ -648,13 +654,12 @@ mod tests {
                 "HTTP/1.1 401 Unauthorized\r\nconnection: close\r\n\r\n{\"error\":\"Invalid API key\"}",
             );
             let give = give_of(gateway::WAY, &[("url", &address), ("key", SECRET)]);
-            let Err(Error::Refused { word, line }) =
-                SignIns::default().give(harness, give, true).await
+            let Err(Error::Refused(outcome)) = SignIns::default().give(harness, give, true).await
             else {
                 panic!("a refused key was given");
             };
-            assert_eq!(word, refusal::REFUSED);
-            let line = line.expect("a line");
+            assert_eq!(outcome.word, steery_sdk::refusal::Word::Unclassified);
+            let line = outcome.evidence.line;
             assert!(
                 line.contains("refused your key (HTTP 401): Invalid API key."),
                 "{line}"

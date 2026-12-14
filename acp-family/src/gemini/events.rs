@@ -33,7 +33,7 @@ use steery_driver_common::lines::{self, BATCH, Line, RECORD};
 use steery_sdk::wire::harness::{
     Call, Clip, Compactor, Count, Event, Events, Execution, Group, TurnState, Voice,
 };
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 
 /// How long the file stands still before its last answer is its turn's end.
 pub const SETTLE: Duration = Duration::from_secs(60);
@@ -132,10 +132,7 @@ struct Last {
 /// The events of `path` after `cursor`, or of its newest `tail` bytes.
 pub fn read(path: &Path, cursor: Option<&str>, tail: Option<u64>) -> Result<Events, Error> {
     let unreadable = |e: std::io::Error| {
-        Error::refused(
-            refusal::REFUSED,
-            format!("cannot read {}: {e}", path.display()),
-        )
+        steery_driver_common::outcome::unclassified(format!("cannot read {}: {e}", path.display()))
     };
     let open = File::open(path).map_err(unreadable)?;
     let meta = open.metadata().map_err(unreadable)?;
@@ -178,17 +175,11 @@ pub fn read(path: &Path, cursor: Option<&str>, tail: Option<u64>) -> Result<Even
         let unread = tail.is_some() || start < length;
         if unread {
             if length > RECORD as u64 {
-                return Err(Error::refused(
-                    refusal::REFUSED,
-                    format!("{} is longer than {RECORD} bytes", path.display()),
-                ));
+                return Err(steery_driver_common::outcome::unclassified(format!("{} is longer than {RECORD} bytes", path.display())));
             }
             let bytes = lines::bytes(&open, 0, length).map_err(unreadable)?;
             let document: Value = serde_json::from_slice(&bytes).map_err(|e| {
-                Error::refused(
-                    refusal::REFUSED,
-                    format!("cannot read {}: {e}", path.display()),
-                )
+                steery_driver_common::outcome::unclassified(format!("cannot read {}: {e}", path.display()))
             })?;
             fold.state = State::default();
             for message in document["messages"].as_array().into_iter().flatten() {

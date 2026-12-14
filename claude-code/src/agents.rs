@@ -107,7 +107,7 @@ pub fn named(line: &Value) -> Option<String> {
 /// person answers. `stopped` says no end: the turn was interrupted.
 pub fn end(line: &Value) -> Option<Ended> {
     let said = || line.get("error").and_then(Value::as_str).map(str::to_owned);
-    let ended = |state, error| Some(Ended { state, error });
+    let ended = |state, error| Some(steery_driver_common::outcome::ended(state, error));
     match line.get("state").and_then(Value::as_str)? {
         "done" => ended(TurnState::Finished, None),
         "failed" => ended(TurnState::Failed, said()),
@@ -209,7 +209,11 @@ pub fn refusal_of_settled(entry: &Value) -> Option<&'static str> {
         if given == LIMITED {
             return Some(LIMITED);
         }
-        if let Some(word) = refusal::ALL.iter().find(|word| **word == given) {
+        if let Some(word) = refusal::ALL
+            .iter()
+            .chain(refusal::ONLY_23)
+            .find(|word| **word == given)
+        {
             return Some(word);
         }
     }
@@ -217,6 +221,7 @@ pub fn refusal_of_settled(entry: &Value) -> Option<&'static str> {
         Some(Ended {
             state: TurnState::Failed,
             error: Some(error),
+            ..
         }) if is_sign_in_error(&error) => Some(SIGNED_OUT),
         _ => None,
     }
@@ -225,7 +230,7 @@ pub fn refusal_of_settled(entry: &Value) -> Option<&'static str> {
 /// The refusal word Claude Code's own words for what it would not start mean.
 pub fn refusal_of(said: &str) -> &'static str {
     if said.contains("No conversation found") {
-        refusal::NOT_FOUND
+        refusal::GONE
     } else if said.contains("not trusted") {
         refusal::UNTRUSTED
     } else if said.contains(OWN_OPTIONS) {
@@ -340,17 +345,11 @@ mod tests {
     use serde_json::json;
 
     fn finished() -> Option<Ended> {
-        Some(Ended {
-            state: TurnState::Finished,
-            error: None,
-        })
+        Some(steery_driver_common::outcome::ended(TurnState::Finished, None))
     }
 
     fn failed(error: &str) -> Option<Ended> {
-        Some(Ended {
-            state: TurnState::Failed,
-            error: Some(error.to_owned()),
-        })
+        Some(steery_driver_common::outcome::ended(TurnState::Failed, Some(error.to_owned())))
     }
 
     #[test]
@@ -492,7 +491,7 @@ mod tests {
         );
         assert_eq!(
             refusal_of("No conversation found with session ID"),
-            refusal::NOT_FOUND
+            refusal::GONE
         );
         for sign_in in [
             "Login expired · Please run /login",

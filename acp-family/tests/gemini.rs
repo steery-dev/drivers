@@ -308,6 +308,7 @@ async fn a_held_turn_takes_every_word_through_the_door() {
         home: home.clone(),
         config: home.join(".config/steery"),
         settings: Default::default(),
+        methods: None,
     };
     let initialized = driver.initialize(&offered).await.unwrap();
 
