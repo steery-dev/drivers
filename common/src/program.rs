@@ -22,18 +22,13 @@ pub fn executable(path: PathBuf) -> Option<PathBuf> {
         .then_some(path)
 }
 
-/// The program protocols the drivers speak, newest first: 5 is 4 with needs, 6 is 5 with
-/// `call_ended`'s `waited`, 7 is 6 with say ids (`say`'s `id`, `stop`'s `say`), 8 is 7 with
-/// `identity.call_meta`, 9 is 8 with a harness's `lines` and `hosted` (the drivers give
-/// neither: their agents write their lines), 10 is 9 with `sessions/list` answering only
-/// what changed since a cursor (`steery_sdk::listing::Changes`), 11 is 10 without
-/// `recap`, which no driver answers at any version: no supported runtime asks it, 12 is 11
-/// with `touches` (the drivers send none: the runtime sweeps their conversations), 13 is 12
-/// with a permission hook's `keeps`, and 14 is 13 with the setup format `yaml` (a driver
-/// plans one only where it picked 14, `steery_sdk::YAML`). Every runtime Steery supports
-/// offers 4 (it came in runtime 7.0.130; the oldest supported is later), so no driver
-/// answers an older one.
-pub const PROTOCOLS: [u32; 11] = [14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4];
+/// The program protocols the drivers speak, newest first: every version from 25 down to 4.
+/// Every runtime Steery supports offers 4 (it came in runtime 7.0.130; the oldest supported
+/// is later), so no driver answers an older one. Each driver keeps the version it picked and
+/// guards optional fields and methods against older runtimes with the predicates below.
+pub const PROTOCOLS: [u32; 22] = [
+    25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4,
+];
 
 /// The first protocol with needs: `setup/plan`'s `needs` and `needs/give`.
 pub const NEEDS: u32 = 5;
@@ -42,25 +37,11 @@ pub const NEEDS: u32 = 5;
 /// waited on.
 pub const WAITED: u32 = 6;
 
-/// The newest of [`PROTOCOLS`] the runtime `offered`; none where it offered neither. A
-/// driver keeps it, answers needs only where it is [`NEEDS`] or newer, and says `waited`
-/// only where it is [`WAITED`] or newer.
+/// The newest of [`PROTOCOLS`] the runtime `offered`; none where it offered none of them.
 pub fn protocol(offered: &[u32]) -> Option<u32> {
     PROTOCOLS
         .into_iter()
         .find(|version| offered.contains(version))
-}
-
-/// Like [`protocol`], for a driver that plans a need again where `setup/plan`'s `ask` names
-/// it and names `unset` in a `done` (`steery_sdk::ASK`, protocol 15), and that maps
-/// `start`'s `bare` (`steery_sdk::BARE`, protocol 16): the newest of 16 and 15 that the
-/// runtime offered, else what [`protocol`] gives. A driver that does neither keeps
-/// [`protocol`], which stops at 14.
-pub fn protocol_bare(offered: &[u32]) -> Option<u32> {
-    [steery_sdk::BARE, steery_sdk::ASK]
-        .into_iter()
-        .find(|version| offered.contains(version))
-        .or_else(|| protocol(offered))
 }
 
 /// Whether the protocol `picked` has `start`'s `bare`: 16 or newer. A driver says
@@ -69,31 +50,10 @@ pub fn bare(picked: u32) -> bool {
     picked >= steery_sdk::BARE
 }
 
-/// Like [`protocol_bare`], for a driver that also fits Steery's words to its harness
-/// (`steery_sdk::WORDS`, protocol 17: a hook's `room`, `setup`'s `skill`, the hooks
-/// `sub_agent_end` and `compacting`, a moment's `forked_from`): 17 where the runtime
-/// offered it, else what [`protocol_bare`] gives.
-pub fn protocol_words(offered: &[u32]) -> Option<u32> {
-    offered
-        .contains(&steery_sdk::WORDS)
-        .then_some(steery_sdk::WORDS)
-        .or_else(|| protocol_bare(offered))
-}
-
 /// Whether the protocol `picked` has Steery's words fitted to the harness: 17 or newer. A
 /// driver says none of 17's fields to an older one; the runtime sends it none.
 pub fn words(picked: u32) -> bool {
     picked >= steery_sdk::WORDS
-}
-
-/// Like [`protocol_words`], for a driver that also says when its harness last signed in
-/// (`steery_sdk::SIGNED_IN_AT`, protocol 18: `models`' `signed_in_at`): 18 where the
-/// runtime offered it, else what [`protocol_words`] gives.
-pub fn protocol_signed_in_at(offered: &[u32]) -> Option<u32> {
-    offered
-        .contains(&steery_sdk::SIGNED_IN_AT)
-        .then_some(steery_sdk::SIGNED_IN_AT)
-        .or_else(|| protocol_words(offered))
 }
 
 /// Whether the protocol `picked` has `models`' `signed_in_at`: 18 or newer. A driver says
@@ -102,78 +62,16 @@ pub fn signed_in_at(picked: u32) -> bool {
     picked >= steery_sdk::SIGNED_IN_AT
 }
 
-/// Like `otherwise` (a driver's own pick: [`protocol_words`] or [`protocol_signed_in_at`]),
-/// for a driver that also says a failed call's own words (`steery_sdk::CALL_ERROR`,
-/// protocol 19: `call_ended`'s `error`): 19 where the runtime offered it, else what
-/// `otherwise` gives.
-pub fn protocol_call_error(offered: &[u32], otherwise: fn(&[u32]) -> Option<u32>) -> Option<u32> {
-    offered
-        .contains(&steery_sdk::CALL_ERROR)
-        .then_some(steery_sdk::CALL_ERROR)
-        .or_else(|| otherwise(offered))
-}
-
 /// Whether the protocol `picked` has `call_ended`'s `error`: 19 or newer. A driver says
 /// none to an older one, whose `call_ended` rejects the field.
 pub fn call_error(picked: u32) -> bool {
     picked >= steery_sdk::CALL_ERROR
 }
 
-/// Like `otherwise`, for a driver that isolates sessions started outside Steery unless
-/// `setup/plan`'s `track_external` is true (`steery_sdk::TRACK_EXTERNAL`, protocol 20):
-/// 20 where the runtime offered it, else what `otherwise` gives.
-pub fn protocol_track_external(
-    offered: &[u32],
-    otherwise: impl FnOnce(&[u32]) -> Option<u32>,
-) -> Option<u32> {
-    offered
-        .contains(&steery_sdk::TRACK_EXTERNAL)
-        .then_some(steery_sdk::TRACK_EXTERNAL)
-        .or_else(|| otherwise(offered))
-}
-
-/// Like `otherwise`, for a driver that gives its harness's own taste (`steery_sdk::TASTE`,
-/// protocol 21): 21 where the runtime offered it, else what `otherwise` gives.
-pub fn protocol_taste(
-    offered: &[u32],
-    otherwise: impl FnOnce(&[u32]) -> Option<u32>,
-) -> Option<u32> {
-    offered
-        .contains(&steery_sdk::TASTE)
-        .then_some(steery_sdk::TASTE)
-        .or_else(|| otherwise(offered))
-}
-
-/// Like `otherwise`, for a driver that says what its harness's account has left
-/// (`steery_sdk::QUOTA`, protocol 22: the method `quota`): 22 where the runtime offered it, else
-/// what `otherwise` gives.
-pub fn protocol_quota(
-    offered: &[u32],
-    otherwise: impl FnOnce(&[u32]) -> Option<u32>,
-) -> Option<u32> {
-    offered
-        .contains(&steery_sdk::QUOTA)
-        .then_some(steery_sdk::QUOTA)
-        .or_else(|| otherwise(offered))
-}
-
 /// Whether the protocol `picked` has `quota`: 22 or newer. A driver answers it to no older
 /// pick, and the runtime does not ask it.
 pub fn quota(picked: u32) -> bool {
     picked >= steery_sdk::QUOTA
-}
-
-/// Like `otherwise`, for a driver that says what each alias it lists runs
-/// (`steery_sdk::MODEL_RUNS`, protocol 23: a model's `runs`): 23 where the runtime offered it,
-/// else what `otherwise` gives.
-pub fn protocol_model_runs(
-    offered: &[u32],
-    otherwise: impl FnOnce(&[u32]) -> Option<u32>,
-) -> Option<u32> {
-    offered
-        .contains(&steery_sdk::MODEL_RUNS)
-        .then_some(steery_sdk::MODEL_RUNS)
-        .or_else(|| otherwise(offered))
 }
 
 /// Whether the protocol `picked` has a model's `runs`: 23 or newer. A driver says none to an
@@ -393,66 +291,23 @@ mod tests {
         assert_eq!(release_within("none"), None);
     }
 
-    /// Only a driver that asks and maps a bare start picks 16, else 15; the others stop at 14.
-    /// One that fits Steery's words picks 17 where it is offered.
     #[test]
-    fn only_a_bare_driver_picks_15_and_16() {
-        assert_eq!(protocol(&[4, 14, 15, 16]), Some(14));
-        assert_eq!(protocol_bare(&[4, 14, 15, 16, 17]), Some(16));
-        assert_eq!(protocol_bare(&[4, 14, 15]), Some(15));
-        assert_eq!(protocol_bare(&[4, 14]), Some(14));
-        assert_eq!(protocol_bare(&[3]), None);
+    fn picks_newest_supported_protocol_through_25() {
+        assert_eq!(protocol(&[25]), Some(25));
+        assert_eq!(protocol(&[4, 14, 22, 25]), Some(25));
+        assert_eq!(protocol(&[4, 14, 22, 23]), Some(23));
+        assert_eq!(protocol(&[4, 14, 15, 16]), Some(16));
+        assert_eq!(protocol(&[4, 14]), Some(14));
+        assert_eq!(protocol(&[3]), None);
         assert!(bare(16) && !bare(15));
-        assert_eq!(protocol_words(&[4, 14, 15, 16, 17]), Some(17));
-        assert_eq!(protocol_words(&[4, 14, 15, 16]), Some(16));
-        assert_eq!(protocol_words(&[3]), None);
         assert!(words(17) && !words(16));
-        assert_eq!(
-            protocol_call_error(&[4, 14, 18, 19], protocol_signed_in_at),
-            Some(19)
-        );
-        assert_eq!(
-            protocol_call_error(&[4, 14, 18], protocol_signed_in_at),
-            Some(18)
-        );
-        assert_eq!(
-            protocol_call_error(&[4, 17, 18, 19], protocol_words),
-            Some(19)
-        );
-        assert_eq!(protocol_call_error(&[4, 17, 18], protocol_words), Some(17));
+        assert!(signed_in_at(18) && !signed_in_at(17));
         assert!(call_error(19) && !call_error(18));
-        assert_eq!(
-            protocol_track_external(&[4, 14, 19, 20], |o| protocol_call_error(o, protocol_words)),
-            Some(20)
-        );
-        assert_eq!(
-            protocol_track_external(&[4, 14, 19], |o| protocol_call_error(o, protocol_words)),
-            Some(19)
-        );
-        assert_eq!(protocol_track_external(&[4, 14, 20], protocol), Some(20));
-        assert_eq!(protocol_track_external(&[4, 14], protocol), Some(14));
         assert!(track_external(20) && !track_external(19));
         assert!(should_track_external(19, false));
         assert!(!should_track_external(20, false));
         assert!(should_track_external(20, true));
-        assert_eq!(
-            protocol_quota(&[4, 14, 21, 22], |o| protocol_taste(o, protocol)),
-            Some(22)
-        );
-        assert_eq!(
-            protocol_quota(&[4, 14, 21], |o| protocol_taste(o, protocol)),
-            Some(21)
-        );
-        assert_eq!(protocol_quota(&[3], protocol), None);
         assert!(quota(22) && !quota(21));
-        assert_eq!(
-            protocol_model_runs(&[4, 14, 22, 23], |o| protocol_quota(o, protocol)),
-            Some(23)
-        );
-        assert_eq!(
-            protocol_model_runs(&[4, 14, 22], |o| protocol_quota(o, protocol)),
-            Some(22)
-        );
         assert!(model_runs(23) && !model_runs(22));
     }
 

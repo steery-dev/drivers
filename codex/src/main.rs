@@ -139,16 +139,8 @@ impl Codex {
 
 impl Program for Codex {
     fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_driver_common::program::protocol_track_external(
-            &params.protocol,
-            |offered| {
-                steery_driver_common::program::protocol_call_error(
-                    offered,
-                    steery_driver_common::program::protocol_signed_in_at,
-                )
-            },
-        )
-        .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
+        let protocol = steery_driver_common::program::protocol(&params.protocol)
+            .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
         let protocol = *self.protocol.get_or_init(|| protocol);
         self.changes.picked(protocol);
         let _ = self.home.set(params.home.clone());
