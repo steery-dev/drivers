@@ -74,6 +74,30 @@ const LINK_WITHIN: Duration = Duration::from_secs(15);
 /// How long `$BROWSER` may still be called once the manual link is printed.
 const BROWSER_AFTER: Duration = Duration::from_secs(3);
 
+/// Discover models from a company gateway's `/v1/models` endpoint.
+///
+/// Omits `anthropic-version` on the first request so mixed gateways (such as CLIProxyAPI)
+/// return real uncloaked OpenAI model ids alongside Anthropic models, and retries once with
+/// `anthropic-version` if a strict Anthropic endpoint rejects the request with HTTP 400/422.
+pub async fn gateway_models(
+    address: &str,
+    key: &str,
+    header: Header,
+) -> Result<Vec<gateway::ModelEntry>, String> {
+    let auth = match header {
+        Header::Bearer => ("Authorization", format!("Bearer {key}")),
+        Header::XApiKey => ("x-api-key", key.to_owned()),
+    };
+    gateway::catalog_with_retry_header(
+        address,
+        CHECKED_PATH,
+        &[(auth.0, auth.1.as_str())],
+        ("anthropic-version", ANTHROPIC_VERSION),
+        key,
+    )
+    .await
+}
+
 /// The way of Claude Code's own sign-in, `about` what it signs in.
 pub fn plan_way(about: String) -> Way {
     Way {
@@ -650,5 +674,54 @@ mod tests {
         assert!(line.contains("Steery did not check the key: "), "{line}");
         assert!(!line.contains(SECRET), "{line}");
         assert_eq!(env[AUTH_TOKEN], SECRET);
+    }
+
+    #[tokio::test]
+    async fn gateway_models_omits_anthropic_version_and_retries_strict_400() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = stream.read(&mut buf).unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    head.extend_from_slice(&buf[..read]);
+                }
+                let text = String::from_utf8_lossy(&head).into_owned();
+                let has_version = text.to_ascii_lowercase().contains("anthropic-version:");
+                let _ = tx.send(text);
+                if has_version {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n\
+                              {\"data\":[{\"id\":\"claude-opus-5-5\",\"owned_by\":\"anthropic\"}]}",
+                        )
+                        .unwrap();
+                } else {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n\
+                              {\"error\":{\"message\":\"anthropic-version header is required\"}}",
+                        )
+                        .unwrap();
+                }
+            }
+        });
+        let entries = gateway_models(&address, SECRET, Header::XApiKey)
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "claude-opus-5-5");
+        let first = rx.recv().unwrap().to_ascii_lowercase();
+        let second = rx.recv().unwrap().to_ascii_lowercase();
+        assert!(!first.contains("anthropic-version:"), "{first}");
+        assert!(second.contains("anthropic-version: 2023-06-01"), "{second}");
     }
 }

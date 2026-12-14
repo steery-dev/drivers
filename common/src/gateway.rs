@@ -141,6 +141,11 @@ pub fn split_models(entries: &[ModelEntry]) -> (Vec<String>, Vec<String>) {
     (anthropic, openai)
 }
 
+struct CatalogError {
+    status: Option<u16>,
+    message: String,
+}
+
 /// Fetch model entries (`id` and optional `owned_by`) from `GET <address><path>` (such as
 /// `/v1/models`) with `headers`, stripping `key` from any error line. Reads standard
 /// OpenAI/Anthropic `{"data":[{"id":…,"owned_by":…}]}` or `{"models":[…]}` payloads.
@@ -153,6 +158,28 @@ pub async fn catalog(
     catalog_within(address, path, headers, key, CHECK).await
 }
 
+/// Like [`catalog`], trying `headers` first and retrying once with `retry_header` appended
+/// only if the gateway rejects the first request with HTTP `400` or `422` (for example, a
+/// direct Anthropic endpoint requiring `anthropic-version`, while mixed gateways return
+/// uncloaked OpenAI model ids when `anthropic-version` is omitted).
+pub async fn catalog_with_retry_header(
+    address: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    retry_header: (&str, &str),
+    key: &str,
+) -> Result<Vec<ModelEntry>, String> {
+    match catalog_raw(address, path, headers, key, CHECK).await {
+        Ok(entries) => Ok(entries),
+        Err(err) if matches!(err.status, Some(400 | 422)) => {
+            let mut with_retry = headers.to_vec();
+            with_retry.push(retry_header);
+            catalog_within(address, path, &with_retry, key, CHECK).await
+        }
+        Err(err) => Err(err.message),
+    }
+}
+
 /// [`catalog`] within `within`.
 pub async fn catalog_within(
     address: &str,
@@ -161,28 +188,48 @@ pub async fn catalog_within(
     key: &str,
     within: Duration,
 ) -> Result<Vec<ModelEntry>, String> {
-    let curl =
-        crate::program::on_path("curl").ok_or_else(|| "`curl` is not on PATH here".to_owned())?;
+    catalog_raw(address, path, headers, key, within)
+        .await
+        .map_err(|err| err.message)
+}
+
+async fn catalog_raw(
+    address: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    key: &str,
+    within: Duration,
+) -> Result<Vec<ModelEntry>, CatalogError> {
+    let other = |message: String| CatalogError {
+        status: None,
+        message,
+    };
+    let curl = crate::program::on_path("curl")
+        .ok_or_else(|| other("`curl` is not on PATH here".to_owned()))?;
     let config = config(&format!("{address}{path}"), headers)
-        .ok_or_else(|| "the key or a header has a line break".to_owned())?;
+        .ok_or_else(|| other("the key or a header has a line break".to_owned()))?;
     let ran = tokio::time::timeout(within + GRACE, run(&curl, &config, within, MODELS_READ))
         .await
-        .map_err(|_| timed_out(within))?
-        .map_err(|why| cut(&why, key))?;
+        .map_err(|_| other(timed_out(within)))?
+        .map_err(|why| other(cut(&why, key)))?;
     let (status, body) = ran;
     if !(200..=299).contains(&status) {
-        return Err(match said(&body, key) {
+        let message = match said(&body, key) {
             Some(words) => format!("the gateway answered HTTP {status}: {words}"),
             None => format!("the gateway answered HTTP {status}"),
+        };
+        return Err(CatalogError {
+            status: Some(status),
+            message,
         });
     }
     let json: serde_json::Value = serde_json::from_str(&body)
-        .map_err(|_| "the gateway's /v1/models did not return JSON".to_owned())?;
+        .map_err(|_| other("the gateway's /v1/models did not return JSON".to_owned()))?;
     let rows = json
         .get("data")
         .or_else(|| json.get("models"))
         .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| "the gateway's /v1/models had no data array".to_owned())?;
+        .ok_or_else(|| other("the gateway's /v1/models had no data array".to_owned()))?;
     let mut entries: Vec<ModelEntry> = Vec::new();
     for row in rows {
         if let Some(id) = row
