@@ -231,6 +231,15 @@ pub async fn plan(
                 file.display()
             )
         }));
+        notes.extend(mcp_off(&root).into_iter().map(|file| {
+            format!(
+                "{} turns off pi's built-in MCP support (`-builtin:mcp`). pi then connects no \
+                 server that an extension registers, so pi's conversations get no Steery tools. \
+                 Turn `builtin:mcp` on in `pi config`, and remove any other extension that \
+                 registers `/mcp`.",
+                file.display()
+            )
+        }));
     }
     Ok(Planned {
         found: Some(found),
@@ -300,11 +309,9 @@ fn extension(
         .collect())
 }
 
-/// The `mcp.json` files pi reads that hold a `steery` server of a person's own, which
-/// would stand beside the one the plugin registers: pi's own, and each trusted project's
-/// `.pi/mcp.json`. pi reads `-` and `_` in a server's name alike.
-fn own_servers(root: &Path) -> Vec<PathBuf> {
-    let mut files = vec![root.join("mcp.json")];
+/// The files named `name` that pi reads: pi's own, and each trusted project's under `.pi`.
+fn pi_files(root: &Path, name: &str) -> Vec<PathBuf> {
+    let mut files = vec![root.join(name)];
     if let Some(Value::Object(decisions)) = mcp::json(&root.join("trust.json")) {
         files.extend(
             decisions
@@ -312,14 +319,37 @@ fn own_servers(root: &Path) -> Vec<PathBuf> {
                 .filter(|(folder, trusted)| {
                     trusted.as_bool() == Some(true) && Path::new(folder).is_absolute()
                 })
-                .map(|(folder, _)| Path::new(folder).join(".pi/mcp.json")),
+                .map(|(folder, _)| Path::new(folder).join(".pi").join(name)),
         );
     }
     files
+}
+
+/// The `mcp.json` files pi reads that hold a `steery` server of a person's own, which
+/// would stand beside the one the plugin registers. pi reads `-` and `_` in a server's
+/// name alike.
+fn own_servers(root: &Path) -> Vec<PathBuf> {
+    pi_files(root, "mcp.json")
         .into_iter()
         .filter(|file| {
             mcp::json(file).is_some_and(|config| {
                 mcp::entries(&config).any(|(name, _)| name.replace('-', "_") == SERVER)
+            })
+        })
+        .collect()
+}
+
+/// The `settings.json` files pi reads that turn off its built-in MCP support. Without that
+/// support, pi connects no server an extension registers: Steery's tools never load.
+fn mcp_off(root: &Path) -> Vec<PathBuf> {
+    pi_files(root, "settings.json")
+        .into_iter()
+        .filter(|file| {
+            mcp::json(file).is_some_and(|settings| {
+                settings
+                    .get("extensions")
+                    .and_then(Value::as_array)
+                    .is_some_and(|list| list.iter().any(|one| one.as_str() == Some("-builtin:mcp")))
             })
         })
         .collect()
@@ -558,6 +588,33 @@ pub(crate) mod tests {
                 .entries
                 .iter()
                 .any(|entry| entry.path == shared.join("extensions/steery.ts"))
+        );
+        // pi alone, its built-in MCP support turned off: the plan says Steery's tools never load.
+        std::fs::rename(bin.join("omp"), bin.join("pi")).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(
+            shared.join("settings.json"),
+            r#"{"extensions": ["-builtin:mcp"]}"#,
+        )
+        .unwrap();
+        let pi = runtime
+            .block_on(plan(
+                Harness::Pi,
+                &dir,
+                &dir.join("config"),
+                given(),
+                steery_sdk::WORDS,
+            ))
+            .unwrap();
+        assert_eq!(pi.refused, None);
+        let off = format!(
+            "{} turns off pi's built-in MCP support",
+            shared.join("settings.json").display()
+        );
+        assert!(
+            pi.notes.iter().any(|note| note.starts_with(&off)),
+            "{:?}",
+            pi.notes
         );
         unsafe {
             std::env::set_var("PATH", path);
