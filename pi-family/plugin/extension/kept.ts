@@ -107,7 +107,7 @@ export type Settled = { began_at: number; at: number; says: string[]; failed: bo
  * session over: read field by field, so a field this copy does not know is left behind
  * and one it lacks starts as at a session's start.
  */
-type Kept = {
+export type Kept = {
   reminded: boolean;
   turning: boolean;
   preparation: Preparation | undefined;
@@ -210,7 +210,7 @@ export function idsOf(say: Say): string[] {
  * `#prepareAgentStart`). `busy` once the harness read busy with it: pi reads idle while it
  * prepares, so only a harness that read busy and reads idle again, with no start, dropped it.
  */
-type Preparation = { opener?: string; says: string[]; busy: boolean };
+export type Preparation = { opener?: string; says: string[]; busy: boolean };
 
 function isPreparation(one: unknown): one is Preparation {
   if (!one || typeof one !== "object") return false;
@@ -285,7 +285,7 @@ function isJob(one: unknown): one is Job {
 }
 
 /** The try a harness waits to retry, as LiveState `retry` says it. */
-type Retry = { attempt: number; of?: number; error?: string };
+export type Retry = { attempt: number; of?: number; error?: string };
 
 function isRetry(one: unknown): one is Retry {
   if (!one || typeof one !== "object") return false;
