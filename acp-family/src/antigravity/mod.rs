@@ -24,12 +24,6 @@ use serde_json::Value;
 use steery_sdk::wire::{self, harness};
 use steery_sdk::{Error, Program, method, result};
 
-/// How an agent works best in Antigravity: Steery's skill says it after Steery's own taste
-/// (protocol 21). Claude Opus has more taste for design than the other models Antigravity runs.
-const TASTE: &str = "- Give design, UI and visual work to a Claude Opus subagent in this same \
-Antigravity session. Never throw a separate session for design work. Claude Opus models have \
-more taste for design.";
-
 /// The oldest release whose transcripts, hooks and settings this driver reads.
 pub(crate) const MINIMUM: &str = "1.5.5";
 
@@ -213,7 +207,7 @@ impl Driver {
                  environment of every command it runs. Describe with `harness` `antigravity`\n\
                  and `external_id` that value. Where it is unset, describe nothing."
             ),
-            taste: Some(TASTE.into()),
+            taste: None,
             lines: wire::Lines::Agent,
             hosted: Default::default(),
             transcript: Some(
@@ -255,7 +249,8 @@ impl Driver {
                 .into_iter()
                 .chain(crate::turn::hooks::table(protocol))
                 .collect(),
-            bare: false,
+            bare: steery_driver_common::program::bare(protocol),
+            bare_tools: steery_driver_common::program::bare_tools(protocol),
             // `agy acp` names its own session: `start`'s `session_key` goes to no harness.
             preset: false,
             methods: steery_driver_common::capacity::methods(&[
@@ -295,9 +290,9 @@ fn vendor(model: &str) -> Option<&'static str> {
 
 impl Program for Driver {
     /// 4 to 14; 20 (`track_external`), 21 (taste), 22 (`quota`); 23 and 24, whose models
-    /// run themselves and say their road; 25 (OSC 7501 statuses); 26 (`capacity`).
+    /// run themselves and say their road; 25 (OSC 7501 statuses); 26 (`bare.tools`); 27 (`capacity`).
     fn protocols(&self) -> &[u32] {
-        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 20, 21, 22, 23, 24, 25, 26]
+        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 20, 21, 22, 23, 24, 25, 26, 27]
     }
 
     fn initialize(

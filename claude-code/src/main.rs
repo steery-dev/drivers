@@ -11,6 +11,7 @@
 mod agents;
 mod calls;
 mod context;
+mod door;
 mod drive;
 mod events;
 mod hooks;
@@ -161,9 +162,9 @@ pub(crate) async fn blocking<T: Send + 'static>(
 
 impl Program for ClaudeCode {
     /// 4 to 20 (up to `track_external`); 22 (`quota`), 23 (`runs`), 24 (`access`), 25 (OSC
-    /// 7501 statuses), 26 (`capacity`).
+    /// 7501 statuses), 26 (`bare.tools`), 27 (`capacity`).
     fn protocols(&self) -> &[u32] {
-        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26]
+        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26, 27]
     }
 
     fn initialize(
@@ -416,6 +417,7 @@ fn info(protocol: u32) -> wire::HarnessInfo {
         },
         hooks: hooks::table(protocol),
         bare: steery_driver_common::program::bare(protocol),
+        bare_tools: steery_driver_common::program::bare_tools(protocol),
         // `--bg` names its own session: Claude Code 2.1.334 says "--bg manages the session id;
         // ignoring --session-id", so `start`'s `session_key` goes to no harness.
         preset: false,
@@ -507,6 +509,8 @@ mod tests {
             steery_sdk::BARE,
             steery_sdk::WORDS,
             steery_sdk::TRACK_EXTERNAL,
+            steery_sdk::BARE_TOOLS,
+            steery_sdk::CAPACITY,
         ] {
             let initialized = steery_sdk::wire::Initialized {
                 protocol,

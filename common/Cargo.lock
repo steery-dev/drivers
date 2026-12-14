@@ -237,8 +237,8 @@ dependencies = [
 
 [[package]]
 name = "steery-sdk"
-version = "26.0.0"
-source = "git+https://github.com/steery-dev/sdk?rev=48d6b6588d485e4f4bb0b38c8105e7f156ee4219#48d6b6588d485e4f4bb0b38c8105e7f156ee4219"
+version = "27.0.0"
+source = "git+https://github.com/steery-dev/sdk?rev=985c38a654671e54148442d6d88fab5b35bb6f85#985c38a654671e54148442d6d88fab5b35bb6f85"
 dependencies = [
  "libc",
  "serde",

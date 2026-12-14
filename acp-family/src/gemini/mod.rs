@@ -139,7 +139,8 @@ impl Driver {
                         .filter(|hook| hook.event == crate::turn::hooks::PERMISSION),
                 )
                 .collect(),
-            bare: false,
+            bare: steery_driver_common::program::bare(protocol),
+            bare_tools: steery_driver_common::program::bare_tools(protocol),
             // `gemini --acp` names its own session: `start`'s `session_key` goes to no harness.
             preset: false,
             methods: steery_driver_common::capacity::methods(&[
@@ -168,9 +169,9 @@ impl Driver {
 
 impl Program for Driver {
     /// 4 to 14; 20 (`track_external`); 22 and 23, whose `quota` Gemini answers with no
-    /// group; 24 (a model's `access`); 25 (OSC 7501 statuses); 26 (`capacity`).
+    /// group; 24 (a model's `access`); 25 (OSC 7501 statuses); 26 (`bare.tools`); 27 (`capacity`).
     fn protocols(&self) -> &[u32] {
-        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 20, 22, 23, 24, 25, 26]
+        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 20, 22, 23, 24, 25, 26, 27]
     }
 
     fn initialize(

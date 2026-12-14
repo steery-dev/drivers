@@ -186,8 +186,7 @@ async fn ask(harness: Harness, root: &Path) -> Result<Vec<Model>, String> {
         .ok_or_else(|| format!("{} is not installed here", harness.id()))?;
     Ok(match harness {
         Harness::Omp => {
-            let mut models =
-                omp_models(&binary, crate::omp_gateway::is_configured()).await?;
+            let mut models = omp_models(&binary, crate::omp_gateway::is_configured()).await?;
             if let Some(enabled) = crate::harness::omp_list(root, "enabledModels") {
                 models = enabled_models(models, &enabled);
             }
@@ -232,9 +231,12 @@ async fn ask(harness: Harness, root: &Path) -> Result<Vec<Model>, String> {
 /// `omp models refresh --json` runs with command credentials enabled.
 async fn omp_models(binary: &Path, gateway_configured: bool) -> Result<Vec<Model>, String> {
     let models = omp_offers(&said(binary, &["models", "--json"], LISTED_WITHIN).await?)?;
-    let has_gateway = models
-        .iter()
-        .any(|offer| offer.provider.as_deref() == Some(crate::omp_gateway::PROVIDER));
+    let has_gateway = models.iter().any(|offer| {
+        matches!(
+            offer.provider.as_deref(),
+            Some(crate::omp_gateway::PROVIDER | crate::omp_gateway::OPENAI_PROVIDER)
+        )
+    });
     if gateway_configured
         && !has_gateway
         && let Ok(refreshed) = said(binary, &["models", "refresh", "--json"], LISTED_WITHIN)
@@ -1085,19 +1087,18 @@ mod tests {
             r#"{"defaultProvider":"google","defaultModel":"gemini-4","enabledModels":["anthropic/claude-*","google/gemini-4"]}"#,
         )
         .unwrap();
-        let rows = [
-            "anthropic/claude-opus-5",
-            "openai/gpt-6",
-            "google/gemini-4",
-        ]
-        .map(|selector| json!({"selector": selector}));
+        let rows = ["anthropic/claude-opus-5", "openai/gpt-6", "google/gemini-4"]
+            .map(|selector| json!({"selector": selector}));
         let catalog = omp_offers(json!({"models": rows}).to_string().as_bytes()).unwrap();
         let settings = pi_settings(&root).unwrap();
         let enabled = pi_enabled(&settings).unwrap();
         let mut kept = enabled_models(catalog, &enabled);
         let default = pi_default(&settings, &kept).unwrap();
         assert_eq!(default, "google/gemini-4");
-        let at = kept.iter().position(|offer| offer.model == default).unwrap();
+        let at = kept
+            .iter()
+            .position(|offer| offer.model == default)
+            .unwrap();
         let first = kept.remove(at);
         kept.insert(0, first);
         let names: Vec<&str> = kept.iter().map(|m| m.model.as_str()).collect();

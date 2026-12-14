@@ -35,6 +35,11 @@ pub fn bare(picked: u32) -> bool {
     picked >= steery_sdk::BARE
 }
 
+/// Whether the protocol `picked` has `bare.tools` and `harness.bare_tools`: 26 or newer.
+pub fn bare_tools(picked: u32) -> bool {
+    picked >= steery_sdk::BARE_TOOLS
+}
+
 /// Whether the protocol `picked` has Steery's words fitted to the harness: 17 or newer. A
 /// driver says none of 17's fields to an older one; the runtime sends it none.
 pub fn words(picked: u32) -> bool {
@@ -60,7 +65,7 @@ pub fn quota(picked: u32) -> bool {
 }
 
 /// Whether the protocol `picked` has `capacity` in place of `models` and `quota`, outcomes,
-/// and the methods a driver declares: 26 or newer.
+/// and the methods a driver declares: 27 or newer.
 pub fn capacity(picked: u32) -> bool {
     picked >= steery_sdk::CAPACITY
 }

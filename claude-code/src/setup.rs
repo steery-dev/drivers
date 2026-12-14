@@ -19,6 +19,11 @@ pub(crate) fn launch_dir(config: &Path) -> PathBuf {
     config.join("claude-code")
 }
 
+/// Steery's plugin door address for kept Claude Code turns, stored under Steery's config folder.
+pub(crate) fn door_file(config: &Path) -> PathBuf {
+    launch_dir(config).join("door")
+}
+
 /// The plan for this machine; with its needs where the protocol picked has them, and the
 /// sign-in again where the person asked and the protocol picked is 15 or newer.
 pub async fn plan(
@@ -163,6 +168,13 @@ fn entries(home: &Path, root: &Path, config: &Path, setup: &Setup, picked: u32) 
             at: None,
             value: Value::Object(hooks_map),
             carries: vec![Part::Hooks],
+        },
+        Entry {
+            path: door_file(config),
+            format: Format::Text,
+            at: None,
+            value: json!(setup.door),
+            carries: vec![Part::Plugin],
         },
     ]);
     // Claude Code starts a background session only in a folder its person trusted, or one
@@ -326,11 +338,12 @@ mod tests {
             &setup(),
             steery_sdk::TRACK_EXTERNAL,
         );
-        assert_eq!(isolated.len(), 3);
+        assert_eq!(isolated.len(), 4);
         assert!(isolated.iter().all(|entry| entry.path.starts_with(cfg)));
         assert!(isolated.iter().any(|entry| entry.path == cfg.join("claude-code/mcp.json")));
         assert!(isolated.iter().any(|entry| entry.path == cfg.join("claude-code/SKILL.md")));
         assert!(isolated.iter().any(|entry| entry.path == cfg.join("claude-code/hooks.json")));
+        assert!(isolated.iter().any(|entry| entry.path == cfg.join("claude-code/door")));
         // Protocol 20 with track_external=true writes global entries too.
         let tracked = super::entries(
             home,

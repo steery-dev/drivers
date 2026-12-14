@@ -521,6 +521,7 @@ async fn antigravity_kept_door_handles_config_options_mid_turn_steer_and_quota_f
         entries: None,
         live: false,
         program_status: true,
+        dialog: false,
     })
     .unwrap();
     ws.send(Message::text(welcome)).await.unwrap();
@@ -692,5 +693,206 @@ async fn antigravity_kept_door_handles_config_options_mid_turn_steer_and_quota_f
     assert!(Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
     let status = child.wait().unwrap();
     assert!(status.success(), "kept turn exited cleanly: {status}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn antigravity_bare_toolless_kept_door_streams_live_and_rejects_permissions() {
+    use futures_util::{SinkExt, StreamExt};
+    use steery_sdk::wire::door::{Ask, DoorSayMode, LiveStop, PluginFrame, RuntimeFrame};
+    use steery_sdk::wire::harness::Voice;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::temp_dir().join(format!(
+        "steery-agy-bare-live-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let home = root.join("home");
+    let work = root.join("work");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    let bare_file = root.join("bare-system.txt");
+    std::fs::write(&bare_file, "SYSTEM: draw strokes only").unwrap();
+    let seen_prompts = root.join("prompts.log");
+    let seen_perms = root.join("perms.log");
+
+    let agent = root.join("fake-agy-bare");
+    std::fs::write(
+        &agent,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+
+prompts_log = {prompts_log:?}
+perms_log = {perms_log:?}
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"protocolVersion": 1}}}})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": "sess-bare-live"}}}})
+    elif method == "session/prompt":
+        text = "".join(p.get("text", "") for p in msg["params"].get("prompt", []))
+        with open(prompts_log, "a") as f:
+            f.write(json.dumps(text) + "\n")
+        # Attempt a tool permission call; BareTools::None must reject it immediately.
+        send({{
+            "jsonrpc": "2.0",
+            "id": 9001,
+            "method": "session/request_permission",
+            "params": {{
+                "sessionId": "sess-bare-live",
+                "toolCall": {{"toolCallId": "tc-1", "title": "run_command"}},
+                "options": [
+                    {{"optionId": "allow_once", "kind": "allow_once", "name": "Allow"}},
+                    {{"optionId": "reject_once", "kind": "reject_once", "name": "Reject"}},
+                ],
+            }},
+        }})
+        perm_line = sys.stdin.readline()
+        with open(perms_log, "a") as f:
+            f.write(perm_line)
+        send({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": "sess-bare-live",
+                "update": {{
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {{"type": "text", "text": "{{\"op\":\"shape\"}}\n"}},
+                }},
+            }},
+        }})
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}})
+"#,
+            prompts_log = seen_prompts,
+            perms_log = seen_perms,
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let door_url = format!("ws://{addr}/door");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_steery-driver-antigravity"))
+        .args([
+            "turn",
+            "--binary",
+            agent.to_str().unwrap(),
+            "new",
+            "--bare",
+            bare_file.to_str().unwrap(),
+            "--bare-tools",
+            "none",
+            "--door",
+            &door_url,
+        ])
+        .current_dir(&work)
+        .env("HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let (stream, _) = tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+    let first = ws.next().await.unwrap().unwrap().into_text().unwrap();
+    let hello: PluginFrame = serde_json::from_str(first.as_str()).unwrap();
+    assert!(matches!(
+        hello,
+        PluginFrame::Hello {
+            ref harness,
+            ref session_id,
+            ..
+        } if harness == "antigravity" && session_id == "sess-bare-live"
+    ));
+
+    let welcome = serde_json::to_string(&RuntimeFrame::Welcome {
+        door: steery_sdk::wire::door::DOOR,
+        entries: None,
+        live: true,
+        program_status: false,
+        dialog: false,
+    })
+    .unwrap();
+    ws.send(Message::text(welcome)).await.unwrap();
+
+    let say = serde_json::to_string(&RuntimeFrame::Ask(Ask::Say {
+        id: "s1".into(),
+        words: "draw a circle".into(),
+        mode: DoorSayMode::Steer,
+        idle: false,
+        throw: None,
+    }))
+    .unwrap();
+    ws.send(Message::text(say)).await.unwrap();
+
+    let mut live_text = String::new();
+    let mut live_stop = None;
+    let mut settled = false;
+    while let Some(Ok(Message::Text(text))) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+            .await
+            .unwrap()
+    {
+        let frame: PluginFrame = serde_json::from_str(text.as_str()).unwrap();
+        match frame {
+            PluginFrame::Live(live) => {
+                for part in live.parts {
+                    if part.voice == Voice::Agent {
+                        live_text.push_str(&part.text);
+                    }
+                }
+                if let Some(end) = live.end {
+                    live_stop = Some(end.stop);
+                }
+            }
+            PluginFrame::State { state } if !state.settled.is_empty() => {
+                settled = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(settled);
+    assert_eq!(live_text, "{\"op\":\"shape\"}\n");
+    assert_eq!(live_stop, Some(LiveStop::Stop));
+
+    let prompt_log = std::fs::read_to_string(&seen_prompts).unwrap();
+    assert!(prompt_log.contains("SYSTEM: draw strokes only"));
+    assert!(prompt_log.contains("draw a circle"));
+    let perm_log = std::fs::read_to_string(&seen_perms).unwrap();
+    assert!(
+        perm_log.contains("reject_once"),
+        "BareTools::None must reject tool permissions immediately: {perm_log}"
+    );
+
+    let pid = child.id().to_string();
+    assert!(Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
+    let status = child.wait().unwrap();
+    assert!(status.success(), "kept bare turn exited cleanly: {status}");
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -29,6 +29,7 @@ pub mod follow;
 pub mod gateway;
 pub mod kernel;
 pub mod lines;
+pub mod live;
 pub mod login;
 pub mod mcp;
 pub mod outcome;

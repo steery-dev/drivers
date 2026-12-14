@@ -17,16 +17,21 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use steery_driver_common::live::LiveStream;
 use steery_sdk::refusal;
 use steery_sdk::wire::door::{
-    self, Ask, DoorCompacted, DoorMode, DoorSaid, DoorSayMode, DoorStopped, PluginFrame,
+    self, Ask, DoorCompacted, DoorMode, DoorSaid, DoorSayMode, DoorStopped, LiveStop, PluginFrame,
     RuntimeFrame,
 };
-use steery_sdk::wire::harness::{LiveCall, LiveEnded, LiveSettled, LiveState, LiveTurn, Picked};
+use steery_sdk::wire::harness::{
+    BareTools, LiveCall, LiveEnded, LiveSettled, LiveState, LiveTurn, Picked, Voice,
+};
 use tokio::net::TcpStream;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
@@ -68,7 +73,18 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
     let cwd = std::env::current_dir().map_err(failed)?;
     let mut terms = signal(SignalKind::terminate()).map_err(failed)?;
     let mut interrupts = signal(SignalKind::interrupt()).map_err(failed)?;
-    let mut acp = Acp::open(host, &asked.binary, &asked.reads)
+    let bare_mode = asked.bare.as_ref().map(|_| asked.bare_tools);
+    let no_tools = bare_mode == Some(BareTools::None);
+    let bare_system = (asked.act == "new")
+        .then(|| {
+            asked
+                .bare
+                .as_ref()
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .flatten();
+    let mut acp = Acp::open(host, &asked.binary, &asked.reads, bare_mode)
         .await
         .map_err(failed)?;
     let outcome = async {
@@ -81,10 +97,14 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
         let (out, outgoing) = mpsc::unbounded_channel();
         let (state, watched) = watch::channel(LiveState::default());
         let (told, mut heard) = mpsc::unbounded_channel();
+        let live_welcomed = Arc::new(AtomicBool::new(false));
         let mut copy = Copy::new(
             host,
             session,
-            asked.hook.clone(),
+            if no_tools { None } else { asked.hook.clone() },
+            bare_system,
+            asked.bare_tools,
+            Arc::clone(&live_welcomed),
             &opened,
             began,
             out,
@@ -96,7 +116,14 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
             session: copy.session.clone(),
             cwd: cwd.clone(),
         };
-        let linked = tokio::spawn(link(url, hello, watched, outgoing, told));
+        let linked = tokio::spawn(link(
+            url,
+            hello,
+            watched,
+            outgoing,
+            told,
+            Arc::clone(&live_welcomed),
+        ));
         // The permissions that wait on the hook, by their request ids.
         let mut asking = JoinSet::new();
         let mut waiting: Vec<Value> = Vec::new();
@@ -111,13 +138,17 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
                 };
                 let params = request.get("params").cloned().unwrap_or(Value::Null);
                 let cancelled = copy.turn.as_ref().is_some_and(|turn| turn.cancelled);
-                match (&copy.hook, cancelled) {
-                    (_, true) => acp.answer(&id, CANCELLED.clone()).await?,
-                    (Some(hook), false) => {
+                match (&copy.hook, cancelled, no_tools) {
+                    (_, _, true) => {
+                        let rejection = json!({"outcome": rejected(params.get("options"))});
+                        acp.answer(&id, rejection).await?;
+                    }
+                    (_, true, false) => acp.answer(&id, CANCELLED.clone()).await?,
+                    (Some(hook), false, false) => {
                         waiting.push(id.clone());
                         asking.spawn(ask(hook.clone(), id, params));
                     }
-                    (None, false) => {
+                    (None, false, false) => {
                         let rejection = json!({"outcome": rejected(params.get("options"))});
                         acp.answer(&id, rejection).await?;
                     }
@@ -126,6 +157,12 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
             let stopping = copy.stops.iter().map(|(_, at)| *at).min();
             let stops = async {
                 match stopping {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let live_flush = async {
+                match copy.live_flush_at() {
                     Some(at) => tokio::time::sleep_until(at).await,
                     None => std::future::pending().await,
                 }
@@ -161,6 +198,7 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
                     None => break Err(format!("{}: the door's link ended", refusal::REFUSED)),
                 },
                 () = stops => copy.unstopped(),
+                () = live_flush => copy.flush_live(),
                 _ = terms.recv() => match ending {
                     Some(_) => break Ok(()),
                     None => {
@@ -249,6 +287,7 @@ struct Turn {
     /// The copy asked the harness to cancel it.
     cancelled: bool,
     answering: Answering,
+    live: LiveStream,
 }
 
 #[derive(Clone, Copy)]
@@ -283,6 +322,10 @@ struct Copy<'h, H: Host> {
     host: &'h H,
     session: String,
     hook: Option<String>,
+    /// Bare system prompt prepended once to the first prompt of a new bare session.
+    pending_system: Option<String>,
+    bare_tools: BareTools,
+    live_welcomed: Arc<AtomicBool>,
     /// The models the harness offered when it opened the session; empty where it named none.
     models: Vec<String>,
     model: Option<String>,
@@ -324,6 +367,9 @@ impl<'h, H: Host> Copy<'h, H> {
         host: &'h H,
         session: String,
         hook: Option<String>,
+        pending_system: Option<String>,
+        bare_tools: BareTools,
+        live_welcomed: Arc<AtomicBool>,
         opened: &Value,
         began: u64,
         out: mpsc::UnboundedSender<String>,
@@ -333,6 +379,9 @@ impl<'h, H: Host> Copy<'h, H> {
             host,
             session,
             hook,
+            pending_system,
+            bare_tools,
+            live_welcomed,
             models: Vec::new(),
             model: None,
             thinking: None,
@@ -501,13 +550,53 @@ impl<'h, H: Host> Copy<'h, H> {
         })
     }
 
+    fn streams_live(&self) -> bool {
+        self.live_welcomed.load(Ordering::Relaxed) && self.bare_tools == BareTools::None
+    }
+
+    fn send_frame(&self, frame: PluginFrame) {
+        if let Ok(text) = serde_json::to_string(&frame) {
+            let _ = self.out.send(text);
+        }
+    }
+
+    fn live_flush_at(&self) -> Option<Instant> {
+        self.streams_live()
+            .then(|| {
+                self.turn
+                    .as_ref()
+                    .and_then(|turn| turn.live.next_flush_at())
+                    .map(Instant::from_std)
+            })
+            .flatten()
+    }
+
+    fn flush_live(&mut self) {
+        if !self.streams_live() {
+            return;
+        }
+        let now_ms = super::drive::now();
+        let now = std::time::Instant::now();
+        let frame = self
+            .turn
+            .as_mut()
+            .and_then(|turn| turn.live.flush(now_ms, now));
+        if let Some(frame) = frame {
+            self.send_frame(frame);
+        }
+    }
+
     /// Prompt the harness with the words of `says`, held or new, joined.
     async fn prompt(&mut self, acp: &mut Acp, says: Vec<(String, String)>) -> Result<(), String> {
-        let words = says
+        let joined = says
             .iter()
             .map(|(_, words)| words.as_str())
             .collect::<Vec<_>>()
             .join("\n\n");
+        let words = match self.pending_system.take() {
+            Some(system) => format!("{system}\n\n{joined}"),
+            None => joined,
+        };
         let prompt = acp.prompt(&self.session, &words).await?;
         let at = super::drive::now();
         let ids: Vec<String> = says.into_iter().map(|(id, _)| id).collect();
@@ -534,6 +623,7 @@ impl<'h, H: Host> Copy<'h, H> {
             says: ids,
             cancelled: false,
             answering: Answering::default(),
+            live: LiveStream::new(format!("acp-{prompt}")),
         });
         self.parked = false;
         self.publish();
@@ -545,12 +635,24 @@ impl<'h, H: Host> Copy<'h, H> {
     async fn steer(&mut self, acp: &mut Acp, id: String, words: String) -> Result<(), String> {
         let prompt = acp.prompt(&self.session, &words).await?;
         let at = super::drive::now();
+        let now = std::time::Instant::now();
+        let streams = self.streams_live();
         self.said.insert(id.clone(), Said::Taken(at, at));
-        if let Some(turn) = self.turn.as_mut() {
+        let ended = if let Some(turn) = self.turn.as_mut() {
+            let ended = streams
+                .then(|| turn.live.finish(LiveStop::Aborted, at, now))
+                .flatten();
             turn.superseded.push(turn.prompt);
             turn.prompt = prompt;
             turn.says.push(id.clone());
             turn.answering = Answering::default();
+            turn.live = LiveStream::new(format!("acp-{prompt}"));
+            ended
+        } else {
+            None
+        };
+        if let Some(frame) = ended {
+            self.send_frame(frame);
         }
         self.reply(&id, Ok(Self::taken(at, at)));
         self.publish();
@@ -665,30 +767,42 @@ impl<'h, H: Host> Copy<'h, H> {
     /// The harness answered the running turn's prompt: the turn settled. Held words go in
     /// as the next prompt, unless the person paused the conversation or it ends.
     async fn turn_ended(&mut self, acp: &mut Acp, answer: &Value) -> Result<(), String> {
-        let Some(turn) = self.turn.take() else {
+        let Some(mut turn) = self.turn.take() else {
             return Ok(());
         };
         let label = self.host.harness().label();
-        let (failed, error) = match (answer.get("error"), answer.pointer("/result/stopReason")) {
-            (Some(error), _) => (true, Some(said(error))),
+        let (failed, error, stop) = match (answer.get("error"), answer.pointer("/result/stopReason")) {
+            (Some(error), _) => (true, Some(said(error)), LiveStop::Error),
             (None, Some(Value::String(reason))) if reason == "end_turn" => {
                 match turn.answering.failure() {
-                    Some(line) => (true, Some(line.to_owned())),
-                    None => (false, None),
+                    Some(line) => (true, Some(line.to_owned()), LiveStop::Error),
+                    None => (false, None, LiveStop::Stop),
                 }
             }
-            (None, Some(Value::String(reason))) if reason == "cancelled" => (false, None),
+            (None, Some(Value::String(reason))) if reason == "max_tokens" => {
+                (false, None, LiveStop::Length)
+            }
+            (None, Some(Value::String(reason))) if reason == "cancelled" => {
+                (false, None, LiveStop::Aborted)
+            }
             (None, reason) => (
                 true,
                 Some(format!(
                     "{label} stopped the turn: {}",
                     reason.and_then(Value::as_str).unwrap_or("no reason")
                 )),
+                LiveStop::Error,
             ),
         };
+        let now_ms = super::drive::now();
+        if self.streams_live()
+            && let Some(frame) = turn.live.finish(stop, now_ms, std::time::Instant::now())
+        {
+            self.send_frame(frame);
+        }
         self.settled.push_back(LiveSettled {
             began_at: turn.began_at,
-            at: super::drive::now(),
+            at: now_ms,
             says: turn.says,
             failed,
             error,
@@ -727,10 +841,34 @@ impl<'h, H: Host> Copy<'h, H> {
         }
     }
 
-    /// A `session/update` of the session: the calls that run and end, failure text, and context left.
+    /// A `session/update` of the session: live text chunks, the calls that run and end,
+    /// failure text, and context left.
     fn update(&mut self, update: &Value) {
+        let streams = self.streams_live();
+        let mut live_frame = None;
         if let Some(turn) = self.turn.as_mut() {
             turn.answering.hear(self.host, update);
+            if streams {
+                let kind = update.get("sessionUpdate").and_then(Value::as_str);
+                let voice = match kind {
+                    Some("agent_message_chunk") => Some(Voice::Agent),
+                    Some("agent_thought_chunk") => Some(Voice::Thought),
+                    _ => None,
+                };
+                if let Some(voice) = voice
+                    && let Some(delta) = update.pointer("/content/text").and_then(Value::as_str)
+                {
+                    live_frame = turn.live.push(
+                        voice,
+                        delta,
+                        super::drive::now(),
+                        std::time::Instant::now(),
+                    );
+                }
+            }
+        }
+        if let Some(frame) = live_frame {
+            self.send_frame(frame);
         }
         let text = |key: &str| update.get(key).and_then(Value::as_str);
         match text("sessionUpdate") {
@@ -1065,11 +1203,21 @@ async fn link(
     mut state: watch::Receiver<LiveState>,
     mut outgoing: mpsc::UnboundedReceiver<String>,
     told: mpsc::UnboundedSender<Heard>,
+    live_welcomed: Arc<AtomicBool>,
 ) {
     let mut wait = REDIAL_FIRST;
     loop {
         if let Some(socket) = dial(&url).await {
-            match talk(socket, &hello, &mut state, &mut outgoing, &told).await {
+            match talk(
+                socket,
+                &hello,
+                &mut state,
+                &mut outgoing,
+                &told,
+                &live_welcomed,
+            )
+            .await
+            {
                 Closed::Ours => return,
                 Closed::Never(why) => {
                     let _ = told.send(Heard::Gone(why));
@@ -1135,6 +1283,7 @@ async fn talk(
     state: &mut watch::Receiver<LiveState>,
     outgoing: &mut mpsc::UnboundedReceiver<String>,
     told: &mpsc::UnboundedSender<Heard>,
+    live_welcomed: &AtomicBool,
 ) -> Closed {
     let (mut sink, mut source) = socket.split();
     let frame = PluginFrame::Hello {
@@ -1156,10 +1305,14 @@ async fn talk(
         loop {
             match source.next().await {
                 Some(Ok(Message::Text(text))) => {
-                    if let Ok(RuntimeFrame::Welcome { door, entries, .. }) =
-                        serde_json::from_str::<RuntimeFrame>(text.as_str())
+                    if let Ok(RuntimeFrame::Welcome {
+                        door,
+                        entries,
+                        live,
+                        ..
+                    }) = serde_json::from_str::<RuntimeFrame>(text.as_str())
                     {
-                        return Ok((door == door::DOOR, entries.is_some()));
+                        return Ok((door == door::DOOR, entries.is_some(), live));
                     }
                 }
                 Some(Ok(Message::Close(frame))) => return Err(closed(frame, false)),
@@ -1169,11 +1322,12 @@ async fn talk(
         }
     })
     .await;
-    let (speaks, entries) = match welcome {
+    let (speaks, entries, live) = match welcome {
         Ok(Ok(welcomed)) => welcomed,
         Ok(Err(closed)) => return closed,
         Err(_) => return Closed::Dropped { welcomed: false },
     };
+    live_welcomed.store(speaks && live, Ordering::Relaxed);
     if speaks && entries {
         let lost = PluginFrame::Lost {
             why: "the copy keeps no records: the harness's transcript has them".into(),
@@ -1189,16 +1343,7 @@ async fn talk(
     }
     loop {
         tokio::select! {
-            message = source.next() => match message {
-                Some(Ok(Message::Text(text))) if speaks => {
-                    if let Ok(RuntimeFrame::Ask(ask)) = serde_json::from_str::<RuntimeFrame>(text.as_str()) {
-                        let _ = told.send(Heard::Ask(ask));
-                    }
-                }
-                Some(Ok(Message::Close(frame))) => return closed(frame, true),
-                Some(Ok(_)) => {}
-                _ => return Closed::Dropped { welcomed: true },
-            },
+            biased;
             frame = outgoing.recv() => match frame {
                 Some(text) if speaks => {
                     if sink.send(Message::text(text)).await.is_err() {
@@ -1216,6 +1361,16 @@ async fn talk(
                     return Closed::Ours;
                 }
             },
+            message = source.next() => match message {
+                Some(Ok(Message::Text(text))) if speaks => {
+                    if let Ok(RuntimeFrame::Ask(ask)) = serde_json::from_str::<RuntimeFrame>(text.as_str()) {
+                        let _ = told.send(Heard::Ask(ask));
+                    }
+                }
+                Some(Ok(Message::Close(frame))) => return closed(frame, true),
+                Some(Ok(_)) => {}
+                _ => return Closed::Dropped { welcomed: true },
+            },
             changed = state.changed(), if watching => {
                 if changed.is_err() {
                     watching = false;
@@ -1223,6 +1378,11 @@ async fn talk(
                 }
                 if let Some(at) = sent_at {
                     tokio::time::sleep_until(at + STATE_EVERY).await;
+                }
+                while let Ok(text) = outgoing.try_recv() {
+                    if speaks && sink.send(Message::text(text)).await.is_err() {
+                        return Closed::Dropped { welcomed: true };
+                    }
                 }
                 let frame = PluginFrame::State {
                     state: state.borrow_and_update().clone(),

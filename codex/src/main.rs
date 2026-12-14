@@ -8,6 +8,7 @@
 
 mod appserver;
 mod calls;
+mod door;
 mod drive;
 mod events;
 mod home;
@@ -146,9 +147,9 @@ impl Codex {
 
 impl Program for Codex {
     /// 4 to 20 (up to `track_external`); 22 and 23, whose `quota` Codex answers with no
-    /// group; 24 (`access`); 25 (OSC 7501 statuses); 26 (`capacity`).
+    /// group; 24 (`access`); 25 (OSC 7501 statuses); 26 (`bare.tools`); 27 (`capacity`).
     fn protocols(&self) -> &[u32] {
-        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26]
+        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26, 27]
     }
 
     fn initialize(
@@ -381,6 +382,7 @@ fn info(protocol: u32) -> wire::HarnessInfo {
         },
         hooks: hooks::declared(protocol),
         bare: steery_driver_common::program::bare(protocol),
+        bare_tools: steery_driver_common::program::bare_tools(protocol),
         // `thread/start` names its own thread: `start`'s `session_key` goes to no harness.
         preset: false,
         methods: steery_driver_common::capacity::methods(&[

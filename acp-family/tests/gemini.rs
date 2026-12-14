@@ -399,6 +399,7 @@ async fn a_held_turn_takes_every_word_through_the_door() {
         entries: None,
         live: false,
         program_status: true,
+        dialog: false,
     })
     .await;
 

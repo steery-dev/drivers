@@ -78,28 +78,91 @@ pub async fn check_within(
     }
 }
 
-/// Fetch model ids from `GET <address><path>` (such as `/v1/models`) with `headers`,
-/// stripping `key` from any error line. Reads standard OpenAI/Anthropic `{"data":[{"id":…}]}`
-/// or `{"models":[{"id":…}]}` payloads.
-pub async fn models(
+/// One model advertised by a gateway's `/v1/models` endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelEntry {
+    pub id: String,
+    pub owned_by: Option<String>,
+}
+
+impl ModelEntry {
+    /// Whether this model speaks the Anthropic Messages protocol: trusts `owned_by` when the
+    /// gateway supplies it, and falls back to the `claude` prefix only when `owned_by` is absent.
+    pub fn is_anthropic(&self) -> bool {
+        if let Some(owner) = self.owned_by.as_deref() {
+            return owner.eq_ignore_ascii_case("anthropic");
+        }
+        self.id.to_ascii_lowercase().starts_with("claude")
+    }
+
+    /// Whether this model speaks the OpenAI Responses API: trusts `owned_by` when the gateway
+    /// supplies it (excluding non-Responses image, audio, embedding, and review endpoints), and
+    /// falls back to generic OpenAI id prefixes only when `owned_by` is absent.
+    pub fn is_openai_chat(&self) -> bool {
+        if self.is_anthropic() || self.is_non_chat_endpoint() {
+            return false;
+        }
+        if let Some(owner) = self.owned_by.as_deref() {
+            return owner.eq_ignore_ascii_case("openai");
+        }
+        let lower = self.id.to_ascii_lowercase();
+        lower.starts_with("gpt-")
+            || lower.starts_with("o1")
+            || lower.starts_with("o3")
+            || lower.starts_with("o4")
+            || lower.starts_with("codex")
+    }
+
+    /// Endpoints advertised in `/v1/models` that do not accept chat or Responses turns.
+    fn is_non_chat_endpoint(&self) -> bool {
+        let lower = self.id.to_ascii_lowercase();
+        lower.starts_with("gpt-image")
+            || lower.starts_with("dall-e")
+            || lower.starts_with("whisper")
+            || lower.starts_with("tts-")
+            || lower.starts_with("text-embedding")
+            || lower == "codex-auto-review"
+    }
+}
+
+/// Partition discovered gateway models into `(anthropic, openai_chat)` id lists.
+/// Unknown non-OpenAI chat ids stay in the Anthropic list so Claude gateways with custom
+/// aliases never lose models; non-chat endpoints are omitted from both lists.
+pub fn split_models(entries: &[ModelEntry]) -> (Vec<String>, Vec<String>) {
+    let mut anthropic = Vec::new();
+    let mut openai = Vec::new();
+    for entry in entries {
+        if entry.is_openai_chat() {
+            openai.push(entry.id.clone());
+        } else if entry.is_anthropic() || !entry.is_non_chat_endpoint() {
+            anthropic.push(entry.id.clone());
+        }
+    }
+    (anthropic, openai)
+}
+
+/// Fetch model entries (`id` and optional `owned_by`) from `GET <address><path>` (such as
+/// `/v1/models`) with `headers`, stripping `key` from any error line. Reads standard
+/// OpenAI/Anthropic `{"data":[{"id":…,"owned_by":…}]}` or `{"models":[…]}` payloads.
+pub async fn catalog(
     address: &str,
     path: &str,
     headers: &[(&str, &str)],
     key: &str,
-) -> Result<Vec<String>, String> {
-    models_within(address, path, headers, key, CHECK).await
+) -> Result<Vec<ModelEntry>, String> {
+    catalog_within(address, path, headers, key, CHECK).await
 }
 
-/// [`models`] within `within`.
-pub async fn models_within(
+/// [`catalog`] within `within`.
+pub async fn catalog_within(
     address: &str,
     path: &str,
     headers: &[(&str, &str)],
     key: &str,
     within: Duration,
-) -> Result<Vec<String>, String> {
-    let curl = crate::program::on_path("curl")
-        .ok_or_else(|| "`curl` is not on PATH here".to_owned())?;
+) -> Result<Vec<ModelEntry>, String> {
+    let curl =
+        crate::program::on_path("curl").ok_or_else(|| "`curl` is not on PATH here".to_owned())?;
     let config = config(&format!("{address}{path}"), headers)
         .ok_or_else(|| "the key or a header has a line break".to_owned())?;
     let ran = tokio::time::timeout(within + GRACE, run(&curl, &config, within, MODELS_READ))
@@ -120,19 +183,55 @@ pub async fn models_within(
         .or_else(|| json.get("models"))
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| "the gateway's /v1/models had no data array".to_owned())?;
-    let mut ids = Vec::new();
+    let mut entries: Vec<ModelEntry> = Vec::new();
     for row in rows {
         if let Some(id) = row
             .get("id")
             .and_then(serde_json::Value::as_str)
             .map(str::trim)
             .filter(|id| !id.is_empty())
-            && !ids.iter().any(|kept| kept == id)
+            && !entries.iter().any(|kept| kept.id == id)
         {
-            ids.push(id.to_owned());
+            let owned_by = row
+                .get("owned_by")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|owner| !owner.is_empty())
+                .map(str::to_owned);
+            entries.push(ModelEntry {
+                id: id.to_owned(),
+                owned_by,
+            });
         }
     }
-    Ok(ids)
+    Ok(entries)
+}
+
+/// Fetch model ids from `GET <address><path>` (such as `/v1/models`) with `headers`,
+/// stripping `key` from any error line. Reads standard OpenAI/Anthropic `{"data":[{"id":…}]}`
+/// or `{"models":[{"id":…}]}` payloads.
+pub async fn models(
+    address: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    key: &str,
+) -> Result<Vec<String>, String> {
+    models_within(address, path, headers, key, CHECK).await
+}
+
+/// [`models`] within `within`.
+pub async fn models_within(
+    address: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    key: &str,
+    within: Duration,
+) -> Result<Vec<String>, String> {
+    Ok(catalog_within(address, path, headers, key, within)
+        .await?
+        .into_iter()
+        .map(|entry| entry.id)
+        .collect())
 }
 
 fn timed_out(within: Duration) -> String {

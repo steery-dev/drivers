@@ -25,9 +25,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use steery_driver_common::receipt::{self, End, marked};
 use steery_sdk::wire::harness::{
-    Act, Execution, Held, HeldBy, Holder, Launch, Look, Looked, Marked, ReadAs, Reader, ReaderFile,
-    ReaderPlan, ReaderTools, Receipt, ReceiptFind, ReceiptMark, Sample, Sampled, Start, Stdin,
-    Stream, Terminal, TerminalCommand, TurnLine, TurnRead,
+    Act, BareTools, Execution, Held, HeldBy, Holder, Launch, Look, Looked, Marked, ReadAs, Reader,
+    ReaderFile, ReaderPlan, ReaderTools, Receipt, ReceiptFind, ReceiptMark, Sample, Sampled, Start,
+    Stdin, Stream, Terminal, TerminalCommand, TurnLine, TurnRead,
 };
 use steery_sdk::{Error, refusal};
 
@@ -155,8 +155,15 @@ pub async fn start(
         false => start.cwd,
     };
     let extra = match &start.bare {
-        Some(bare) => bared(harness, store.root(), config, &start.folder, &bare.system)
-            .map_err(|why| Error::refused(steery_sdk::refusal::Word::StartFailed, why))?,
+        Some(bare) => bared(
+            harness,
+            store.root(),
+            config,
+            &start.folder,
+            &bare.system,
+            bare.tools,
+        )
+        .map_err(|why| Error::refused(steery_sdk::refusal::Word::StartFailed, why))?,
         None => isolated_extension(harness, store.root(), config)
             .map_err(|why| Error::refused(steery_sdk::refusal::Word::StartFailed, why))?,
     };
@@ -360,6 +367,7 @@ fn bared(
     config: &Path,
     folder: &Path,
     system: &str,
+    tools: BareTools,
 ) -> Result<Vec<String>, String> {
     let path = |path: PathBuf| {
         path.into_os_string()
@@ -392,7 +400,10 @@ fn bared(
                     "--no-rules",
                     "--no-skills",
                     "--no-context-files",
-                    "--tools=bash",
+                    match tools {
+                        BareTools::Shell => "--tools=bash",
+                        BareTools::None => "--no-tools",
+                    },
                     "--config",
                 ]
                 .map(String::from),
@@ -401,7 +412,7 @@ fn bared(
         }
         // Keep user extensions so provider extensions stay available, matching `models` and
         // normal launches; `--no-mcp` disables built-in MCP, `--no-approve` keeps project
-        // extensions out, and `--tools bash` excludes non-bash tools.
+        // extensions out, and `--tools bash` / `--no-tools` restricts active tools.
         Harness::Pi => {
             flags.extend(
                 [
@@ -410,11 +421,13 @@ fn bared(
                     "--no-prompt-templates",
                     "--no-mcp",
                     "--no-approve",
-                    "--tools",
-                    "bash",
                 ]
                 .map(String::from),
             );
+            match tools {
+                BareTools::Shell => flags.extend(["--tools".to_owned(), "bash".to_owned()]),
+                BareTools::None => flags.push("--no-tools".to_owned()),
+            }
             flags.extend(isolated_extension(harness, root, config)?);
         }
     }
@@ -906,7 +919,15 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(&loader, "").unwrap();
 
-        let isolated = bared(Harness::Pi, &root, &config, &folder, "chat frame").unwrap();
+        let isolated = bared(
+            Harness::Pi,
+            &root,
+            &config,
+            &folder,
+            "chat frame",
+            BareTools::Shell,
+        )
+        .unwrap();
         assert!(isolated.iter().any(|arg| arg == "--no-mcp"));
         assert!(isolated.iter().any(|arg| arg == "--no-approve"));
         assert!(isolated.iter().any(|arg| arg == "--steery-bare"));
@@ -914,10 +935,42 @@ mod tests {
         let ext = isolated.iter().position(|arg| arg == "-e").unwrap();
         assert_eq!(isolated[ext + 1], loader.to_string_lossy());
 
+        let toolless_pi = bared(
+            Harness::Pi,
+            &root,
+            &config,
+            &folder,
+            "canvas frame",
+            BareTools::None,
+        )
+        .unwrap();
+        assert!(toolless_pi.iter().any(|arg| arg == "--no-tools"));
+        assert!(!toolless_pi.iter().any(|arg| arg == "--tools"));
+
+        let toolless_omp = bared(
+            Harness::Omp,
+            &root,
+            &config,
+            &folder,
+            "canvas frame",
+            BareTools::None,
+        )
+        .unwrap();
+        assert!(toolless_omp.iter().any(|arg| arg == "--no-tools"));
+        assert!(!toolless_omp.iter().any(|arg| arg == "--tools=bash"));
+
         let global = root.join("extensions/steery.ts");
         std::fs::create_dir_all(global.parent().unwrap()).unwrap();
         std::fs::write(&global, "").unwrap();
-        let tracked = bared(Harness::Pi, &root, &config, &folder, "chat frame").unwrap();
+        let tracked = bared(
+            Harness::Pi,
+            &root,
+            &config,
+            &folder,
+            "chat frame",
+            BareTools::Shell,
+        )
+        .unwrap();
         assert!(tracked.iter().any(|arg| arg == "--no-mcp"));
         assert!(!tracked.iter().any(|arg| arg == "--no-extensions"));
         assert!(!tracked.iter().any(|arg| arg == "-e"));

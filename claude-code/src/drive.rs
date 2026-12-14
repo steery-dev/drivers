@@ -11,8 +11,8 @@ use serde_json::Value;
 use steery_driver_common::claude::{self, Settings};
 use steery_driver_common::receipt::{self, End};
 use steery_sdk::wire::harness::{
-    Act, Beyond, Door, Execution, Held, HeldBy, Holder, HolderStop, Launch, Look, Looked,
-    Marked, Model, Models, ReadAs, Reader, ReaderPlan, ReaderTools, Receipt, ReceiptFind,
+    Act, BareTools, Beyond, Door, Execution, Held, HeldBy, Holder, HolderStop, Launch, Look,
+    Looked, Marked, Model, Models, ReadAs, Reader, ReaderPlan, ReaderTools, Receipt, ReceiptFind,
     ReceiptMark, Sample, Sampled, Start, Stdin, Stop, Stopped, Terminal, TerminalCommand,
     TurnState, Unlisted,
 };
@@ -956,6 +956,37 @@ pub fn start(store: &Store, config: &Path, start: Start) -> Result<Launch, Error
     let me = std::env::current_exe().map_err(|e| {
         Error::refused(steery_sdk::refusal::Word::StartFailed, format!("cannot find this driver: {e}"))
     })?;
+    let bare_tools = start
+        .bare
+        .as_ref()
+        .map_or(BareTools::Shell, |bare| bare.tools);
+    let door_url = (bare_tools == BareTools::None)
+        .then(|| {
+            std::env::var("STEERY_DOOR")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| std::fs::read_to_string(crate::setup::door_file(config)).ok())
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        })
+        .flatten();
+    let (bare, bare_file, door, stdin) = match (start.bare, door_url) {
+        (Some(bare), Some(url)) if bare.tools == BareTools::None => {
+            let file = start.folder.join("bare-system.txt");
+            if let Some(parent) = file.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(&file, &bare.system).map_err(|e| {
+                Error::refused(
+                    steery_sdk::refusal::Word::StartFailed,
+                    format!("cannot write bare system prompt {}: {e}", file.display()),
+                )
+            })?;
+            (None, Some(file), Some(url), Stdin::Held)
+        }
+        (Some(bare), _) => (Some(bare.system), None, None, Stdin::Words),
+        (None, _) => (None, None, None, Stdin::Words),
+    };
     let mut argv = vec![
         me.to_str()
             .ok_or_else(|| Error::refused(steery_sdk::refusal::Word::StartFailed, "this driver's path is not text"))?
@@ -971,7 +1002,10 @@ pub fn start(store: &Store, config: &Path, start: Start) -> Result<Launch, Error
             model: start.model,
             thinking: start.thinking,
             reads: start.reads,
-            bare: start.bare.map(|bare| bare.system),
+            bare,
+            bare_file,
+            bare_tools,
+            door,
             steery_config: Some(config.to_owned()),
         }
         .args()
@@ -981,7 +1015,7 @@ pub fn start(store: &Store, config: &Path, start: Start) -> Result<Launch, Error
         argv,
         env: BTreeMap::new(),
         cwd: start.cwd,
-        stdin: Stdin::Words,
+        stdin,
         inbox: false,
     })
 }

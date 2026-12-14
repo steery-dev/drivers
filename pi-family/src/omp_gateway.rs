@@ -40,8 +40,17 @@ pub const HEADER: &str = "STEERY_OMP_GATEWAY_HEADER";
 /// The three, for an `unset`.
 pub const VARIABLES: [&str; 3] = [URL, KEY, HEADER];
 
-/// The provider's name in `models.yml`: omp names its models `claude-gateway/<id>`.
+/// The Anthropic provider's name in `models.yml`: omp names its models `claude-gateway/<id>`.
 pub(crate) const PROVIDER: &str = "claude-gateway";
+/// The OpenAI Responses provider's name in `models.yml`: omp names its models `openai-gateway/<id>`.
+pub(crate) const OPENAI_PROVIDER: &str = "openai-gateway";
+/// The `anthropic-version` sent when discovering models from the gateway.
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+/// Context window and output limit written for discovered gateway models.
+const CLAUDE_CONTEXT_WINDOW: u64 = 1_000_000;
+const CLAUDE_MAX_TOKENS: u64 = 128_000;
+const OPENAI_CONTEXT_WINDOW: u64 = 272_000;
+const OPENAI_MAX_TOKENS: u64 = 128_000;
 
 /// The comment lines around the block that this driver writes and removes.
 const BEGIN: &str = "# Steery: your company's Claude gateway. Steery writes and removes the lines up to the end mark.";
@@ -56,39 +65,102 @@ pub fn env(accepted: &Accepted) -> BTreeMap<String, String> {
     ])
 }
 
-/// The gateway that the driver's own environment names: its address and its header, where
-/// the key is set too.
-fn named() -> Option<(String, Header)> {
+/// The gateway that the driver's own environment names: its address, key, and header.
+fn named() -> Option<(String, String, Header)> {
     let value = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
-    value(KEY)?;
+    let key = value(KEY)?;
     // The address that the person gave passed this check already; a variable that was set
     // by hand may not, and is no gateway.
     let url = gateway::address(&value(URL)?, "omp").ok()?;
-    Some((url, Header::named(&value(HEADER)?)?))
+    Some((url, key, Header::named(&value(HEADER)?)?))
 }
 
-/// Whether the driver's environment names a valid company Claude gateway.
+/// Whether the driver's environment names a valid company gateway.
 pub(crate) fn is_configured() -> bool {
     named().is_some()
 }
 
 /// Make `models.yml` in omp's agent folder `root` say what the driver's environment says:
-/// the gateway's provider where the variables name one, else none. Nothing is done for pi,
+/// the gateway's providers where the variables name one, else none. Nothing is done for pi,
 /// nor where omp is not installed. Why the file cannot take it, in one line, else.
-pub fn sync(harness: Harness, root: &Path) -> Result<(), String> {
+pub async fn sync(harness: Harness, root: &Path) -> Result<(), String> {
     if harness != Harness::Omp || harness.binary().is_none() {
         return Ok(());
     }
-    sync_with(
-        root,
-        named()
-            .as_ref()
-            .map(|(url, header)| (url.as_str(), *header)),
-    )
+    sync_named(root, named()).await
 }
 
-fn sync_with(root: &Path, wanted: Option<(&str, Header)>) -> Result<(), String> {
-    let block = wanted.map(|(url, header)| provider(url, header));
+async fn sync_named(root: &Path, wanted: Option<(String, String, Header)>) -> Result<(), String> {
+    let Some((url, key, header)) = wanted else {
+        return sync_with(root, None);
+    };
+    let auth = match header {
+        Header::Bearer => ("Authorization", format!("Bearer {key}")),
+        Header::XApiKey => ("x-api-key", key.clone()),
+    };
+    let (claude_models, openai_models) = match gateway::catalog(
+        &url,
+        "/v1/models",
+        &[
+            (auth.0, auth.1.as_str()),
+            ("anthropic-version", ANTHROPIC_VERSION),
+        ],
+        &key,
+    )
+    .await
+    {
+        Ok(entries) => gateway::split_models(&entries),
+        Err(_) => (
+            existing_models(root, PROVIDER),
+            existing_models(root, OPENAI_PROVIDER),
+        ),
+    };
+    sync_with(root, Some((&url, header, &claude_models, &openai_models)))
+}
+
+/// Model ids already written inside Steery's managed block under `provider`, kept when
+/// `/v1/models` is temporarily unreachable.
+fn existing_models(root: &Path, provider: &str) -> Vec<String> {
+    let Ok((_, Some(text))) = file(root, false) else {
+        return Vec::new();
+    };
+    let mut in_block = false;
+    let mut in_provider = false;
+    let mut ids = Vec::new();
+    let target = format!("{provider}:");
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed == BEGIN {
+            in_block = true;
+            in_provider = false;
+            continue;
+        }
+        if trimmed == END {
+            break;
+        }
+        if !in_block {
+            continue;
+        }
+        if trimmed == format!("{PROVIDER}:") || trimmed == format!("{OPENAI_PROVIDER}:") {
+            in_provider = trimmed == target;
+            continue;
+        }
+        if in_provider && let Some(rest) = trimmed.strip_prefix("- id:") {
+            let raw = rest.trim();
+            let id = serde_json::from_str::<String>(raw).unwrap_or_else(|_| raw.to_owned());
+            if !id.is_empty() && !ids.iter().any(|kept| kept == &id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
+fn sync_with(
+    root: &Path,
+    wanted: Option<(&str, Header, &[String], &[String])>,
+) -> Result<(), String> {
+    let block = wanted.map(|(url, header, claude, openai)| provider(url, header, claude, openai));
     let (path, text) = file(root, block.is_some())?;
     let Some(merged) = merged(text.as_deref().unwrap_or(""), block.as_deref())
         .map_err(|why| format!("{} {why}", path.display()))?
@@ -153,23 +225,57 @@ fn write(path: &Path, text: &str) -> std::io::Result<()> {
     sent
 }
 
-/// The provider's lines, from column 0. The key is not among them: it is a command that
+/// The provider block lines, from column 0. The key is not among them: it is a command that
 /// prints [`KEY`] where the variable is set, in the process that reads it.
 ///
 /// A `bearer` key is the provider's `apiKey`, which omp sends as `Authorization: Bearer`. An
 /// `x-api-key` goes in that header alone: `auth: none` keeps omp from adding the bearer
 /// that it would send for an `apiKey`.
-fn provider(url: &str, header: Header) -> String {
+///
+/// For a mixed gateway serving both Anthropic and OpenAI models (such as CLIProxyAPI with
+/// `gpt-6.3-astra`), writes explicit partitioned model lists under `claude-gateway`
+/// (`anthropic-messages`) and `openai-gateway` (`openai-responses`) so OpenAI models are
+/// never advertised under the Anthropic protocol. For Claude-only gateways, keeps
+/// `discovery: openai-models-list` on `claude-gateway`.
+fn provider(url: &str, header: Header, claude_models: &[String], openai_models: &[String]) -> String {
     let reference = format!("\"!printenv {KEY}\"");
     let key = match header {
         Header::Bearer => format!("  apiKey: {reference}\n"),
         Header::XApiKey => format!("  auth: none\n  headers:\n    X-Api-Key: {reference}\n"),
     };
-    format!(
-        "{PROVIDER}:\n  baseUrl: {}\n  api: anthropic-messages\n{key}  discovery:\n    type: openai-models-list\n",
-        // A JSON string is a YAML double-quoted one.
-        serde_json::to_string(url).unwrap_or_default(),
-    )
+    let mut out = String::new();
+    if openai_models.is_empty() {
+        out.push_str(&format!(
+            "{PROVIDER}:\n  baseUrl: {}\n  api: anthropic-messages\n{key}  discovery:\n    type: openai-models-list\n",
+            // A JSON string is a YAML double-quoted one.
+            serde_json::to_string(url).unwrap_or_default(),
+        ));
+    } else {
+        if !claude_models.is_empty() {
+            out.push_str(&format!(
+                "{PROVIDER}:\n  baseUrl: {}\n  api: anthropic-messages\n{key}  models:\n",
+                serde_json::to_string(url).unwrap_or_default(),
+            ));
+            for id in claude_models {
+                out.push_str(&format!(
+                    "    - id: {}\n      reasoning: true\n      input: [text, image]\n      contextWindow: {CLAUDE_CONTEXT_WINDOW}\n      maxTokens: {CLAUDE_MAX_TOKENS}\n      thinking: {{ mode: anthropic-adaptive, efforts: [low, medium, high, xhigh, max], supportsDisplay: true }}\n",
+                    serde_json::to_string(id).unwrap_or_default(),
+                ));
+            }
+        }
+        let openai_url = format!("{url}/v1");
+        out.push_str(&format!(
+            "{OPENAI_PROVIDER}:\n  baseUrl: {}\n  api: openai-responses\n{key}  models:\n",
+            serde_json::to_string(&openai_url).unwrap_or_default(),
+        ));
+        for id in openai_models {
+            out.push_str(&format!(
+                "    - id: {}\n      reasoning: true\n      input: [text, image]\n      contextWindow: {OPENAI_CONTEXT_WINDOW}\n      maxTokens: {OPENAI_MAX_TOKENS}\n      thinking: {{ mode: effort, efforts: [low, medium, high, xhigh, max] }}\n",
+                serde_json::to_string(id).unwrap_or_default(),
+            ));
+        }
+    }
+    out
 }
 
 /// What the file is to become.
@@ -204,11 +310,16 @@ fn merged(text: &str, provider: Option<&str>) -> Result<Option<Merged>, String> 
     // What the person's own file says, as omp reads it.
     let own = crate::harness::yaml(&lines.concat())
         .ok_or("does not parse as YAML; Steery cannot add to it")?;
-    if own.get(PROVIDER).is_some() {
-        return Err(format!("has a key named {PROVIDER} of its own"));
-    }
-    if own.pointer(&format!("/providers/{PROVIDER}")).is_some() {
-        return Err(format!("has a provider named {PROVIDER} of its own"));
+    for name in [PROVIDER, OPENAI_PROVIDER] {
+        if name == OPENAI_PROVIDER && !provider.contains(&format!("{OPENAI_PROVIDER}:")) {
+            continue;
+        }
+        if own.get(name).is_some() {
+            return Err(format!("has a key named {name} of its own"));
+        }
+        if own.pointer(&format!("/providers/{name}")).is_some() {
+            return Err(format!("has a provider named {name} of its own"));
+        }
     }
     // The provider's lines `indent` columns in.
     let indented = |indent: usize| -> String {
@@ -264,7 +375,11 @@ fn merged(text: &str, provider: Option<&str>) -> Result<Option<Merged>, String> 
                 .unwrap_or_default()
         };
         let providers = keys(file, "/providers");
-        file.pointer(&format!("/providers/{PROVIDER}/baseUrl")).is_some()
+        let added = [PROVIDER, OPENAI_PROVIDER]
+            .into_iter()
+            .filter(|name| provider.contains(&format!("{name}:")))
+            .all(|name| file.pointer(&format!("/providers/{name}/baseUrl")).is_some());
+        added
             && keys(&own, "/providers").iter().all(|name| providers.contains(name))
             && keys(&own, "").iter().all(|key| file.get(key).is_some())
     };
@@ -287,7 +402,7 @@ mod tests {
     const URL_GIVEN: &str = "https://gw.example.com/anthropic";
 
     fn merge(text: &str, header: Header) -> String {
-        match merged(text, Some(&provider(URL_GIVEN, header))).unwrap() {
+        match merged(text, Some(&provider(URL_GIVEN, header, &[], &[]))).unwrap() {
             Some(Merged::Write(merged)) => merged,
             other => panic!("{other:?}"),
         }
@@ -348,7 +463,7 @@ mod tests {
             "{with}"
         );
         assert_eq!(
-            merged(&with, Some(&provider(URL_GIVEN, Header::Bearer))).unwrap(),
+            merged(&with, Some(&provider(URL_GIVEN, Header::Bearer, &[], &[]))).unwrap(),
             None,
             "a second sync changes nothing"
         );
@@ -396,7 +511,7 @@ mod tests {
             format!("{BEGIN}\nproviders:\n").as_str(),
         ] {
             assert!(
-                merged(text, Some(&provider(URL_GIVEN, Header::Bearer))).is_err(),
+                merged(text, Some(&provider(URL_GIVEN, Header::Bearer, &[], &[]))).is_err(),
                 "{text}"
             );
         }
@@ -408,7 +523,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!("omp-gateway-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        sync_with(&root, Some((URL_GIVEN, Header::Bearer))).unwrap();
+        sync_with(&root, Some((URL_GIVEN, Header::Bearer, &[], &[]))).unwrap();
         let path = root.join("models.yml");
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -423,9 +538,41 @@ mod tests {
         assert!(!path.exists());
         // Only `models.json` stands: omp would not read the file that a sync made.
         std::fs::write(root.join("models.json"), "{}").unwrap();
-        assert!(sync_with(&root, Some((URL_GIVEN, Header::Bearer))).is_err());
+        assert!(sync_with(&root, Some((URL_GIVEN, Header::Bearer, &[], &[]))).is_err());
         assert!(!path.exists());
         assert!(sync_with(&root, None).is_ok());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Mixed Claude + OpenAI gateways (such as CLIProxyAPI serving `gpt-6.3-astra`) write
+    /// explicit partitioned lists under `claude-gateway` and `openai-gateway` inside Steery's
+    /// managed block so OpenAI models never leak onto `anthropic-messages`, and remove both
+    /// cleanly when the variables are unset.
+    #[test]
+    fn mixed_gateway_writes_and_removes_openai_responses_provider() {
+        let claude = vec!["claude-opus-5-5".to_owned()];
+        let openai = vec!["gpt-6.3-astra".to_owned(), "gpt-6.2-sol".to_owned()];
+        let Merged::Write(with) =
+            merged("", Some(&provider(URL_GIVEN, Header::Bearer, &claude, &openai)))
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("expected write");
+        };
+        assert!(with.contains("claude-gateway:"), "{with}");
+        assert!(with.contains("- id: \"claude-opus-5-5\""), "{with}");
+        assert!(!with.contains("openai-models-list"), "{with}");
+        assert!(with.contains("openai-gateway:"), "{with}");
+        assert!(with.contains("api: openai-responses"), "{with}");
+        assert!(
+            with.contains(&format!("baseUrl: \"{URL_GIVEN}/v1\"")),
+            "{with}"
+        );
+        assert!(with.contains("- id: \"gpt-6.3-astra\""), "{with}");
+        assert!(
+            with.contains("efforts: [low, medium, high, xhigh, max]"),
+            "{with}"
+        );
+        assert_eq!(merged(&with, None).unwrap(), Some(Merged::Remove));
     }
 }
