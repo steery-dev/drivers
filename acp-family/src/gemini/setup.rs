@@ -333,14 +333,7 @@ mod tests {
             ask: Vec::new(),
             track_external: true,
         };
-        let planned = found(
-            gemini.clone(),
-            &root,
-            &steery_config,
-            setup,
-            steery_sdk::TRACK_EXTERNAL,
-        )
-        .await;
+        let planned = found(gemini.clone(), &root, &steery_config, setup, steery_sdk::TRACK_EXTERNAL).await;
         let found_info = planned.found.unwrap();
         assert_eq!(
             (found_info.release.as_str(), found_info.root.as_path()),

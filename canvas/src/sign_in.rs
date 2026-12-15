@@ -20,8 +20,8 @@ use std::path::Path;
 
 use steery_driver_common::login::Waiting;
 use steery_driver_common::{anthropic, claude, gateway};
-use steery_sdk::Error;
 use steery_sdk::wire::harness::{Field, Give, Given, Need, NeedLink, Way};
+use steery_sdk::Error;
 
 use crate::access::{GOOGLE_KEYS, Google};
 use crate::gemini::Checked;
@@ -63,9 +63,7 @@ pub fn need(line: Option<String>, claude: bool) -> Need {
         title: "Sign the canvas in to Claude or Gemini?".into(),
         line: line
             .filter(|line| !line.trim().is_empty())
-            .unwrap_or_else(|| {
-                "The canvas is not signed in to Claude or Gemini on this host.".into()
-            }),
+            .unwrap_or_else(|| "The canvas is not signed in to Claude or Gemini on this host.".into()),
         ways,
     }
 }
@@ -162,11 +160,7 @@ impl SignIns {
                     true => &[claude::BASE_URL, claude::AUTH_TOKEN],
                     false => &[],
                 };
-                anthropic::give(
-                    &give.values,
-                    "The canvas uses your Anthropic API key",
-                    outranked,
-                )?
+                anthropic::give(&give.values, "The canvas uses your Anthropic API key", outranked)?
             }
             gateway::WAY => {
                 self.0.end();
@@ -179,12 +173,8 @@ impl SignIns {
             }
             claude::PLAN_WAY => {
                 self.0.end();
-                let binary = crate::home::claude(home).ok_or_else(|| {
-                    Error::refused(
-                        steery_sdk::refusal::Word::NoBinary,
-                        "Claude Code is not installed here",
-                    )
-                })?;
+                let binary = crate::home::claude(home)
+                    .ok_or_else(|| Error::refused(steery_sdk::refusal::Word::NoBinary, "Claude Code is not installed here"))?;
                 claude::start(&binary, &self.0).await?
             }
             claude::PLAN_RETURN => {

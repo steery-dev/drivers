@@ -282,23 +282,17 @@ impl Driver {
 /// The vendor that Antigravity's model id `model` names: `gemini-*` Google's, `claude-*`
 /// Anthropic's, `gpt-*` OpenAI's.
 fn vendor(model: &str) -> Option<&'static str> {
-    [
-        ("gemini-", "google"),
-        ("claude-", "anthropic"),
-        ("gpt-", "openai"),
-    ]
-    .into_iter()
-    .find(|(prefix, _)| model.starts_with(prefix))
-    .map(|(_, vendor)| vendor)
+    [("gemini-", "google"), ("claude-", "anthropic"), ("gpt-", "openai")]
+        .into_iter()
+        .find(|(prefix, _)| model.starts_with(prefix))
+        .map(|(_, vendor)| vendor)
 }
 
 impl Program for Driver {
     /// 4 to 14; 20 (`track_external`), 21 (taste), 22 (`quota`); 23 and 24, whose models
     /// run themselves and say their road; 25 (OSC 7501 statuses); 26 (`bare.tools`); 27 (`capacity`).
     fn protocols(&self) -> &[u32] {
-        &[
-            4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 20, 21, 22, 23, 24, 25, 26, 27,
-        ]
+        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 20, 21, 22, 23, 24, 25, 26, 27]
     }
 
     fn initialize(
@@ -344,10 +338,7 @@ impl Program for Driver {
             method::SESSIONS_READ => result(self.store()?.read(steery_sdk::params(params)?)?),
             method::SESSIONS_FOLD => {
                 let _: harness::Fold = steery_sdk::params(params)?;
-                Err(Error::refused(
-                    steery_sdk::refusal::Word::SelectionUnsupported,
-                    "Antigravity CLI has no plugin door that sends its records",
-                ))
+                Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "Antigravity CLI has no plugin door that sends its records"))
             }
             method::SETUP_PLAN => {
                 let place = self.place()?;
@@ -414,11 +405,8 @@ impl Program for Driver {
             ),
             method::PICK => {
                 let _: harness::Pick = steery_sdk::params(params)?;
-                Err(Error::refused(
-                    steery_sdk::refusal::Word::SelectionUnsupported,
-                    "an Antigravity window runs the model its person picked in it; its server \
-                 takes a model only together with words",
-                ))
+                Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "an Antigravity window runs the model its person picked in it; its server \
+                 takes a model only together with words"))
             }
             method::IDLE => result(drive::idle(self.place()?, &steery_sdk::params(params)?)),
             method::START => {

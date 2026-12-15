@@ -209,10 +209,7 @@ async fn hook_read_uses_disk_model_cache_without_spawning_agy() {
         .collect();
     assert_eq!(
         roads,
-        [
-            ("gemini-4-neon", "maker"),
-            ("claude-opus-5-5", "third_party")
-        ]
+        [("gemini-4-neon", "maker"), ("claude-opus-5-5", "third_party")]
     );
 
     let _ = std::fs::remove_dir_all(&dir);

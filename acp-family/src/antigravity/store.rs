@@ -33,11 +33,11 @@ use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use serde_json::Value;
 use steery_driver_common::quiet::Stamp;
-use steery_sdk::Error;
 use steery_sdk::wire::harness::{
     Event, Events, Execution, Failure, List, Listed, Locate, Located, Read, Sample, Session,
     SubAgent, TurnState,
 };
+use steery_sdk::Error;
 
 use super::events;
 
@@ -547,9 +547,7 @@ impl Store {
     /// than opening a fresh SQLite connection on every `terminal` call.
     pub(super) fn folder(&self, id: &str) -> Result<Option<PathBuf>, Error> {
         let index = self.try_index().map_err(|error| {
-            steery_driver_common::outcome::unclassified(format!(
-                "cannot read Antigravity's {DATABASE}: {error}"
-            ))
+            steery_driver_common::outcome::unclassified(format!("cannot read Antigravity's {DATABASE}: {error}"))
         })?;
         Ok(index.rows.get(id).and_then(|row| row.cwd.clone()))
     }
@@ -1268,10 +1266,7 @@ fn sqlite_millis(at: &str) -> Option<u64> {
 }
 
 fn not_found(id: &str) -> Error {
-    Error::refused(
-        steery_sdk::refusal::Word::Gone,
-        format!("Antigravity keeps no conversation `{id}` that a person typed into or drove here"),
-    )
+    Error::refused(steery_sdk::refusal::Word::Gone, format!("Antigravity keeps no conversation `{id}` that a person typed into or drove here"))
 }
 
 /// Mark the conversation `id` as one a turn this driver ran opened ([`DRIVEN`]).

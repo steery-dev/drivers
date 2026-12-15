@@ -170,12 +170,7 @@ mod tests {
             label("gemini-4-neon", "gemini-4-hydrogen"),
             "gemini-4-neon (gemini-4-hydrogen sketches)"
         );
-        assert_eq!(
-            label("claude-sonnet-5-5", "claude-haiku-5-5")
-                .chars()
-                .count(),
-            45
-        );
+        assert_eq!(label("claude-sonnet-5-5", "claude-haiku-5-5").chars().count(), 45);
         let long = "gemini-4-neon-with-a-very-long-name-that-cannot-fit-in-a-label-at-all";
         assert!(label(long, "gemini-4-hydrogen").chars().count() <= LABEL);
     }

@@ -685,9 +685,9 @@ impl Conn {
                 }
                 _ => None,
             },
-            Ok(Message::Close(closed)) => {
-                Some(Served::Closed(closed.map_or(1005, |c| u16::from(c.code))))
-            }
+            Ok(Message::Close(closed)) => Some(Served::Closed(
+                closed.map_or(1005, |c| u16::from(c.code)),
+            )),
             Ok(_) => None,
             Err(tungstenite::Error::Io(e))
                 if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>

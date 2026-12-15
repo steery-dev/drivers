@@ -771,30 +771,29 @@ impl<'h, H: Host> Copy<'h, H> {
             return Ok(());
         };
         let label = self.host.harness().label();
-        let (failed, error, stop) =
-            match (answer.get("error"), answer.pointer("/result/stopReason")) {
-                (Some(error), _) => (true, Some(said(error)), LiveStop::Error),
-                (None, Some(Value::String(reason))) if reason == "end_turn" => {
-                    match turn.answering.failure() {
-                        Some(line) => (true, Some(line.to_owned()), LiveStop::Error),
-                        None => (false, None, LiveStop::Stop),
-                    }
+        let (failed, error, stop) = match (answer.get("error"), answer.pointer("/result/stopReason")) {
+            (Some(error), _) => (true, Some(said(error)), LiveStop::Error),
+            (None, Some(Value::String(reason))) if reason == "end_turn" => {
+                match turn.answering.failure() {
+                    Some(line) => (true, Some(line.to_owned()), LiveStop::Error),
+                    None => (false, None, LiveStop::Stop),
                 }
-                (None, Some(Value::String(reason))) if reason == "max_tokens" => {
-                    (false, None, LiveStop::Length)
-                }
-                (None, Some(Value::String(reason))) if reason == "cancelled" => {
-                    (false, None, LiveStop::Aborted)
-                }
-                (None, reason) => (
-                    true,
-                    Some(format!(
-                        "{label} stopped the turn: {}",
-                        reason.and_then(Value::as_str).unwrap_or("no reason")
-                    )),
-                    LiveStop::Error,
-                ),
-            };
+            }
+            (None, Some(Value::String(reason))) if reason == "max_tokens" => {
+                (false, None, LiveStop::Length)
+            }
+            (None, Some(Value::String(reason))) if reason == "cancelled" => {
+                (false, None, LiveStop::Aborted)
+            }
+            (None, reason) => (
+                true,
+                Some(format!(
+                    "{label} stopped the turn: {}",
+                    reason.and_then(Value::as_str).unwrap_or("no reason")
+                )),
+                LiveStop::Error,
+            ),
+        };
         let now_ms = super::drive::now();
         if self.streams_live()
             && let Some(frame) = turn.live.finish(stop, now_ms, std::time::Instant::now())

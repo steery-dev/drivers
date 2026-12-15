@@ -106,9 +106,7 @@ impl Program for Canvas {
     /// 4 to 19 (up to `call_ended`'s `error`); 23 and 24, whose plotter model runs itself and
     /// says no road; 25 (OSC 7501 statuses); 26 (`bare.tools`); 27 (`capacity`).
     fn protocols(&self) -> &[u32] {
-        &[
-            4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 23, 24, 25, 26, 27,
-        ]
+        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 23, 24, 25, 26, 27]
     }
 
     fn initialize(
@@ -157,22 +155,19 @@ impl Program for Canvas {
                         .await?,
                 )
             }
-            method::SESSIONS_LIST => result(steery_driver_common::wire::sanitize_listed(
-                sessions::list(&self.root()?, steery_sdk::params(params)?),
-            )),
-            method::SESSIONS_LOCATE => result(steery_driver_common::wire::sanitize_located(
-                sessions::locate(&self.root()?, steery_sdk::params(params)?)?,
-            )),
+            method::SESSIONS_LIST => {
+                result(steery_driver_common::wire::sanitize_listed(sessions::list(&self.root()?, steery_sdk::params(params)?)))
+            }
+            method::SESSIONS_LOCATE => {
+                result(steery_driver_common::wire::sanitize_located(sessions::locate(&self.root()?, steery_sdk::params(params)?)?))
+            }
             method::SESSIONS_READ => {
                 result(sessions::read(&self.root()?, steery_sdk::params(params)?)?)
             }
             method::SESSIONS_FOLD => {
                 result(sessions::fold(&self.root()?, steery_sdk::params(params)?)?)
             }
-            method::MCP_LIST => Err(Error::refused(
-                steery_sdk::refusal::Word::SelectionUnsupported,
-                "the canvas has no MCP client",
-            )),
+            method::MCP_LIST => Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "the canvas has no MCP client")),
             method::MODELS if !steery_driver_common::program::capacity(self.protocol()?) => {
                 result(models::models().await)
             }
@@ -206,9 +201,10 @@ impl Program for Canvas {
             method::RECEIPT_FIND => {
                 result(sessions::find(&self.root()?, steery_sdk::params(params)?)?)
             }
-            method::TERMINAL => {
-                result(drive::terminal(&self.root()?, steery_sdk::params(params)?)?)
-            }
+            method::TERMINAL => result(drive::terminal(
+                &self.root()?,
+                steery_sdk::params(params)?,
+            )?),
             _ => Err(Error::Unknown),
         }
     }

@@ -20,9 +20,9 @@ use serde_json::Value;
 use steery_driver_common::access::{CODE_ASSIST, Endpoint, GEMINI_API};
 use steery_driver_common::program::{PROBE, helper};
 use steery_driver_common::reach::Proxies;
-use steery_sdk::Error;
 use steery_sdk::wire::capacity::Reach;
 use steery_sdk::wire::harness::{Access, Model, Models};
+use steery_sdk::Error;
 
 use super::mcp::{last, settings, system};
 
@@ -59,17 +59,12 @@ struct Setup {
 
 /// [`list`] in `root`, as `setup` says.
 async fn listed(root: &Path, setup: Setup) -> Result<Models, Error> {
-    let binary = super::binary().ok_or_else(|| {
-        Error::refused(
-            steery_sdk::refusal::Word::NoBinary,
-            "gemini is not installed here",
-        )
-    })?;
+    let binary = super::binary()
+        .ok_or_else(|| Error::refused(steery_sdk::refusal::Word::NoBinary, "gemini is not installed here"))?;
     let out = printed(&binary, root)
         .await
         .map_err(|why| steery_driver_common::outcome::unclassified(why))?;
-    let mut models =
-        models(&out).map_err(|why| steery_driver_common::outcome::unclassified(why))?;
+    let mut models = models(&out).map_err(|why| steery_driver_common::outcome::unclassified(why))?;
     // The model the settings name is Gemini's default; else the first it lists, `auto`.
     if let Some(chosen) = setup.chosen
         && let Some(at) = models.iter().position(|model| model.model == chosen)
@@ -299,12 +294,7 @@ struct UserEnv {
 /// only the user's own file counts here; a folder with a `.env` of its own reads its own.
 fn user_env(home: &Path, trust: Option<bool>) -> UserEnv {
     let read = |path: &Path| -> Option<std::collections::BTreeMap<String, String>> {
-        Some(
-            dotenvy::from_path_iter(path)
-                .ok()?
-                .filter_map(Result::ok)
-                .collect(),
-        )
+        Some(dotenvy::from_path_iter(path).ok()?.filter_map(Result::ok).collect())
     };
     let trusted = || {
         [home.join(".gemini/.env"), home.join(".env")]
@@ -430,10 +420,7 @@ mod tests {
         assert_eq!(
             road(
                 Some("vertex-ai"),
-                &[(
-                    "GOOGLE_VERTEX_BASE_URL",
-                    "https://us-aiplatform.googleapis.com"
-                )]
+                &[("GOOGLE_VERTEX_BASE_URL", "https://us-aiplatform.googleapis.com")]
             ),
             "maker"
         );
@@ -462,20 +449,14 @@ mod tests {
                 .collect();
             (road(None, &vars), user.unsure)
         };
-        assert_eq!(
-            from_file(Some(true)),
-            (Value::from("third_party"), Vec::new())
-        );
+        assert_eq!(from_file(Some(true)), (Value::from("third_party"), Vec::new()));
         assert_eq!(from_file(Some(false)), (Value::from("maker"), Vec::new()));
         assert_eq!(
             from_file(None),
             (Value::from("maker"), vec!["GOOGLE_GEMINI_BASE_URL"])
         );
         std::fs::remove_file(home.join(".gemini/.env")).unwrap();
-        assert_eq!(
-            from_file(Some(true)),
-            (Value::from("configured"), Vec::new())
-        );
+        assert_eq!(from_file(Some(true)), (Value::from("configured"), Vec::new()));
         std::fs::remove_dir_all(&home).unwrap();
     }
 }

@@ -15,8 +15,8 @@
 use std::path::{Path, PathBuf};
 
 use steery_driver_common::program::{PROBE, helper};
-use steery_sdk::Error;
 use steery_sdk::wire::harness::{Access, Model, Models};
+use steery_sdk::Error;
 
 use crate::listing;
 
@@ -74,15 +74,9 @@ pub(super) fn endpoint(root: &Path) -> Option<steery_driver_common::access::Endp
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => return None,
     };
-    let var = |name: &str| {
-        std::env::var(name)
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-    };
+    let var = |name: &str| std::env::var(name).ok().filter(|value| !value.trim().is_empty());
     match provider.as_deref() {
-        Some("gemini") => {
-            endpoint(&var("GOOGLE_GEMINI_BASE_URL").unwrap_or_else(|| GEMINI_API.to_owned()))
-        }
+        Some("gemini") => endpoint(&var("GOOGLE_GEMINI_BASE_URL").unwrap_or_else(|| GEMINI_API.to_owned())),
         _ if var("AGY_ADC_AUTH").is_some() => None,
         _ => endpoint(CODE_ASSIST),
     }
@@ -97,12 +91,8 @@ const SIGNED_OUT: [&str; 2] = ["Please sign in", "environment variable is not se
 /// listed nothing. Antigravity is Google's service: the maker's own road for a model Google
 /// made, another company's for the rest (Claude, GPT-OSS).
 pub async fn list(home: &Path, root: &Path) -> Result<Models, Error> {
-    let binary = super::binary(home).ok_or_else(|| {
-        Error::refused(
-            steery_sdk::refusal::Word::NoBinary,
-            "agy is not installed here",
-        )
-    })?;
+    let binary = super::binary(home)
+        .ok_or_else(|| Error::refused(steery_sdk::refusal::Word::NoBinary, "agy is not installed here"))?;
     let watch = vec![root.join("settings.json")];
     if !signed_in(&binary, home)
         .await
@@ -126,9 +116,7 @@ pub async fn list(home: &Path, root: &Path) -> Result<Models, Error> {
     .await?;
     if let Some(error) = opened.answer.get("error") {
         let said = error["message"].as_str().unwrap_or("refused");
-        return Err(steery_driver_common::outcome::failed(format!(
-            "`agy acp` opened no session: {said}"
-        )));
+        return Err(steery_driver_common::outcome::failed(format!("`agy acp` opened no session: {said}")));
     }
     let mut models = opened.models(super::drive::THINKING);
     for model in &mut models {
@@ -140,9 +128,7 @@ pub async fn list(home: &Path, root: &Path) -> Result<Models, Error> {
         );
     }
     if models.is_empty() {
-        return Err(steery_driver_common::outcome::unclassified(
-            "`agy acp` listed no models",
-        ));
+        return Err(steery_driver_common::outcome::unclassified("`agy acp` listed no models"));
     }
     Ok(Models {
         models,

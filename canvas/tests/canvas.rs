@@ -42,10 +42,7 @@ fn environment(home: &Path, claude: &[(String, String)]) -> Vec<(String, String)
     let mut environment = vec![
         ("HOME".into(), home.display().to_string()),
         ("PATH".into(), "/usr/bin:/bin".into()),
-        (
-            "CANVAS_HOME".into(),
-            canvas_home(home).display().to_string(),
-        ),
+        ("CANVAS_HOME".into(), canvas_home(home).display().to_string()),
     ];
     environment.extend(claude.iter().cloned());
     environment
@@ -54,11 +51,7 @@ fn environment(home: &Path, claude: &[(String, String)]) -> Vec<(String, String)
 /// The driver, in [`environment`], initialized.
 async fn start(home: &Path, claude: &[(String, String)]) -> Client {
     let mut argv = vec!["-i".to_owned()];
-    argv.extend(
-        environment(home, claude)
-            .into_iter()
-            .map(|(k, v)| format!("{k}={v}")),
-    );
+    argv.extend(environment(home, claude).into_iter().map(|(k, v)| format!("{k}={v}")));
     argv.push(env!("CARGO_BIN_EXE_steery-driver-canvas").into());
     let client = Client::spawn(Path::new("/usr/bin/env"), &argv, None)
         .await
@@ -125,29 +118,15 @@ async fn canvas_lists_reads_and_holds_its_sessions() {
     assert_eq!(sessions[0]["title"], "Sketch the login flow");
     assert_eq!(sessions[0]["cwd"], "/tmp/canvas-project");
 
-    let read = call(
-        &driver,
-        method::SESSIONS_READ,
-        json!({"external_id": FIXTURE}),
-    )
-    .await
-    .unwrap();
+    let read = call(&driver, method::SESSIONS_READ, json!({"external_id": FIXTURE}))
+        .await
+        .unwrap();
     assert_eq!(read["whole"], true);
     assert_eq!(
         kinds(&read),
         [
-            "turn_began",
-            "words",
-            "words",
-            "tokens",
-            "words",
-            "words",
-            "model",
-            "tokens",
-            "turn_ended",
-            "turn_began",
-            "words",
-            "turn_ended"
+            "turn_began", "words", "words", "tokens", "words", "words", "model", "tokens",
+            "turn_ended", "turn_began", "words", "turn_ended"
         ],
         "{read}"
     );
@@ -163,23 +142,14 @@ async fn canvas_lists_reads_and_holds_its_sessions() {
     );
     assert_eq!(of_type(&read, "model")[0]["model"], "claude-sonnet-5-5");
     let tokens = of_type(&read, "tokens");
-    assert_eq!(
-        (&tokens[1]["input"], &tokens[1]["cached"]),
-        (&json!(1800), &json!(1200))
-    );
-    assert_eq!(
-        tokens[1]["response"],
-        "019ac4a0-1000-7000-8000-000000000a08"
-    );
+    assert_eq!((&tokens[1]["input"], &tokens[1]["cached"]), (&json!(1800), &json!(1200)));
+    assert_eq!(tokens[1]["response"], "019ac4a0-1000-7000-8000-000000000a08");
     let ended = of_type(&read, "turn_ended");
     assert_eq!(ended[0]["state"], "finished");
     assert_eq!(ended[0]["turn"], "019ac4a0-1000-7000-8000-0000000000t1");
     assert_eq!(ended[1]["failure"]["kind"], "rate_limit");
     assert_eq!(ended[1]["failure"]["service"], true);
-    assert_eq!(
-        ended[1]["failure"]["line"],
-        "Claude's usage limit is reached until 15:00"
-    );
+    assert_eq!(ended[1]["failure"]["line"], "Claude's usage limit is reached until 15:00");
     assert_eq!(read["after"], "019ac4a0-1000-7000-8000-000000000a0c");
 
     let records: Vec<Value> = std::fs::read_to_string(fixture())
@@ -210,11 +180,7 @@ async fn canvas_lists_reads_and_holds_its_sessions() {
     assert_eq!(second["consumed"], 7);
     let mut folded = first["events"].as_array().unwrap().clone();
     folded.extend(second["events"].as_array().unwrap().iter().cloned());
-    assert_eq!(
-        json!(folded),
-        read["events"],
-        "a fold gives what a read gives"
-    );
+    assert_eq!(json!(folded), read["events"], "a fold gives what a read gives");
     let after_fold = call(
         &driver,
         method::SESSIONS_READ,
@@ -243,11 +209,7 @@ async fn canvas_lists_reads_and_holds_its_sessions() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        kinds(&read_on),
-        ["turn_began"],
-        "a read goes on from a fold"
-    );
+    assert_eq!(kinds(&read_on), ["turn_began"], "a read goes on from a fold");
     let appended = call(
         &driver,
         method::SESSIONS_READ,
@@ -256,19 +218,12 @@ async fn canvas_lists_reads_and_holds_its_sessions() {
     .await
     .unwrap();
     assert_eq!(appended["reset"], false);
-    assert_eq!(
-        kinds(&appended),
-        ["turn_began"],
-        "a half-written record waits"
-    );
+    assert_eq!(kinds(&appended), ["turn_began"], "a half-written record waits");
 
     let held = call(&driver, method::HELD, json!({"external_id": FIXTURE}))
         .await
         .unwrap();
-    assert!(
-        held["nobody"]["proof"].as_str().unwrap().contains("absent"),
-        "{held}"
-    );
+    assert!(held["nobody"]["proof"].as_str().unwrap().contains("absent"), "{held}");
     let idle = call(&driver, method::IDLE, json!({"external_id": FIXTURE}))
         .await
         .unwrap();
@@ -286,12 +241,7 @@ async fn canvas_lists_reads_and_holds_its_sessions() {
         .unwrap();
     assert_eq!(idle["sample"]["state"], "running", "{idle}");
 
-    let gone = call(
-        &driver,
-        method::SESSIONS_READ,
-        json!({"external_id": "nope"}),
-    )
-    .await;
+    let gone = call(&driver, method::SESSIONS_READ, json!({"external_id": "nope"})).await;
     assert!(
         matches!(&gone, Err(CallError::Refused(outcome)) if outcome.word == Word::Gone),
         "{gone:?}"
@@ -339,13 +289,8 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
     let setup = json!({"mcp_url": "http://127.0.0.1:7777/mcp", "skill": "",
         "hook": "steery hook canvas", "door": "ws://127.0.0.1:7777/door", "release": "7.0.0",
         "timeout": 120});
-    let plan = call(&driver, method::SETUP_PLAN, setup.clone())
-        .await
-        .unwrap();
-    assert_eq!(
-        plan["found"]["binary"],
-        env!("CARGO_BIN_EXE_steery-driver-canvas")
-    );
+    let plan = call(&driver, method::SETUP_PLAN, setup.clone()).await.unwrap();
+    assert_eq!(plan["found"]["binary"], env!("CARGO_BIN_EXE_steery-driver-canvas"));
     assert!(plan["install"].is_null(), "{plan}");
     assert!(plan["needs"].is_null(), "signed in, so no need: {plan}");
     assert_eq!(
@@ -372,14 +317,8 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
     let argv: Vec<String> = serde_json::from_value(launch["argv"].clone()).unwrap();
     assert_eq!(
         argv,
-        [
-            env!("CARGO_BIN_EXE_steery-driver-canvas").to_owned(),
-            "turn".into(),
-            "--session".into(),
-            key.into(),
-            "--cwd".into(),
-            cwd.display().to_string()
-        ]
+        [env!("CARGO_BIN_EXE_steery-driver-canvas").to_owned(), "turn".into(),
+            "--session".into(), key.into(), "--cwd".into(), cwd.display().to_string()]
     );
 
     // 1. Settled utterance runs single-pass Sonnet plotter only (`<turn>/plotter`).
@@ -389,12 +328,7 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
     assert_eq!(id, key);
     let voices: Vec<(&str, &str)> = said
         .iter()
-        .filter_map(|line| {
-            Some((
-                line["line"]["voice"].as_str()?,
-                line["line"]["text"].as_str()?,
-            ))
-        })
+        .filter_map(|line| Some((line["line"]["voice"].as_str()?, line["line"]["text"].as_str()?)))
         .collect();
     assert_eq!(
         voices,
@@ -412,31 +346,16 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
     assert_eq!(shapes, ["named", "line", "line", "line", "tokens", "ended"]);
     let tokens: Vec<&Value> = said.iter().filter_map(|line| line.get("tokens")).collect();
     assert_eq!(
-        (
-            &tokens[0]["voice"],
-            &tokens[0]["model"],
-            &tokens[0]["in"],
-            &tokens[0]["cached"],
-            &tokens[0]["out"]
-        ),
-        (
-            &json!("plotter"),
-            &json!("claude-sonnet-5-5"),
-            &json!(900),
-            &json!(600),
-            &json!(30)
-        )
+        (&tokens[0]["voice"], &tokens[0]["model"], &tokens[0]["in"], &tokens[0]["cached"],
+            &tokens[0]["out"]),
+        (&json!("plotter"), &json!("claude-sonnet-5-5"), &json!(900), &json!(600), &json!(30))
     );
     let ended = &said.last().unwrap()["ended"];
     assert_eq!(ended["state"], "finished", "{said:?}");
     assert!(ended.get("failure").is_none(), "{ended}");
 
     let asked = mock.asked();
-    assert_eq!(
-        asked.len(),
-        1,
-        "settled turn makes one Sonnet call: {asked:?}"
-    );
+    assert_eq!(asked.len(), 1, "settled turn makes one Sonnet call: {asked:?}");
     assert_eq!(asked[0]["model"], "claude-sonnet-5-5");
     assert_eq!(
         asked[0]["messages"][0]["content"],
@@ -451,22 +370,10 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    let record_kinds: Vec<&str> = records
-        .iter()
-        .map(|r| r["kind"].as_str().unwrap())
-        .collect();
+    let record_kinds: Vec<&str> = records.iter().map(|r| r["kind"].as_str().unwrap()).collect();
     assert_eq!(
         record_kinds,
-        [
-            "session",
-            "turn_began",
-            "words",
-            "line",
-            "line",
-            "line",
-            "tokens",
-            "turn_ended"
-        ]
+        ["session", "turn_began", "words", "line", "line", "line", "tokens", "turn_ended"]
     );
     assert_eq!(records[0]["title"], "Sketch the login flow");
     assert_eq!(records[0]["cwd"], json!(cwd));
@@ -480,11 +387,7 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
             assert_eq!(&record[key], value, "{key} of {line} and {record}");
         }
     }
-    assert!(
-        !canvas_home(&home)
-            .join(format!("sessions/{id}.pid"))
-            .exists()
-    );
+    assert!(!canvas_home(&home).join(format!("sessions/{id}.pid")).exists());
 
     let located = call(&driver, method::SESSIONS_LOCATE, json!({"external_id": id}))
         .await
@@ -533,9 +436,7 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
         .await
         .unwrap();
     let find = json!({"external_id": id, "mark": mark["mark"], "delivery": "d42"});
-    let before = call(&driver, method::RECEIPT_FIND, find.clone())
-        .await
-        .unwrap();
+    let before = call(&driver, method::RECEIPT_FIND, find.clone()).await.unwrap();
     assert_eq!(before["found"], false);
     let launch = call(
         &driver,
@@ -546,23 +447,14 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
     .await
     .unwrap();
     let argv: Vec<String> = serde_json::from_value(launch["argv"].clone()).unwrap();
-    assert!(
-        argv.windows(2)
-            .any(|pair| pair == ["--session", id.as_str()]),
-        "{argv:?}"
-    );
+    assert!(argv.windows(2).any(|pair| pair == ["--session", id.as_str()]), "{argv:?}");
     let (again, ok) = run(&home, &launch, &signed, "Again.\n\nsteery-delivery:d42");
     assert!(ok, "{again:?}");
     assert_eq!(again[0]["named"], id.as_str());
     let after = call(&driver, method::RECEIPT_FIND, find).await.unwrap();
     assert_eq!(after["found"], true);
-    let held = call(&driver, method::HELD, json!({"external_id": id}))
-        .await
-        .unwrap();
-    assert!(
-        held["nobody"].is_object(),
-        "the turn removed its .pid: {held}"
-    );
+    let held = call(&driver, method::HELD, json!({"external_id": id})).await.unwrap();
+    assert!(held["nobody"].is_object(), "the turn removed its .pid: {held}");
 
     let refused = mock.environment("bad");
     let (failed, ok) = run(&home, &launch, &refused, "Once more");
@@ -590,10 +482,7 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
     assert_eq!(read["ended"]["outcome"]["layer"], "harness", "{read}");
     assert_eq!(
         read["ended"]["outcome"]["evidence"]["line"],
-        format!(
-            "Your Claude gateway at {} answered HTTP 401: invalid x-api-key.",
-            mock.base
-        ),
+        format!("Your Claude gateway at {} answered HTTP 401: invalid x-api-key.", mock.base),
         "{read}"
     );
     let read = call(&driver, method::SESSIONS_READ, json!({"external_id": id}))
@@ -603,18 +492,13 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
     assert_eq!(last["failure"]["kind"], "sign_in", "{read}");
 
     let signed_out = start(&home, &refused).await;
-    let capacity = call(&signed_out, method::CAPACITY, json!({}))
-        .await
-        .unwrap();
+    let capacity = call(&signed_out, method::CAPACITY, json!({})).await.unwrap();
     assert_eq!(capacity["identities"][0]["signed_in"], "no", "{capacity}");
     let plan = call(&signed_out, method::SETUP_PLAN, setup).await.unwrap();
     let need = &plan["needs"][0];
     assert_eq!(
         need["line"],
-        format!(
-            "Your Claude gateway at {} refused the key (HTTP 401): invalid x-api-key.",
-            mock.base
-        )
+        format!("Your Claude gateway at {} refused the key (HTTP 401): invalid x-api-key.", mock.base)
     );
     let ways: Vec<&str> = need["ways"]
         .as_array()
@@ -652,19 +536,12 @@ async fn canvas_draws_a_turn_on_gemini_with_a_google_key() {
     std::fs::create_dir_all(&cwd).unwrap();
 
     let capacity = call(&driver, method::CAPACITY, json!({})).await.unwrap();
-    assert_eq!(
-        capacity["models"].as_array().unwrap().len(),
-        1,
-        "{capacity}"
-    );
+    assert_eq!(capacity["models"].as_array().unwrap().len(), 1, "{capacity}");
     let listed = &capacity["models"][0];
     assert_eq!(listed["model"], "gemini-4-neon", "{capacity}");
     assert_eq!(listed["vendor"], "google");
     assert_eq!(listed["vendor_model"], "gemini-4-neon");
-    assert_eq!(
-        listed["label"],
-        "gemini-4-neon (gemini-4-hydrogen sketches)"
-    );
+    assert_eq!(listed["label"], "gemini-4-neon (gemini-4-hydrogen sketches)");
     assert_eq!(capacity["identities"][0]["vendor"], "google", "{capacity}");
     assert_eq!(capacity["identities"][0]["signed_in"], "yes", "{capacity}");
 
@@ -686,12 +563,7 @@ async fn canvas_draws_a_turn_on_gemini_with_a_google_key() {
     let id = said[0]["named"].as_str().unwrap().to_owned();
     let voices: Vec<(&str, &str)> = said
         .iter()
-        .filter_map(|line| {
-            Some((
-                line["line"]["voice"].as_str()?,
-                line["line"]["text"].as_str()?,
-            ))
-        })
+        .filter_map(|line| Some((line["line"]["voice"].as_str()?, line["line"]["text"].as_str()?)))
         .collect();
     assert_eq!(
         voices,
@@ -709,26 +581,10 @@ async fn canvas_draws_a_turn_on_gemini_with_a_google_key() {
     assert_eq!(shapes, ["named", "line", "line", "line", "tokens", "ended"]);
     let tokens = said.iter().find_map(|line| line.get("tokens")).unwrap();
     assert_eq!(
-        (
-            &tokens["voice"],
-            &tokens["model"],
-            &tokens["in"],
-            &tokens["cached"],
-            &tokens["out"]
-        ),
-        (
-            &json!("plotter"),
-            &json!("gemini-4-neon"),
-            &json!(900),
-            &json!(600),
-            &json!(30)
-        )
+        (&tokens["voice"], &tokens["model"], &tokens["in"], &tokens["cached"], &tokens["out"]),
+        (&json!("plotter"), &json!("gemini-4-neon"), &json!(900), &json!(600), &json!(30))
     );
-    assert_eq!(
-        said.last().unwrap()["ended"]["state"],
-        "finished",
-        "{said:?}"
-    );
+    assert_eq!(said.last().unwrap()["ended"]["state"], "finished", "{said:?}");
 
     let asked = mock.asked();
     assert_eq!(asked.len(), 1, "{asked:?}");
@@ -739,11 +595,7 @@ async fn canvas_draws_a_turn_on_gemini_with_a_google_key() {
     assert_eq!(asked[0]["key"], "good");
     let request = &asked[0]["request"];
     assert!(
-        request["systemInstruction"]["parts"][0]["text"]
-            .as_str()
-            .unwrap()
-            .len()
-            > 100,
+        request["systemInstruction"]["parts"][0]["text"].as_str().unwrap().len() > 100,
         "{request}"
     );
     assert_eq!(request["contents"].as_array().unwrap().len(), 1);
@@ -753,10 +605,7 @@ async fn canvas_draws_a_turn_on_gemini_with_a_google_key() {
         "Canvas outline:\n(empty)\n\nWords (the person stopped):\ntype \"Sketch the login flow\""
     );
     assert_eq!(request["generationConfig"]["maxOutputTokens"], 8192);
-    assert_eq!(
-        request["generationConfig"]["thinkingConfig"]["thinkingLevel"],
-        "LOW"
-    );
+    assert_eq!(request["generationConfig"]["thinkingConfig"]["thinkingLevel"], "LOW");
 
     let path = canvas_home(&home).join(format!("sessions/{id}.jsonl"));
     let records: Vec<Value> = std::fs::read_to_string(&path)
@@ -764,41 +613,18 @@ async fn canvas_draws_a_turn_on_gemini_with_a_google_key() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    let record_kinds: Vec<&str> = records
-        .iter()
-        .map(|r| r["kind"].as_str().unwrap())
-        .collect();
+    let record_kinds: Vec<&str> = records.iter().map(|r| r["kind"].as_str().unwrap()).collect();
     assert_eq!(
         record_kinds,
-        [
-            "session",
-            "turn_began",
-            "words",
-            "line",
-            "line",
-            "line",
-            "tokens",
-            "turn_ended"
-        ]
+        ["session", "turn_began", "words", "line", "line", "line", "tokens", "turn_ended"]
     );
     let turn_id = records[1]["turn"].as_str().unwrap();
     assert_eq!(records[3]["message"], format!("{turn_id}/plotter"));
     assert_eq!(records[3]["text"], "box login \"Login\" in=flow");
     assert_eq!(
-        (
-            &records[6]["voice"],
-            &records[6]["model"],
-            &records[6]["in"],
-            &records[6]["cached"],
-            &records[6]["out"]
-        ),
-        (
-            &json!("plotter"),
-            &json!("gemini-4-neon"),
-            &json!(900),
-            &json!(600),
-            &json!(30)
-        )
+        (&records[6]["voice"], &records[6]["model"], &records[6]["in"], &records[6]["cached"],
+            &records[6]["out"]),
+        (&json!("plotter"), &json!("gemini-4-neon"), &json!(900), &json!(600), &json!(30))
     );
     let read = call(&driver, method::SESSIONS_READ, json!({"external_id": id}))
         .await
@@ -826,19 +652,8 @@ async fn canvas_draws_a_turn_on_gemini_with_a_google_key() {
     assert_eq!(ended["failure"]["kind"], "sign_in", "{failed:?}");
     assert_eq!(ended["failure"]["service"], "claude");
     assert_eq!(ended["failure"]["model"], "claude-sonnet-5-5");
-    assert!(
-        ended["failure"]["line"]
-            .as_str()
-            .unwrap()
-            .contains("GEMINI_API_KEY"),
-        "{ended}"
-    );
-    assert_eq!(
-        mock.asked().len(),
-        2,
-        "no call went to Google: {:?}",
-        mock.asked()
-    );
+    assert!(ended["failure"]["line"].as_str().unwrap().contains("GEMINI_API_KEY"), "{ended}");
+    assert_eq!(mock.asked().len(), 2, "no call went to Google: {:?}", mock.asked());
 
     let refused = mock.google("bad");
     let (failed, ok) = run(&home, &launch, &refused, "Once more");
@@ -850,21 +665,15 @@ async fn canvas_draws_a_turn_on_gemini_with_a_google_key() {
                                 Please pass a valid API key.", mock.base)})
     );
     let failed_id = failed[0]["named"].as_str().unwrap();
-    let read = call(
-        &driver,
-        method::SESSIONS_READ,
-        json!({"external_id": failed_id}),
-    )
-    .await
-    .unwrap();
+    let read = call(&driver, method::SESSIONS_READ, json!({"external_id": failed_id}))
+        .await
+        .unwrap();
     let last = of_type(&read, "turn_ended").pop().unwrap().clone();
     assert_eq!(last["failure"]["kind"], "sign_in", "{read}");
     assert_eq!(last["failure"]["provider"], "google", "{read}");
 
     let signed_out = start(&home, &refused).await;
-    let capacity = call(&signed_out, method::CAPACITY, json!({}))
-        .await
-        .unwrap();
+    let capacity = call(&signed_out, method::CAPACITY, json!({})).await.unwrap();
     assert_eq!(capacity["identities"][0]["signed_in"], "no", "{capacity}");
     assert_eq!(capacity["identities"][0]["vendor"], "google", "{capacity}");
     let setup = json!({"mcp_url": "http://127.0.0.1:7777/mcp", "skill": "",
@@ -874,11 +683,8 @@ async fn canvas_draws_a_turn_on_gemini_with_a_google_key() {
     let need = &plan["needs"][0];
     assert_eq!(
         need["line"],
-        format!(
-            "The Gemini API at {} refused the key (HTTP 400): API key not valid. Please pass \
-                 a valid API key.",
-            mock.base
-        )
+        format!("The Gemini API at {} refused the key (HTTP 400): API key not valid. Please pass \
+                 a valid API key.", mock.base)
     );
     let ways: Vec<&str> = need["ways"]
         .as_array()
@@ -888,20 +694,12 @@ async fn canvas_draws_a_turn_on_gemini_with_a_google_key() {
         .collect();
     assert_eq!(ways, ["api-key", "gateway", "google-api-key"]);
 
-    let give =
-        |key: &str| json!({"need": "sign-in", "way": "google-api-key", "values": {"key": key}});
-    let done = call(&signed_out, method::NEEDS_GIVE, give("good"))
-        .await
-        .unwrap();
-    assert_eq!(
-        done["done"]["env"],
-        json!({"GEMINI_API_KEY": "good"}),
-        "{done}"
-    );
-    assert_eq!(
-        done["done"]["line"],
-        "The canvas uses your Google API key for Gemini"
-    );
+    let give = |key: &str| {
+        json!({"need": "sign-in", "way": "google-api-key", "values": {"key": key}})
+    };
+    let done = call(&signed_out, method::NEEDS_GIVE, give("good")).await.unwrap();
+    assert_eq!(done["done"]["env"], json!({"GEMINI_API_KEY": "good"}), "{done}");
+    assert_eq!(done["done"]["line"], "The canvas uses your Google API key for Gemini");
     let bad = call(&signed_out, method::NEEDS_GIVE, give("bad")).await;
     assert!(
         matches!(&bad, Err(CallError::Refused(outcome))
@@ -927,11 +725,8 @@ fn canvas_takes_words_said_while_it_draws() {
     std::fs::create_dir_all(&cwd).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let door = format!("ws://{}/door", listener.local_addr().unwrap());
-    std::fs::write(
-        canvas_home(&home).join("steery.json"),
-        json!({"door": door}).to_string(),
-    )
-    .unwrap();
+    std::fs::write(canvas_home(&home).join("steery.json"), json!({"door": door}).to_string())
+        .unwrap();
     let runtime = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         let mut socket = tungstenite::accept(stream).unwrap();
@@ -970,10 +765,7 @@ fn canvas_takes_words_said_while_it_draws() {
             };
             let frame: PluginFrame = serde_json::from_str(text.as_str()).unwrap();
             if let PluginFrame::Settle { id, .. } = &frame {
-                let answer = RuntimeFrame::Answer {
-                    id: id.clone(),
-                    ok: Spoken::default(),
-                };
+                let answer = RuntimeFrame::Answer { id: id.clone(), ok: Spoken::default() };
                 let text = serde_json::to_string(&answer).unwrap();
                 socket.send(tungstenite::Message::text(text)).unwrap();
             }
@@ -984,36 +776,26 @@ fn canvas_takes_words_said_while_it_draws() {
         "cwd": cwd});
     let (said, ok) = run(&home, &launch, &mock.environment("good"), "Sketch slowly");
     assert!(ok, "{said:?}");
-    assert_eq!(
-        said.last().unwrap()["ended"]["state"],
-        "finished",
-        "{said:?}"
-    );
+    assert_eq!(said.last().unwrap()["ended"]["state"], "finished", "{said:?}");
     let frames = runtime.join().unwrap();
 
     let answers: Vec<(&str, Option<&Value>, Option<&str>)> = frames
         .iter()
         .filter_map(|frame| match frame {
-            PluginFrame::Answer {
-                id, ok, refused, ..
-            } => Some((id.as_str(), ok.as_ref(), refused.as_deref())),
+            PluginFrame::Answer { id, ok, refused, .. } => {
+                Some((id.as_str(), ok.as_ref(), refused.as_deref()))
+            }
             _ => None,
         })
         .collect();
     let ids: Vec<&str> = answers.iter().map(|(id, ..)| *id).collect();
     assert_eq!(ids, ["s1", "s0", "s1", "s2"], "{answers:?}");
     let held = answers[0].1.unwrap();
-    assert!(
-        held["queued_at"].is_u64() && held.get("taken_at").is_none(),
-        "{held}"
-    );
+    assert!(held["queued_at"].is_u64() && held.get("taken_at").is_none(), "{held}");
     assert_eq!(answers[1].2, Some("harness-busy"));
     let taken = answers[2].1.unwrap();
     assert_eq!(taken["queued_at"], held["queued_at"]);
-    assert!(
-        taken["taken_at"].as_u64() >= held["queued_at"].as_u64(),
-        "{taken}"
-    );
+    assert!(taken["taken_at"].as_u64() >= held["queued_at"].as_u64(), "{taken}");
     assert_eq!(answers[3].1, Some(taken), "the same throw is the same say");
     let settled = frames
         .iter()
@@ -1037,11 +819,7 @@ fn canvas_takes_words_said_while_it_draws() {
     );
 
     let asked = mock.asked();
-    assert_eq!(
-        asked.len(),
-        2,
-        "two settled drawings, one Sonnet call each: {asked:?}"
-    );
+    assert_eq!(asked.len(), 2, "two settled drawings, one Sonnet call each: {asked:?}");
     assert_eq!(
         asked[1]["messages"][0]["content"],
         "Canvas outline:\n(empty)\n\nWords (the person stopped):\ntype \"Add a logout\""
@@ -1064,24 +842,13 @@ fn canvas_takes_words_said_while_it_draws() {
         .filter_map(|record| record["message"].as_str())
         .collect();
     let turn = records[1]["turn"].as_str().unwrap();
-    assert!(
-        keys[..3].iter().all(|key| key.starts_with(turn)),
-        "{keys:?}"
-    );
-    assert!(
-        keys[3..].iter().all(|key| !key.starts_with(turn)),
-        "a drawing's own key: {keys:?}"
-    );
+    assert!(keys[..3].iter().all(|key| key.starts_with(turn)), "{keys:?}");
+    assert!(keys[3..].iter().all(|key| !key.starts_with(turn)), "a drawing's own key: {keys:?}");
 }
 
 /// Run a launch as the runtime does, in an environment of `HOME`, `PATH`, `CANVAS_HOME` and
 /// `claude`, its words on standard input: its JSON lines, and whether it exited 0.
-fn run(
-    home: &Path,
-    launch: &Value,
-    claude: &[(String, String)],
-    words: &str,
-) -> (Vec<Value>, bool) {
+fn run(home: &Path, launch: &Value, claude: &[(String, String)], words: &str) -> (Vec<Value>, bool) {
     let argv: Vec<String> = serde_json::from_value(launch["argv"].clone()).unwrap();
     let mut turn = std::process::Command::new(&argv[0])
         .args(&argv[1..])
@@ -1093,11 +860,7 @@ fn run(
         .spawn()
         .unwrap();
     use std::io::Write as _;
-    turn.stdin
-        .take()
-        .unwrap()
-        .write_all(words.as_bytes())
-        .unwrap();
+    turn.stdin.take().unwrap().write_all(words.as_bytes()).unwrap();
     let output = turn.wait_with_output().unwrap();
     let lines = String::from_utf8(output.stdout)
         .unwrap()
@@ -1202,34 +965,19 @@ fn answer(mut stream: TcpStream, asked: &Mutex<Vec<Value>>) {
     } else if google {
         let request: Value = serde_json::from_slice(&body).unwrap();
         let path = head.split_whitespace().nth(1).unwrap().to_owned();
-        let model = path
-            .strip_prefix("/v1beta/models/")
-            .unwrap()
-            .split(':')
-            .next()
-            .unwrap();
+        let model = path.strip_prefix("/v1beta/models/").unwrap().split(':').next().unwrap();
         let events = match model {
             "gemini-4-hydrogen" => gemini_sse(
-                &[
-                    "box login \"Log",
-                    "in\"\n# the login page\n\n",
-                    "box home \"Home\"",
-                ],
+                &["box login \"Log", "in\"\n# the login page\n\n", "box home \"Home\""],
                 (100, 40, 9, 3),
             ),
             _ => gemini_sse(
-                &[
-                    "box login \"Login\" in=flow\nlogin -> ho",
-                    "me \"signs in\"\n",
-                    "reply \"Drew the login flow.\"",
-                ],
+                &["box login \"Login\" in=flow\nlogin -> ho", "me \"signs in\"\n",
+                    "reply \"Drew the login flow.\""],
                 (900, 600, 24, 6),
             ),
         };
-        asked
-            .lock()
-            .unwrap()
-            .push(json!({"model": model, "path": path, "key": token,
+        asked.lock().unwrap().push(json!({"model": model, "path": path, "key": token,
             "request": request}));
         ("200 OK", "text/event-stream", events)
     } else if token != "good" {
@@ -1251,18 +999,12 @@ fn answer(mut stream: TcpStream, asked: &Mutex<Vec<Value>>) {
         asked.lock().unwrap().push(request);
         let events = match sketch {
             true => sse(
-                &[
-                    "box login \"Log",
-                    "in\"\n# the login page\n\n",
-                    "box home \"Home\"",
-                ],
+                &["box login \"Log", "in\"\n# the login page\n\n", "box home \"Home\""],
                 (100, 40, 12),
             ),
             false => sse(
-                &[
-                    "box login \"Login\" in=flow\nlogin -> home \"signs in\"\n",
-                    "reply \"Drew the login flow.\"",
-                ],
+                &["box login \"Login\" in=flow\nlogin -> home \"signs in\"\n",
+                    "reply \"Drew the login flow.\""],
                 (900, 600, 30),
             ),
         };
@@ -1278,7 +1020,10 @@ fn answer(mut stream: TcpStream, asked: &Mutex<Vec<Value>>) {
 /// A streamed Gemini answer in these chunks of text, with these input (cached part
 /// included), cached, output (candidates) and thoughts tokens: the first chunk carries a
 /// thought part too, each but the last only the prompt's count, and the last the whole usage.
-fn gemini_sse(deltas: &[&str], (input, cached, output, thoughts): (u64, u64, u64, u64)) -> String {
+fn gemini_sse(
+    deltas: &[&str],
+    (input, cached, output, thoughts): (u64, u64, u64, u64),
+) -> String {
     let last = deltas.len() - 1;
     deltas
         .iter()
@@ -1324,11 +1069,6 @@ fn sse(deltas: &[&str], (input, cached, output): (u64, u64, u64)) -> String {
     ]);
     events
         .iter()
-        .map(|event| {
-            format!(
-                "event: {}\ndata: {event}\n\n",
-                event["type"].as_str().unwrap()
-            )
-        })
+        .map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap()))
         .collect()
 }

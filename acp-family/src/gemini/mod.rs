@@ -171,9 +171,7 @@ impl Program for Driver {
     /// 4 to 14; 20 (`track_external`); 22 and 23, whose `quota` Gemini answers with no
     /// group; 24 (a model's `access`); 25 (OSC 7501 statuses); 26 (`bare.tools`); 27 (`capacity`).
     fn protocols(&self) -> &[u32] {
-        &[
-            4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 20, 22, 23, 24, 25, 26, 27,
-        ]
+        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 20, 22, 23, 24, 25, 26, 27]
     }
 
     fn initialize(
@@ -204,21 +202,18 @@ impl Program for Driver {
             method::SESSIONS_LIST => {
                 let asked: harness::List = steery_sdk::params(params)?;
                 let after = asked.after.clone();
-                result(self.changes.answer(
-                    after.as_deref(),
-                    steery_driver_common::wire::sanitize_listed(self.store()?.list(asked)),
-                ))
+                result(
+                    self.changes.answer(
+                        after.as_deref(),
+                        steery_driver_common::wire::sanitize_listed(self.store()?.list(asked)),
+                    ),
+                )
             }
-            method::SESSIONS_LOCATE => result(steery_driver_common::wire::sanitize_located(
-                self.store()?.locate(steery_sdk::params(params)?)?,
-            )),
+            method::SESSIONS_LOCATE => result(steery_driver_common::wire::sanitize_located(self.store()?.locate(steery_sdk::params(params)?)?)),
             method::SESSIONS_READ => result(self.store()?.read(steery_sdk::params(params)?)?),
             method::SESSIONS_FOLD => {
                 let _: harness::Fold = steery_sdk::params(params)?;
-                Err(Error::refused(
-                    steery_sdk::refusal::Word::SelectionUnsupported,
-                    "Gemini CLI's door sends no records: its chat file has them",
-                ))
+                Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "Gemini CLI's door sends no records: its chat file has them"))
             }
             method::SETUP_PLAN => {
                 let place = self.place()?;

@@ -136,10 +136,7 @@ impl Live {
             SayMode::Steer | SayMode::Queue => WHEN_IDLE,
             SayMode::Immediate => {
                 if running || pending {
-                    return Err(steery_driver_common::outcome::busy(
-                        steery_sdk::refusal::BusyHolder::Unknown,
-                        "Antigravity runs a turn in this conversation",
-                    ));
+                    return Err(steery_driver_common::outcome::busy(steery_sdk::refusal::BusyHolder::Unknown, "Antigravity runs a turn in this conversation"));
                 }
                 WHEN_IDLE
             }
@@ -182,10 +179,7 @@ impl Live {
         }
         if let Some(say) = &stop.say {
             if !says.contains(say) {
-                return Err(Error::refused(
-                    steery_sdk::refusal::Word::OtherTurn,
-                    "the turn that runs did not take these words",
-                ));
+                return Err(Error::refused(steery_sdk::refusal::Word::OtherTurn, "the turn that runs did not take these words"));
             }
         } else if token.is_some() && *token != now {
             return Ok(not_stopped("the turn it named ended; another runs"));

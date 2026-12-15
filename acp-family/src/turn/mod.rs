@@ -39,8 +39,8 @@ use steery_sdk::refusal;
 use steery_sdk::start::{AsyncChild as Child, Command, Stdio};
 use steery_sdk::wire::harness::{BareTools, HEARD};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::unix::pipe::{Receiver as ChildStdout, Sender as ChildStdin};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::net::unix::pipe::{Receiver as ChildStdout, Sender as ChildStdin};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
 
@@ -1215,7 +1215,10 @@ mod tests {
     #[test]
     fn acp_errors_mean_their_refusal_words() {
         let error = |data: Value| json!({"code": -32602, "message": "x", "data": data});
-        assert_eq!(word(&error(json!({"sessionId": "ses_x"}))), refusal::GONE);
+        assert_eq!(
+            word(&error(json!({"sessionId": "ses_x"}))),
+            refusal::GONE
+        );
         assert_eq!(
             word(&error(json!({"providerId": "google", "modelId": "nope"}))),
             refusal::MODEL_MISSING
@@ -1318,11 +1321,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("acp-early-exit-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let script = dir.join("fake-acp.sh");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\necho 'oauth token refresh failed' >&2\nexit 1\n",
-        )
-        .unwrap();
+        std::fs::write(&script, "#!/bin/sh\necho 'oauth token refresh failed' >&2\nexit 1\n")
+            .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1373,16 +1373,9 @@ mod tests {
             unsafe { libc::kill(std::process::id() as libc::pid_t, libc::SIGTERM) };
         });
         let began = std::time::Instant::now();
-        let err = open_or_stop(
-            &StubHost,
-            &asked,
-            &mut acp,
-            &dir,
-            &mut terms,
-            &mut interrupts,
-        )
-        .await
-        .unwrap_err();
+        let err = open_or_stop(&StubHost, &asked, &mut acp, &dir, &mut terms, &mut interrupts)
+            .await
+            .unwrap_err();
         acp.close().await;
         let _ = std::fs::remove_dir_all(&dir);
         assert!(

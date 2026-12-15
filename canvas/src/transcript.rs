@@ -203,11 +203,7 @@ pub fn read(path: &Path, cursor: Option<&str>, tail: Option<u64>) -> io::Result<
 /// folded as [`read`] folds the same lines. A record sent as its id alone is read from the
 /// transcript at `path`; one it does not hold yet is left, with those after it, for the
 /// next fold.
-pub fn fold(
-    path: &Path,
-    cursor: Option<&str>,
-    records: Vec<harness::Record>,
-) -> io::Result<Folded> {
+pub fn fold(path: &Path, cursor: Option<&str>, records: Vec<harness::Record>) -> io::Result<Folded> {
     let mut state = cursor
         .and_then(|cursor| serde_json::from_str::<Cursor>(cursor).ok())
         .filter(|kept| kept.v == 1)

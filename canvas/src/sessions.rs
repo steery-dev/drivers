@@ -6,11 +6,11 @@ use std::io;
 use std::path::Path;
 
 use steery_driver_common::receipt;
-use steery_sdk::Error;
 use steery_sdk::wire::harness::{
     Events, Fold, Folded, List, Listed, Locate, Located, Marked, Read, Receipt, ReceiptFind,
     ReceiptMark, Session,
 };
+use steery_sdk::Error;
 
 use crate::{home, transcript};
 
@@ -18,13 +18,11 @@ use crate::{home, transcript};
 /// folds the same lines. The canvas runs no sub-agents.
 pub fn fold(root: &Path, fold: Fold) -> Result<Folded, Error> {
     if let Some(sub) = fold.sub_agent {
-        return Err(Error::refused(
-            steery_sdk::refusal::Word::ActUnsupported,
-            format!("the canvas runs no sub-agents, so {sub} is not here"),
-        ));
+        return Err(Error::refused(steery_sdk::refusal::Word::ActUnsupported, format!("the canvas runs no sub-agents, so {sub} is not here")));
     }
     let path = home::transcript_to_be(root, &fold.external_id)?;
-    transcript::fold(&path, fold.cursor.as_deref(), fold.records).map_err(|e| unreadable(&path, &e))
+    transcript::fold(&path, fold.cursor.as_deref(), fold.records)
+        .map_err(|e| unreadable(&path, &e))
 }
 
 /// The session of the transcript at `path`, named `id`.
@@ -55,11 +53,7 @@ pub fn list(root: &Path, asked: List) -> Listed {
             let id = home::id_of(&path)?;
             session(&path, id).ok()
         })
-        .filter(|session| {
-            asked
-                .seen_since
-                .is_none_or(|since| session.updated_at >= since)
-        })
+        .filter(|session| asked.seen_since.is_none_or(|since| session.updated_at >= since))
         .collect();
     sessions.sort_by_key(|session| session.updated_at);
     Listed {
@@ -82,10 +76,7 @@ pub fn locate(root: &Path, locate: Locate) -> Result<Located, Error> {
 /// `sessions/read`. The canvas runs no sub-agents.
 pub fn read(root: &Path, read: Read) -> Result<Events, Error> {
     if let Some(sub) = read.sub_agent {
-        return Err(Error::refused(
-            steery_sdk::refusal::Word::ActUnsupported,
-            format!("the canvas runs no sub-agents, so {sub} is not here"),
-        ));
+        return Err(Error::refused(steery_sdk::refusal::Word::ActUnsupported, format!("the canvas runs no sub-agents, so {sub} is not here")));
     }
     let path = home::transcript(root, &read.external_id)?;
     transcript::read(&path, read.cursor.as_deref(), read.tail).map_err(|e| unreadable(&path, &e))
@@ -107,7 +98,10 @@ pub fn find(root: &Path, find: ReceiptFind) -> Result<Receipt, Error> {
     let path = home::transcript(root, &find.external_id)?;
     let found = receipt::found(&path, &end, &find.delivery, transcript::carries)
         .map_err(|why| steery_driver_common::outcome::unclassified(why))?;
-    Ok(Receipt { found, owner: None })
+    Ok(Receipt {
+        found,
+        owner: None,
+    })
 }
 
 fn parse_mark(mark: &str) -> Option<receipt::End> {
@@ -122,10 +116,7 @@ fn parse_mark(mark: &str) -> Option<receipt::End> {
 
 pub fn unreadable(path: &Path, e: &io::Error) -> Error {
     if e.kind() == io::ErrorKind::NotFound {
-        return Error::refused(
-            steery_sdk::refusal::Word::Gone,
-            format!("{} is gone", path.display()),
-        );
+        return Error::refused(steery_sdk::refusal::Word::Gone, format!("{} is gone", path.display()));
     }
     steery_driver_common::outcome::unclassified(format!("cannot read {}: {e}", path.display()))
 }

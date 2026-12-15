@@ -9,11 +9,11 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use steery_sdk::Error;
 use steery_sdk::wire::harness::{
     Act, BareTools, Event, Held, HeldBy, Holder, Launch, Look, Looked, Marked, Model, Receipt,
     ReceiptFind, ReceiptMark, Sampled, Start, Terminal, TerminalCommand, Voice,
 };
+use steery_sdk::Error;
 
 use super::store::{self, Store};
 use super::{Place, door};
@@ -177,16 +177,10 @@ pub fn start(
     mut start: Start,
 ) -> Result<Launch, Error> {
     if matches!(start.act, Act::Fork | Act::Hand) {
-        return Err(Error::refused(
-            steery_sdk::refusal::Word::SelectionUnsupported,
-            "Antigravity continues a conversation or starts one; it has no fork or hand-over",
-        ));
+        return Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "Antigravity continues a conversation or starts one; it has no fork or hand-over"));
     }
     if signed_out {
-        return Err(Error::refused(
-            steery_sdk::refusal::Word::SignedOut,
-            SIGNED_OUT,
-        ));
+        return Err(Error::refused(steery_sdk::refusal::Word::SignedOut, SIGNED_OUT));
     }
     if let Some(named) = start.model.take() {
         let (model, level) = super::models::run_of(listed, &named);

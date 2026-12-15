@@ -81,9 +81,7 @@ pub async fn run(args: impl Iterator<Item = String>) -> ExitCode {
             }
         }
     }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let root = home::root(&home);
     let id = session.unwrap_or_else(fresh);
     say(&json!({"named": id}));
@@ -385,10 +383,7 @@ impl Turn {
         }
         let mut drawn = Vec::new();
         let mut each = |text: &str| {
-            let record = self.record(
-                "line",
-                json!({"message": key, "voice": voice, "text": text}),
-            );
+            let record = self.record("line", json!({"message": key, "voice": voice, "text": text}));
             say(&Self::said(
                 "line",
                 &record,
