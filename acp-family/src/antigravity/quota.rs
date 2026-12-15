@@ -87,8 +87,12 @@ pub async fn buckets(home: &Path, listed: &[Model]) -> Result<Option<Vec<Bucket>
 /// What `agy usage --json` printed, from `home`; none where Antigravity is not signed in.
 /// `no-binary` where `agy` is not here, refused with why where it said neither.
 async fn usage(home: &Path) -> Result<Option<Vec<u8>>, Error> {
-    let binary = super::binary(home)
-        .ok_or_else(|| Error::refused(steery_sdk::refusal::Word::NoBinary, "agy is not installed here"))?;
+    let binary = super::binary(home).ok_or_else(|| {
+        Error::refused(
+            steery_sdk::refusal::Word::NoBinary,
+            "agy is not installed here",
+        )
+    })?;
     let mut command = helper(&binary);
     command.args(["usage", "--json"]).env("HOME", home);
     let answer = ask_within(command, WITHIN)

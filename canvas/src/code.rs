@@ -46,8 +46,10 @@ impl Code {
         let mut command = Command::new(claude);
         for (name, _) in std::env::vars_os() {
             if let Some(name) = name.to_str()
-                && (matches!(name, "STEERY_LEAD" | "STEERY_STARTED" | "OMPCODE" | "CLAUDECODE")
-                    || name.starts_with("PI_"))
+                && (matches!(
+                    name,
+                    "STEERY_LEAD" | "STEERY_STARTED" | "OMPCODE" | "CLAUDECODE"
+                ) || name.starts_with("PI_"))
             {
                 command.env_remove(name);
             }
@@ -112,7 +114,11 @@ impl Code {
     fn stderr(&self) -> String {
         let kept = self.err.lock().unwrap_or_else(PoisonError::into_inner);
         let skip = kept.len().saturating_sub(SAID);
-        kept.iter().skip(skip).cloned().collect::<Vec<_>>().join(" | ")
+        kept.iter()
+            .skip(skip)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" | ")
     }
 
     /// One message: its text to `text` as it streams, until Claude Code's `result`.

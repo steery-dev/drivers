@@ -132,7 +132,9 @@ impl Google {
         let google = self.clone();
         tokio::task::spawn_blocking(move || gemini::check(&google))
             .await
-            .unwrap_or_else(|e| gemini::Checked::Unchecked(format!("the sign-in check failed: {e}")))
+            .unwrap_or_else(|e| {
+                gemini::Checked::Unchecked(format!("the sign-in check failed: {e}"))
+            })
     }
 }
 
@@ -320,7 +322,13 @@ pub fn kind_of(status: Option<u16>, words: &str) -> FailureKind {
     if matches!(status, Some(401 | 403))
         || number(&words, "401")
         || number(&words, "403")
-        || any(&["authenticat", "/login", "not logged in", "oauth", "invalid api key"])
+        || any(&[
+            "authenticat",
+            "/login",
+            "not logged in",
+            "oauth",
+            "invalid api key",
+        ])
     {
         return FailureKind::SignIn;
     }
@@ -477,7 +485,9 @@ impl Reading {
         if chunk["error"].is_object() {
             let error = &chunk["error"];
             let words = error["message"].as_str().unwrap_or("the stream failed");
-            let code = error["code"].as_u64().and_then(|code| u16::try_from(code).ok());
+            let code = error["code"]
+                .as_u64()
+                .and_then(|code| u16::try_from(code).ok());
             return Err(Failure {
                 kind: gemini::kind(code, error["status"].as_str(), words),
                 service: self.service.clone(),

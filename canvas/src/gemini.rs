@@ -127,7 +127,12 @@ pub async fn stream(
 }
 
 /// The call itself: each `data:` chunk to `events`, or the failure.
-fn post(google: &Google, url: &str, body: &str, events: &mpsc::UnboundedSender<Result<Value, Failure>>) {
+fn post(
+    google: &Google,
+    url: &str,
+    body: &str,
+    events: &mpsc::UnboundedSender<Result<Value, Failure>>,
+) {
     let request = agent(None)
         .post(url)
         .header("content-type", "application/json");
@@ -166,7 +171,9 @@ mod tests {
         let mut reading = Reading::new("gemini");
         let mut said = String::new();
         for chunk in chunks {
-            reading.chunk(chunk, &mut |text| said.push_str(text)).unwrap();
+            reading
+                .chunk(chunk, &mut |text| said.push_str(text))
+                .unwrap();
         }
         (said, reading.spent)
     }
@@ -197,19 +204,41 @@ mod tests {
         let failure = reading.chunk(&blocked, &mut |_| {}).unwrap_err();
         assert_eq!(failure.kind, FailureKind::Other);
         assert!(failure.line.contains("SAFETY"), "{}", failure.line);
-        let error = json!({"error": {"code": 429, "message": "Quota.", "status": "RESOURCE_EXHAUSTED"}});
+        let error =
+            json!({"error": {"code": 429, "message": "Quota.", "status": "RESOURCE_EXHAUSTED"}});
         let failure = reading.chunk(&error, &mut |_| {}).unwrap_err();
-        assert_eq!((failure.kind, failure.line.as_str()), (FailureKind::RateLimit, "Quota."));
+        assert_eq!(
+            (failure.kind, failure.line.as_str()),
+            (FailureKind::RateLimit, "Quota.")
+        );
     }
 
     #[test]
     fn google_words_pick_the_kind() {
         let key = "API key not valid. Please pass a valid API key.";
-        assert_eq!(kind(Some(400), Some("INVALID_ARGUMENT"), key), FailureKind::SignIn);
-        assert_eq!(kind(Some(403), Some("PERMISSION_DENIED"), "no"), FailureKind::SignIn);
-        assert_eq!(kind(Some(429), Some("RESOURCE_EXHAUSTED"), "slow"), FailureKind::RateLimit);
-        assert_eq!(kind(Some(402), Some("RESOURCE_EXHAUSTED"), "credit"), FailureKind::RateLimit);
-        assert_eq!(kind(Some(400), Some("INVALID_ARGUMENT"), "typo"), FailureKind::Other);
-        assert_eq!(kind(Some(503), Some("UNAVAILABLE"), "busy"), FailureKind::Other);
+        assert_eq!(
+            kind(Some(400), Some("INVALID_ARGUMENT"), key),
+            FailureKind::SignIn
+        );
+        assert_eq!(
+            kind(Some(403), Some("PERMISSION_DENIED"), "no"),
+            FailureKind::SignIn
+        );
+        assert_eq!(
+            kind(Some(429), Some("RESOURCE_EXHAUSTED"), "slow"),
+            FailureKind::RateLimit
+        );
+        assert_eq!(
+            kind(Some(402), Some("RESOURCE_EXHAUSTED"), "credit"),
+            FailureKind::RateLimit
+        );
+        assert_eq!(
+            kind(Some(400), Some("INVALID_ARGUMENT"), "typo"),
+            FailureKind::Other
+        );
+        assert_eq!(
+            kind(Some(503), Some("UNAVAILABLE"), "busy"),
+            FailureKind::Other
+        );
     }
 }

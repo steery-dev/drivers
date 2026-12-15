@@ -55,14 +55,14 @@ pub fn id_of(path: &Path) -> Option<String> {
 
 /// Whether `id` can name a file in the sessions' folder: a UUID's letters, digits and dashes.
 fn named(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 /// The transcript of the session `id`, where it is here.
 pub fn transcript(root: &Path, id: &str) -> Result<PathBuf, Error> {
-    named_file(root, id).filter(|path| path.is_file()).ok_or_else(|| not_found(id))
+    named_file(root, id)
+        .filter(|path| path.is_file())
+        .ok_or_else(|| not_found(id))
 }
 
 /// Where the transcript of the session `id` is, or will be once its turn writes it.
@@ -75,7 +75,10 @@ fn named_file(root: &Path, id: &str) -> Option<PathBuf> {
 }
 
 fn not_found(id: &str) -> Error {
-    Error::refused(steery_sdk::refusal::Word::Gone, format!("no canvas session here has the id {id}"))
+    Error::refused(
+        steery_sdk::refusal::Word::Gone,
+        format!("no canvas session here has the id {id}"),
+    )
 }
 
 /// The file that holds the pid of the turn that holds the session `id`.

@@ -10,9 +10,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use steery_sdk::wire::harness::Model;
-use steery_sdk::start::{Command, Stdio};
 use steery_sdk::Error;
+use steery_sdk::start::{Command, Stdio};
+use steery_sdk::wire::harness::Model;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::unix::pipe::{Receiver as ChildStdout, Sender as ChildStdin};
 
@@ -198,7 +198,9 @@ impl Acp<'_> {
             .map_err(failed)?;
         loop {
             let Some(line) = self.lines.next_line().await.map_err(failed)? else {
-                return Err(steery_driver_common::outcome::unclassified(format!("{named} closed before it answered")));
+                return Err(steery_driver_common::outcome::unclassified(format!(
+                    "{named} closed before it answered"
+                )));
             };
             let Ok(message) = serde_json::from_str::<Value>(&line) else {
                 continue;

@@ -16,12 +16,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use steery_driver_common::lines::{self, Line, RECORD};
 use steery_driver_common::receipt::{self, DELIVERED, marked};
+use steery_sdk::Error;
 use steery_sdk::wire::harness::{
     Act, Beyond, Execution, Held, HeldBy, Holder, HookMoment, HookRead, Launch, Look, Looked,
     Marked, Model, Receipt, ReceiptFind, ReceiptMark, Sample, Sampled, Start, Terminal,
     TerminalCommand, TurnState,
 };
-use steery_sdk::Error;
 
 use super::store::Store;
 use crate::turn::drive::{self as shared, now};
@@ -166,10 +166,16 @@ pub fn start(
     start: Start,
 ) -> Result<Launch, Error> {
     if matches!(start.act, Act::Fork | Act::Hand) {
-        return Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "Gemini CLI continues a conversation or starts one; it has no fork or hand-over"));
+        return Err(Error::refused(
+            steery_sdk::refusal::Word::SelectionUnsupported,
+            "Gemini CLI continues a conversation or starts one; it has no fork or hand-over",
+        ));
     }
     if start.thinking.is_some() {
-        return Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "Gemini CLI takes no thinking level from its ACP client"));
+        return Err(Error::refused(
+            steery_sdk::refusal::Word::SelectionUnsupported,
+            "Gemini CLI takes no thinking level from its ACP client",
+        ));
     }
     shared::offered("Gemini CLI", listed, start.model.as_deref(), None)?;
     let staged_door = super::setup::staged_door_file(config);
@@ -177,10 +183,13 @@ pub fn start(
     let door = shared::hook(&staged_door)
         .or_else(|| shared::hook(&global_door))
         .ok_or_else(|| {
-            Error::refused(steery_sdk::refusal::Word::NoDoor, format!(
-                "{} names no door: Steery's setup has not run for Gemini CLI",
-                staged_door.display()
-            ))
+            Error::refused(
+                steery_sdk::refusal::Word::NoDoor,
+                format!(
+                    "{} names no door: Steery's setup has not run for Gemini CLI",
+                    staged_door.display()
+                ),
+            )
         })?;
     let hook = shared::hook(&super::setup::staged_hook_file(config))
         .or_else(|| shared::hook(&super::setup::hook_file(root)));
@@ -311,7 +320,10 @@ pub fn mark(store: &Store, mark: &ReceiptMark) -> Result<Marked, Error> {
     let (files, _) = store.files(&mark.external_id)?;
     let path = files.last().ok_or_else(|| Error::invalid("no chat file"))?;
     let end = receipt::end(path).map_err(|e| {
-        Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, format!("{}: {e}", path.display()))
+        Error::refused(
+            steery_sdk::refusal::Word::SelectionUnsupported,
+            format!("{}: {e}", path.display()),
+        )
     })?;
     let mark = Mark {
         dev: end.dev,
@@ -333,8 +345,9 @@ pub fn find(store: &Store, find: &ReceiptFind) -> Result<Receipt, Error> {
         .map_err(|_| Error::invalid("this driver did not make the mark"))?;
     let (files, _) = store.files(&find.external_id)?;
     let path = files.last().ok_or_else(|| Error::invalid("no chat file"))?;
-    let unread =
-        |e: std::io::Error| steery_driver_common::outcome::unclassified(format!("{}: {e}", path.display()));
+    let unread = |e: std::io::Error| {
+        steery_driver_common::outcome::unclassified(format!("{}: {e}", path.display()))
+    };
     let mut file = File::open(path).map_err(unread)?;
     let meta = file.metadata().map_err(unread)?;
     let same = meta.dev() == mark.dev && meta.ino() == mark.ino && meta.len() >= mark.bytes;
@@ -363,7 +376,9 @@ pub fn find(store: &Store, find: &ReceiptFind) -> Result<Receipt, Error> {
         }
     }
     if carrying.len() > 1 {
-        return Err(steery_driver_common::outcome::unclassified("two inputs carry the delivery marker"));
+        return Err(steery_driver_common::outcome::unclassified(
+            "two inputs carry the delivery marker",
+        ));
     }
     Ok(Receipt {
         found: carrying.len() == 1,
@@ -374,7 +389,11 @@ pub fn find(store: &Store, find: &ReceiptFind) -> Result<Receipt, Error> {
 /// `terminal`: Gemini's own window on the conversation, in the folder it ran in. When
 /// Steery staged isolated settings under `config`, injects `GEMINI_CLI_SYSTEM_DEFAULTS_PATH`
 /// for that terminal window alone.
-pub fn terminal(config: &Path, store: &Store, terminal: &Terminal) -> Result<TerminalCommand, Error> {
+pub fn terminal(
+    config: &Path,
+    store: &Store,
+    terminal: &Terminal,
+) -> Result<TerminalCommand, Error> {
     let (_, cwd) = store.files(&terminal.external_id)?;
     let cwd = cwd.unwrap_or_else(|| terminal.cwd.clone());
     let staged = super::setup::staged_settings_file(config);
@@ -458,7 +477,8 @@ mod tests {
 
         let env = launch_env(&config, None);
         assert_eq!(
-            env.get("GEMINI_CLI_SYSTEM_DEFAULTS_PATH").map(String::as_str),
+            env.get("GEMINI_CLI_SYSTEM_DEFAULTS_PATH")
+                .map(String::as_str),
             Some(staged.to_string_lossy().as_ref())
         );
 
