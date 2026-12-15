@@ -599,19 +599,51 @@ fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or_default().trim()
 }
 
+/// Unwrap a string field from `call_mcp_tool` arguments: `PreToolUse` hook documents pass plain
+/// JSON strings (`"steery"`), while `transcript.jsonl` encodes each argument value as a JSON
+/// string literal (`"\"steery\""`).
+fn mcp_field_str(value: &Value) -> Option<String> {
+    let raw = value.as_str()?;
+    if raw.starts_with('"')
+        && let Ok(unquoted) = serde_json::from_str::<String>(raw)
+    {
+        return Some(unquoted);
+    }
+    Some(raw.to_owned())
+}
+
+/// Unwrap the inner `Arguments` map carried by `call_mcp_tool` so Steery's `PreToolUse` witness
+/// hashes and policy checks see the exact MCP tool arguments instead of the outer
+/// `{Arguments, ServerName, ToolName}` wrapper.
+fn mcp_arguments(value: Option<&Value>) -> Value {
+    match value {
+        Some(Value::Object(map)) => Value::Object(map.clone()),
+        Some(Value::String(raw)) => serde_json::from_str::<Value>(raw)
+            .ok()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| serde_json::json!({})),
+        _ => serde_json::json!({}),
+    }
+}
+
 /// The call named `name`, with its group. Antigravity names a loaded MCP tool
 /// `mcp_<server>_<tool>`, and calls one it did not load through `call_mcp_tool` with its
-/// `ServerName` and `ToolName`.
+/// `ServerName`, `ToolName` and inner `Arguments`.
 pub(super) fn call(id: &str, name: &str, input: Value) -> Call {
-    let served = if name == CALL_MCP_TOOL {
-        input["ServerName"]
-            .as_str()
-            .zip(input["ToolName"].as_str())
-            .map(|(server, tool)| (server.to_owned(), tool.to_owned()))
+    let (served, input) = if name == CALL_MCP_TOOL {
+        let found = mcp_field_str(&input["ServerName"]).zip(mcp_field_str(&input["ToolName"]));
+        let unwrapped = if found.is_some() {
+            mcp_arguments(input.get("Arguments"))
+        } else {
+            input
+        };
+        (found, unwrapped)
     } else {
-        name.strip_prefix("mcp_")
+        let found = name
+            .strip_prefix("mcp_")
             .and_then(|rest| rest.split_once('_'))
-            .map(|(server, tool)| (server.to_owned(), tool.to_owned()))
+            .map(|(server, tool)| (server.to_owned(), tool.to_owned()));
+        (found, input)
     };
     let (tool, group, server, steery) = match served {
         Some((server, tool)) if server == "steery" => (
