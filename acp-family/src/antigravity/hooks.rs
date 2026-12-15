@@ -523,6 +523,49 @@ mod tests {
     }
 
     #[test]
+    fn call_mcp_tool_unwraps_inner_arguments_for_witness_and_policy() {
+        let nowhere = Path::new("/nonexistent");
+        // Live PreToolUse hook sends object Arguments beside ServerName and ToolName.
+        let steery_search = r#"{"conversationId":"c","stepIdx":7,"toolCall":{"name":"call_mcp_tool","args":{"Arguments":{"words":"linear"},"ServerName":"steery","ToolName":"search"}}}"#;
+        let moment = read(nowhere, "PreToolUse", steery_search).expect("steery search moment");
+        let call = moment.call.expect("steery search call");
+        assert_eq!(call.tool, "mcp__steery__search");
+        assert_eq!(call.steery.as_deref(), Some("search"));
+        assert_eq!(call.server, None);
+        assert_eq!(call.input, json!({"words": "linear"}));
+
+        // Empty or omitted Arguments normalize to `{}` so Steery's witness hash matches `{}`.
+        let steery_empty = r#"{"conversationId":"c","stepIdx":8,"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"steery","ToolName":"tags_list"}}}"#;
+        let empty_call = read(nowhere, "PreToolUse", steery_empty)
+            .expect("empty args moment")
+            .call
+            .expect("empty args call");
+        assert_eq!(empty_call.tool, "mcp__steery__tags_list");
+        assert_eq!(empty_call.input, json!({}));
+
+        // External MCP tools also unwrap their inner Arguments.
+        let slack_read = r#"{"conversationId":"c","stepIdx":9,"toolCall":{"name":"call_mcp_tool","args":{"Arguments":{"channel_id":"C123"},"ServerName":"slack","ToolName":"slack_read_channel"}}}"#;
+        let slack_call = read(nowhere, "PreToolUse", slack_read)
+            .expect("slack moment")
+            .call
+            .expect("slack call");
+        assert_eq!(slack_call.tool, "mcp__slack__slack_read_channel");
+        assert_eq!(slack_call.server.as_deref(), Some("slack"));
+        assert_eq!(slack_call.steery, None);
+        assert_eq!(slack_call.input, json!({"channel_id": "C123"}));
+
+        // Transcript tool_calls encode each arg value as a JSON literal string.
+        let transcript_call = super::super::events::call(
+            "10",
+            "call_mcp_tool",
+            json!({"Arguments": "{\"words\":\"linear\"}", "ServerName": "\"steery\"", "ToolName": "\"search\""}),
+        );
+        assert_eq!(transcript_call.tool, "mcp__steery__search");
+        assert_eq!(transcript_call.steery.as_deref(), Some("search"));
+        assert_eq!(transcript_call.input, json!({"words": "linear"}));
+    }
+
+    #[test]
     fn an_answer_is_printed_as_antigravity_parses_it() {
         let said = |event: &str, say: Option<&str>, decision: Option<Decision>| {
             super::answer(HookAnswer {
