@@ -206,22 +206,80 @@ pub fn start(
     )
 }
 
-/// `receipt/mark`: how many times the person has spoken in the conversation.
+/// Prefix for a `receipt/mark` taken from the conversation's step database
+/// (`<root>/conversations/<id>.db`) when Antigravity pruned `brain/<id>/`.
+const STEPS_MARK_PREFIX: &str = "steps:";
+
+/// `receipt/mark`: how many times the person has spoken in the conversation, or the newest
+/// `USER_INPUT` step index in `<root>/conversations/<id>.db` when Antigravity pruned
+/// `brain/<id>/.system_generated/logs/transcript_full.jsonl` while keeping the conversation
+/// resumable. Returns `not-found` when neither the transcript nor the step database exists.
 pub fn mark(place: &Place, mark: &ReceiptMark) -> Result<Marked, Error> {
-    Ok(Marked {
-        mark: said(&place.store, &mark.external_id)?.len().to_string(),
-    })
+    if place.store.transcript(&mark.external_id).is_file() {
+        return Ok(Marked {
+            mark: said(&place.store, &mark.external_id)?.len().to_string(),
+        });
+    }
+    let db = place.store.steps(&mark.external_id);
+    if db.is_file() {
+        let last = super::steps::last_user_input_idx(&db)?;
+        let suffix = last.map_or_else(|| "none".to_owned(), |idx| idx.to_string());
+        return Ok(Marked {
+            mark: format!("{STEPS_MARK_PREFIX}{suffix}"),
+        });
+    }
+    Err(Error::refused(
+        steery_sdk::refusal::Word::NotFound,
+        format!("Antigravity has no conversation {} here", mark.external_id),
+    ))
 }
 
 /// `receipt/find`: whether exactly one of the person's words after the mark carries the
-/// marker.
+/// marker. Supports both transcript marks and step-database fallback marks when Antigravity
+/// pruned `brain/<id>/`.
 pub fn find(place: &Place, find: &ReceiptFind) -> Result<Receipt, Error> {
+    if let Some(after_str) = find.mark.strip_prefix(STEPS_MARK_PREFIX) {
+        let after = if after_str == "none" {
+            None
+        } else {
+            Some(after_str.parse::<u64>().map_err(|_| {
+                Error::invalid(format!("`{}` is no mark of this driver's", find.mark))
+            })?)
+        };
+        if place.store.transcript(&find.external_id).is_file() {
+            let words = said(&place.store, &find.external_id)?;
+            let receipt = shared::find(&words, &find.delivery)?;
+            if receipt.found {
+                return Ok(receipt);
+            }
+        }
+        let db = place.store.steps(&find.external_id);
+        if db.is_file() {
+            let words = super::steps::user_inputs_after(&db, after)?;
+            return shared::find(&words, &find.delivery);
+        }
+        return Err(Error::refused(
+            steery_sdk::refusal::Word::NotFound,
+            format!("Antigravity has no conversation {} here", find.external_id),
+        ));
+    }
     let mark: usize = find
         .mark
         .parse()
         .map_err(|_| Error::invalid(format!("`{}` is no mark of this driver's", find.mark)))?;
-    let said = said(&place.store, &find.external_id)?;
-    shared::find(said.get(mark..).unwrap_or_default(), &find.delivery)
+    if place.store.transcript(&find.external_id).is_file() {
+        let said = said(&place.store, &find.external_id)?;
+        return shared::find(said.get(mark..).unwrap_or_default(), &find.delivery);
+    }
+    let db = place.store.steps(&find.external_id);
+    if db.is_file() {
+        let words = super::steps::user_inputs_after(&db, None)?;
+        return shared::find(&words, &find.delivery);
+    }
+    Err(Error::refused(
+        steery_sdk::refusal::Word::NotFound,
+        format!("Antigravity has no conversation {} here", find.external_id),
+    ))
 }
 
 /// `terminal`: Antigravity's own terminal on the conversation, in the folder it ran in. The
@@ -378,6 +436,134 @@ mod tests {
             kept_args.contains("--door ws://127.0.0.1:7777/door"),
             "kept launch passes --door: {kept_args}"
         );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn receipt_mark_and_find_fall_back_to_step_db_when_brain_is_pruned() {
+        let home = std::env::temp_dir().join(format!("agy-pruned-receipt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let root = super::super::root(&home);
+        std::fs::create_dir_all(&root).unwrap();
+        let place = Place {
+            protocol: steery_sdk::TRACK_EXTERNAL,
+            home: home.clone(),
+            steery_config: home.join(".config/steery"),
+            root: root.clone(),
+            store: Store::new(&root),
+        };
+
+        // 1. Neither transcript nor step DB exists -> clean `NotFound` refusal, never unclassified.
+        let missing = mark(
+            &place,
+            &ReceiptMark {
+                external_id: "00000000-0000-0000-0000-000000000000".into(),
+            },
+        )
+        .expect_err("missing conversation must refuse");
+        assert!(
+            matches!(
+                missing,
+                Error::Refused(ref outcome)
+                    if outcome.word == steery_sdk::refusal::Word::NotFound
+            ),
+            "missing conversation must return NotFound, got: {missing:?}"
+        );
+
+        // 2. Pruned `brain/<id>/` while `conversations/<id>.db` still exists (live 2026-12-16
+        //    Antigravity bounce incident): `mark` returns `steps:<idx>` instead of ENOENT.
+        let id = "7aad0fb3-d2cc-4f98-aea2-9ea488fd87b7";
+        let db_path = place.store.steps(id);
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute(
+            "create table steps (idx integer primary key, step_type integer, step_payload blob)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "insert into steps (idx, step_type, step_payload) values (?1, ?2, ?3)",
+            (
+                1672_i64,
+                super::super::steps::USER_INPUT,
+                b"older prompt\nDelivery reference: steery-delivery:landing.old".as_slice(),
+            ),
+        )
+        .unwrap();
+
+        let marked = mark(
+            &place,
+            &ReceiptMark {
+                external_id: id.into(),
+            },
+        )
+        .expect("pruned brain with live step db must give a mark");
+        assert_eq!(marked.mark, "steps:1672");
+
+        // Before new delivery arrives: old marker is ignored, new marker is not found.
+        let before = find(
+            &place,
+            &ReceiptFind {
+                external_id: id.into(),
+                mark: marked.mark.clone(),
+                delivery: "landing.new-1".into(),
+            },
+        )
+        .expect("find before arrival");
+        assert!(!before.found);
+        let old_ignored = find(
+            &place,
+            &ReceiptFind {
+                external_id: id.into(),
+                mark: marked.mark.clone(),
+                delivery: "landing.old".into(),
+            },
+        )
+        .expect("older delivery before mark must not match");
+        assert!(!old_ignored.found);
+
+        // New prompt lands in `steps` DB -> `find` matches it cleanly even with no `brain/` dir.
+        db.execute(
+            "insert into steps (idx, step_type, step_payload) values (?1, ?2, ?3)",
+            (
+                1675_i64,
+                super::super::steps::USER_INPUT,
+                b"<USER_REQUEST>hello</USER_REQUEST>\nDelivery reference: steery-delivery:landing.new-1"
+                    .as_slice(),
+            ),
+        )
+        .unwrap();
+        let after = find(
+            &place,
+            &ReceiptFind {
+                external_id: id.into(),
+                mark: marked.mark.clone(),
+                delivery: "landing.new-1".into(),
+            },
+        )
+        .expect("find after step db append");
+        assert!(after.found);
+
+        // If Antigravity recreates `transcript_full.jsonl` with a later prompt, `find` matches it too.
+        let transcript = place.store.transcript(id);
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(
+            &transcript,
+            r#"{"step_index":1678,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-16T19:45:00Z","content":"<USER_REQUEST>recreated\n\nDelivery reference: steery-delivery:landing.new-2</USER_REQUEST>"}"#.to_owned() + "\n",
+        )
+        .unwrap();
+        let recreated = find(
+            &place,
+            &ReceiptFind {
+                external_id: id.into(),
+                mark: marked.mark,
+                delivery: "landing.new-2".into(),
+            },
+        )
+        .expect("find after transcript recreation");
+        assert!(recreated.found);
+
+        drop(db);
         let _ = std::fs::remove_dir_all(&home);
     }
 }
