@@ -42,19 +42,55 @@ const MARK: &str = "M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() == Some("turn") {
-        let asked = match turn::Asked::parse(args) {
-            Ok(asked) => asked,
-            Err(why) => {
+    match args.next().as_deref() {
+        Some("turn") => {
+            let asked = match turn::Asked::parse(args) {
+                Ok(asked) => asked,
+                Err(why) => {
+                    eprintln!("{why}");
+                    std::process::exit(2);
+                }
+            };
+            if let Err(why) = turn::run(asked).await {
                 eprintln!("{why}");
-                std::process::exit(2);
+                std::process::exit(1);
             }
-        };
-        if let Err(why) = turn::run(asked).await {
-            eprintln!("{why}");
-            std::process::exit(1);
+            return Ok(());
         }
-        return Ok(());
+        Some("bundle-spec") => {
+            let spec = serde_json::json!({
+                "description": "Isolated OpenAI Codex account overlay via CODEX_HOME.",
+                "recommended_tier": "member",
+                "recommended_lease_mode": "exclusive",
+                "mount": {
+                    "env_dirs": {
+                        "CODEX_HOME": "codex"
+                    },
+                    "shield_home_paths": [".codex"],
+                    "exclude_globs": [
+                        "**/sessions/**",
+                        "**/log/**",
+                        "**/logs/**",
+                        "**/shell_snapshots/**",
+                        "*.jsonl",
+                        "*.log",
+                        "*.sqlite*",
+                        "*.db"
+                    ],
+                    "scrub_env": [
+                        "OPENAI_API_KEY",
+                        "CODEX_API_KEY"
+                    ],
+                    "login_command": ["codex", "login"],
+                    "expiry_hints": [
+                        {"path": "codex/auth.json", "json_path": "tokens.expires_at"}
+                    ]
+                }
+            });
+            println!("{spec}");
+            return Ok(());
+        }
+        _ => {}
     }
     steery_sdk::serve(Codex::new).await
 }
@@ -149,7 +185,9 @@ impl Program for Codex {
     /// 4 to 20 (up to `track_external`); 22 and 23, whose `quota` Codex answers with no
     /// group; 24 (`access`); 25 (OSC 7501 statuses); 26 (`bare.tools`); 27 (`capacity`).
     fn protocols(&self) -> &[u32] {
-        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26, 27]
+        &[
+            4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26, 27,
+        ]
     }
 
     fn initialize(
@@ -209,16 +247,14 @@ impl Program for Codex {
             method::SESSIONS_LIST => {
                 let asked: wire::harness::List = steery_sdk::params(params)?;
                 let after = asked.after.clone();
-                result(
-                    self.changes.answer(
-                        after.as_deref(),
-                        steery_driver_common::wire::sanitize_listed(self.drive()?.store.list(asked)),
-                    ),
-                )
+                result(self.changes.answer(
+                    after.as_deref(),
+                    steery_driver_common::wire::sanitize_listed(self.drive()?.store.list(asked)),
+                ))
             }
-            method::SESSIONS_LOCATE => {
-                result(steery_driver_common::wire::sanitize_located(self.drive()?.store.locate(steery_sdk::params(params)?)?))
-            }
+            method::SESSIONS_LOCATE => result(steery_driver_common::wire::sanitize_located(
+                self.drive()?.store.locate(steery_sdk::params(params)?)?,
+            )),
             method::SESSIONS_READ => {
                 let mut read = self.drive()?.store.read(steery_sdk::params(params)?)?;
                 // A runtime older than `waited` or `error` rejects a field it does not know.
@@ -233,7 +269,10 @@ impl Program for Codex {
             }
             method::SESSIONS_FOLD => {
                 let _: harness::Fold = steery_sdk::params(params)?;
-                Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "Codex has no plugin door that sends its records"))
+                Err(Error::refused(
+                    steery_sdk::refusal::Word::SelectionUnsupported,
+                    "Codex has no plugin door that sends its records",
+                ))
             }
             method::HOOK_READ => {
                 let picked = self.protocol.get().copied().unwrap_or_default();

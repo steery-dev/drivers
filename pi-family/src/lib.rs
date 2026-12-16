@@ -33,8 +33,71 @@ use steery_sdk::{Error, Program, method, result};
 
 pub use harness::Harness;
 
-/// Serve the driver for `harness` on standard input and output.
+/// Serve the driver for `harness` on standard input and output, or print its declarative
+/// encrypted AI bundle mount spec when invoked with `bundle-spec`.
 pub async fn serve(harness: Harness) -> std::io::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("bundle-spec") {
+        let spec = match harness {
+            Harness::Omp => serde_json::json!({
+                "description": "Isolated omp account & provider auth overlay via PI_CONFIG_DIR and PI_CODING_AGENT_DIR.",
+                "recommended_tier": "member",
+                "recommended_lease_mode": "exclusive",
+                "mount": {
+                    "env_dirs": {
+                        "PI_CONFIG_DIR": "omp",
+                        "PI_CODING_AGENT_DIR": "omp/agent"
+                    },
+                    "shield_home_paths": [".omp"],
+                    "exclude_globs": [
+                        "**/sessions/**",
+                        "**/logs/**",
+                        "*.jsonl",
+                        "*.log",
+                        "*.sqlite*",
+                        "*.db"
+                    ],
+                    "scrub_env": [
+                        "ANTHROPIC_API_KEY",
+                        "OPENAI_API_KEY",
+                        "GEMINI_API_KEY",
+                        "OPENROUTER_API_KEY",
+                        "OMP_PROFILE",
+                        "PI_PROFILE"
+                    ],
+                    "login_command": ["omp", "login"]
+                }
+            }),
+            Harness::Pi => serde_json::json!({
+                "description": "Isolated pi coding agent account & auth overlay via PI_CODING_AGENT_DIR.",
+                "recommended_tier": "member",
+                "recommended_lease_mode": "exclusive",
+                "mount": {
+                    "env_dirs": {
+                        "PI_CODING_AGENT_DIR": "pi/agent"
+                    },
+                    "shield_home_paths": [".pi"],
+                    "exclude_globs": [
+                        "**/sessions/**",
+                        "**/logs/**",
+                        "*.jsonl",
+                        "*.log",
+                        "*.sqlite*",
+                        "*.db"
+                    ],
+                    "scrub_env": [
+                        "ANTHROPIC_API_KEY",
+                        "OPENAI_API_KEY",
+                        "GEMINI_API_KEY",
+                        "OPENROUTER_API_KEY",
+                        "PI_PROFILE"
+                    ],
+                    "login_command": ["pi"]
+                }
+            }),
+        };
+        println!("{spec}");
+        return Ok(());
+    }
     steery_sdk::serve(move |_notifier| Driver::new(harness)).await
 }
 
@@ -103,7 +166,9 @@ impl Driver {
 
     /// Whether the protocol picked asks `capacity` in place of `models` and `quota`.
     fn capacity(&self) -> Result<bool, Error> {
-        Ok(steery_driver_common::program::capacity(self.place()?.protocol))
+        Ok(steery_driver_common::program::capacity(
+            self.place()?.protocol,
+        ))
     }
 }
 
@@ -112,7 +177,9 @@ impl Program for Driver {
     /// (`quota`); 23, whose models run themselves; 24 (`access`); 25 (OSC 7501 statuses); 26
     /// (`bare.tools`); 27 (`capacity`).
     fn protocols(&self) -> &[u32] {
-        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 22, 23, 24, 25, 26, 27]
+        &[
+            4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 22, 23, 24, 25, 26, 27,
+        ]
     }
 
     fn initialize(

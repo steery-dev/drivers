@@ -43,6 +43,41 @@ fn main() -> std::process::ExitCode {
     match args.next().as_deref() {
         Some(turn::MODE) => return turn::run(args),
         Some(turn::HEARD) => return turn::heard(args),
+        Some("bundle-spec") => {
+            let spec = serde_json::json!({
+                "description": "Isolated Claude Code account overlay via CLAUDE_CONFIG_DIR and isolated Keychain slot.",
+                "recommended_tier": "member",
+                "recommended_lease_mode": "exclusive",
+                "mount": {
+                    "env_dirs": {
+                        "CLAUDE_CONFIG_DIR": "claude"
+                    },
+                    "shield_home_paths": [".claude", ".claude.json"],
+                    "keychain_service_template": "Claude Code-credentials-{sha256_8:CLAUDE_CONFIG_DIR}",
+                    "exclude_globs": [
+                        "**/projects/**",
+                        "**/debug/**",
+                        "**/todos/**",
+                        "**/file-history/**",
+                        "**/statsig/**",
+                        "*.jsonl",
+                        "*.log",
+                        "*.sqlite*"
+                    ],
+                    "scrub_env": [
+                        "ANTHROPIC_API_KEY",
+                        "CLAUDE_CODE_OAUTH_TOKEN",
+                        "ANTHROPIC_AUTH_TOKEN"
+                    ],
+                    "login_command": ["claude", "auth", "login"],
+                    "expiry_hints": [
+                        {"path": "claude/.credentials.json", "json_path": "claudeAiOauth.expiresAt"}
+                    ]
+                }
+            });
+            println!("{spec}");
+            return std::process::ExitCode::SUCCESS;
+        }
         _ => {}
     }
     // Many threads: most calls read files without yielding, and on one thread a slow one
@@ -125,7 +160,9 @@ impl ClaudeCode {
 
     /// Whether the protocol picked asks `capacity` in place of `models` and `quota`.
     fn capacity(&self) -> Result<bool, Error> {
-        Ok(steery_driver_common::program::capacity(self.place()?.protocol))
+        Ok(steery_driver_common::program::capacity(
+            self.place()?.protocol,
+        ))
     }
 
     fn place(&self) -> Result<&Place, Error> {
@@ -164,7 +201,9 @@ impl Program for ClaudeCode {
     /// 4 to 20 (up to `track_external`); 22 (`quota`), 23 (`runs`), 24 (`access`), 25 (OSC
     /// 7501 statuses), 26 (`bare.tools`), 27 (`capacity`).
     fn protocols(&self) -> &[u32] {
-        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26, 27]
+        &[
+            4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26, 27,
+        ]
     }
 
     fn initialize(
@@ -172,7 +211,8 @@ impl Program for ClaudeCode {
         params: &wire::InitializeParams,
         protocol: u32,
     ) -> Result<wire::Initialized, Error> {
-        let store = steery_driver_common::claude::root(&params.home).map(|root| Arc::new(transcripts::Store::new(root)));
+        let store = steery_driver_common::claude::root(&params.home)
+            .map(|root| Arc::new(transcripts::Store::new(root)));
         let place = Place {
             protocol,
             home: params.home.clone(),
@@ -238,14 +278,14 @@ impl Program for ClaudeCode {
             method::SESSIONS_LIST => {
                 let asked: wire::harness::List = given(params)?;
                 let after = asked.after.clone();
-                result(
-                    self.changes.answer(
-                        after.as_deref(),
-                        steery_driver_common::wire::sanitize_listed(self.store()?.list(asked)),
-                    ),
-                )
+                result(self.changes.answer(
+                    after.as_deref(),
+                    steery_driver_common::wire::sanitize_listed(self.store()?.list(asked)),
+                ))
             }
-            method::SESSIONS_LOCATE => result(steery_driver_common::wire::sanitize_located(self.store()?.locate(given(params)?)?)),
+            method::SESSIONS_LOCATE => result(steery_driver_common::wire::sanitize_located(
+                self.store()?.locate(given(params)?)?,
+            )),
             method::SESSIONS_READ => {
                 let mut read = self.store()?.read(given(params)?)?;
                 self.refusals.note(&read.events, quota::counts);
@@ -266,7 +306,10 @@ impl Program for ClaudeCode {
             }
             method::SESSIONS_FOLD => {
                 let _: harness::Fold = given(params)?;
-                Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "Claude Code has no plugin door that sends its records"))
+                Err(Error::refused(
+                    steery_sdk::refusal::Word::SelectionUnsupported,
+                    "Claude Code has no plugin door that sends its records",
+                ))
             }
             method::MCP_LIST => {
                 result(mcp::list(&self.place()?.home, self.root()?, given(params)?))
@@ -334,7 +377,10 @@ impl Program for ClaudeCode {
             method::SAY => result(live::say(self.store()?, &self.says, given(params)?).await?),
             method::PICK => {
                 let _: harness::Pick = given(params)?;
-                Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "Claude Code's inbox always uses the model of the session"))
+                Err(Error::refused(
+                    steery_sdk::refusal::Word::SelectionUnsupported,
+                    "Claude Code's inbox always uses the model of the session",
+                ))
             }
             // A reader's output is its answer whole: there is no `reader/read`.
             _ => Err(Error::Unknown),
