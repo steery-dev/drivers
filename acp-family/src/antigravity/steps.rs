@@ -14,10 +14,76 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
+use steery_sdk::Error;
 use steery_sdk::wire::harness::Failure;
 
+/// The `step_type` of a `USER_INPUT` step in `<root>/conversations/<id>.db`.
+pub(super) const USER_INPUT: i64 = 14;
 /// The `step_type` of an `ERROR_MESSAGE` step.
 const ERROR_MESSAGE: i64 = 17;
+
+/// The newest `USER_INPUT` step index recorded in `db`, or `None` when `db` holds none.
+/// Used by `receipt/mark` when Antigravity pruned `brain/<id>/.system_generated/logs/transcript_full.jsonl`
+/// while keeping the live conversation step database `<root>/conversations/<id>.db`.
+pub(super) fn last_user_input_idx(db: &Path) -> Result<Option<u64>, Error> {
+    let open = Connection::open_with_flags(
+        db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| {
+        steery_driver_common::outcome::unclassified(format!("cannot read {}: {e}", db.display()))
+    })?;
+    let _ = open.busy_timeout(Duration::from_secs(2));
+    let max: Option<i64> = open
+        .query_row(
+            "select max(idx) from steps where step_type = ?1",
+            [USER_INPUT],
+            |row| row.get(0),
+        )
+        .map_err(|e| {
+            steery_driver_common::outcome::unclassified(format!(
+                "cannot read {}: {e}",
+                db.display()
+            ))
+        })?;
+    Ok(max.and_then(|idx| u64::try_from(idx).ok()))
+}
+
+/// The `USER_INPUT` payloads in `db` after `after` (inclusive-exclusive: `idx > after`), in order,
+/// lossily decoded to UTF-8 so delivery markers (`steery-delivery:landing.<id>`) can be matched
+/// even when the conversation's `brain/<id>/` transcript folder was pruned.
+pub(super) fn user_inputs_after(db: &Path, after: Option<u64>) -> Result<Vec<String>, Error> {
+    let open = Connection::open_with_flags(
+        db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| {
+        steery_driver_common::outcome::unclassified(format!("cannot read {}: {e}", db.display()))
+    })?;
+    let _ = open.busy_timeout(Duration::from_secs(2));
+    let mut statement = open
+        .prepare("select step_payload from steps where step_type = ?1 and idx > ?2 order by idx")
+        .map_err(|e| {
+            steery_driver_common::outcome::unclassified(format!(
+                "cannot read {}: {e}",
+                db.display()
+            ))
+        })?;
+    let after = after.map_or(-1, |idx| i64::try_from(idx).unwrap_or(i64::MAX));
+    let rows = statement
+        .query_map((USER_INPUT, after), |row| row.get::<_, Option<Vec<u8>>>(0))
+        .map_err(|e| {
+            steery_driver_common::outcome::unclassified(format!(
+                "cannot read {}: {e}",
+                db.display()
+            ))
+        })?;
+    Ok(rows
+        .flatten()
+        .flatten()
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .collect())
+}
 
 /// A model service's error, as a step of the conversation.
 #[derive(Clone)]
