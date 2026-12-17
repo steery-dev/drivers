@@ -23,8 +23,8 @@ const LINE_MS = 5 * 60_000;
 /** How long the observer rests after a call that failed, before a turn's end calls it again. */
 const REST_MS = 5 * 60_000;
 
-/** The most tokens of one answer. */
-const ANSWER_TOKENS = 2048;
+/** The most tokens of one answer: a model that thinks of its own accord spends part of them first. */
+const ANSWER_TOKENS = 8192;
 
 /** The most answers of one run: a refused or unfit answer is asked again. */
 const ATTEMPTS = 3;
