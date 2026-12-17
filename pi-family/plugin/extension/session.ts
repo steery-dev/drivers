@@ -22,6 +22,8 @@ import { ops } from "./ops.ts";
 import type { Ops } from "./ops.ts";
 import { lifecycle } from "./lifecycle.ts";
 import type { Lifecycle } from "./lifecycle.ts";
+import { dialogs } from "./dialogs.ts";
+import type { Dialogs } from "./dialogs.ts";
 
 export class Session {
   readonly pi: Api;
@@ -83,6 +85,8 @@ export class Session {
   readonly mcp: Mcp;
   readonly ops: Ops;
   readonly lifecycle: Lifecycle;
+  /** pi: extension dialogs asked as cards over the door. */
+  readonly dialogs: Dialogs;
 
   constructor(pi: Api, carried: Carried) {
     this.pi = pi;
@@ -97,5 +101,6 @@ export class Session {
     this.mcp = mcp(this);
     this.ops = ops(this);
     this.lifecycle = lifecycle(this);
+    this.dialogs = dialogs(this);
   }
 }

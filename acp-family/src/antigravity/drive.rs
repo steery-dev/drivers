@@ -10,10 +10,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use steery_sdk::wire::harness::{
-    Act, Event, Held, HeldBy, Holder, Launch, Look, Looked, Marked, Model, Receipt, ReceiptFind,
-    ReceiptMark, Sampled, Start, Terminal, TerminalCommand, Voice,
+    Act, BareTools, Event, Held, HeldBy, Holder, Launch, Look, Looked, Marked, Model, Receipt,
+    ReceiptFind, ReceiptMark, Sampled, Start, Terminal, TerminalCommand, Voice,
 };
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 
 use super::store::{self, Store};
 use super::{Place, door};
@@ -51,6 +51,16 @@ impl crate::turn::Host for Turns {
 
     fn serves(&self) -> &'static [&'static str] {
         &["acp", SKIP]
+    }
+
+    fn serves_for(&self, bare: Option<BareTools>) -> Vec<&'static str> {
+        match bare {
+            None => vec!["acp", SKIP],
+            Some(BareTools::Shell) => vec!["acp", SKIP, "--include-default-customizations=false"],
+            // Drop `--dangerously-skip-permissions` so any tool attempt triggers
+            // `session/request_permission` and the driver rejects it immediately.
+            Some(BareTools::None) => vec!["acp", "--include-default-customizations=false"],
+        }
     }
 
     fn read_flag(&self) -> Option<&'static str> {
@@ -167,13 +177,10 @@ pub fn start(
     mut start: Start,
 ) -> Result<Launch, Error> {
     if matches!(start.act, Act::Fork | Act::Hand) {
-        return Err(Error::refused(
-            refusal::SELECTION_UNSUPPORTED,
-            "Antigravity continues a conversation or starts one; it has no fork or hand-over",
-        ));
+        return Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "Antigravity continues a conversation or starts one; it has no fork or hand-over"));
     }
     if signed_out {
-        return Err(Error::refused(refusal::REFUSED, SIGNED_OUT));
+        return Err(Error::refused(steery_sdk::refusal::Word::SignedOut, SIGNED_OUT));
     }
     if let Some(named) = start.model.take() {
         let (model, level) = super::models::run_of(listed, &named);
@@ -291,6 +298,7 @@ mod tests {
                     thinking: thinking.map(str::to_owned),
                     reads: Vec::new(),
                     bare: None,
+                    session_key: None,
                 },
             )
             .expect("it runs");
@@ -320,6 +328,7 @@ mod tests {
                 thinking: Some("high".into()),
                 reads: vec![home.join("carry"), home.join("source")],
                 bare: None,
+                session_key: None,
             },
         )
         .expect("it runs with reads");
@@ -358,6 +367,7 @@ mod tests {
                 thinking: Some("high".into()),
                 reads: Vec::new(),
                 bare: None,
+                session_key: None,
             },
         )
         .expect("kept launch succeeds");

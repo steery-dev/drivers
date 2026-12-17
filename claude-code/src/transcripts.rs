@@ -25,7 +25,7 @@ use steery_driver_common::quiet::{Quiet, Stamp};
 use steery_driver_common::receipt::DELIVERED;
 use steery_driver_common::tree::{Cursor, Trees, Walk};
 use steery_sdk::wire::harness::{Events, List, Listed, Locate, Located, Read, Session, SubAgent};
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 
 use crate::context::{Now, Tails};
 use crate::events::{self, Reading, Starts, Turn, agent_file, agent_id, millis, one_line, text};
@@ -265,13 +265,10 @@ impl Store {
                 // A sub-agent's id becomes one component of a path: one, or nothing.
                 let stamp = agent_id(agent).then(|| Stamp::at(&path)).flatten();
                 let Some(stamp) = stamp.filter(|_| regular(&path)) else {
-                    return Err(Error::refused(
-                        refusal::NOT_FOUND,
-                        format!(
-                            "Claude Code has no sub-agent {agent} in {}",
-                            read.external_id
-                        ),
-                    ));
+                    return Err(Error::refused(steery_sdk::refusal::Word::Gone, format!(
+                        "Claude Code has no sub-agent {agent} in {}",
+                        read.external_id
+                    )));
                 };
                 stands.push((path.clone(), stamp));
                 (path, true)
@@ -333,10 +330,7 @@ impl Store {
     /// Of `files`, those filed under conversation `id`, the one a person is in.
     fn person(&self, id: &str, files: Vec<PathBuf>) -> Result<(PathBuf, Facts), Error> {
         if files.is_empty() {
-            return Err(Error::refused(
-                refusal::NOT_FOUND,
-                format!("Claude Code has no conversation {id} here"),
-            ));
+            return Err(Error::refused(steery_sdk::refusal::Word::Gone, format!("Claude Code has no conversation {id} here")));
         }
         let mut people: Vec<(PathBuf, Facts)> = files
             .into_iter()
@@ -344,15 +338,9 @@ impl Store {
             .filter(|(_, facts)| !facts.headless)
             .collect();
         match people.len() {
-            0 => Err(Error::refused(
-                refusal::NOT_FOUND,
-                format!("Claude Code's {id} is a run that no person is in"),
-            )),
+            0 => Err(Error::refused(steery_sdk::refusal::Word::Gone, format!("Claude Code's {id} is a run that no person is in"))),
             1 => Ok(people.remove(0)),
-            _ => Err(Error::refused(
-                refusal::REFUSED,
-                format!("more than one Claude Code transcript has the id {id}"),
-            )),
+            _ => Err(steery_driver_common::outcome::unclassified(format!("more than one Claude Code transcript has the id {id}"))),
         }
     }
 
@@ -1145,7 +1133,7 @@ fn read_from(
                 held,
             ))
         })
-        .map_err(|why| Error::refused(refusal::REFUSED, why))
+        .map_err(|why| steery_driver_common::outcome::unclassified(why))
 }
 
 /// Whether the transcript stamped `stamp` stood still for [`events::SETTLE`].
@@ -1196,6 +1184,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use serde_json::json;
+    use steery_sdk::refusal::Word;
     use steery_sdk::wire::harness::{Event, Voice};
 
     use super::*;
@@ -1223,9 +1212,9 @@ mod tests {
         store.list(List::default())
     }
 
-    fn refused(error: Error) -> String {
+    fn refused(error: Error) -> Word {
         match error {
-            Error::Refused { word, .. } => word,
+            Error::Refused(outcome) => outcome.word,
             other => panic!("{other:?}"),
         }
     }
@@ -1403,7 +1392,7 @@ mod tests {
         let old = listed(&store);
         assert_eq!(old.excluded, [id]);
         assert!(old.sessions.is_empty());
-        assert_eq!(refused(store.session(id).unwrap_err()), refusal::NOT_FOUND);
+        assert_eq!(refused(store.session(id).unwrap_err()), Word::Gone);
 
         let uncertain = root.join(format!("projects/second/{id}.jsonl"));
         write(&uncertain, &[json!({"type":"user"})]);
@@ -1496,7 +1485,7 @@ mod tests {
         ] {
             assert_eq!(
                 refused(store.session(attempt).unwrap_err()),
-                refusal::NOT_FOUND,
+                Word::Gone,
                 "{attempt:?} named a conversation"
             );
         }
@@ -1521,7 +1510,7 @@ mod tests {
             );
         }
         let store = Store::new(root.clone());
-        assert_eq!(refused(store.session(id).unwrap_err()), refusal::REFUSED);
+        assert_eq!(refused(store.session(id).unwrap_err()), Word::Unclassified);
         let listing = listed(&store);
         assert!(listing.sessions.is_empty() && !listing.complete);
         std::fs::remove_dir_all(root).unwrap();
@@ -1553,7 +1542,7 @@ mod tests {
         ] {
             assert_eq!(
                 refused(store.session(id).unwrap_err()),
-                refusal::NOT_FOUND,
+                Word::Gone,
                 "{id}"
             );
         }
@@ -1646,7 +1635,7 @@ mod tests {
         for missing in ["e5f6", "../x", ""] {
             assert_eq!(
                 refused(sub(missing).unwrap_err()),
-                refusal::NOT_FOUND,
+                Word::Gone,
                 "{missing:?}"
             );
         }

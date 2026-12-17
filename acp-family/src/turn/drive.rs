@@ -3,16 +3,59 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use serde_json::Value;
 use steery_driver_common::receipt::{DELIVERED, marked};
+use steery_driver_common::runs::Runs;
 use steery_sdk::wire::harness::{
-    Act, Ended, Launch, Model, Receipt, Start, Stdin, Stop, Stopped, Stream, TurnLine, TurnRead,
-    TurnState,
+    Act, BareTools, Ended, Holder, Launch, Model, Receipt, Start, Stdin, Stop, Stopped, Stream,
+    TurnLine, TurnRead, TurnState,
 };
 use steery_sdk::{Error, refusal};
 
 use super::Asked;
+
+/// The model each run's lines last said its session runs on.
+static MODELS: LazyLock<Mutex<Runs<Option<String>>>> = LazyLock::new(Default::default);
+
+/// The model that the lines of the run `turn` read so far last said its session runs on.
+pub fn model(turn: &str) -> Option<String> {
+    MODELS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .of(turn)
+        .clone()
+}
+
+/// The model that an ACP line says the session runs on: an answer's model config option
+/// (`configOptions`) or `models.currentModelId`, or the turn's own request that picks one
+/// (`session/set_config_option` of `model`, `session/set_model`).
+fn runs_on(line: &Value, method: Option<&str>) -> Option<String> {
+    let picked = match method {
+        None => line
+            .pointer("/result/configOptions")
+            .and_then(Value::as_array)
+            .and_then(|options| {
+                options
+                    .iter()
+                    .find(|option| option.get("id").and_then(Value::as_str) == Some("model"))
+            })
+            .and_then(|option| option.get("currentValue"))
+            .or_else(|| line.pointer("/result/models/currentModelId")),
+        Some("session/set_config_option")
+            if line.pointer("/params/configId").and_then(Value::as_str) == Some("model") =>
+        {
+            line.pointer("/params/value")
+        }
+        Some("session/set_model") => line.pointer("/params/modelId"),
+        Some(_) => None,
+    };
+    picked
+        .and_then(Value::as_str)
+        .filter(|model| !model.is_empty())
+        .map(str::to_owned)
+}
 
 /// The updates of a session that only a prompt makes: the harness answering words.
 const ANSWERING: [&str; 5] = [
@@ -36,13 +79,13 @@ pub fn offered(
     };
     let Some(entry) = listed.iter().find(|entry| entry.model == model) else {
         return Err(Error::refused(
-            refusal::MODEL_MISSING,
+            steery_sdk::refusal::Word::ModelMissing,
             format!("{label} lists no model {model}"),
         ));
     };
     match thinking {
         Some(level) if !entry.thinking.iter().any(|known| known == level) => Err(Error::refused(
-            refusal::SELECTION_UNSUPPORTED,
+            steery_sdk::refusal::Word::SelectionUnsupported,
             format!("{label}'s {model} has no thinking level {level}"),
         )),
         _ => Ok(()),
@@ -71,15 +114,19 @@ pub fn launch(
     door: Option<String>,
     env: BTreeMap<String, String>,
 ) -> Result<Launch, Error> {
-    let binary = binary
-        .ok_or_else(|| Error::refused(refusal::NO_BINARY, format!("{label} is not installed")))?;
+    let binary = binary.ok_or_else(|| {
+        Error::refused(
+            steery_sdk::refusal::Word::NoBinary,
+            format!("{label} is not installed"),
+        )
+    })?;
     let act = match start.act {
         Act::Continue => "continue",
         Act::Fork => "fork",
         Act::New => "new",
         Act::Hand => {
             return Err(Error::refused(
-                refusal::SELECTION_UNSUPPORTED,
+                steery_sdk::refusal::Word::SelectionUnsupported,
                 format!("{label} has no hand-over"),
             ));
         }
@@ -99,7 +146,7 @@ pub fn launch(
                 && !directory.is_dir()
             {
                 return Err(Error::refused(
-                    refusal::NO_PLACE,
+                    steery_sdk::refusal::Word::NoPlace,
                     format!(
                         "{} is gone, and {label} resumes the conversation only there",
                         directory.display()
@@ -111,10 +158,29 @@ pub fn launch(
     };
     let program = std::env::current_exe().map_err(|e| {
         Error::refused(
-            refusal::START_FAILED,
+            steery_sdk::refusal::Word::StartFailed,
             format!("cannot find this driver's own path: {e}"),
         )
     })?;
+    let (bare, bare_tools) = match start.bare {
+        Some(bare) => {
+            std::fs::create_dir_all(&start.folder).map_err(|e| {
+                Error::refused(
+                    steery_sdk::refusal::Word::StartFailed,
+                    format!("cannot create turn folder {}: {e}", start.folder.display()),
+                )
+            })?;
+            let file = start.folder.join("bare-system.txt");
+            std::fs::write(&file, &bare.system).map_err(|e| {
+                Error::refused(
+                    steery_sdk::refusal::Word::StartFailed,
+                    format!("cannot write {}: {e}", file.display()),
+                )
+            })?;
+            (Some(file), bare.tools)
+        }
+        None => (None, BareTools::Shell),
+    };
     let held = door.is_some();
     let asked = Asked {
         binary: binary.to_path_buf(),
@@ -123,9 +189,11 @@ pub fn launch(
         model: start.model,
         thinking: start.thinking,
         inbox: (!held).then(|| start.folder.join("inbox")),
-        hook,
+        hook: (bare_tools != BareTools::None).then_some(hook).flatten(),
         door,
         reads: start.reads,
+        bare,
+        bare_tools,
     };
     let mut argv = vec![program.to_string_lossy().into_owned(), "turn".to_owned()];
     argv.extend(asked.args());
@@ -141,9 +209,15 @@ pub fn launch(
 /// `stop`: the harness has no way to end a turn from outside the process that runs it. A
 /// turn of this driver's ends on the runtime's signal, which it passes on as a cancel.
 pub fn stop(label: &str, stop: &Stop) -> Result<Stopped, Error> {
+    if matches!(stop.holder, Holder::Nobody { .. }) {
+        return Ok(Stopped {
+            stopped: false,
+            proof: Some(format!("no turn runs in {label}")),
+        });
+    }
     if stop.say.is_some() {
         return Err(Error::refused(
-            refusal::OTHER_TURN,
+            steery_sdk::refusal::Word::OtherTurn,
             format!("{label}'s driver cannot tell which words began the running turn"),
         ));
     }
@@ -161,8 +235,7 @@ pub fn find(said: &[String], delivery: &str) -> Result<Receipt, Error> {
     let marker = format!("{DELIVERED}{delivery}");
     let found = said.iter().filter(|words| marked(words, &marker)).count();
     if found > 1 {
-        return Err(Error::refused(
-            refusal::REFUSED,
+        return Err(steery_driver_common::outcome::unclassified(
             "two inputs carry the delivery marker",
         ));
     }
@@ -185,7 +258,9 @@ pub fn turn_line(label: &str, read: TurnRead) -> TurnLine {
                 .split_once(':')
                 .map(|(word, _)| word.trim())
                 .filter(|word| {
-                    refusal::ALL.contains(word) || matches!(*word, super::SIGNED_OUT | super::LIMITED)
+                    refusal::ALL.contains(word)
+                        || refusal::ONLY_23.contains(word)
+                        || matches!(*word, super::SIGNED_OUT | super::LIMITED)
                 })
                 .map(str::to_owned)
                 .or_else(|| (!read.line.trim().is_empty()).then(|| refusal::REFUSED.to_owned())),
@@ -197,6 +272,12 @@ pub fn turn_line(label: &str, read: TurnRead) -> TurnLine {
             };
             let method = line.get("method").and_then(Value::as_str);
             let answer = method.is_none() && line.get("id").is_some();
+            if let Some(model) = runs_on(&line, method) {
+                *MODELS
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .of(&read.turn) = Some(model);
+            }
             let named = if answer {
                 line.pointer("/result/sessionId")
             } else if method == Some("session/prompt") {
@@ -218,9 +299,8 @@ pub fn turn_line(label: &str, read: TurnRead) -> TurnLine {
             let ended = if answer {
                 ended(label, &line)
             } else {
-                failed_line.map(|error| Ended {
-                    state: TurnState::Failed,
-                    error: Some(error.to_owned()),
+                failed_line.map(|error| {
+                    steery_driver_common::outcome::ended(TurnState::Failed, Some(error.to_owned()))
                 })
             };
             let took = read.delivery.as_ref().and_then(|_| {
@@ -238,7 +318,11 @@ pub fn turn_line(label: &str, read: TurnRead) -> TurnLine {
                 .then(|| line.get("error"))
                 .flatten()
                 .map(|error| super::word(error).to_owned())
-                .or_else(|| failed_line.and_then(super::service_refusal).map(str::to_owned));
+                .or_else(|| {
+                    failed_line
+                        .and_then(super::service_refusal)
+                        .map(str::to_owned)
+                });
             TurnLine {
                 named,
                 took,
@@ -248,6 +332,7 @@ pub fn turn_line(label: &str, read: TurnRead) -> TurnLine {
                 title: (kind == Some("session_info_update"))
                     .then(|| update?.get("title")?.as_str().map(str::to_owned))
                     .flatten(),
+                ..TurnLine::default()
             }
         }
     }
@@ -256,28 +341,22 @@ pub fn turn_line(label: &str, read: TurnRead) -> TurnLine {
 /// How the harness's answer ends the turn: a prompt's `stopReason`, or any refusal.
 fn ended(label: &str, answer: &Value) -> Option<Ended> {
     if let Some(error) = answer.get("error") {
-        return Some(Ended {
-            state: TurnState::Failed,
-            error: error
+        return Some(steery_driver_common::outcome::ended(
+            TurnState::Failed,
+            error
                 .get("message")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
-        });
+        ));
     }
     let reason = answer.pointer("/result/stopReason")?.as_str()?;
     Some(match reason {
-        "end_turn" => Ended {
-            state: TurnState::Finished,
-            error: None,
-        },
-        "cancelled" => Ended {
-            state: TurnState::Interrupted,
-            error: None,
-        },
-        other => Ended {
-            state: TurnState::Failed,
-            error: Some(format!("{label} stopped the turn: {other}")),
-        },
+        "end_turn" => steery_driver_common::outcome::ended(TurnState::Finished, None),
+        "cancelled" => steery_driver_common::outcome::ended(TurnState::Interrupted, None),
+        other => steery_driver_common::outcome::ended(
+            TurnState::Failed,
+            Some(format!("{label} stopped the turn: {other}")),
+        ),
     })
 }
 
@@ -324,10 +403,7 @@ mod tests {
                 delivery: Some("d1".into()),
             },
         );
-        assert_eq!(
-            failed_limit.refused.as_deref(),
-            Some(super::super::LIMITED)
-        );
+        assert_eq!(failed_limit.refused.as_deref(), Some(super::super::LIMITED));
         assert_eq!(
             failed_limit.ended.as_ref().map(|e| e.state),
             Some(TurnState::Failed)
@@ -346,5 +422,33 @@ mod tests {
             failed_auth.refused.as_deref(),
             Some(super::super::SIGNED_OUT)
         );
+    }
+
+    #[test]
+    fn stop_with_nobody_holder_returns_idle_even_when_say_named() {
+        let nobody = Stop {
+            external_id: "sess-1".into(),
+            holder: Holder::Nobody {
+                proof: "Antigravity has no live turn".into(),
+            },
+            say: Some("landing.01a2741c-473b-7c62-b1b1-252570225a58".into()),
+        };
+        let stopped =
+            stop("Antigravity", &nobody).expect("idle session must not be refused with other-turn");
+        assert!(!stopped.stopped);
+
+        let running = Stop {
+            external_id: "sess-1".into(),
+            holder: Holder::Person {
+                door: None,
+                stop: steery_sdk::wire::harness::HolderStop::Beyond("pid 42".into()),
+            },
+            say: Some("landing.01a2741c-473b-7c62-b1b1-252570225a58".into()),
+        };
+        let err = stop("Antigravity", &running).expect_err("running non-door turn refuses");
+        assert!(matches!(
+            err,
+            Error::Refused(ref outcome) if outcome.word == steery_sdk::refusal::Word::OtherTurn
+        ));
     }
 }

@@ -108,6 +108,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "dotenvy"
+version = "0.15.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
+
+[[package]]
 name = "errno"
 version = "0.3.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -227,6 +233,15 @@ name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
+name = "jsonc-parser"
+version = "0.34.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "37d02357f104f0cb7ef2b2d8c18b814af0350311618e8741ffb201d834fcc3f7"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "libc"
@@ -511,7 +526,9 @@ name = "steery-driver-acp-family"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "dotenvy",
  "futures-util",
+ "jsonc-parser",
  "libc",
  "listeners",
  "memchr",
@@ -538,12 +555,13 @@ dependencies = [
 
 [[package]]
 name = "steery-sdk"
-version = "25.0.1"
-source = "git+https://github.com/steery-dev/sdk?tag=v25.0.1#80680dd23158e49f4b22c43dd4b544b130f412cd"
+version = "27.0.0"
+source = "git+https://github.com/steery-dev/sdk?tag=v27.0.0#4ab86f420199e5b298177a7facd82710c0981068"
 dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
 ]

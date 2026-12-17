@@ -79,7 +79,10 @@ export function lifecycle(s: Session): Lifecycle {
       // The first session here that no other leads is the lead of every process it starts,
       // said before any of them is started.
       if (!lifecycle.led(ctx)) lead(s.self, ctx);
-      if (HARNESS === "pi") signals();
+      if (HARNESS === "pi") {
+        signals();
+        s.dialogs.attach(ctx);
+      }
       s.mcp.register(ctx);
       if (s.door.wanted || (lifecycle.led(ctx) && !leadOf(ctx))) return;
       s.door.wanted = true;
@@ -115,6 +118,7 @@ export function lifecycle(s: Session): Lifecycle {
       s.live = ctx;
       s.sessionId = ctx.sessionManager.getSessionId();
       s.feed.hold(ctx);
+      if (HARNESS === "pi") s.dialogs.attach(ctx);
       if (leads(s.self)) lead(s.self, ctx);
       const gone = typeof event.previousSessionFile === "string" ? basename(event.previousSessionFile, ".jsonl") : "";
       const at = gone.lastIndexOf("_");
@@ -146,6 +150,7 @@ export function lifecycle(s: Session): Lifecycle {
         lifecycle.clearBackground();
         s.feed.unheld = true;
         s.feed.unhold();
+        s.dialogs.restore();
         s.door.stopOsc?.();
         s.door.stopOsc = undefined;
         s.turns.pendingPreCues.clear();

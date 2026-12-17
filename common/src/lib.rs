@@ -13,22 +13,32 @@
 //! that signs in to Claude as Claude Code does ([`claude`]), the last answer of a sign-in
 //! probe, kept for a plan while the probe
 //! gives none ([`signed`]), when a harness last wrote its login's credentials
-//! ([`credentials`]), and what a harness's account has left, from its own command or its last
-//! refusal for quota ([`quota`]).
+//! ([`credentials`]), what a harness's account has left, from its own command or its last
+//! refusal for quota ([`quota`]), whose road an address a harness sends turns to is
+//! ([`access`]), whether a harness reaches the endpoints its configuration names ([`reach`]),
+//! what a driver keeps from one line of a run to the next ([`runs`]), and
+//! protocol 26's `capacity` ([`capacity`]) and typed outcomes, with the one classifier of a
+//! harness's failure line ([`outcome`]).
 
+pub mod access;
 pub mod anthropic;
+pub mod capacity;
 pub mod claude;
 pub mod credentials;
 pub mod follow;
 pub mod gateway;
 pub mod kernel;
 pub mod lines;
+pub mod live;
 pub mod login;
 pub mod mcp;
+pub mod outcome;
 pub mod program;
 pub mod quiet;
 pub mod quota;
+pub mod reach;
 pub mod receipt;
+pub mod runs;
 pub mod signed;
 pub mod tree;
 pub mod wire;

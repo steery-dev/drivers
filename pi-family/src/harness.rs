@@ -180,6 +180,34 @@ impl Harness {
             },
             hooks: self.hooks(protocol),
             bare: steery_driver_common::program::bare(protocol),
+            bare_tools: steery_driver_common::program::bare_tools(protocol),
+            // Neither harness takes a conversation id it is given: `start`'s `session_key`
+            // goes to no harness.
+            preset: false,
+            // `stop`, `say` and `pick` are the plugin door's, which the runtime speaks itself.
+            methods: {
+                use steery_sdk::method;
+                steery_driver_common::capacity::methods(&[
+                    method::OUTCOME,
+                    method::SETUP_PLAN,
+                    method::NEEDS_GIVE,
+                    method::SESSIONS_LIST,
+                    method::SESSIONS_LOCATE,
+                    method::SESSIONS_READ,
+                    method::SESSIONS_FOLD,
+                    method::MCP_LIST,
+                    method::HOOK_READ,
+                    method::HELD,
+                    method::IDLE,
+                    method::CAPACITY,
+                    method::START,
+                    method::TURN_READ,
+                    method::RECEIPT_MARK,
+                    method::RECEIPT_FIND,
+                    method::READER,
+                    method::TERMINAL,
+                ])
+            },
         }
     }
 
@@ -349,7 +377,7 @@ impl Harness {
     pub fn need_binary(self) -> Result<PathBuf, steery_sdk::Error> {
         self.binary().ok_or_else(|| {
             steery_sdk::Error::refused(
-                steery_sdk::refusal::NO_BINARY,
+                steery_sdk::refusal::Word::NoBinary,
                 format!("{} is not installed here", self.id()),
             )
         })
@@ -370,54 +398,146 @@ fn absolute(path: PathBuf) -> Result<PathBuf, String> {
 /// real.
 pub const OMP_CONFIG: [&str; 2] = ["config.yml", "config.yaml"];
 
-/// The value omp's `config.yml` gives `key` in its top-level block `section`
-/// (`section:` then indented `key: value`), unquoted.
-pub fn omp_setting(root: &Path, section: &str, key: &str) -> Option<String> {
-    let text = OMP_CONFIG
-        .iter()
-        .find_map(|name| std::fs::read_to_string(root.join(name)).ok())?;
-    let mut inside = false;
-    text.lines().find_map(|line| {
-        if line.trim().is_empty() || line.trim_start().starts_with('#') {
-            return None;
-        }
-        if !line.starts_with([' ', '\t']) {
-            inside = line.trim_end().strip_suffix(':') == Some(section);
-            return None;
-        }
-        inside
-            .then(|| line.trim_start().strip_prefix(key)?.strip_prefix(':'))
-            .flatten()
-            .map(|value| value.trim().trim_matches(['"', '\'']).to_owned())
-    })
+/// A YAML text as JSON, read as omp's own parser (`Bun.YAML.parse`) reads it: a key given
+/// twice keeps its last value, a key that is no string (`8080:`) is its text, and merge keys
+/// (`<<: *anchor`) give what the map does not give itself. None where it does not parse.
+pub fn yaml(text: &str) -> Option<serde_json::Value> {
+    use serde::Deserialize as _;
+    Loose::deserialize(serde_yaml_ng::Deserializer::from_str(text))
+        .ok()
+        .map(|loose| loose.0)
 }
 
-/// The strings omp's `config.yml` lists under its top-level `key`, as a block (`key:` then
-/// indented `- value` lines) or in flow (`key: [a, b]`), unquoted; none where it lists none.
+/// A YAML value as [`yaml`] reads it.
+struct Loose(serde_json::Value);
+
+impl<'de> serde::Deserialize<'de> for Loose {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(LooseVisitor)
+    }
+}
+
+struct LooseVisitor;
+
+impl<'de> serde::de::Visitor<'de> for LooseVisitor {
+    type Value = Loose;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("any YAML value")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Loose, E> {
+        Ok(Loose(value.into()))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Loose, E> {
+        Ok(Loose(value.into()))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Loose, E> {
+        Ok(Loose(value.into()))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Loose, E> {
+        Ok(Loose(serde_json::Number::from_f64(value).map_or(
+            serde_json::Value::Null,
+            serde_json::Value::Number,
+        )))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Loose, E> {
+        Ok(Loose(value.into()))
+    }
+
+    fn visit_unit<E>(self) -> Result<Loose, E> {
+        Ok(Loose(serde_json::Value::Null))
+    }
+
+    fn visit_none<E>(self) -> Result<Loose, E> {
+        Ok(Loose(serde_json::Value::Null))
+    }
+
+    fn visit_some<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Loose, D::Error> {
+        serde::Deserialize::deserialize(deserializer)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Loose, A::Error> {
+        let mut items = Vec::new();
+        while let Some(Loose(item)) = seq.next_element()? {
+            items.push(item);
+        }
+        Ok(Loose(items.into()))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Loose, A::Error> {
+        let mut own = serde_json::Map::new();
+        let mut merged = Vec::new();
+        while let Some((Loose(key), Loose(value))) = map.next_entry()? {
+            let key = match key {
+                serde_json::Value::String(key) => key,
+                other => other.to_string(),
+            };
+            match (key.as_str(), value) {
+                ("<<", serde_json::Value::Object(from)) => merged.push(from),
+                ("<<", serde_json::Value::Array(froms)) => {
+                    merged.extend(froms.into_iter().filter_map(|from| match from {
+                        serde_json::Value::Object(from) => Some(from),
+                        _ => None,
+                    }))
+                }
+                (_, value) => {
+                    own.insert(key, value);
+                }
+            }
+        }
+        // The map's own keys first, then each merged map in its order.
+        for from in merged {
+            for (key, value) in from {
+                own.entry(key).or_insert(value);
+            }
+        }
+        Ok(Loose(own.into()))
+    }
+
+    /// A tagged value (`!env HOME`) is its value.
+    fn visit_enum<A: serde::de::EnumAccess<'de>>(self, data: A) -> Result<Loose, A::Error> {
+        use serde::de::VariantAccess as _;
+        let (_, variant): (Loose, _) = data.variant()?;
+        variant.newtype_variant()
+    }
+}
+
+/// omp's `config.yml` in its agent folder `root` ([`OMP_CONFIG`]); none where there is none
+/// or it does not parse.
+fn omp_config(root: &Path) -> Option<serde_json::Value> {
+    yaml(
+        &OMP_CONFIG
+            .iter()
+            .find_map(|name| std::fs::read_to_string(root.join(name)).ok())?,
+    )
+}
+
+/// The value omp's `config.yml` gives `key` in its top-level map `section`, as text
+/// (`false` for a boolean false); none where it gives no scalar.
+pub fn omp_setting(root: &Path, section: &str, key: &str) -> Option<String> {
+    match omp_config(root)?.get(section)?.get(key)? {
+        serde_json::Value::String(value) => Some(value.clone()),
+        serde_json::Value::Bool(value) => Some(value.to_string()),
+        serde_json::Value::Number(value) => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+/// The strings omp's `config.yml` lists under its top-level `key`; none where it lists none.
 pub fn omp_list(root: &Path, key: &str) -> Option<Vec<String>> {
-    let text = OMP_CONFIG
+    let listed: Vec<String> = omp_config(root)?
+        .get(key)?
+        .as_array()?
         .iter()
-        .find_map(|name| std::fs::read_to_string(root.join(name)).ok())?;
-    let unquoted = |value: &str| {
-        let value = value.split(" #").next().unwrap_or_default();
-        value.trim().trim_matches(['"', '\'']).to_owned()
-    };
-    let mut lines = text.lines();
-    let after = lines.find_map(|line| line.strip_prefix(key)?.strip_prefix(':'))?;
-    let after = after.split(" #").next().unwrap_or_default().trim();
-    let listed: Vec<String> = if let Some(flow) = after.strip_prefix('[') {
-        flow.trim_end_matches(']')
-            .split(',')
-            .map(unquoted)
-            .filter(|value| !value.is_empty())
-            .collect()
-    } else {
-        lines
-            .take_while(|line| line.trim().is_empty() || line.starts_with([' ', '\t', '-', '#']))
-            .filter_map(|line| line.trim_start().strip_prefix('-').map(unquoted))
-            .filter(|value| !value.is_empty())
-            .collect()
-    };
+        .filter_map(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect();
     (!listed.is_empty()).then_some(listed)
 }
 

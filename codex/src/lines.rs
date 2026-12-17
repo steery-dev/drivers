@@ -17,17 +17,14 @@
 //! every call whose item the rollout files under another tool or id (a command the person
 //! ran, one typed into a running session, a patch, a picture, a sub-agent's).
 
-use std::collections::{HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex, PoisonError};
 
 use serde_json::{Value, json};
+use steery_driver_common::runs::Runs;
 use steery_sdk::wire::harness::{Count, Event, TurnState, Voice};
 
 use crate::calls;
 use crate::events::{self, number, text};
-
-/// How many turns' state is kept: one per run the runtime reads, the newest.
-const TURNS: usize = 64;
 
 /// What one run's lines carried from one to the next: what the conversation runs on, the
 /// model last said as an event, and when a spent quota resets.
@@ -40,27 +37,7 @@ struct Heard {
     spent_until: Option<u64>,
 }
 
-#[derive(Default)]
-struct Runs {
-    by: HashMap<String, Heard>,
-    order: VecDeque<String>,
-}
-
-impl Runs {
-    fn of(&mut self, turn: &str) -> &mut Heard {
-        if !self.by.contains_key(turn) {
-            if self.order.len() >= TURNS
-                && let Some(oldest) = self.order.pop_front()
-            {
-                self.by.remove(&oldest);
-            }
-            self.order.push_back(turn.to_owned());
-        }
-        self.by.entry(turn.to_owned()).or_default()
-    }
-}
-
-static RUNS: LazyLock<Mutex<Runs>> = LazyLock::new(Default::default);
+static RUNS: LazyLock<Mutex<Runs<Heard>>> = LazyLock::new(Default::default);
 
 /// The events one line of the run `turn` says, and the title it gives the thread.
 pub fn said(turn: &str, line: &Value) -> (Vec<Event>, Option<String>) {

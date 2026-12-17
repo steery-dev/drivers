@@ -8,13 +8,16 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use steery_driver_common::claude::{self, Settings};
 use steery_driver_common::receipt::{self, End};
 use steery_sdk::wire::harness::{
-    Act, Beyond, Door, Execution, Held, HeldBy, Holder, HolderStop, Launch, Look, Looked, Marked,
-    Model, Models, ReadAs, Reader, ReaderPlan, ReaderTools, Receipt, ReceiptFind, ReceiptMark,
-    Sample, Sampled, Start, Stdin, Stop, Stopped, Terminal, TerminalCommand, TurnState, Unlisted,
+    Act, BareTools, Beyond, Door, Execution, Held, HeldBy, Holder, HolderStop, Launch, Look,
+    Looked, Marked, Model, Models, ReadAs, Reader, ReaderPlan, ReaderTools, Receipt, ReceiptFind,
+    ReceiptMark, Sample, Sampled, Start, Stdin, Stop, Stopped, Terminal, TerminalCommand,
+    TurnState, Unlisted,
 };
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
+use steery_sdk::wire::capacity::{AccountKind, Capacity, Identity};
 use tokio::sync::Mutex;
 
 use crate::agents;
@@ -279,6 +282,8 @@ fn sample(
         model: None,
         thinking: None,
         error: failed.and_then(|ended| ended.error),
+        account: None,
+        vendor_model: None,
         vacant: !running && owner.is_none(),
         if_unheld,
     })
@@ -317,10 +322,7 @@ pub async fn stop(root: &Path, store: &Store, says: &Says, stop: Stop) -> Result
             }
         },
         _ if stop.say.is_some() => {
-            return Err(Error::refused(
-                refusal::NOT_STOPPED,
-                "Claude Code outside a background session has no stop of its own for one turn",
-            ));
+            return Err(Error::refused(steery_sdk::refusal::Word::NotStopped, "Claude Code outside a background session has no stop of its own for one turn"));
         }
         Holder::Person {
             stop: HolderStop::Process { pid, .. },
@@ -348,7 +350,7 @@ pub async fn stop(root: &Path, store: &Store, says: &Says, stop: Stop) -> Result
         })?;
     let deadline = tokio::time::Instant::now() + STOP_WITHIN;
     let dir = registry::dir(root);
-    let refused = |line: String| Error::refused(refusal::NOT_STOPPED, line);
+    let refused = |line: String| Error::refused(steery_sdk::refusal::Word::NotStopped, line);
     let Some(before) = registry::strict_one(&dir, &job.session).map_err(refused)? else {
         return Ok(Stopped {
             stopped: false,
@@ -372,7 +374,7 @@ pub async fn stop(root: &Path, store: &Store, says: &Says, stop: Stop) -> Result
         });
     }
     let binary = crate::binary()
-        .ok_or_else(|| Error::refused(refusal::NO_BINARY, "claude is not installed here"))?;
+        .ok_or_else(|| Error::refused(steery_sdk::refusal::Word::NoBinary, "claude is not installed here"))?;
     let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
     let running = steery_driver_common::kernel::descendants(job.pid);
     agents::stop(&binary, &job.job, left())
@@ -442,7 +444,7 @@ fn said_turn(
     external_id: &str,
     say: &str,
 ) -> Result<Option<Stopped>, Error> {
-    let other = |line: &str| Err(Error::refused(refusal::OTHER_TURN, line));
+    let other = |line: &str| Err(Error::refused(steery_sdk::refusal::Word::OtherTurn, line));
     let Some(live) = registry::live(&registry::dir(root), external_id) else {
         return Ok(Some(Stopped {
             stopped: false,
@@ -496,13 +498,10 @@ pub fn mark(root: &Path, store: &Store, mark: ReceiptMark) -> Result<Marked, Err
     let session = store.session(&mark.external_id)?;
     let path =
         session.transcripts.last().cloned().ok_or_else(|| {
-            Error::refused(refusal::SELECTION_UNSUPPORTED, "it has no transcript")
+            Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "it has no transcript")
         })?;
     let end = receipt::end(&path).map_err(|e| {
-        Error::refused(
-            refusal::SELECTION_UNSUPPORTED,
-            format!("{}: {e}", path.display()),
-        )
+        Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, format!("{}: {e}", path.display()))
     })?;
     let owner = registry::job(&registry::dir(root), &mark.external_id).and_then(|job| job.token());
     let mark = Mark {
@@ -528,7 +527,7 @@ pub fn find(find: ReceiptFind) -> Result<Receipt, Error> {
         bytes: mark.bytes,
     };
     let found = receipt::found(&mark.path, &end, &find.delivery, input_carries)
-        .map_err(|line| Error::refused(refusal::REFUSED, line))?;
+        .map_err(|line| steery_driver_common::outcome::unclassified(line))?;
     Ok(Receipt {
         found,
         owner: found.then_some(mark.owner).flatten(),
@@ -599,38 +598,6 @@ const ALIASES: [(&str, &str, &[&str]); 8] = [
     ("opus[1m]", "Opus, 1M context", &["opus"]),
     ("sonnet[1m]", "Sonnet, 1M context", &["sonnet"]),
 ];
-
-/// Where an administrator's managed files are (https://code.claude.com/docs/en/managed-settings,
-/// "File-based"): `managed-settings.json`, then each `*.json` of `managed-settings.d/` in
-/// alphabetical order, merged in that order, and `managed-mcp.json`.
-pub(crate) fn managed_folder() -> &'static Path {
-    if cfg!(target_os = "macos") {
-        Path::new("/Library/Application Support/ClaudeCode")
-    } else {
-        Path::new("/etc/claude-code")
-    }
-}
-
-/// The managed settings files, in the order Claude Code merges them.
-pub(crate) fn managed_files() -> Vec<PathBuf> {
-    let folder = managed_folder();
-    let mut drop_ins: Vec<PathBuf> = std::fs::read_dir(folder.join("managed-settings.d"))
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| {
-            path.extension().is_some_and(|ext| ext == "json")
-                && !path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with('.'))
-        })
-        .collect();
-    drop_ins.sort();
-    let mut files = vec![folder.join("managed-settings.json")];
-    files.extend(drop_ins);
-    files
-}
 
 /// The models Claude Code lets run here (`availableModels`,
 /// https://code.claude.com/docs/en/model-config, "Merge behavior"): a managed file's list
@@ -751,23 +718,11 @@ pub(crate) async fn signed_in(key: bool) -> Option<bool> {
 /// 2026-10-19), and watches the files a login, a model choice and a policy change rewrite.
 /// Signed in, under the protocol `picked` 18 or newer, it also says when ([`signed_in_at`]):
 /// a login while `claude auth status` said yes all along (a revoked token) lifts it too.
-/// Under 23 or newer each alias also says the families it runs ([`ALIASES`]), so the server
-/// reads `opusplan` as no Opus and `opus[1m]` as the same Opus as `opus`.
+/// Each alias also says the families it runs ([`ALIASES`]), so the server reads `opusplan` as
+/// no Opus and `opus[1m]` as the same Opus as `opus`, and each model whose road Claude Code
+/// reaches it by ([`claude::Road::access`]); `serve` drops either from a pick that lacks it.
 pub async fn models(home: &Path, root: &Path, picked: u32) -> Models {
-    let managed = managed_files();
-    let mut models = listed(root, &managed);
-    if !steery_driver_common::program::model_runs(picked) {
-        for model in &mut models {
-            model.runs.clear();
-        }
-    }
-    let mut watch = vec![
-        root.join("settings.json"),
-        crate::state_file(home, root),
-        // Where Claude Code keeps a login's credentials outside a keychain.
-        root.join(".credentials.json"),
-    ];
-    watch.extend(managed);
+    let (models, watch, _) = catalog(home, root);
     let signed_in = signed_in(true).await;
     let signed_in_at =
         match signed_in == Some(true) && steery_driver_common::program::signed_in_at(picked) {
@@ -783,6 +738,96 @@ pub async fn models(home: &Path, root: &Path, picked: u32) -> Models {
         signed_in,
         signed_in_at,
     }
+}
+
+/// The vendor of every model Claude Code runs.
+pub const VENDOR: &str = "anthropic";
+
+/// The vendor's id of the model Claude Code spells `model`: itself where it is one
+/// (`claude-opus-5-5`, its one-million-token window `[1m]` aside), none for an alias (`opus`).
+pub fn vendor_model(model: &str) -> Option<String> {
+    let concrete = model.strip_suffix("[1m]").unwrap_or(model);
+    concrete.starts_with("claude-").then(|| concrete.to_owned())
+}
+
+/// What [`models`] lists here ([`listed`]), each with whose road Claude Code reaches it by
+/// ([`claude::Road::access`]), the files a login, a model choice and a policy change rewrite, and
+/// the variables its turns get ([`Settings`]), none where a settings file is unreadable.
+fn catalog(home: &Path, root: &Path) -> (Vec<Model>, Vec<PathBuf>, Option<Settings>) {
+    let managed = claude::managed_files();
+    let mut models = listed(root, &managed);
+    let settings = Settings::read(root, &managed);
+    let access = settings.as_ref().and_then(|settings| settings.road().access());
+    for model in &mut models {
+        model.access = access;
+    }
+    let mut watch = vec![
+        root.join("settings.json"),
+        crate::state_file(home, root),
+        // Where Claude Code keeps a login's credentials outside a keychain.
+        root.join(".credentials.json"),
+    ];
+    watch.extend(managed);
+    (models, watch, settings)
+}
+
+/// `capacity` (protocol 26): the models of [`models`], each Anthropic's, with the vendor's id
+/// only where the model is one (`claude-opus-5-5`, not the alias `opus`, which resolves to
+/// the newest of its family; an alias's families are no vendor ids, so it says no `runs`).
+/// One identity: the account `claude auth status --json` names by its `orgId` (an
+/// organization), signed in as it says. Claude Code counts nothing here, so the identity has
+/// no bucket: its allowance reads `unknown`, never `ok`. A limit it hits is the `limited`
+/// outcome of the turn. Each model says whether Claude Code reaches its road's endpoint
+/// ([`claude::Road::endpoint`]) through the proxy its settings name, probed while `claude auth
+/// status` runs.
+pub async fn capacity(home: &Path, root: &Path) -> Result<Capacity, Error> {
+    if crate::binary().is_none() {
+        return Err(Error::refused(
+            steery_sdk::refusal::Word::NoBinary,
+            "claude is not installed here",
+        ));
+    }
+    let (models, watch, settings) = catalog(home, root);
+    let endpoint = settings.as_ref().and_then(|settings| settings.road().endpoint());
+    let proxies = settings.as_ref().map(Settings::proxies).unwrap_or_default();
+    let (status, reach) = tokio::join!(
+        crate::quota::status(),
+        steery_driver_common::reach::at(endpoint, &proxies)
+    );
+    let said = status
+        .as_ref()
+        .and_then(|status| status.get("loggedIn")?.as_bool());
+    let signed_in_at = match said {
+        Some(true) => signed_in_at(root).await,
+        _ => None,
+    };
+    let account = status
+        .as_ref()
+        .and_then(|status| status.get("orgId")?.as_str())
+        .and_then(|id| steery_driver_common::capacity::account(VENDOR, &[(id, AccountKind::Org)]));
+    Ok(Capacity {
+        models: models
+            .into_iter()
+            .map(|mut model| {
+                let vendor_model = vendor_model(&model.model);
+                model.runs.clear();
+                steery_driver_common::capacity::model(
+                    model,
+                    Some(VENDOR.into()),
+                    vendor_model,
+                    reach.clone(),
+                )
+            })
+            .collect(),
+        identities: vec![Identity {
+            vendor: VENDOR.into(),
+            account,
+            signed_in: steery_driver_common::capacity::signed_in(said),
+            signed_in_at,
+            buckets: Vec::new(),
+        }],
+        watch,
+    })
 }
 
 /// When Claude Code last wrote its login's credentials here: the later of `.credentials.json`
@@ -822,7 +867,7 @@ fn keychain_service() -> String {
 /// The ids of the models [`models`] lists, in the configuration folder `root`: each one
 /// spends the account that Claude Code is signed in to.
 pub(crate) fn model_ids(root: &Path) -> Vec<String> {
-    listed(root, &managed_files())
+    listed(root, &claude::managed_files())
         .into_iter()
         .map(|model| model.model)
         .collect()
@@ -882,7 +927,7 @@ fn listed(root: &Path, managed: &[PathBuf]) -> Vec<Model> {
 /// levels.
 pub fn start(store: &Store, config: &Path, start: Start) -> Result<Launch, Error> {
     let binary = crate::binary()
-        .ok_or_else(|| Error::refused(refusal::NO_BINARY, "claude is not installed here"))?;
+        .ok_or_else(|| Error::refused(steery_sdk::refusal::Word::NoBinary, "claude is not installed here"))?;
     match (start.act, start.external_id.as_deref()) {
         (Act::Continue | Act::Fork, Some(id)) => {
             store.session(id)?;
@@ -894,38 +939,57 @@ pub fn start(store: &Store, config: &Path, start: Start) -> Result<Launch, Error
         }
         (Act::New, _) => {}
         (Act::Hand, _) => {
-            return Err(Error::refused(
-                refusal::SELECTION_UNSUPPORTED,
-                "Claude Code does not run a hand over as a turn",
-            ));
+            return Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "Claude Code does not run a hand over as a turn"));
         }
     }
     if let Some(thinking) = &start.thinking
         && !EFFORT.contains(&thinking.as_str())
     {
-        return Err(Error::refused(
-            refusal::SELECTION_UNSUPPORTED,
-            format!("Claude Code does not take the effort {thinking}"),
-        ));
+        return Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, format!("Claude Code does not take the effort {thinking}")));
     }
     if let Some(model) = &start.model
         && (model.trim().is_empty()
-            || !allows(allowed(&managed_files(), store.root()).as_deref(), model))
+            || !allows(allowed(&claude::managed_files(), store.root()).as_deref(), model))
     {
-        return Err(Error::refused(
-            refusal::MODEL_MISSING,
-            format!("Claude Code does not run {model} here"),
-        ));
+        return Err(Error::refused(steery_sdk::refusal::Word::ModelMissing, format!("Claude Code does not run {model} here")));
     }
     let me = std::env::current_exe().map_err(|e| {
-        Error::refused(
-            refusal::START_FAILED,
-            format!("cannot find this driver: {e}"),
-        )
+        Error::refused(steery_sdk::refusal::Word::StartFailed, format!("cannot find this driver: {e}"))
     })?;
+    let bare_tools = start
+        .bare
+        .as_ref()
+        .map_or(BareTools::Shell, |bare| bare.tools);
+    let door_url = (bare_tools == BareTools::None)
+        .then(|| {
+            std::env::var("STEERY_DOOR")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| std::fs::read_to_string(crate::setup::door_file(config)).ok())
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        })
+        .flatten();
+    let (bare, bare_file, door, stdin) = match (start.bare, door_url) {
+        (Some(bare), Some(url)) if bare.tools == BareTools::None => {
+            let file = start.folder.join("bare-system.txt");
+            if let Some(parent) = file.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(&file, &bare.system).map_err(|e| {
+                Error::refused(
+                    steery_sdk::refusal::Word::StartFailed,
+                    format!("cannot write bare system prompt {}: {e}", file.display()),
+                )
+            })?;
+            (None, Some(file), Some(url), Stdin::Held)
+        }
+        (Some(bare), _) => (Some(bare.system), None, None, Stdin::Words),
+        (None, _) => (None, None, None, Stdin::Words),
+    };
     let mut argv = vec![
         me.to_str()
-            .ok_or_else(|| Error::refused(refusal::START_FAILED, "this driver's path is not text"))?
+            .ok_or_else(|| Error::refused(steery_sdk::refusal::Word::StartFailed, "this driver's path is not text"))?
             .to_owned(),
         turn::MODE.to_owned(),
     ];
@@ -938,17 +1002,20 @@ pub fn start(store: &Store, config: &Path, start: Start) -> Result<Launch, Error
             model: start.model,
             thinking: start.thinking,
             reads: start.reads,
-            bare: start.bare.map(|bare| bare.system),
+            bare,
+            bare_file,
+            bare_tools,
+            door,
             steery_config: Some(config.to_owned()),
         }
         .args()
-        .map_err(|why| Error::refused(refusal::START_FAILED, why))?,
+        .map_err(|why| Error::refused(steery_sdk::refusal::Word::StartFailed, why))?,
     );
     Ok(Launch {
         argv,
         env: BTreeMap::new(),
         cwd: start.cwd,
-        stdin: Stdin::Words,
+        stdin,
         inbox: false,
     })
 }
@@ -960,10 +1027,7 @@ pub fn start(store: &Store, config: &Path, start: Start) -> Result<Launch, Error
 pub fn terminal(home: &Path, store: &Store, terminal: Terminal) -> Result<TerminalCommand, Error> {
     let id = &terminal.external_id;
     let unknown = || {
-        Error::refused(
-            refusal::NOT_FOUND,
-            format!("Claude Code has no conversation {id} here"),
-        )
+        Error::refused(steery_sdk::refusal::Word::Gone, format!("Claude Code has no conversation {id} here"))
     };
     if !uuid(id) {
         return Err(unknown());
@@ -979,7 +1043,7 @@ pub fn terminal(home: &Path, store: &Store, terminal: Terminal) -> Result<Termin
         .to_str()
         .ok_or_else(|| Error::invalid("the folder is not text"))?;
     let mut command = format!("cd {} && ", quoted(cwd));
-    if root != crate::default_root(home) {
+    if root != claude::default_root(home) {
         let root = root
             .to_str()
             .ok_or_else(|| Error::invalid("Claude Code's configuration folder is not text"))?;
@@ -1073,7 +1137,7 @@ pub(crate) fn quoted(word: &str) -> String {
 /// `--no-session-persistence` leaves nothing behind. The answer is the whole output.
 pub fn reader(reader: Reader) -> Result<ReaderPlan, Error> {
     let binary = crate::binary()
-        .ok_or_else(|| Error::refused(refusal::NO_BINARY, "claude is not installed here"))?;
+        .ok_or_else(|| Error::refused(steery_sdk::refusal::Word::NoBinary, "claude is not installed here"))?;
     if !reader.cwd.is_absolute() {
         return Err(Error::invalid(
             "the reader's folder is not an absolute path",
@@ -1082,10 +1146,7 @@ pub fn reader(reader: Reader) -> Result<ReaderPlan, Error> {
     if let Some(thinking) = &reader.thinking
         && !EFFORT.contains(&thinking.as_str())
     {
-        return Err(Error::refused(
-            refusal::SELECTION_UNSUPPORTED,
-            format!("Claude Code does not take the effort {thinking}"),
-        ));
+        return Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, format!("Claude Code does not take the effort {thinking}")));
     }
     let mut argv: Vec<String> = vec![
         binary
@@ -1266,7 +1327,9 @@ mod tests {
     /// file sets one, the managed list alone where one does. An alias goes when a model it
     /// may run is blocked (`best` with Fable out), `haiku` takes every effort, and a version
     /// entry turns its family's own entry off for the ids a turn may name. Each alias says the
-    /// families it runs (`opusplan` both Opus and Sonnet), and a chosen concrete id none.
+    /// families it runs (`opusplan` both Opus and Sonnet), and a chosen concrete id none. Each
+    /// model says whose road `ANTHROPIC_BASE_URL` puts it on: a company's gateway its own,
+    /// OpenRouter another company's; settings that do not parse say none.
     #[test]
     fn the_allowlist_decides_what_is_listed_and_run() {
         let bench = crate::registry::tests::Scratch::new("allowlist");
@@ -1323,6 +1386,24 @@ mod tests {
         let chosen = listed(root, &[]);
         assert_eq!(chosen[0].model, "claude-opus-5-5", "the chosen id comes first");
         assert!(chosen[0].runs.is_empty(), "a concrete id runs itself");
+        let road = |settings: &str| {
+            std::fs::write(root.join("settings.json"), settings).unwrap();
+            serde_json::to_value(Settings::read(root, &[]).and_then(|settings| settings.road().access()))
+                .unwrap()
+        };
+        assert_eq!(
+            road(r#"{"env": {"ANTHROPIC_BASE_URL": "https://llm.example.com/anthropic"}}"#),
+            json!("configured")
+        );
+        assert_eq!(
+            road(r#"{"env": {"ANTHROPIC_BASE_URL": "https://openrouter.ai/api"}}"#),
+            json!("third_party")
+        );
+        assert_eq!(
+            road(r#"{"env": {"ANTHROPIC_BASE_URL": "https://llm.example.com", "CLAUDE_CODE_USE_VERTEX": "1"}}"#),
+            json!("third_party")
+        );
+        assert_eq!(road(r#"{"env": "#), Value::Null);
     }
 
     /// Only one person's input carrying the whole marker is a receipt; a marker quoted in

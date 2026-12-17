@@ -11,6 +11,7 @@
 mod agents;
 mod calls;
 mod context;
+mod door;
 mod drive;
 mod events;
 mod hooks;
@@ -32,7 +33,7 @@ use std::sync::{Arc, OnceLock};
 use serde_json::Value;
 use steery_driver_common::program::{executable, on_path};
 use steery_sdk::wire::{self, harness};
-use steery_sdk::{Error, Notifier, Program, method, refusal, result};
+use steery_sdk::{Error, Notifier, Program, method, result};
 
 /// Claude Code's mark: one SVG path's `d` in a 24 by 24 box, filled with the even-odd rule.
 const MARK: &str = "M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z";
@@ -122,6 +123,11 @@ impl ClaudeCode {
         Ok(self.place()?.protocol >= steery_driver_common::program::NEEDS)
     }
 
+    /// Whether the protocol picked asks `capacity` in place of `models` and `quota`.
+    fn capacity(&self) -> Result<bool, Error> {
+        Ok(steery_driver_common::program::capacity(self.place()?.protocol))
+    }
+
     fn place(&self) -> Result<&Place, Error> {
         self.place
             .get()
@@ -137,7 +143,7 @@ impl ClaudeCode {
         self.place()?
             .store
             .as_ref()
-            .map_err(|why| Error::refused(refusal::REFUSED, why.clone()))
+            .map_err(|why| steery_driver_common::outcome::unclassified(why.clone()))
     }
 
     fn root(&self) -> Result<&Path, Error> {
@@ -151,15 +157,22 @@ pub(crate) async fn blocking<T: Send + 'static>(
 ) -> Result<T, Error> {
     tokio::task::spawn_blocking(work)
         .await
-        .map_err(|e| Error::refused(refusal::REFUSED, e.to_string()))?
+        .map_err(|e| steery_driver_common::outcome::unclassified(e.to_string()))?
 }
 
 impl Program for ClaudeCode {
-    fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        use steery_driver_common::program as picks;
-        let protocol = picks::protocol(&params.protocol)
-            .ok_or_else(|| Error::invalid(picks::unspoken()))?;
-        let store = root(&params.home).map(|root| Arc::new(transcripts::Store::new(root)));
+    /// 4 to 20 (up to `track_external`); 22 (`quota`), 23 (`runs`), 24 (`access`), 25 (OSC
+    /// 7501 statuses), 26 (`bare.tools`), 27 (`capacity`).
+    fn protocols(&self) -> &[u32] {
+        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26, 27]
+    }
+
+    fn initialize(
+        &self,
+        params: &wire::InitializeParams,
+        protocol: u32,
+    ) -> Result<wire::Initialized, Error> {
+        let store = steery_driver_common::claude::root(&params.home).map(|root| Arc::new(transcripts::Store::new(root)));
         let place = Place {
             protocol,
             home: params.home.clone(),
@@ -204,7 +217,7 @@ impl Program for ClaudeCode {
                 let root = place
                     .store
                     .as_ref()
-                    .map_err(|why| Error::refused(refusal::REFUSED, why.clone()))?
+                    .map_err(|why| steery_driver_common::outcome::unclassified(why.clone()))?
                     .root();
                 result(
                     setup::plan(
@@ -253,10 +266,7 @@ impl Program for ClaudeCode {
             }
             method::SESSIONS_FOLD => {
                 let _: harness::Fold = given(params)?;
-                Err(Error::refused(
-                    refusal::SELECTION_UNSUPPORTED,
-                    "Claude Code has no plugin door that sends its records",
-                ))
+                Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "Claude Code has no plugin door that sends its records"))
             }
             method::MCP_LIST => {
                 result(mcp::list(&self.place()?.home, self.root()?, given(params)?))
@@ -272,21 +282,42 @@ impl Program for ClaudeCode {
             method::IDLE => result(
                 drive::idle(self.root()?, self.store()?, &self.listing, given(params)?).await,
             ),
-            method::MODELS => {
+            method::MODELS if !self.capacity()? => {
                 let _: wire::Empty = given(params)?;
                 let place = self.place()?;
                 result(drive::models(&place.home, self.root()?, place.protocol).await)
             }
-            method::QUOTA if steery_driver_common::program::quota(self.place()?.protocol) => {
+            method::QUOTA
+                if steery_driver_common::program::quota(self.place()?.protocol)
+                    && !self.capacity()? =>
+            {
                 let _: wire::Empty = given(params)?;
                 result(quota::read(self.root()?, &self.refusals).await?)
+            }
+            method::CAPACITY if self.capacity()? => {
+                let _: wire::Empty = given(params)?;
+                result(drive::capacity(&self.place()?.home, self.root()?).await?)
             }
             method::START => result(drive::start(
                 self.store()?,
                 &self.place()?.config,
                 given(params)?,
             )?),
-            method::TURN_READ => result(turn::read(given(params)?)),
+            method::TURN_READ => {
+                let read: harness::TurnRead = given(params)?;
+                let line = read.line.clone();
+                result(steery_driver_common::outcome::turn_line(
+                    self.place()?.protocol,
+                    &line,
+                    turn::read(read),
+                    None,
+                    // Every model Claude Code runs is Anthropic's; `ended` names its id.
+                    |_| steery_driver_common::outcome::Spent {
+                        vendor: Some(drive::VENDOR.to_owned()),
+                        ..Default::default()
+                    },
+                ))
+            }
             method::STOP => {
                 result(drive::stop(self.root()?, self.store()?, &self.says, given(params)?).await?)
             }
@@ -303,10 +334,7 @@ impl Program for ClaudeCode {
             method::SAY => result(live::say(self.store()?, &self.says, given(params)?).await?),
             method::PICK => {
                 let _: harness::Pick = given(params)?;
-                Err(Error::refused(
-                    refusal::SELECTION_UNSUPPORTED,
-                    "Claude Code's inbox always uses the model of the session",
-                ))
+                Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "Claude Code's inbox always uses the model of the session"))
             }
             // A reader's output is its answer whole: there is no `reader/read`.
             _ => Err(Error::Unknown),
@@ -389,27 +417,35 @@ fn info(protocol: u32) -> wire::HarnessInfo {
         },
         hooks: hooks::table(protocol),
         bare: steery_driver_common::program::bare(protocol),
+        bare_tools: steery_driver_common::program::bare_tools(protocol),
+        // `--bg` names its own session: Claude Code 2.1.334 says "--bg manages the session id;
+        // ignoring --session-id", so `start`'s `session_key` goes to no harness.
+        preset: false,
+        methods: steery_driver_common::capacity::methods(&[
+            method::OUTCOME,
+            method::SETUP_PLAN,
+            method::NEEDS_GIVE,
+            method::SESSIONS_LIST,
+            method::SESSIONS_LOCATE,
+            method::SESSIONS_READ,
+            method::SESSIONS_FOLD,
+            method::MCP_LIST,
+            method::HOOK_READ,
+            method::HOOK_ANSWER,
+            method::HELD,
+            method::IDLE,
+            method::CAPACITY,
+            method::START,
+            method::TURN_READ,
+            method::STOP,
+            method::RECEIPT_MARK,
+            method::RECEIPT_FIND,
+            method::READER,
+            method::TERMINAL,
+            method::SAY,
+            method::PICK,
+        ]),
     }
-}
-
-/// Claude Code's configuration root: `CLAUDE_CONFIG_DIR`, else `~/.claude`.
-pub(crate) fn root(home: &Path) -> Result<PathBuf, String> {
-    match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
-        Some(dir) => {
-            let dir = PathBuf::from(dir);
-            if dir.is_absolute() {
-                Ok(dir)
-            } else {
-                Err(format!("{} must be an absolute path", dir.display()))
-            }
-        }
-        None => Ok(default_root(home)),
-    }
-}
-
-/// Claude Code's configuration root where no variable moves it.
-pub(crate) fn default_root(home: &Path) -> PathBuf {
-    home.join(".claude")
 }
 
 /// Claude Code's executable: the first `claude` on `PATH`, else the one its own installer
@@ -424,7 +460,7 @@ pub(crate) fn binary() -> Option<PathBuf> {
 /// `~/.claude.json`, or `.claude.json` inside the folder `CLAUDE_CONFIG_DIR` moves the root
 /// to. It also keeps the account a login signed in (`oauthAccount`), so a login rewrites it.
 pub(crate) fn state_file(home: &Path, root: &Path) -> PathBuf {
-    if root == default_root(home) {
+    if root == steery_driver_common::claude::default_root(home) {
         home.join(".claude.json")
     } else {
         root.join(".claude.json")
@@ -473,6 +509,8 @@ mod tests {
             steery_sdk::BARE,
             steery_sdk::WORDS,
             steery_sdk::TRACK_EXTERNAL,
+            steery_sdk::BARE_TOOLS,
+            steery_sdk::CAPACITY,
         ] {
             let initialized = steery_sdk::wire::Initialized {
                 protocol,

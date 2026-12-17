@@ -6,8 +6,8 @@
 //!
 //! - `USER_INPUT`: `content`, the person's prompt inside `<USER_REQUEST>`, then metadata.
 //! - `PLANNER_RESPONSE`: the model's `thinking`, its `content` and `tool_calls`
-//!   (`[{name, args}]`, no ids), and `input_tokens` (the cached part counted in it),
-//!   `cache_read_tokens` and `output_tokens`.
+//!   (`[{name, args}]`, no ids), and `input_tokens` (fresh input, excluding
+//!   `cache_read_tokens`), `cache_read_tokens` and `output_tokens`.
 //! - `GENERIC`: a call's result, one step per call in the order the response named them;
 //!   `status` `ERROR` with its `error` where the call failed.
 //! - `ERROR_MESSAGE`: the model service's `error`, once per attempt the harness went on
@@ -38,7 +38,7 @@ use steery_driver_common::lines::{self, BATCH, Line, RECORD};
 use steery_sdk::wire::harness::{
     Call, Count, Event, Events, Failure, FailureKind, Group, TurnState, Voice,
 };
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 
 /// How long the file stands still after an answer, in a conversation Antigravity still
 /// runs, before that answer is its turn's end.
@@ -145,10 +145,7 @@ pub fn read(
     settle: Settle,
 ) -> Result<Events, Error> {
     let unreadable = |e: std::io::Error| {
-        Error::refused(
-            refusal::REFUSED,
-            format!("cannot read {}: {e}", path.display()),
-        )
+        steery_driver_common::outcome::unclassified(format!("cannot read {}: {e}", path.display()))
     };
     let open = File::open(path).map_err(unreadable)?;
     let meta = open.metadata().map_err(unreadable)?;
@@ -407,14 +404,17 @@ impl Fold<'_> {
             });
         }
         let count = |key: &str| step[key].as_u64().unwrap_or(0);
-        if step.get("input_tokens").is_some() {
+        if step.get("input_tokens").is_some() || step.get("cache_read_tokens").is_some() {
+            // Antigravity writes uncached fresh input in `input_tokens` separately from
+            // `cache_read_tokens`; Steery's `Tokens.input` is total input including cache reads.
+            let cached = count("cache_read_tokens");
             self.events.push(Event::Tokens {
                 at,
                 count: Count::Response,
                 response: Some(id.clone()),
                 model: None,
-                input: count("input_tokens"),
-                cached: count("cache_read_tokens"),
+                input: count("input_tokens").saturating_add(cached),
+                cached,
                 cache_write: None,
                 output: count("output_tokens"),
                 reasoning: 0,
@@ -599,19 +599,51 @@ fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or_default().trim()
 }
 
+/// Unwrap a string field from `call_mcp_tool` arguments: `PreToolUse` hook documents pass plain
+/// JSON strings (`"steery"`), while `transcript.jsonl` encodes each argument value as a JSON
+/// string literal (`"\"steery\""`).
+fn mcp_field_str(value: &Value) -> Option<String> {
+    let raw = value.as_str()?;
+    if raw.starts_with('"')
+        && let Ok(unquoted) = serde_json::from_str::<String>(raw)
+    {
+        return Some(unquoted);
+    }
+    Some(raw.to_owned())
+}
+
+/// Unwrap the inner `Arguments` map carried by `call_mcp_tool` so Steery's `PreToolUse` witness
+/// hashes and policy checks see the exact MCP tool arguments instead of the outer
+/// `{Arguments, ServerName, ToolName}` wrapper.
+fn mcp_arguments(value: Option<&Value>) -> Value {
+    match value {
+        Some(Value::Object(map)) => Value::Object(map.clone()),
+        Some(Value::String(raw)) => serde_json::from_str::<Value>(raw)
+            .ok()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| serde_json::json!({})),
+        _ => serde_json::json!({}),
+    }
+}
+
 /// The call named `name`, with its group. Antigravity names a loaded MCP tool
 /// `mcp_<server>_<tool>`, and calls one it did not load through `call_mcp_tool` with its
-/// `ServerName` and `ToolName`.
+/// `ServerName`, `ToolName` and inner `Arguments`.
 pub(super) fn call(id: &str, name: &str, input: Value) -> Call {
-    let served = if name == CALL_MCP_TOOL {
-        input["ServerName"]
-            .as_str()
-            .zip(input["ToolName"].as_str())
-            .map(|(server, tool)| (server.to_owned(), tool.to_owned()))
+    let (served, input) = if name == CALL_MCP_TOOL {
+        let found = mcp_field_str(&input["ServerName"]).zip(mcp_field_str(&input["ToolName"]));
+        let unwrapped = if found.is_some() {
+            mcp_arguments(input.get("Arguments"))
+        } else {
+            input
+        };
+        (found, unwrapped)
     } else {
-        name.strip_prefix("mcp_")
+        let found = name
+            .strip_prefix("mcp_")
             .and_then(|rest| rest.split_once('_'))
-            .map(|(server, tool)| (server.to_owned(), tool.to_owned()))
+            .map(|(server, tool)| (server.to_owned(), tool.to_owned()));
+        (found, input)
     };
     let (tool, group, server, steery) = match served {
         Some((server, tool)) if server == "steery" => (

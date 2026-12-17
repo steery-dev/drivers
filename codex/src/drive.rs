@@ -9,11 +9,13 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use steery_driver_common::receipt::{DELIVERED, marked};
+use steery_sdk::wire::capacity::Capacity;
 use steery_sdk::wire::harness::{
-    Act, Beyond, Door, Ended, Execution, FailureKind, Held, HeldBy, Holder, HolderStop, Launch,
-    Look, Looked, Marked, Model, Models, Pick, Picked, ReadAs, Reader, ReaderPlan, ReaderRead,
-    ReaderTools, Receipt, ReceiptFind, ReceiptMark, Said, Sampled, Say, SayMode, Start, Stdin,
-    Stop, Stopped, Stream, Terminal, TerminalCommand, Text, TurnLine, TurnRead, TurnState,
+    Access, Act, BareTools, Beyond, Door, Ended, Execution, Failure, FailureKind, Held, HeldBy,
+    Holder, HolderStop, Launch, Look, Looked, Marked, Model, Models, Pick, Picked, ReadAs, Reader,
+    ReaderPlan, ReaderRead, ReaderTools, Receipt, ReceiptFind, ReceiptMark, Said, Sampled, Say,
+    SayMode, Start, Stdin, Stop, Stopped, Stream, Terminal, TerminalCommand, Text, TurnLine,
+    TurnRead, TurnState,
 };
 use steery_sdk::{Error, refusal};
 
@@ -47,13 +49,15 @@ pub struct Drive {
 
 pub(crate) fn binary() -> Result<PathBuf, Error> {
     crate::home::binary()
-        .ok_or_else(|| Error::refused(refusal::NO_BINARY, "codex is not installed here"))
+        .ok_or_else(|| Error::refused(steery_sdk::refusal::Word::NoBinary, "codex is not installed here"))
 }
 
 fn uuid(id: &str) -> Result<(), Error> {
     uuid::Uuid::parse_str(id)
         .map(|_| ())
-        .map_err(|_| Error::refused(refusal::NOT_FOUND, format!("{id} is not a Codex thread")))
+        .map_err(|_| {
+            steery_driver_common::outcome::unclassified(format!("{id} is not a Codex thread"))
+        })
 }
 
 /// The native owner of a thread now, and the turn it runs.
@@ -247,10 +251,7 @@ impl Drive {
             Act::Fork => "fork",
             Act::New => "new",
             Act::Hand => {
-                return Err(Error::refused(
-                    refusal::SELECTION_UNSUPPORTED,
-                    "Codex has no hand-over",
-                ));
+                return Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "Codex has no hand-over"));
             }
         };
         if start.act != Act::New {
@@ -266,24 +267,55 @@ impl Drive {
                 && let Some(place) = self.store.place(id)?
                 && !place.is_dir()
             {
-                return Err(Error::refused(
-                    refusal::NO_PLACE,
-                    format!(
-                        "{} is gone, and Codex can resume the conversation only there",
-                        place.display()
-                    ),
-                ));
+                return Err(Error::refused(steery_sdk::refusal::Word::NoPlace, format!(
+                    "{} is gone, and Codex can resume the conversation only there",
+                    place.display()
+                )));
             }
         }
         if !start.cwd.is_absolute() || !start.folder.is_absolute() {
             return Err(Error::invalid("the folders must be absolute paths"));
         }
         let program = std::env::current_exe().map_err(|e| {
-            Error::refused(
-                refusal::START_FAILED,
-                format!("cannot find this driver's own path: {e}"),
-            )
+            Error::refused(steery_sdk::refusal::Word::StartFailed, format!("cannot find this driver's own path: {e}"))
         })?;
+        let (bare, bare_file, bare_tools) = match start.bare {
+            Some(bare) => {
+                if bare.tools == BareTools::None {
+                    std::fs::create_dir_all(&start.folder).map_err(|e| {
+                        Error::refused(
+                            steery_sdk::refusal::Word::StartFailed,
+                            format!("cannot create turn folder {}: {e}", start.folder.display()),
+                        )
+                    })?;
+                    let file = start.folder.join("bare-system.txt");
+                    std::fs::write(&file, &bare.system).map_err(|e| {
+                        Error::refused(
+                            steery_sdk::refusal::Word::StartFailed,
+                            format!("cannot write {}: {e}", file.display()),
+                        )
+                    })?;
+                    (None, Some(file), bare.tools)
+                } else {
+                    (Some(bare.system), None, bare.tools)
+                }
+            }
+            None => (None, None, BareTools::Shell),
+        };
+        let door = (bare_tools == BareTools::None)
+            .then(|| {
+                std::fs::read_to_string(crate::setup::door_file(&self.config))
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        std::env::var("STEERY_DOOR")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                    })
+            })
+            .flatten();
+        let held = door.is_some();
         let asked = crate::turn::Asked {
             codex,
             act: act.to_owned(),
@@ -293,8 +325,11 @@ impl Drive {
             worktree: start.worktree && start.act != Act::Continue,
             model: start.model,
             thinking: start.thinking,
-            inbox: Some(start.folder.join("inbox")),
-            bare: start.bare.map(|bare| bare.system),
+            inbox: (!held).then(|| start.folder.join("inbox")),
+            bare,
+            bare_file,
+            bare_tools,
+            door,
             steery_config: Some(self.config.clone()),
         };
         let mut argv = vec![program.to_string_lossy().into_owned(), "turn".to_owned()];
@@ -303,8 +338,8 @@ impl Drive {
             argv,
             env: BTreeMap::new(),
             cwd: start.cwd,
-            stdin: Stdin::Words,
-            inbox: true,
+            stdin: if held { Stdin::Held } else { Stdin::Words },
+            inbox: !held,
         })
     }
 
@@ -313,7 +348,7 @@ impl Drive {
     /// turn its words went into is stopped, through the window or app server that owns
     /// the thread now where the holder is a terminal Codex.
     pub async fn stop(&self, stop: Stop) -> Result<Stopped, Error> {
-        let not_stopped = |line: String| Error::refused(refusal::NOT_STOPPED, line);
+        let not_stopped = |line: String| Error::refused(steery_sdk::refusal::Word::NotStopped, line);
         let idle = Stopped {
             stopped: false,
             proof: None,
@@ -370,7 +405,7 @@ impl Drive {
             .map_err(not_stopped)?;
         let (thread, turn, after) = match halted {
             Halt::Idle => return Ok(idle),
-            Halt::Other(line) => return Err(Error::refused(refusal::OTHER_TURN, line)),
+            Halt::Other(line) => return Err(Error::refused(steery_sdk::refusal::Word::OtherTurn, line)),
             Halt::Ended {
                 thread,
                 turn,
@@ -509,12 +544,9 @@ impl Drive {
         })
         .await
         .map_err(|_| {
-            Error::refused(
-                refusal::NO_ANSWER,
-                "Codex did not list the thread's turns in time",
-            )
+            Error::refused(steery_sdk::refusal::Word::NoAnswer, "Codex did not list the thread's turns in time")
         })?
-        .map_err(|line| Error::refused(refusal::REFUSED, line))?;
+        .map_err(steery_driver_common::outcome::failed)?;
         Ok(Marked {
             mark: json!({"home": home, "before": marked.0, "queue": marked.1}).to_string(),
         })
@@ -560,12 +592,9 @@ impl Drive {
         })
         .await
         .map_err(|_| {
-            Error::refused(
-                refusal::NO_ANSWER,
-                "Codex did not list the thread's turns in time",
-            )
+            Error::refused(steery_sdk::refusal::Word::NoAnswer, "Codex did not list the thread's turns in time")
         })?
-        .map_err(|line| Error::refused(refusal::REFUSED, line))?;
+        .map_err(steery_driver_common::outcome::failed)?;
         let (turn, queued) = found;
         Ok(Receipt {
             found: turn.is_some(),
@@ -595,10 +624,7 @@ impl Drive {
         if say.mode == SayMode::Immediate
             && let Some(Owned::Window(Some(_)) | Owned::Queue(Some(_))) = self.owned(thread).await
         {
-            return Err(Error::refused(
-                refusal::HARNESS_BUSY,
-                "Codex runs a turn in it",
-            ));
+            return Err(steery_driver_common::outcome::busy(steery_sdk::refusal::BusyHolder::Unknown, "Codex runs a turn in it"));
         }
         let waiting = match &say.id {
             Some(id) => self.waiting(thread, &say.words, id).await,
@@ -625,7 +651,14 @@ impl Drive {
                     self.watch(thread, waiting);
                     return Ok(Said { took: true });
                 }
-                Some(Took::No(word, line)) => return Err(Error::refused(word, line)),
+                Some(Took::No(word, line)) => {
+                    return Err(Error::outcome(steery_driver_common::outcome::of(
+                        steery_driver_common::outcome::word(word),
+                        &line,
+                        None,
+                        &steery_driver_common::outcome::Spent::default(),
+                    )));
+                }
                 Some(Took::Nobody) | None => {}
             }
         }
@@ -654,11 +687,8 @@ impl Drive {
                 self.watch(thread, waiting);
                 Ok(Said { took: false })
             }
-            Some(Err(failed)) => Err(Error::refused(refusal::REFUSED, failed.to_string())),
-            None => Err(Error::refused(
-                refusal::NO_DOOR,
-                "no Codex window or app server takes words for it now",
-            )),
+            Some(Err(failed)) => Err(steery_driver_common::outcome::failed(failed.to_string())),
+            None => Err(Error::refused(steery_sdk::refusal::Word::NoDoor, "no Codex window or app server takes words for it now")),
         }
     }
 
@@ -741,10 +771,7 @@ impl Drive {
         let home = self.thread_home(thread)?;
         let codex = binary()?;
         let unsupported = || {
-            Error::refused(
-                refusal::SELECTION_UNSUPPORTED,
-                "only a Codex app server or window that owns the thread applies a pick",
-            )
+            Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "only a Codex app server or window that owns the thread applies a pick")
         };
         let queued = tokio::time::timeout(native::WITHIN, native::queue(&codex, &home, thread))
             .await
@@ -759,14 +786,14 @@ impl Drive {
         let result = async {
             let listed = list(&mut server)
                 .await
-                .map_err(|line| Error::refused(refusal::REFUSED, line))?;
+                .map_err(steery_driver_common::outcome::failed)?;
             let read = server
                 .call(
                     "thread/read",
                     json!({"threadId": thread, "includeTurns": false}),
                 )
                 .await
-                .map_err(|e| Error::refused(refusal::REFUSED, e.to_string()))?;
+                .map_err(|e| steery_driver_common::outcome::failed(e.to_string()))?;
             let model = pick.model.clone().or_else(|| {
                 read.pointer("/thread/model")
                     .and_then(Value::as_str)
@@ -783,14 +810,14 @@ impl Drive {
             server
                 .call("thread/settings/update", settings)
                 .await
-                .map_err(|e| Error::refused(refusal::REFUSED, e.to_string()))?;
+                .map_err(|e| steery_driver_common::outcome::failed(e.to_string()))?;
             let read = server
                 .call(
                     "thread/read",
                     json!({"threadId": thread, "includeTurns": false}),
                 )
                 .await
-                .map_err(|e| Error::refused(refusal::REFUSED, e.to_string()))?;
+                .map_err(|e| steery_driver_common::outcome::failed(e.to_string()))?;
             Ok(Picked {
                 model: read
                     .pointer("/thread/model")
@@ -821,8 +848,8 @@ impl Drive {
             listed
         })
         .await
-        .map_err(|_| Error::refused(refusal::NO_ANSWER, "Codex did not list its models in time"))?
-        .map_err(|line| Error::refused(refusal::REFUSED, line))?;
+        .map_err(|_| Error::refused(steery_sdk::refusal::Word::NoAnswer, "Codex did not list its models in time"))?
+        .map_err(steery_driver_common::outcome::failed)?;
         let kept = self.followers.picked(thread);
         let tail = self.store.latest(thread, LATEST).unwrap_or_default();
         let model = pick
@@ -883,8 +910,42 @@ impl Drive {
 
     /// `models`: what Codex's own app server lists (`model/list`), the default first, and
     /// whether Codex is signed in ([`signed_in`]); signed in, under the protocol `picked` 18
-    /// or newer, also when ([`signed_in_at`]).
+    /// or newer, also when ([`signed_in_at`]). Each model also says whose road Codex reaches
+    /// it by ([`Road::access`]), which `serve` drops from a pick older than 24.
     pub async fn models(&self, picked: u32) -> Result<Models, Error> {
+        let road = road(self.store.root());
+        let (models, ()) = self.listed(picked, &road, |_| std::future::ready(())).await?;
+        Ok(models)
+    }
+
+    /// `capacity` (protocol 26): the models of [`Self::models`], each by OpenAI's own id, and
+    /// whether Codex reaches the endpoint of its road ([`Road::endpoint`]), probed once
+    /// `codex login status` has said its sign-in, while the app server lists. Codex names no
+    /// account here.
+    pub async fn capacity(&self, picked: u32) -> Result<Capacity, Error> {
+        let road = road(self.store.root());
+        let (models, reach) = self
+            .listed(picked, &road, |login| {
+                steery_driver_common::reach::at(road.endpoint(login), &[])
+            })
+            .await?;
+        Ok(steery_driver_common::capacity::of_models(
+            models,
+            VENDOR,
+            |model| Some(model.to_owned()),
+            None,
+            reach,
+        ))
+    }
+
+    /// [`Self::models`] on `road`, and what `then` gives once `codex login status` has said
+    /// Codex's sign-in, while the app server lists.
+    async fn listed<T, F: Future<Output = T>>(
+        &self,
+        picked: u32,
+        road: &Road,
+        then: impl FnOnce(Option<Login>) -> F,
+    ) -> Result<(Models, T), Error> {
         let codex = binary()?;
         let root = self.store.root();
         let ask = tokio::time::timeout(std::time::Duration::from_secs(25), async {
@@ -897,17 +958,23 @@ impl Drive {
             server.close().await;
             listed
         });
-        let (listed, signed_in) = tokio::join!(ask, signed_in(&codex, root));
+        let (listed, (signed_in, then)) = tokio::join!(ask, async {
+            let login = login(&codex, root).await;
+            (login.map(|login| login != Login::Out), then(login).await)
+        });
         let signed_in_at =
             match signed_in == Some(true) && steery_driver_common::program::signed_in_at(picked) {
                 true => signed_in_at(root).await,
                 false => None,
             };
-        let listed = listed
+        let mut listed = listed
             .map_err(|_| {
-                Error::refused(refusal::NO_ANSWER, "Codex did not list its models in time")
+                Error::refused(steery_sdk::refusal::Word::NoAnswer, "Codex did not list its models in time")
             })?
-            .map_err(|line| Error::refused(refusal::REFUSED, line))?;
+            .map_err(steery_driver_common::outcome::failed)?;
+        for model in &mut listed {
+            model.access = road.access(&model.model);
+        }
         let mut watch: Vec<PathBuf> = ["config.toml", "models_cache.json"]
             .iter()
             .map(|name| root.join(name))
@@ -916,13 +983,16 @@ impl Drive {
         watch.extend(
             ["/etc/codex/config.toml", "/etc/codex/managed_config.toml"].map(PathBuf::from),
         );
-        Ok(Models {
-            models: listed,
-            unlisted: None,
-            watch,
-            signed_in,
-            signed_in_at,
-        })
+        Ok((
+            Models {
+                models: listed,
+                unlisted: None,
+                watch,
+                signed_in,
+                signed_in_at,
+            },
+            then,
+        ))
     }
 }
 
@@ -930,6 +1000,100 @@ impl Drive {
 /// "file"`, its default), and its encrypted store (`"keyring"` with the feature
 /// `secret_auth_storage`; codex-rs `secrets/src/local.rs`).
 const CREDENTIALS: [&str; 2] = ["auth.json", "secrets/codex_auth.age"];
+
+/// Where Codex sends its models' turns here ([`road`]).
+enum Road {
+    /// The same road for every model, at an address the driver does not know.
+    Fixed(Option<Access>),
+    /// OpenAI's own service, at the address of Codex's sign-in; with a ChatGPT sign-in,
+    /// `chatgpt_base_url` where `config.toml` names one.
+    OpenAi { chatgpt: Option<String> },
+    /// A local server of the person's own (`oss`, `ollama`, `lmstudio`), at its default address.
+    Local(&'static str),
+    /// An address, whose road hangs on the model.
+    At(String),
+}
+
+impl Road {
+    /// Whose road Codex reaches `model` by: OpenAI's own for [`Road::OpenAi`]; whose an
+    /// address is ([`steery_driver_common::access::at`]: Azure's is another company's, a
+    /// company's gateway its own).
+    fn access(&self, model: &str) -> Option<Access> {
+        use steery_driver_common::access::{at, google_made};
+        match self {
+            Road::Fixed(access) => *access,
+            Road::OpenAi { .. } => Some(Access::Maker),
+            Road::Local(_) => Some(Access::Configured),
+            Road::At(url) => at(url, google_made(model)),
+        }
+    }
+
+    /// The endpoint Codex's turns go to, signed in as `login` says: an address's; for
+    /// OpenAI's own service, ChatGPT's backend with a ChatGPT sign-in and OpenAI's API with
+    /// an API key, as Codex's own defaults are. None where neither tells it.
+    fn endpoint(&self, login: Option<Login>) -> Option<steery_driver_common::access::Endpoint> {
+        let address = match (self, login) {
+            (Road::At(url), _) => url.as_str(),
+            (Road::Local(address), _) => *address,
+            (Road::OpenAi { chatgpt }, Some(Login::ChatGpt)) => {
+                chatgpt.as_deref().unwrap_or("https://chatgpt.com")
+            }
+            (Road::OpenAi { .. }, Some(Login::ApiKey)) => "https://api.openai.com",
+            _ => return None,
+        };
+        steery_driver_common::access::endpoint(address)
+    }
+}
+
+/// Where Codex sends its models' turns here, as its `config.toml` in `root` says it: the
+/// `model_provider` of its active `profile`, else its own, else `openai`. A provider the
+/// person defined (`[model_providers.<id>]`) at its `base_url`; `openai` at
+/// `OPENAI_BASE_URL` where that gives it another address, else OpenAI's own service; a local
+/// server (`oss` and `ollama` at `http://localhost:11434`, `lmstudio` at
+/// `http://localhost:1234`) the person's own. No road where `config.toml` is there but
+/// unreadable, or names a provider it does not define or one with no address.
+fn road(root: &Path) -> Road {
+    let config = match std::fs::read_to_string(root.join("config.toml")) {
+        Ok(text) => text.parse::<toml::Table>().ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(toml::Table::new()),
+        Err(_) => None,
+    };
+    let road = |config: &toml::Table| {
+        let Some(provider) = config
+            .get("profile")
+            .and_then(|profile| config.get("profiles")?.get(profile.as_str()?))
+            .and_then(|profile| profile.get("model_provider"))
+            .or_else(|| config.get("model_provider"))
+            .map_or(Some("openai"), toml::Value::as_str)
+        else {
+            return Road::Fixed(None);
+        };
+        if let Some(defined) = config
+            .get("model_providers")
+            .and_then(|providers| providers.get(provider))
+        {
+            return match defined.get("base_url").and_then(toml::Value::as_str) {
+                Some(url) => Road::At(url.to_owned()),
+                None => Road::Fixed(None),
+            };
+        }
+        match provider {
+            "openai" => match std::env::var("OPENAI_BASE_URL") {
+                Ok(url) if !url.trim().is_empty() => Road::At(url),
+                _ => Road::OpenAi {
+                    chatgpt: config
+                        .get("chatgpt_base_url")
+                        .and_then(toml::Value::as_str)
+                        .map(str::to_owned),
+                },
+            },
+            "oss" | "ollama" => Road::Local("http://localhost:11434"),
+            "lmstudio" => Road::Local("http://localhost:1234"),
+            _ => Road::Fixed(None),
+        }
+    };
+    config.as_ref().map_or(Road::Fixed(None), road)
+}
 
 /// When Codex last wrote its login's credentials in its home `root`: the latest of
 /// [`CREDENTIALS`] changing and, on macOS, the `mdat` of its keychain item (`"keyring"` or
@@ -962,6 +1126,24 @@ async fn signed_in_at(root: &Path) -> Option<u64> {
 /// its environment, which `login status` never counts, so its `Not logged in` says nothing
 /// of that provider. Run in Codex's home, as `models` is.
 pub(crate) async fn signed_in(codex: &Path, root: &Path) -> Option<bool> {
+    login(codex, root).await.map(|login| login != Login::Out)
+}
+
+/// How Codex is signed in here, as `codex login status` says it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Login {
+    /// `Logged in using ChatGPT`.
+    ChatGpt,
+    /// `Logged in using an API key - sk-…`.
+    ApiKey,
+    /// Signed in some other way.
+    Other,
+    /// Not signed in.
+    Out,
+}
+
+/// [`signed_in`], with how Codex is signed in.
+async fn login(codex: &Path, root: &Path) -> Option<Login> {
     let mut command = steery_driver_common::program::helper(codex);
     command.args(["login", "status"]).env("CODEX_HOME", root);
     let answer = match steery_driver_common::program::ask(command).await {
@@ -972,7 +1154,16 @@ pub(crate) async fn signed_in(codex: &Path, root: &Path) -> Option<bool> {
         }
     };
     match (answer.code, answer.said.as_str()) {
-        (Some(0), _) => Some(true),
+        (Some(0), _) => {
+            let said = |words: &str| answer.stderr.lines().any(|line| line.trim().starts_with(words));
+            Some(if said("Logged in using ChatGPT") {
+                Login::ChatGpt
+            } else if said("Logged in using an API key") {
+                Login::ApiKey
+            } else {
+                Login::Other
+            })
+        }
         (Some(1), "Not logged in") => {
             let provider = std::fs::read_to_string(root.join("config.toml"))
                 .ok()
@@ -987,7 +1178,7 @@ pub(crate) async fn signed_in(codex: &Path, root: &Path) -> Option<bool> {
                     );
                     None
                 }
-                None => Some(false),
+                None => Some(Login::Out),
             }
         }
         (code, said) => {
@@ -1033,19 +1224,13 @@ async fn list(server: &mut AppServer) -> Result<Vec<Model>, String> {
 fn offered(listed: &[Model], pick: &Pick, model: &str) -> Result<(), Error> {
     let offer = listed.iter().find(|offer| offer.model == model);
     if pick.model.is_some() && offer.is_none() {
-        return Err(Error::refused(
-            refusal::MODEL_MISSING,
-            format!("Codex does not list {model} here"),
-        ));
+        return Err(Error::refused(steery_sdk::refusal::Word::ModelMissing, format!("Codex does not list {model} here")));
     }
     if let (Some(thinking), Some(offer)) = (&pick.thinking, offer)
         && !offer.thinking.is_empty()
         && !offer.thinking.contains(thinking)
     {
-        return Err(Error::refused(
-            refusal::SELECTION_UNSUPPORTED,
-            format!("{model} does not take the effort {thinking}"),
-        ));
+        return Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, format!("{model} does not take the effort {thinking}")));
     }
     Ok(())
 }
@@ -1116,6 +1301,23 @@ fn page_of(result: &Value) -> Result<Page, String> {
     Ok((models, next))
 }
 
+/// The vendor of Codex's own model ids, OpenAI.
+pub const VENDOR: &str = "openai";
+
+/// What a failed turn ran on, by `failure`, what the app server said the thread ran on: its
+/// model, served by OpenAI only where its provider is OpenAI's own (`openai`), not a provider
+/// that a person configured.
+pub fn spent(failure: Option<&Failure>) -> steery_driver_common::outcome::Spent {
+    steery_driver_common::outcome::Spent {
+        vendor: failure
+            .and_then(|failure| failure.provider.as_deref())
+            .filter(|provider| *provider == VENDOR)
+            .map(str::to_owned),
+        vendor_model: failure.and_then(|failure| failure.model.clone()),
+        bucket: None,
+    }
+}
+
 /// `turn/read`: one line of a turn's output, as the turn mode writes it — every message
 /// of the app server on standard output, and its refusal on standard error — and the
 /// events and title it says of the thread ([`crate::lines`]).
@@ -1150,6 +1352,7 @@ pub fn turn_line(read: TurnRead) -> TurnLine {
                 refused: class_of(&line).map(str::to_owned),
                 events,
                 title,
+                ..TurnLine::default()
             }
         }
     }
@@ -1211,21 +1414,12 @@ fn ended(line: &Value) -> Option<Ended> {
     }
     let turn = line.pointer("/params/turn")?;
     Some(match turn.get("status").and_then(Value::as_str)? {
-        "completed" => Ended {
-            state: TurnState::Finished,
-            error: None,
-        },
-        "failed" => Ended {
-            state: TurnState::Failed,
-            error: turn
-                .pointer("/error/message")
-                .and_then(Value::as_str)
-                .map(crate::events::one_line),
-        },
-        "interrupted" => Ended {
-            state: TurnState::Interrupted,
-            error: None,
-        },
+        "completed" => steery_driver_common::outcome::ended(TurnState::Finished, None),
+        "failed" => steery_driver_common::outcome::ended(TurnState::Failed, turn
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .map(crate::events::one_line)),
+        "interrupted" => steery_driver_common::outcome::ended(TurnState::Interrupted, None),
         _ => return None,
     })
 }
@@ -1236,7 +1430,7 @@ fn refused(said: &str) -> &'static str {
     if said.contains("active writer") {
         refusal::HARNESS_BUSY
     } else if said.contains("not found") || said.contains("no rollout") {
-        refusal::NOT_FOUND
+        refusal::GONE
     } else {
         refusal::REFUSED
     }
@@ -1347,10 +1541,7 @@ async fn servers(codex: &Path, cwd: &Path, off: &[&str]) -> Result<Vec<String>, 
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         {
-            return Err(Error::refused(
-                refusal::REFUSED,
-                format!("the driver cannot disable Codex's MCP server {name:?} for one read"),
-            ));
+            return Err(steery_driver_common::outcome::unclassified(format!("the driver cannot disable Codex's MCP server {name:?} for one read")));
         }
         names.push(name.to_owned());
     }
@@ -1368,17 +1559,11 @@ async fn features(codex: &Path) -> Result<Vec<String>, Error> {
     )
     .await
     .map_err(|_| {
-        Error::refused(
-            refusal::NO_ANSWER,
-            "`codex features list` did not answer in time",
-        )
+        Error::refused(steery_sdk::refusal::Word::NoAnswer, "`codex features list` did not answer in time")
     })?
-    .map_err(|e| Error::refused(refusal::NO_BINARY, format!("codex did not start: {e}")))?;
+    .map_err(|e| Error::refused(steery_sdk::refusal::Word::NoBinary, format!("codex did not start: {e}")))?;
     if !output.status.success() {
-        return Err(Error::refused(
-            refusal::REFUSED,
-            "`codex features list` failed",
-        ));
+        return Err(steery_driver_common::outcome::unclassified("`codex features list` failed"));
     }
     Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
@@ -1415,10 +1600,7 @@ pub fn reader_read(read: ReaderRead) -> Result<Text, Error> {
         }
     }
     said.map(|text| Text { text }).ok_or_else(|| {
-        Error::refused(
-            refusal::NO_ANSWER,
-            failed.unwrap_or_else(|| "the reader gave no text that is an answer".into()),
-        )
+        Error::refused(steery_sdk::refusal::Word::NoAnswer, failed.unwrap_or_else(|| "the reader gave no text that is an answer".into()))
     })
 }
 
@@ -1453,9 +1635,17 @@ const BARE_TAKEN: &[&str] = &[
 /// skills or their instructions, no web search, each feature
 /// of [`BARE_TAKEN`] this Codex knows taken away, every MCP server it would reach turned
 /// off ([`servers`]), and the network kept for `steery` in a `workspace-write` sandbox.
-pub(crate) async fn bare_config(codex: &Path, cwd: &Path) -> Result<Value, Error> {
+pub(crate) async fn bare_config(
+    codex: &Path,
+    cwd: &Path,
+    tools: BareTools,
+) -> Result<Value, Error> {
     let known = features(codex).await?;
-    let off: Vec<&str> = BARE_TAKEN
+    let list = match tools {
+        BareTools::Shell => BARE_TAKEN,
+        BareTools::None => TAKEN,
+    };
+    let off: Vec<&str> = list
         .iter()
         .copied()
         .filter(|feature| known.iter().any(|known| known == feature))
@@ -1466,11 +1656,13 @@ pub(crate) async fn bare_config(codex: &Path, cwd: &Path) -> Result<Value, Error
         ("skills.bundled.enabled".to_owned(), Value::from(false)),
         ("skills.include_instructions".to_owned(), Value::from(false)),
         ("web_search".to_owned(), Value::from("disabled")),
-        (
+    ]);
+    if tools == BareTools::Shell {
+        config.insert(
             "sandbox_workspace_write.network_access".to_owned(),
             Value::from(true),
-        ),
-    ]);
+        );
+    }
     for server in servers(codex, cwd, &off).await? {
         config.insert(format!("mcp_servers.{server}.enabled"), Value::from(false));
     }
@@ -1558,10 +1750,10 @@ mod tests {
         let failed = r#"{"method":"turn/completed","params":{"threadId":"01a1","turn":{"id":"u","status":"failed","error":{"message":"unexpected status 401 Unauthorized"}}}}"#;
         assert_eq!(
             line(Stream::Stdout, failed, None).ended,
-            Some(Ended {
-                state: TurnState::Failed,
-                error: Some("unexpected status 401 Unauthorized".into())
-            })
+            Some(steery_driver_common::outcome::ended(
+                TurnState::Failed,
+                Some("unexpected status 401 Unauthorized".into())
+            ))
         );
         assert_eq!(
             line(Stream::Stdout, failed, None).refused,
@@ -1624,7 +1816,7 @@ mod tests {
             line(Stream::Stderr, "thread/resume: no rollout found", None)
                 .refused
                 .as_deref(),
-            Some(refusal::NOT_FOUND)
+            Some(refusal::GONE)
         );
         assert_eq!(line(Stream::Stdout, "not json", None), TurnLine::default());
 
@@ -1831,7 +2023,9 @@ mod tests {
     }
 
     /// As Codex lists them: the default first, a hidden one left out, each with the
-    /// efforts it takes and a name for a person only where it differs.
+    /// efforts it takes and a name for a person only where it differs, and whose road its
+    /// `config.toml` puts it on: Azure another company's, a profile's gateway the person's
+    /// own; a file that does not parse says none.
     #[test]
     fn codex_lists_its_shown_models_default_first() {
         let (mut listed, next) = page_of(&json!({"data": [
@@ -1851,6 +2045,38 @@ mod tests {
         assert_eq!(listed[0].label.as_deref(), Some("GPT-6 Astra"));
         assert_eq!(listed[1].label, None);
         assert_eq!(listed[1].thinking, ["low", "ultra"]);
+        let root = std::env::temp_dir().join(format!("codex-access-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let road = |config: &str| {
+            std::fs::write(root.join("config.toml"), config).unwrap();
+            let road = road(&root);
+            listed
+                .iter()
+                .map(|model| serde_json::to_value(road.access(&model.model)).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            road(
+                "model_provider = \"azure\"\n\
+                 [model_providers.azure]\n\
+                 name = \"Azure\"\n\
+                 base_url = \"https://acme.openai.azure.com/openai\"\n"
+            ),
+            [json!("third_party"), json!("third_party")]
+        );
+        assert_eq!(
+            road(
+                "profile = \"work\"\n\
+                 [profiles.work]\n\
+                 model_provider = \"gateway\"\n\
+                 [model_providers.gateway]\n\
+                 name = \"Gateway\"\n\
+                 base_url = \"https://llm.example.com/v1\"\n"
+            ),
+            [json!("configured"), json!("configured")]
+        );
+        assert_eq!(road("model_provider = "), [Value::Null, Value::Null]);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

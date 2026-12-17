@@ -8,9 +8,16 @@ type Usage = { tokens?: number | null; contextWindow?: number } | undefined;
 /** A model as both harnesses hold one; Steery names it `<provider>/<id>`. */
 export type Model = { provider: string; id: string; /** The wire its provider speaks. */ api?: string };
 
-/** The session's own input line, where it has one: the same in pi's terminal and its RPC clients. */
-type Ui = {
+/** Options passed by pi extensions to `ctx.ui` dialog methods. */
+export type DialogOptions = { signal?: AbortSignal; timeout?: number };
+
+/** The session's own input line and dialog methods, where it has them. */
+export type Ui = {
   getEditorText?(): string;
+  select?(title: string, options: string[], opts?: DialogOptions): Promise<string | undefined>;
+  confirm?(title: string, message: string, opts?: DialogOptions): Promise<boolean>;
+  input?(title: string, placeholder?: string, opts?: DialogOptions): Promise<string | undefined>;
+  editor?(title: string, prefill?: string): Promise<string | undefined>;
 };
 
 export type Context = {

@@ -7,9 +7,10 @@
 //! reads as the words and never as a flag or a file), and follows it through `claude agents
 //! --json` to where its turn stopped. Every change in how the session is listed goes to
 //! standard output as `{"listed": <entry>}`, and the entry that settles the turn as
-//! `{"settled": <entry>}`, each with `"took"`: whether the session's transcript holds the
-//! person's input carrying the words' delivery marker yet (null for words carrying none);
-//! what Claude Code refused, in its own words, goes to standard error, and the mode exits 1.
+//! `{"settled": <entry>, "model": <the model asked>}`, each with `"took"`: whether the
+//! session's transcript holds the person's input carrying the words' delivery marker yet
+//! (null for words carrying none); what Claude Code refused, in its own words, goes to
+//! standard error, and the mode exits 1.
 //!
 //! Where the listing leaves a question — whether a stop it shows is this turn's, and what
 //! went wrong — the session's own `Stop` and `StopFailure` hooks answer it: the launch
@@ -42,7 +43,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use steery_driver_common::{anthropic, receipt};
-use steery_sdk::wire::harness::{Act, Ended, FailureKind, Stream, TurnLine, TurnRead, TurnState};
+use steery_sdk::wire::harness::{
+    Act, BareTools, FailureKind, Stream, TurnLine, TurnRead, TurnState,
+};
 
 use crate::agents::{self, Follow, RUNNING};
 
@@ -104,7 +107,7 @@ const STEERY: &str = "STEERY_";
 /// The settings' variables of a bare turn's session: Claude Code loads no `CLAUDE.md`
 /// (`CLAUDE_CODE_DISABLE_CLAUDE_MDS`, 2.1.317) and no auto-memory. Through the settings, as
 /// Steery's own variables are, so a kept job wakes with them.
-const BARE_ENV: [(&str, &str); 2] = [
+pub(crate) const BARE_ENV: [(&str, &str); 2] = [
     ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"),
     ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
 ];
@@ -121,10 +124,23 @@ pub struct Turn {
     pub thinking: Option<String>,
     pub reads: Vec<PathBuf>,
     pub bare: Option<String>,
+    pub bare_file: Option<PathBuf>,
+    pub bare_tools: BareTools,
+    pub door: Option<String>,
     pub steery_config: Option<PathBuf>,
 }
 
 impl Turn {
+    /// The system prompt of a bare turn, inline or read from `bare_file`.
+    pub(crate) fn bare_system(&self) -> Result<Option<String>, String> {
+        if let Some(path) = &self.bare_file {
+            return std::fs::read_to_string(path)
+                .map(Some)
+                .map_err(|e| format!("cannot read bare system prompt {}: {e}", path.display()));
+        }
+        Ok(self.bare.clone())
+    }
+
     /// The turn mode's arguments, after the mode's own word.
     pub fn args(&self) -> Result<Vec<String>, String> {
         let mut args = vec![
@@ -146,6 +162,15 @@ impl Turn {
         }
         if let Some(system) = &self.bare {
             args.extend(["--bare".into(), system.clone()]);
+        }
+        if let Some(file) = &self.bare_file {
+            args.extend(["--bare-file".into(), text(file)?.to_owned()]);
+        }
+        if self.bare_tools == BareTools::None {
+            args.extend(["--bare-tools".into(), "none".into()]);
+        }
+        if let Some(door) = &self.door {
+            args.extend(["--door".into(), door.clone()]);
         }
         if let Some(config) = &self.steery_config {
             args.extend(["--steery-config".into(), text(config)?.to_owned()]);
@@ -174,6 +199,9 @@ impl Turn {
             thinking: None,
             reads: Vec::new(),
             bare: None,
+            bare_file: None,
+            bare_tools: BareTools::Shell,
+            door: None,
             steery_config: None,
         };
         while let Some(arg) = args.next() {
@@ -184,6 +212,15 @@ impl Turn {
                 "--thinking" => turn.thinking = Some(value()?),
                 "--reads" => turn.reads.push(PathBuf::from(value()?)),
                 "--bare" => turn.bare = Some(value()?),
+                "--bare-file" => turn.bare_file = Some(PathBuf::from(value()?)),
+                "--bare-tools" => {
+                    turn.bare_tools = match value()?.as_str() {
+                        "shell" => BareTools::Shell,
+                        "none" => BareTools::None,
+                        other => return Err(format!("unknown --bare-tools value {other}")),
+                    };
+                }
+                "--door" => turn.door = Some(value()?),
                 "--steery-config" => turn.steery_config = Some(PathBuf::from(value()?)),
                 id if turn.id.is_none() && !id.starts_with('-') => turn.id = Some(id.to_owned()),
                 other => return Err(format!("a turn does not take the argument {other}")),
@@ -245,12 +282,16 @@ impl Turn {
         {
             args.extend(["--effort".into(), thinking.clone()]);
         }
-        if let Some(system) = &self.bare {
-            args.extend(["--system-prompt".into(), system.clone()]);
+        if let Some(system) = self.bare_system()? {
+            let tools = match self.bare_tools {
+                BareTools::Shell => "Bash",
+                BareTools::None => "",
+            };
+            args.extend(["--system-prompt".into(), system]);
             args.extend(
                 [
                     "--tools",
-                    "Bash",
+                    tools,
                     "--strict-mcp-config",
                     "--mcp-config",
                     r#"{"mcpServers":{}}"#,
@@ -292,7 +333,7 @@ fn bypass_accepted(home: &Path, root: &Path, place: &Path) -> bool {
         root.join("settings.json"),
         place.join(".claude/settings.local.json"),
     ];
-    settings.extend(crate::drive::managed_files());
+    settings.extend(steery_driver_common::claude::managed_files());
     settings
         .iter()
         .any(|file| set(file, "skipDangerousModePermissionPrompt"))
@@ -313,10 +354,17 @@ fn bypass_accepted(home: &Path, root: &Path, place: &Path) -> bool {
 pub fn run(args: impl Iterator<Item = String>) -> std::process::ExitCode {
     let ran = (|| {
         let turn = Turn::parse(args)?;
+        if turn.door.is_some() {
+            return tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?
+                .block_on(crate::door::keep(turn));
+        }
         let words = std::io::read_to_string(std::io::stdin())
             .map_err(|e| format!("cannot read the words: {e}"))?;
         let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
-        let root = crate::root(Path::new(&home))?;
+        let root = steery_driver_common::claude::root(Path::new(&home))?;
         let place = std::env::current_dir().map_err(|e| format!("cannot find the place: {e}"))?;
         let bypass = bypass_accepted(Path::new(&home), &root, &place);
         tokio::runtime::Builder::new_current_thread()
@@ -594,7 +642,7 @@ async fn follow(
                     if mismatched {
                         discard(&turn.binary, &short).await;
                     }
-                    return say(out, json!({ "settled": entry, "took": took }));
+                    return say(out, json!({ "settled": entry, "took": took, "model": turn.model }));
                 }
                 if mismatched && !taking.took {
                     let since = *mismatched_since.get_or_insert_with(tokio::time::Instant::now);
@@ -1308,13 +1356,16 @@ pub fn read(read: TurnRead) -> TurnLine {
     } else {
         agents::named(entry)
     };
+    let mut ended = agents::end(entry)
+        .unwrap_or(steery_driver_common::outcome::ended(TurnState::Interrupted, None));
+    ended.vendor_model = line
+        .get("model")
+        .and_then(Value::as_str)
+        .and_then(crate::drive::vendor_model);
     TurnLine {
         named,
         took,
-        ended: Some(agents::end(entry).unwrap_or(Ended {
-            state: TurnState::Interrupted,
-            error: None,
-        })),
+        ended: Some(ended),
         refused,
         ..TurnLine::default()
     }
@@ -1351,6 +1402,9 @@ mod tests {
             thinking: None,
             reads: Vec::new(),
             bare: None,
+            bare_file: None,
+            bare_tools: BareTools::Shell,
+            door: None,
             steery_config: None,
         }
     }
@@ -1438,8 +1492,8 @@ mod tests {
             haiku.launching(false, false).unwrap(),
             ["--bg", "--model", "claude-haiku-4-5-20251001"]
         );
-        // A bare turn runs on its system prompt alone, the shell its only tool, and reads
-        // its flags back from its command line.
+        // A bare turn runs on its system prompt alone, the shell its only tool (or no tools
+        // under `BareTools::None`), and reads its flags back from its command line.
         let bare = Turn {
             bare: Some("Answer only: BARE".into()),
             ..turn(Act::New, None, false)
@@ -1453,6 +1507,29 @@ mod tests {
                 "Answer only: BARE",
                 "--tools",
                 "Bash",
+                "--strict-mcp-config",
+                "--mcp-config",
+                r#"{"mcpServers":{}}"#,
+                "--disable-slash-commands"
+            ]
+        );
+        let toolless = Turn {
+            bare: Some("Draw only".into()),
+            bare_tools: BareTools::None,
+            ..turn(Act::New, None, false)
+        };
+        assert_eq!(
+            Turn::parse(toolless.args().unwrap().into_iter()).unwrap(),
+            toolless
+        );
+        assert_eq!(
+            toolless.launching(false, false).unwrap(),
+            [
+                "--bg",
+                "--system-prompt",
+                "Draw only",
+                "--tools",
+                "",
                 "--strict-mcp-config",
                 "--mcp-config",
                 r#"{"mcpServers":{}}"#,
@@ -1551,10 +1628,10 @@ mod tests {
         ));
         assert_eq!(
             failed.ended,
-            Some(Ended {
-                state: TurnState::Failed,
-                error: Some("Credit balance is too low".into()),
-            })
+            Some(steery_driver_common::outcome::ended(
+                TurnState::Failed,
+                Some("Credit balance is too low".into()),
+            ))
         );
         let stopped = read(line(
             json!({"settled": {"kind": "background", "sessionId": "s-1", "state": "stopped"}}),
@@ -2044,10 +2121,10 @@ mod tests {
         assert_eq!(parsed.took, Some(false));
         assert_eq!(
             parsed.ended,
-            Some(Ended {
-                state: TurnState::Failed,
-                error: Some("Login expired · Please run /login".into()),
-            })
+            Some(steery_driver_common::outcome::ended(
+                TurnState::Failed,
+                Some("Login expired · Please run /login".into()),
+            ))
         );
         assert_eq!(
             std::fs::read_to_string(dir.path().join("discarded")).unwrap(),

@@ -18,6 +18,13 @@ type FakeCtx = {
   cwd: string;
   mode: string;
   hasUI: boolean;
+  ui?: {
+    getEditorText?(): string;
+    select?(title: string, options: string[], opts?: { signal?: AbortSignal; timeout?: number }): Promise<string | undefined>;
+    confirm?(title: string, message: string, opts?: { signal?: AbortSignal; timeout?: number }): Promise<boolean>;
+    input?(title: string, placeholder?: string, opts?: { signal?: AbortSignal; timeout?: number }): Promise<string | undefined>;
+    editor?(title: string, prefill?: string): Promise<string | undefined>;
+  };
   sessionManager: {
     getSessionId(): string;
     getSessionFile(): string | undefined;
@@ -423,6 +430,149 @@ test("omp session_switch stops polling timers bound to the previous session ctx"
       assert.deepEqual(ctx1.staleCalls(), []);
       await running.stop();
     } finally {
+      cleanup();
+    }
+  });
+});
+
+test("pi Steery-started RPC relays ctx.ui dialogs over the door with cancel, reconnect, and passthrough guards", async () => {
+  const prevStarted = process.env.STEERY_STARTED;
+  await withFakeWebSocket(async () => {
+    const { mod, cleanup } = await loadExtension("pi");
+    try {
+      // 1. Steery-started headless RPC run relays select, confirm, input, editor, abort, and reconnect.
+      process.env.STEERY_STARTED = "test-turn";
+      const pi = makeApi();
+      const ctx = makeCtx("pi-dialog-relay", { idle: false, pending: false });
+      ctx.mode = "rpc";
+      ctx.hasUI = true;
+      let fallbackCalls = 0;
+      const origSelect = async () => {
+        fallbackCalls += 1;
+        return "fallback";
+      };
+      ctx.ui = {
+        getEditorText: () => "",
+        select: origSelect,
+        confirm: async () => {
+          fallbackCalls += 1;
+          return false;
+        },
+        input: async () => {
+          fallbackCalls += 1;
+          return "fallback-input";
+        },
+        editor: async () => {
+          fallbackCalls += 1;
+          return "fallback-editor";
+        },
+      };
+
+      const running = mod.default(pi);
+      await pi.emit("session_start", { reason: "startup" }, ctx);
+      const ws1 = FakeWebSocket.instances.at(-1);
+      assert.ok(ws1);
+      ws1.open();
+      ws1.receive({ t: "welcome", door: 1, dialog: true });
+
+      // Select dialog
+      const selectP = ctx.ui.select!("Pick DB", ["SQLite", "Postgres"], { timeout: 60_000 });
+      await delay(5);
+      const selectFrame = ws1.sent.find((f) => f.t === "dialog");
+      assert.ok(selectFrame);
+      assert.deepEqual(selectFrame.prompt, {
+        kind: "select",
+        title: "Pick DB",
+        options: ["SQLite", "Postgres"],
+      });
+      assert.equal(selectFrame.timeout_ms, 60_000);
+      ws1.receive({
+        t: "dialog",
+        id: selectFrame.id,
+        reply: { outcome: "value", value: "Postgres" },
+      });
+      assert.equal(await selectP, "Postgres");
+
+      // Confirm dialog
+      const confirmP = ctx.ui.confirm!("Deploy?", "Ship to prod");
+      await delay(5);
+      const confirmFrame = ws1.sent.filter((f) => f.t === "dialog").at(-1);
+      assert.ok(confirmFrame);
+      assert.deepEqual(confirmFrame.prompt, {
+        kind: "confirm",
+        title: "Deploy?",
+        message: "Ship to prod",
+      });
+      ws1.receive({
+        t: "dialog",
+        id: confirmFrame.id,
+        reply: { outcome: "confirmed", confirmed: true },
+      });
+      assert.equal(await confirmP, true);
+
+      // Input and editor dialogs
+      const inputP = ctx.ui.input!("Service name", "billing-api");
+      await delay(5);
+      const inputFrame = ws1.sent.filter((f) => f.t === "dialog").at(-1);
+      assert.ok(inputFrame);
+      ws1.receive({ t: "dialog", id: inputFrame.id, reply: { outcome: "value", value: "edge-api" } });
+      assert.equal(await inputP, "edge-api");
+
+      const editorP = ctx.ui.editor!("Notes", "draft");
+      await delay(5);
+      const editorFrame = ws1.sent.filter((f) => f.t === "dialog").at(-1);
+      assert.ok(editorFrame);
+      ws1.receive({ t: "dialog", id: editorFrame.id, reply: { outcome: "value", value: "final" } });
+      assert.equal(await editorP, "final");
+
+      // AbortSignal cancels in-flight dialog and sends dialog_cancel
+      const ac = new AbortController();
+      const abortP = ctx.ui.select!("Cancelled choice", ["A", "B"], { signal: ac.signal });
+      await delay(5);
+      const abortFrame = ws1.sent.filter((f) => f.t === "dialog").at(-1);
+      assert.ok(abortFrame);
+      ac.abort();
+      assert.equal(await abortP, undefined);
+      const cancelFrame = ws1.sent.find((f) => f.t === "dialog_cancel" && f.id === abortFrame.id);
+      assert.ok(cancelFrame);
+
+      // Door drop + reconnect re-sends active dialog with the same id and settles on new socket
+      const reconnectP = ctx.ui.input!("Survives drop", "hint");
+      await delay(5);
+      const reconnectFrame = ws1.sent.filter((f) => f.t === "dialog").at(-1);
+      assert.ok(reconnectFrame);
+      ws1.onclose?.({ code: 1006 });
+      await delay(300);
+      const ws2 = FakeWebSocket.instances.at(-1);
+      assert.ok(ws2 && ws2 !== ws1);
+      ws2.open();
+      ws2.receive({ t: "welcome", door: 1, dialog: true });
+      await delay(5);
+      const resent = ws2.sent.find((f) => f.t === "dialog" && f.id === reconnectFrame.id);
+      assert.ok(resent, "in-flight dialog must be re-sent with the same id after reconnect");
+      ws2.receive({ t: "dialog", id: reconnectFrame.id, reply: { outcome: "value", value: "after-reconnect" } });
+      assert.equal(await reconnectP, "after-reconnect");
+      assert.equal(fallbackCalls, 0);
+
+      // Stop restores original ctx.ui methods
+      await running.stop();
+      assert.equal(ctx.ui.select, origSelect);
+
+      // 2. Without STEERY_STARTED, ctx.ui passes straight through to the original RPC implementation.
+      delete process.env.STEERY_STARTED;
+      const pi2 = makeApi();
+      const ctx2 = makeCtx("pi-external-rpc", { idle: false, pending: false });
+      ctx2.mode = "rpc";
+      ctx2.hasUI = true;
+      ctx2.ui = { select: origSelect };
+      const running2 = mod.default(pi2);
+      await pi2.emit("session_start", { reason: "startup" }, ctx2);
+      assert.equal(await ctx2.ui.select!("External", ["X"]), "fallback");
+      assert.equal(fallbackCalls, 1);
+      await running2.stop();
+    } finally {
+      if (prevStarted === undefined) delete process.env.STEERY_STARTED;
+      else process.env.STEERY_STARTED = prevStarted;
       cleanup();
     }
   });

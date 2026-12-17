@@ -22,13 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::Harness;
 use serde_json::Value;
 use steery_sdk::wire::{self, harness};
-use steery_sdk::{Error, Program, method, refusal, result};
-
-/// How an agent works best in Antigravity: Steery's skill says it after Steery's own taste
-/// (protocol 21). Claude Opus has more taste for design than the other models Antigravity runs.
-const TASTE: &str = "- Give design, UI and visual work to a Claude Opus subagent in this same \
-Antigravity session. Never throw a separate session for design work. Claude Opus models have \
-more taste for design.";
+use steery_sdk::{Error, Program, method, result};
 
 /// The oldest release whose transcripts, hooks and settings this driver reads.
 pub(crate) const MINIMUM: &str = "1.5.5";
@@ -39,13 +33,15 @@ pub(crate) const SESSION_VARIABLE: &str = "ANTIGRAVITY_CONVERSATION_ID";
 
 /// The driver: what `initialize` said, the listings it answered, Antigravity's models as
 /// `models` last listed them, which `start` checks a pick against, whether that listing
-/// found Antigravity signed out, and the Antigravity windows whose own door it follows.
+/// found Antigravity signed out, the buckets its last `capacity` counted, which name the
+/// bucket a limited turn spends, and the Antigravity windows whose own door it follows.
 pub struct Driver {
     place: OnceLock<Place>,
     changes: steery_sdk::listing::Changes,
     listed: Arc<Mutex<Vec<harness::Model>>>,
     refreshed: AtomicBool,
     signed_out: AtomicBool,
+    buckets: Mutex<Vec<steery_sdk::wire::capacity::Bucket>>,
     live: Arc<live::Live>,
 }
 
@@ -87,6 +83,7 @@ impl Driver {
             listed,
             refreshed: AtomicBool::new(false),
             signed_out: AtomicBool::new(false),
+            buckets: Mutex::default(),
         }
     }
 
@@ -137,6 +134,64 @@ impl Driver {
         Ok(models)
     }
 
+    /// `capacity` (protocol 26): the models of [`Self::list`], each with the vendor its id
+    /// names ([`vendor`]) and that id as the vendor's; and one Google identity, whose account
+    /// `agy` never names, with the buckets `agy usage` counted ([`quota::buckets`]), kept for
+    /// [`Self::spent`]. Signed out where `agy usage` or `agy models` says so. Each model says
+    /// whether Antigravity reaches its endpoint ([`models::endpoint`]), probed while it lists.
+    async fn capacity(&self) -> Result<steery_sdk::wire::capacity::Capacity, Error> {
+        use steery_sdk::wire::capacity::{Capacity, Identity, SignedIn};
+        let endpoint = models::endpoint(&self.place()?.root);
+        let (models, reach) = tokio::try_join!(self.list(), async {
+            Ok::<_, Error>(steery_driver_common::reach::at(endpoint, &[]).await)
+        })?;
+        let buckets = quota::buckets(&self.place()?.home, &models.models).await?;
+        let signed_in = match &buckets {
+            None => SignedIn::No,
+            Some(_) => steery_driver_common::capacity::signed_in(models.signed_in),
+        };
+        let buckets = buckets.unwrap_or_default();
+        buckets.clone_into(&mut self.buckets.lock().unwrap_or_else(|e| e.into_inner()));
+        Ok(Capacity {
+            identities: vec![Identity {
+                vendor: "google".into(),
+                account: None,
+                signed_in,
+                signed_in_at: None,
+                buckets,
+            }],
+            watch: models.watch,
+            models: models
+                .models
+                .into_iter()
+                .map(|model| {
+                    let vendor = vendor(&model.model).map(str::to_owned);
+                    let id = vendor.as_ref().map(|_| model.model.clone());
+                    steery_driver_common::capacity::model(model, vendor, id, reach.clone())
+                })
+                .collect(),
+        })
+    }
+
+    /// What a turn on `model`, Antigravity's id, spends: the vendor its id names, that id as
+    /// the vendor's, and the one bucket of the last `capacity` that the model spends.
+    fn spent(&self, model: Option<String>) -> steery_driver_common::outcome::Spent {
+        let Some(vendor) = model.as_deref().and_then(vendor) else {
+            return steery_driver_common::outcome::Spent::default();
+        };
+        let bucket = model.as_deref().and_then(|model| {
+            steery_driver_common::capacity::bucket_of(
+                &self.buckets.lock().unwrap_or_else(|e| e.into_inner()),
+                model,
+            )
+        });
+        steery_driver_common::outcome::Spent {
+            vendor: Some(vendor.to_owned()),
+            vendor_model: model,
+            bucket,
+        }
+    }
+
     fn info(protocol: u32) -> wire::HarnessInfo {
         wire::HarnessInfo {
             levels: vec![wire::Level::Observe, wire::Level::Drive, wire::Level::Live],
@@ -152,7 +207,7 @@ impl Driver {
                  environment of every command it runs. Describe with `harness` `antigravity`\n\
                  and `external_id` that value. Where it is unset, describe nothing."
             ),
-            taste: Some(TASTE.into()),
+            taste: None,
             lines: wire::Lines::Agent,
             hosted: Default::default(),
             transcript: Some(
@@ -194,15 +249,57 @@ impl Driver {
                 .into_iter()
                 .chain(crate::turn::hooks::table(protocol))
                 .collect(),
-            bare: false,
+            bare: steery_driver_common::program::bare(protocol),
+            bare_tools: steery_driver_common::program::bare_tools(protocol),
+            // `agy acp` names its own session: `start`'s `session_key` goes to no harness.
+            preset: false,
+            methods: steery_driver_common::capacity::methods(&[
+                method::OUTCOME,
+                method::SETUP_PLAN,
+                method::SESSIONS_LIST,
+                method::SESSIONS_LOCATE,
+                method::SESSIONS_READ,
+                method::SESSIONS_FOLD,
+                method::MCP_LIST,
+                method::HOOK_READ,
+                method::HOOK_ANSWER,
+                method::HELD,
+                method::IDLE,
+                method::CAPACITY,
+                method::START,
+                method::TURN_READ,
+                method::STOP,
+                method::RECEIPT_MARK,
+                method::RECEIPT_FIND,
+                method::TERMINAL,
+                method::SAY,
+                method::PICK,
+            ]),
         }
     }
 }
 
+/// The vendor that Antigravity's model id `model` names: `gemini-*` Google's, `claude-*`
+/// Anthropic's, `gpt-*` OpenAI's.
+fn vendor(model: &str) -> Option<&'static str> {
+    [("gemini-", "google"), ("claude-", "anthropic"), ("gpt-", "openai")]
+        .into_iter()
+        .find(|(prefix, _)| model.starts_with(prefix))
+        .map(|(_, vendor)| vendor)
+}
+
 impl Program for Driver {
-    fn initialize(&self, params: &wire::InitializeParams) -> Result<wire::Initialized, Error> {
-        let protocol = steery_driver_common::program::protocol(&params.protocol)
-            .ok_or_else(|| Error::invalid(steery_driver_common::program::unspoken()))?;
+    /// 4 to 14; 20 (`track_external`), 21 (taste), 22 (`quota`); 23 and 24, whose models
+    /// run themselves and say their road; 25 (OSC 7501 statuses); 26 (`bare.tools`); 27 (`capacity`).
+    fn protocols(&self) -> &[u32] {
+        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 20, 21, 22, 23, 24, 25, 26, 27]
+    }
+
+    fn initialize(
+        &self,
+        params: &wire::InitializeParams,
+        protocol: u32,
+    ) -> Result<wire::Initialized, Error> {
         let root = root(&params.home);
         let cached = models::load_cached(&params.config);
         if !cached.is_empty() {
@@ -241,10 +338,7 @@ impl Program for Driver {
             method::SESSIONS_READ => result(self.store()?.read(steery_sdk::params(params)?)?),
             method::SESSIONS_FOLD => {
                 let _: harness::Fold = steery_sdk::params(params)?;
-                Err(Error::refused(
-                    refusal::SELECTION_UNSUPPORTED,
-                    "Antigravity CLI has no plugin door that sends its records",
-                ))
+                Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "Antigravity CLI has no plugin door that sends its records"))
             }
             method::SETUP_PLAN => {
                 let place = self.place()?;
@@ -281,14 +375,21 @@ impl Program for Driver {
                     result(hooks::answer(answer)?)
                 }
             }
-            method::MODELS => {
+            method::MODELS if !steery_driver_common::program::capacity(self.place()?.protocol) => {
                 let _: wire::Empty = steery_sdk::params(params)?;
                 result(self.list().await?)
             }
-            method::QUOTA if steery_driver_common::program::quota(self.place()?.protocol) => {
+            method::QUOTA
+                if steery_driver_common::program::quota(self.place()?.protocol)
+                    && !steery_driver_common::program::capacity(self.place()?.protocol) =>
+            {
                 let _: wire::Empty = steery_sdk::params(params)?;
                 let listed = self.listed().await;
                 result(quota::read(&self.place()?.home, &listed).await?)
+            }
+            method::CAPACITY if steery_driver_common::program::capacity(self.place()?.protocol) => {
+                let _: wire::Empty = steery_sdk::params(params)?;
+                result(self.capacity().await?)
             }
             method::HELD => {
                 let held: harness::Held = steery_sdk::params(params)?;
@@ -304,11 +405,8 @@ impl Program for Driver {
             ),
             method::PICK => {
                 let _: harness::Pick = steery_sdk::params(params)?;
-                Err(Error::refused(
-                    refusal::SELECTION_UNSUPPORTED,
-                    "an Antigravity window runs the model its person picked in it; its server \
-                     takes a model only together with words",
-                ))
+                Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "an Antigravity window runs the model its person picked in it; its server \
+                 takes a model only together with words"))
             }
             method::IDLE => result(drive::idle(self.place()?, &steery_sdk::params(params)?)),
             method::START => {
@@ -327,11 +425,12 @@ impl Program for Driver {
                         start.clone(),
                     ) {
                         Ok(launch) => return result(launch),
-                        Err(Error::Refused { ref word, .. })
+                        Err(Error::Refused(ref outcome))
                             if !self.refreshed.load(Ordering::Relaxed)
                                 && matches!(
-                                    word.as_str(),
-                                    refusal::MODEL_MISSING | refusal::SELECTION_UNSUPPORTED
+                                    outcome.word,
+                                    steery_sdk::refusal::Word::ModelMissing
+                                        | steery_sdk::refusal::Word::SelectionUnsupported
                                 ) => {}
                         Err(err) => return Err(err),
                     }
@@ -344,10 +443,19 @@ impl Program for Driver {
                     start,
                 )?)
             }
-            method::TURN_READ => result(crate::turn::drive::turn_line(
-                drive::LABEL,
-                steery_sdk::params(params)?,
-            )),
+            method::TURN_READ => {
+                let read: harness::TurnRead = steery_sdk::params(params)?;
+                let line = read.line.clone();
+                let turn = read.turn.clone();
+                let said = crate::turn::drive::turn_line(drive::LABEL, read);
+                result(steery_driver_common::outcome::turn_line(
+                    self.place()?.protocol,
+                    &line,
+                    said,
+                    None,
+                    |_| self.spent(crate::turn::drive::model(&turn)),
+                ))
+            }
             method::STOP => {
                 let stop: harness::Stop = steery_sdk::params(params)?;
                 match stop.holder {

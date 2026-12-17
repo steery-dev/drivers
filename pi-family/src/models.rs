@@ -7,7 +7,7 @@
 //! levels and price; `settings.json`'s `enabledModels` filters that scope and its
 //! `defaultProvider` / `defaultModel` places the default first.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,7 +15,7 @@ use std::time::Duration;
 use serde_json::Value;
 use steery_driver_common::program::helper;
 use steery_sdk::wire::harness::{Model, Models};
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 use tokio::sync::watch;
 
@@ -58,14 +58,28 @@ impl Catalog {
     }
 
     /// `models`: every model the harness has a sign-in for, as it lists them, the default
-    /// first, and the files whose change changes the list. `no-binary` where the harness
-    /// is not here; a list it will not give is refused with why. Always asked afresh: the
-    /// runtime asks when what decides the list changed.
+    /// first, each with whose road it is on ([`access`]), and the files whose change changes
+    /// the list. `no-binary` where the harness is not here; a list it will not give is
+    /// refused with why. Always asked afresh: the runtime asks when what decides the list
+    /// changed.
     pub async fn list(&self, harness: Harness, home: &Path, root: &Path) -> Result<Models, Error> {
-        harness.need_binary()?;
-        let models = answer(self.asking(harness, root, true))
+        self.list_at(harness, home, root, addresses(harness, root).as_ref())
             .await
-            .map_err(|why| Error::refused(refusal::REFUSED, why))?;
+    }
+
+    /// [`Self::list`], with the providers' `addresses` read already ([`addresses`]).
+    pub async fn list_at(
+        &self,
+        harness: Harness,
+        home: &Path,
+        root: &Path,
+        addresses: Option<&Addresses>,
+    ) -> Result<Models, Error> {
+        harness.need_binary()?;
+        let mut models = answer(self.asking(harness, root, true))
+            .await
+            .map_err(steery_driver_common::outcome::failed)?;
+        access(addresses, &mut models);
         Ok(Models {
             models,
             unlisted: None,
@@ -172,8 +186,7 @@ async fn ask(harness: Harness, root: &Path) -> Result<Vec<Model>, String> {
         .ok_or_else(|| format!("{} is not installed here", harness.id()))?;
     Ok(match harness {
         Harness::Omp => {
-            let mut models =
-                omp_models(&binary, crate::omp_gateway::is_configured()).await?;
+            let mut models = omp_models(&binary, crate::omp_gateway::is_configured()).await?;
             if let Some(enabled) = crate::harness::omp_list(root, "enabledModels") {
                 models = enabled_models(models, &enabled);
             }
@@ -218,9 +231,12 @@ async fn ask(harness: Harness, root: &Path) -> Result<Vec<Model>, String> {
 /// `omp models refresh --json` runs with command credentials enabled.
 async fn omp_models(binary: &Path, gateway_configured: bool) -> Result<Vec<Model>, String> {
     let models = omp_offers(&said(binary, &["models", "--json"], LISTED_WITHIN).await?)?;
-    let has_gateway = models
-        .iter()
-        .any(|offer| offer.provider.as_deref() == Some(crate::omp_gateway::PROVIDER));
+    let has_gateway = models.iter().any(|offer| {
+        matches!(
+            offer.provider.as_deref(),
+            Some(crate::omp_gateway::PROVIDER | crate::omp_gateway::OPENAI_PROVIDER)
+        )
+    });
     if gateway_configured
         && !has_gateway
         && let Ok(refreshed) = said(binary, &["models", "refresh", "--json"], LISTED_WITHIN)
@@ -722,6 +738,120 @@ impl Drop for Private {
     }
 }
 
+/// Says on each of `models` whose road it is on, by its provider: one with an address
+/// ([`address`]) is whose that address is ([`steery_driver_common::access::at`]:
+/// OpenRouter's or Copilot's is another company's, a company's gateway its own); else whose
+/// the built-in provider is ([`steery_driver_common::access::of_provider`]). A built-in
+/// provider the person only tuned there (its models, its key) keeps its own road. None where
+/// the models file is there but does not parse, and for a provider neither names.
+fn access(addresses: Option<&Addresses>, models: &mut [Model]) {
+    use steery_driver_common::access::{at, google_made, of_provider};
+    for model in models {
+        model.access = addresses.and_then(|addresses| {
+            let provider = model.provider.as_deref()?;
+            let google = google_made(&model.model);
+            match address(addresses, model) {
+                Some(address) => at(address, google),
+                None => of_provider(provider, google),
+            }
+        });
+    }
+}
+
+/// Each provider's address in the harness's models file, by name ([`addresses`]).
+pub type Addresses = BTreeMap<String, String>;
+
+/// The built-in providers whose own address the driver knows, as omp and pi name them.
+const BUILT_IN: [(&str, &str); 4] = [
+    ("anthropic", steery_driver_common::anthropic::API),
+    ("openai", "https://api.openai.com"),
+    ("google", steery_driver_common::access::GEMINI_API),
+    ("openrouter", "https://openrouter.ai"),
+];
+
+/// The address the harness sends `model`'s turns to: its provider's in `addresses`, else a
+/// built-in provider's own ([`BUILT_IN`]); none for any other provider.
+pub fn address<'a>(addresses: &'a Addresses, model: &Model) -> Option<&'a str> {
+    let provider = model.provider.as_deref()?;
+    addresses.get(provider).map(String::as_str).or_else(|| {
+        BUILT_IN
+            .iter()
+            .find(|(name, _)| *name == provider)
+            .map(|(_, address)| *address)
+    })
+}
+
+/// The proxy variables the harness's turns get ([`steery_driver_common::reach::proxies`]):
+/// omp's environment, else the first of its `.env` files ([`env_files`]) that sets each, as
+/// omp loads them below its environment; pi's environment alone.
+pub fn proxies(harness: Harness, home: &Path, root: &Path) -> steery_driver_common::reach::Proxies {
+    let files: Vec<BTreeMap<String, String>> = env_files(harness, home, root)
+        .iter()
+        .filter_map(|file| Some(dotenvy::from_path_iter(file).ok()?.filter_map(Result::ok).collect()))
+        .collect();
+    steery_driver_common::reach::proxies(|name| {
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .or_else(|| files.iter().find_map(|file| file.get(name).cloned()))
+    })
+}
+
+/// The `.env` files the harness takes variables from: omp's in its agent folder, its config
+/// folder and home; none for pi.
+fn env_files(harness: Harness, home: &Path, root: &Path) -> Vec<PathBuf> {
+    match harness {
+        Harness::Omp => {
+            let mut files = vec![root.join(".env")];
+            if let Ok(base) = harness.base(home) {
+                files.push(base.join(".env"));
+            }
+            files.push(home.join(".env"));
+            files
+        }
+        Harness::Pi => Vec::new(),
+    }
+}
+
+/// Each provider that the harness's models file in `root` gives an address (`baseUrl`), by
+/// name: omp's `models.yml`, else `models.yaml`, else `models.json`, the one it reads; pi's
+/// `models.json`. `{"providers": {"<name>": {"baseUrl": …}}}`, in YAML with its merge keys.
+/// Empty where there is no file; none where one is there but unreadable or does not parse.
+pub fn addresses(harness: Harness, root: &Path) -> Option<Addresses> {
+    let names: &[&str] = match harness {
+        Harness::Omp => &["models.yml", "models.yaml", "models.json"],
+        Harness::Pi => &["models.json"],
+    };
+    let mut read = names.iter().filter_map(|name| {
+        match std::fs::read_to_string(root.join(name)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            text => Some((*name, text)),
+        }
+    });
+    let Some((name, text)) = read.next() else {
+        return Some(BTreeMap::new());
+    };
+    let text = text.ok()?;
+    let file: Value = if name.ends_with(".json") {
+        serde_json::from_str(&text).ok()?
+    } else {
+        crate::harness::yaml(&text)?
+    };
+    let Some(providers) = file.get("providers").filter(|providers| !providers.is_null()) else {
+        return Some(BTreeMap::new());
+    };
+    Some(
+        providers
+            .as_object()?
+            .iter()
+            .filter_map(|(name, provider)| {
+                let address = provider.get("baseUrl")?.as_str()?.trim();
+                (!address.is_empty()).then(|| (name.clone(), address.to_owned()))
+            })
+            .collect(),
+    )
+}
+
 /// The files whose change changes what the harness lists. omp: its configuration and
 /// model files and the `.env` files it takes provider keys from, in its agent folder, its
 /// config folder and home; its stored sign-ins live in `agent.db`, which every
@@ -736,15 +866,11 @@ fn watched(harness: Harness, home: &Path, root: &Path) -> Vec<PathBuf> {
                 "models.yml",
                 "models.yaml",
                 "models.json",
-                ".env",
             ]
             .iter()
             .map(|name| root.join(name))
             .collect();
-            if let Ok(base) = harness.base(home) {
-                files.push(base.join(".env"));
-            }
-            files.push(home.join(".env"));
+            files.extend(env_files(harness, home, root));
             files
         }
         Harness::Pi => [
@@ -817,7 +943,13 @@ mod tests {
 
     /// omp lists only what `enabledModels` names: a selector with or without its thinking
     /// level, a bare id under every provider serving it, a glob; a list naming nothing
-    /// leaves the catalog whole.
+    /// leaves the catalog whole. `config.yml` is YAML read as omp's own parser reads it: a
+    /// quoted key, a flow list over lines, an alias, a key given twice (the last stands) and a
+    /// key that is a number, as are a flow map of `mcp` settings. Each model says whose road
+    /// its provider is, as `models.yml` gives it an address: a gateway (also through a merge
+    /// key) the person's own, Copilot's and Vercel's AI Gateway's another company's, by name
+    /// or by host; Antigravity's Gemini in any case Google's; a file that does not parse says
+    /// none.
     #[test]
     fn omp_lists_only_its_enabled_models() {
         let root = std::env::temp_dir().join(format!("omp-enabled-{}", std::process::id()));
@@ -856,6 +988,91 @@ mod tests {
         std::fs::write(root.join("config.yml"), "enabledModels: [nobody-here]\n").unwrap();
         let enabled = crate::harness::omp_list(&root, "enabledModels").unwrap();
         assert_eq!(enabled_models(catalog.clone(), &enabled), catalog);
+        std::fs::write(
+            root.join("config.yml"),
+            "mine: &mine [\n  \"easycli/claude-opus-5-5:medium\", # Opus\n  easycli/claude-haiku-*\n]\n\
+             enabledModels: [nobody-here]\n\
+             \"enabledModels\": *mine\n\
+             mcp: {enableProjectConfig: false, \"a: b\": 1, 8080: port}\n",
+        )
+        .unwrap();
+        let enabled = crate::harness::omp_list(&root, "enabledModels").unwrap();
+        let kept = enabled_models(catalog.clone(), &enabled);
+        assert_eq!(
+            kept.iter().map(|m| m.model.as_str()).collect::<Vec<_>>(),
+            ["easycli/claude-opus-5-5", "easycli/claude-haiku-5-5"]
+        );
+        assert_eq!(
+            crate::harness::omp_setting(&root, "mcp", "enableProjectConfig").as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            crate::harness::omp_setting(&root, "mcp", "a: b").as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            crate::harness::omp_setting(&root, "mcp", "8080").as_deref(),
+            Some("port")
+        );
+        std::fs::write(
+            root.join("models.yml"),
+            "providers:\n\
+             \x20 steery-claude: &gateway\n\
+             \x20   baseUrl: https://llm.example.com/v1 # the company's gateway\n\
+             \x20   api: anthropic-messages\n\
+             \x20 \"steery-gemini\":\n\
+             \x20   <<: *gateway\n\
+             \x20   api: google-generative-ai\n\
+             \x20 copilot: {baseUrl: 'https://llm.example.com/not-this-one'}\n\
+             \x20 copilot: {baseUrl: 'https://api.githubcopilot.com', api: openai-completions}\n\
+             \x20 8080: {baseUrl: 'http://localhost:8080'}\n\
+             \x20 vercel: {baseUrl: 'https://ai-gateway.vercel.sh/v1'}\n\
+             \x20 anthropic:\n\
+             \x20   models: [{id: claude-opus-5-5}]\n",
+        )
+        .unwrap();
+        let rows = [
+            ("steery-claude", "claude-opus-5-5"),
+            ("steery-gemini", "gemini-4-neon"),
+            ("copilot", "claude-sonnet-5-5"),
+            ("github-copilot", "gpt-6"),
+            ("anthropic", "claude-opus-5-5"),
+            ("google-antigravity", "gemini-4-neon"),
+            ("google-antigravity", "claude-opus-5-5"),
+            ("google-antigravity", "Gemini-4-Neon"),
+            ("8080", "tiny"),
+            ("vercel", "claude-opus-5-5"),
+            ("vercel-ai-gateway", "claude-opus-5-5"),
+            ("local", "tiny"),
+        ]
+        .map(|(provider, id)| json!({"provider": provider, "selector": format!("{provider}/{id}")}));
+        let mut models = omp_offers(json!({"models": rows}).to_string().as_bytes()).unwrap();
+        let roads = |models: &mut [Model]| {
+            access(addresses(Harness::Omp, &root).as_ref(), models);
+            models
+                .iter()
+                .map(|model| serde_json::to_value(model.access).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            roads(&mut models),
+            [
+                json!("configured"),
+                json!("configured"),
+                json!("third_party"),
+                json!("third_party"),
+                json!("maker"),
+                json!("maker"),
+                json!("third_party"),
+                json!("maker"),
+                json!("configured"),
+                json!("third_party"),
+                json!("third_party"),
+                Value::Null
+            ]
+        );
+        std::fs::write(root.join("models.yml"), "providers: [unclosed\n").unwrap();
+        assert!(roads(&mut models).iter().all(Value::is_null));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -870,19 +1087,18 @@ mod tests {
             r#"{"defaultProvider":"google","defaultModel":"gemini-4","enabledModels":["anthropic/claude-*","google/gemini-4"]}"#,
         )
         .unwrap();
-        let rows = [
-            "anthropic/claude-opus-5",
-            "openai/gpt-6",
-            "google/gemini-4",
-        ]
-        .map(|selector| json!({"selector": selector}));
+        let rows = ["anthropic/claude-opus-5", "openai/gpt-6", "google/gemini-4"]
+            .map(|selector| json!({"selector": selector}));
         let catalog = omp_offers(json!({"models": rows}).to_string().as_bytes()).unwrap();
         let settings = pi_settings(&root).unwrap();
         let enabled = pi_enabled(&settings).unwrap();
         let mut kept = enabled_models(catalog, &enabled);
         let default = pi_default(&settings, &kept).unwrap();
         assert_eq!(default, "google/gemini-4");
-        let at = kept.iter().position(|offer| offer.model == default).unwrap();
+        let at = kept
+            .iter()
+            .position(|offer| offer.model == default)
+            .unwrap();
         let first = kept.remove(at);
         kept.insert(0, first);
         let names: Vec<&str> = kept.iter().map(|m| m.model.as_str()).collect();

@@ -12,12 +12,12 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use steery_driver_common::kernel;
+use steery_sdk::Error;
 use steery_sdk::wire::harness::{
     Act, Ended, Event, Execution, Held, HeldBy, Holder, HolderStop, Launch, Look, Looked, Sample,
     Sampled, Start, Stdin, Stop, Stopped, Stream, Terminal, TerminalCommand, TurnLine, TurnRead,
     TurnState,
 };
-use steery_sdk::{Error, refusal};
 
 use crate::access::Access;
 use crate::sessions::unreadable;
@@ -30,7 +30,7 @@ const STOP_WITHIN: Duration = Duration::from_millis(2500);
 fn me() -> Result<PathBuf, Error> {
     std::env::current_exe().map_err(|e| {
         Error::refused(
-            refusal::START_FAILED,
+            steery_sdk::refusal::Word::StartFailed,
             format!("cannot find this driver: {e}"),
         )
     })
@@ -44,7 +44,7 @@ pub fn start(root: &Path, start: Start) -> Result<Launch, Error> {
     }
     if start.worktree {
         return Err(Error::refused(
-            refusal::SELECTION_UNSUPPORTED,
+            steery_sdk::refusal::Word::SelectionUnsupported,
             "Steery does not start the canvas in a worktree of its own",
         ));
     }
@@ -52,19 +52,27 @@ pub fn start(root: &Path, start: Start) -> Result<Launch, Error> {
     let unlisted = start.model.as_deref().filter(|model| *model != listed);
     if let Some(picked) = unlisted.or(start.thinking.as_deref()) {
         return Err(Error::refused(
-            refusal::SELECTION_UNSUPPORTED,
+            steery_sdk::refusal::Word::SelectionUnsupported,
             format!("the canvas runs {listed} by its role and takes no {picked}"),
         ));
     }
     if !start.cwd.is_dir() {
         return Err(Error::refused(
-            refusal::NO_PLACE,
+            steery_sdk::refusal::Word::NoPlace,
             format!("{} is not a folder here", start.cwd.display()),
         ));
     }
     let mut run = vec![turn::MODE.to_owned()];
     match start.act {
-        Act::New => {}
+        // The canvas names a new session by the id it is given (`preset`): `session_key`,
+        // which a second start with the same key finds again.
+        Act::New => {
+            if let Some(key) = start.session_key {
+                home::transcript_to_be(root, &key)
+                    .map_err(|_| Error::invalid("`session_key` cannot name a canvas session"))?;
+                run.extend(["--session".into(), key]);
+            }
+        }
         Act::Continue => {
             let id = start
                 .external_id
@@ -74,7 +82,7 @@ pub fn start(root: &Path, start: Start) -> Result<Launch, Error> {
         }
         Act::Fork | Act::Hand => {
             return Err(Error::refused(
-                refusal::SELECTION_UNSUPPORTED,
+                steery_sdk::refusal::Word::SelectionUnsupported,
                 "Steery starts only new and continued canvas sessions",
             ));
         }
@@ -140,15 +148,13 @@ struct Ending {
 
 impl Ending {
     fn ended(self) -> Ended {
-        Ended {
-            state: self.state,
-            error: self.failure.map(|failure| failure.line),
-        }
+        steery_driver_common::outcome::ended(self.state, self.failure.map(|failure| failure.line))
     }
 }
 
-/// `turn/read`: one line of the turn mode, each event at its record's time.
-pub fn read(read: &TurnRead) -> TurnLine {
+/// `turn/read`: one line of the turn mode, each event at its record's time, and the failure
+/// its `ended` names, which types the end's outcome under protocol 26.
+pub fn read(read: &TurnRead) -> (TurnLine, Option<steery_sdk::wire::harness::Failure>) {
     let said = match read.stream {
         Stream::Stdout => serde_json::from_str::<Said>(&read.line).unwrap_or_default(),
         Stream::Stderr => Said::default(),
@@ -156,7 +162,12 @@ pub fn read(read: &TurnRead) -> TurnLine {
     let at = |at: &str| transcript::stamp(at).unwrap_or_else(transcript::now);
     let mut events = Vec::new();
     if let Some(stroke) = said.line {
-        events.push(transcript::line(at(&stroke.at), stroke.id, stroke.message, stroke.text));
+        events.push(transcript::line(
+            at(&stroke.at),
+            stroke.id,
+            stroke.message,
+            stroke.text,
+        ));
     }
     if let Some(spent) = said.tokens {
         events.push(transcript::tokens(
@@ -168,12 +179,21 @@ pub fn read(read: &TurnRead) -> TurnLine {
             spent.out,
         ));
     }
-    TurnLine {
+    let failure = said
+        .ended
+        .as_ref()
+        .and_then(|ending| ending.failure.clone())
+        .map(|fault| {
+            let model = fault.model.clone();
+            transcript::failure(fault, model)
+        });
+    let line = TurnLine {
         named: said.named,
         ended: said.ended.map(Ending::ended),
         events,
         ..TurnLine::default()
-    }
+    };
+    (line, failure)
 }
 
 /// Who holds a session, by its `.pid` file.
@@ -196,9 +216,10 @@ fn hold(root: &Path, id: &str) -> std::io::Result<Hold> {
         }
         Err(e) => return Err(e),
     };
-    let pid: u32 = text.trim().parse().map_err(|_| {
-        std::io::Error::other(format!("{} holds no pid: {text:?}", file.display()))
-    })?;
+    let pid: u32 = text
+        .trim()
+        .parse()
+        .map_err(|_| std::io::Error::other(format!("{} holds no pid: {text:?}", file.display())))?;
     let Some(start) = kernel::started(pid) else {
         return Ok(Hold::Free(format!(
             "pid {pid} of {} is gone",
@@ -287,6 +308,8 @@ pub fn idle(root: &Path, held: Held) -> Result<Sampled, Error> {
                 .ended
                 .filter(|_| closed)
                 .and_then(|(_, _, error)| error),
+            account: None,
+            vendor_model: None,
             vacant: false,
             if_unheld: false,
         }),
@@ -328,9 +351,15 @@ fn last(events: &[Event]) -> Last {
 /// `stop`: SIGINT to the turn's process, the canvas's own way to end a turn as
 /// `interrupted`, and a wait for it to end.
 pub async fn stop(stop: &Stop) -> Result<Stopped, Error> {
+    if matches!(stop.holder, Holder::Nobody { .. }) {
+        return Ok(Stopped {
+            stopped: false,
+            proof: Some("no canvas turn's process holds this session".into()),
+        });
+    }
     if stop.say.is_some() {
         return Err(Error::refused(
-            refusal::OTHER_TURN,
+            steery_sdk::refusal::Word::OtherTurn,
             "the canvas's driver cannot tell which words began the running turn",
         ));
     }
@@ -392,7 +421,9 @@ pub fn terminal(root: &Path, terminal: Terminal) -> Result<TerminalCommand, Erro
         ..
     }) = &terminal.holder
     {
-        line.push_str(&format!(" A canvas turn (pid {pid}) holds this session now."));
+        line.push_str(&format!(
+            " A canvas turn (pid {pid}) holds this session now."
+        ));
     }
     Ok(TerminalCommand {
         command,
@@ -404,4 +435,45 @@ pub fn terminal(root: &Path, terminal: Terminal) -> Result<TerminalCommand, Erro
 /// One literal POSIX shell word.
 fn quoted(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stop_with_nobody_holder_returns_idle_even_when_say_named() {
+        let nobody = Stop {
+            external_id: "sess-1".into(),
+            holder: Holder::Nobody {
+                proof: "no canvas turn holds it".into(),
+            },
+            say: Some("landing.01a2741c-473b-7c62-b1b1-252570225a58".into()),
+        };
+        let stopped = stop(&nobody)
+            .await
+            .expect("idle canvas session must not be refused with other-turn");
+        assert!(!stopped.stopped);
+
+        let running = Stop {
+            external_id: "sess-1".into(),
+            holder: Holder::Person {
+                door: None,
+                stop: HolderStop::Process {
+                    pid: 42,
+                    process_start: 1,
+                    certain: true,
+                    how: "pid 42".into(),
+                },
+            },
+            say: Some("landing.01a2741c-473b-7c62-b1b1-252570225a58".into()),
+        };
+        let err = stop(&running)
+            .await
+            .expect_err("running canvas turn refuses say-scoped stop");
+        assert!(matches!(
+            err,
+            Error::Refused(ref outcome) if outcome.word == steery_sdk::refusal::Word::OtherTurn
+        ));
+    }
 }

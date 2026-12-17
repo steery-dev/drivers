@@ -535,6 +535,8 @@ export function hooks(s: Session): void {
     }
     s.ending = true;
     s.lifecycle.clearBackground();
+    s.dialogs.cancelAll();
+    s.dialogs.restore();
     s.live = ctx;
     if (!s.lifecycle.led(ctx)) osc7501().onExit();
     s.door.stopOsc?.();

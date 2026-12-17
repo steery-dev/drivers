@@ -40,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use steery_sdk::wire::harness::{Field, Given, NeedLink, Way};
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 
 use crate::gateway::{self, Checked};
 use crate::login::{self, Login, Waiting};
@@ -73,6 +73,30 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 const LINK_WITHIN: Duration = Duration::from_secs(15);
 /// How long `$BROWSER` may still be called once the manual link is printed.
 const BROWSER_AFTER: Duration = Duration::from_secs(3);
+
+/// Discover models from a company gateway's `/v1/models` endpoint.
+///
+/// Omits `anthropic-version` on the first request so mixed gateways (such as CLIProxyAPI)
+/// return real uncloaked OpenAI model ids alongside Anthropic models, and retries once with
+/// `anthropic-version` if a strict Anthropic endpoint rejects the request with HTTP 400/422.
+pub async fn gateway_models(
+    address: &str,
+    key: &str,
+    header: Header,
+) -> Result<Vec<gateway::ModelEntry>, String> {
+    let auth = match header {
+        Header::Bearer => ("Authorization", format!("Bearer {key}")),
+        Header::XApiKey => ("x-api-key", key.to_owned()),
+    };
+    gateway::catalog_with_retry_header(
+        address,
+        CHECKED_PATH,
+        &[(auth.0, auth.1.as_str())],
+        ("anthropic-version", ANTHROPIC_VERSION),
+        key,
+    )
+    .await
+}
 
 /// The way of Claude Code's own sign-in, `about` what it signs in.
 pub fn plan_way(about: String) -> Way {
@@ -116,7 +140,7 @@ pub async fn start(binary: &Path, waiting: &Waiting) -> Result<Given, Error> {
     };
     drop(browser);
     let Some(url) = url else {
-        return Err(refused(running.last_line().unwrap_or_else(|| {
+        return Err(crate::outcome::failed(running.last_line().unwrap_or_else(|| {
             format!(
                 "claude auth login gave no sign-in link within {} s",
                 LINK_WITHIN.as_secs()
@@ -429,7 +453,162 @@ fn header(given: &str) -> Result<Header, String> {
 }
 
 fn refused(line: impl Into<String>) -> Error {
-    Error::refused(refusal::REFUSED, line)
+    crate::outcome::unclassified(line)
+}
+
+/// Claude Code's configuration root: `CLAUDE_CONFIG_DIR`, else `~/.claude`.
+pub fn root(home: &Path) -> Result<PathBuf, String> {
+    match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        Some(dir) => {
+            let dir = PathBuf::from(dir);
+            if dir.is_absolute() {
+                Ok(dir)
+            } else {
+                Err(format!("{} must be an absolute path", dir.display()))
+            }
+        }
+        None => Ok(default_root(home)),
+    }
+}
+
+/// Claude Code's configuration root where no variable moves it.
+pub fn default_root(home: &Path) -> PathBuf {
+    home.join(".claude")
+}
+
+/// Where an administrator's managed files are (https://code.claude.com/docs/en/managed-settings,
+/// "File-based"): `managed-settings.json`, then each `*.json` of `managed-settings.d/` in
+/// alphabetical order, merged in that order, and `managed-mcp.json`.
+pub fn managed_folder() -> &'static Path {
+    if cfg!(target_os = "macos") {
+        Path::new("/Library/Application Support/ClaudeCode")
+    } else {
+        Path::new("/etc/claude-code")
+    }
+}
+
+/// The managed settings files, in the order Claude Code merges them.
+pub fn managed_files() -> Vec<PathBuf> {
+    let folder = managed_folder();
+    let mut drop_ins: Vec<PathBuf> = std::fs::read_dir(folder.join("managed-settings.d"))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.extension().is_some_and(|ext| ext == "json")
+                && !path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with('.'))
+        })
+        .collect();
+    drop_ins.sort();
+    let mut files = vec![folder.join("managed-settings.json")];
+    files.extend(drop_ins);
+    files
+}
+
+/// The variables Claude Code's turns get: the `env` of the managed files, else of its user
+/// settings (`<root>/settings.json`), which Claude Code sets on itself over the environment
+/// it was started in.
+pub struct Settings(Vec<serde_json::Value>);
+
+impl Settings {
+    /// The settings in Claude Code's configuration root `root` and the `managed` files
+    /// ([`managed_files`]); none where a file is there but unreadable.
+    pub fn read(root: &Path, managed: &[PathBuf]) -> Option<Self> {
+        let mut settings = Vec::new();
+        for file in managed.iter().rev().chain([&root.join("settings.json")]) {
+            match std::fs::read(file) {
+                Ok(bytes) => settings.push(serde_json::from_slice(&bytes).ok()?),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return None,
+            }
+        }
+        Some(Self(settings))
+    }
+
+    /// The variable `name` as Claude Code's turns get it, trimmed, where it is not empty.
+    pub fn value(&self, name: &str) -> Option<String> {
+        self.0
+            .iter()
+            .find_map(|file| file.pointer(&format!("/env/{name}"))?.as_str().map(str::to_owned))
+            .or_else(|| std::env::var(name).ok())
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Whether the variable `name` is on: set, and neither `0` nor `false`.
+    fn on(&self, name: &str) -> bool {
+        self.value(name)
+            .is_some_and(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
+    }
+
+    /// Where Claude Code sends Claude's turns: another company's service where
+    /// `CLAUDE_CODE_USE_BEDROCK`, `_VERTEX` or `_FOUNDRY` is on, at the address its variable
+    /// names, else its default address in the region the variables name;
+    /// else the address `ANTHROPIC_BASE_URL` names; else the Claude API, on a Claude plan or
+    /// key.
+    pub fn road(&self) -> Road {
+        if self.on("CLAUDE_CODE_USE_BEDROCK") {
+            let region = self
+                .value("AWS_REGION")
+                .or_else(|| self.value("AWS_DEFAULT_REGION"));
+            return Road::ThirdParty(self.value("ANTHROPIC_BEDROCK_BASE_URL").or_else(|| {
+                region.map(|region| format!("https://bedrock-runtime.{region}.amazonaws.com"))
+            }));
+        }
+        if self.on("CLAUDE_CODE_USE_VERTEX") {
+            return Road::ThirdParty(self.value("ANTHROPIC_VERTEX_BASE_URL").or_else(|| {
+                self.value("CLOUD_ML_REGION").map(|region| match region.as_str() {
+                    "global" => "https://aiplatform.googleapis.com".to_owned(),
+                    region => format!("https://{region}-aiplatform.googleapis.com"),
+                })
+            }));
+        }
+        if self.on("CLAUDE_CODE_USE_FOUNDRY") {
+            return Road::ThirdParty(self.value("ANTHROPIC_FOUNDRY_BASE_URL"));
+        }
+        Road::At(
+            self.value(BASE_URL)
+                .unwrap_or_else(|| crate::anthropic::API.to_owned()),
+        )
+    }
+
+    /// The proxy variables Claude Code's turns get ([`crate::reach::proxies`]).
+    pub fn proxies(&self) -> crate::reach::Proxies {
+        crate::reach::proxies(|name| self.value(name))
+    }
+}
+
+/// Where Claude Code sends Claude's turns ([`Settings::road`]).
+pub enum Road {
+    /// Amazon Bedrock, Google Vertex AI or Microsoft Foundry
+    /// (https://code.claude.com/docs/en/third-party-integrations), at its address where the
+    /// driver knows it.
+    ThirdParty(Option<String>),
+    /// `ANTHROPIC_BASE_URL`, else the Claude API.
+    At(String),
+}
+
+impl Road {
+    /// Whose road it is: another company's for [`Road::ThirdParty`]; else whose its address
+    /// is ([`crate::access::at`]: OpenRouter's is another company's, a company's gateway its
+    /// own, the Claude API Anthropic's). None where it names no host.
+    pub fn access(&self) -> Option<steery_sdk::wire::harness::Access> {
+        match self {
+            Road::ThirdParty(_) => Some(steery_sdk::wire::harness::Access::ThirdParty),
+            Road::At(address) => crate::access::at(address, false),
+        }
+    }
+
+    /// The endpoint its turns go to; none for another company's service at no address.
+    pub fn endpoint(&self) -> Option<crate::access::Endpoint> {
+        match self {
+            Road::ThirdParty(address) => crate::access::endpoint(address.as_ref()?),
+            Road::At(address) => crate::access::endpoint(address),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -590,13 +769,13 @@ mod tests {
             "HTTP/1.1 401 Unauthorized\r\nconnection: close\r\n\r\n{\"error\":\"Invalid API key\"}",
         );
         let asked = values(&[(GATEWAY_URL, address.as_str()), (GATEWAY_KEY, SECRET)]);
-        let Err(Error::Refused { word, line }) =
+        let Err(Error::Refused(outcome)) =
             gateway_given(&asked, HARNESS, Some(&[MARKER])).await
         else {
             panic!("a refused key was given");
         };
-        assert_eq!(word, refusal::REFUSED);
-        let line = line.expect("a line");
+        assert_eq!(outcome.word, steery_sdk::refusal::Word::Unclassified);
+        let line = outcome.evidence.line;
         assert!(
             line.contains("refused your key (HTTP 401): Invalid API key."),
             "{line}"
@@ -650,5 +829,54 @@ mod tests {
         assert!(line.contains("Steery did not check the key: "), "{line}");
         assert!(!line.contains(SECRET), "{line}");
         assert_eq!(env[AUTH_TOKEN], SECRET);
+    }
+
+    #[tokio::test]
+    async fn gateway_models_omits_anthropic_version_and_retries_strict_400() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = stream.read(&mut buf).unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    head.extend_from_slice(&buf[..read]);
+                }
+                let text = String::from_utf8_lossy(&head).into_owned();
+                let has_version = text.to_ascii_lowercase().contains("anthropic-version:");
+                let _ = tx.send(text);
+                if has_version {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n\
+                              {\"data\":[{\"id\":\"claude-opus-5-5\",\"owned_by\":\"anthropic\"}]}",
+                        )
+                        .unwrap();
+                } else {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n\
+                              {\"error\":{\"message\":\"anthropic-version header is required\"}}",
+                        )
+                        .unwrap();
+                }
+            }
+        });
+        let entries = gateway_models(&address, SECRET, Header::XApiKey)
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "claude-opus-5-5");
+        let first = rx.recv().unwrap().to_ascii_lowercase();
+        let second = rx.recv().unwrap().to_ascii_lowercase();
+        assert!(!first.contains("anthropic-version:"), "{first}");
+        assert!(second.contains("anthropic-version: 2023-06-01"), "{second}");
     }
 }

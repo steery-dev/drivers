@@ -49,6 +49,11 @@ pub(crate) fn mcp_file(config: &Path) -> PathBuf {
     config.join("codex/mcp.json")
 }
 
+/// Steery's plugin door address for kept Codex turns, stored under Steery's config folder.
+pub(crate) fn door_file(config: &Path) -> PathBuf {
+    config.join("codex/door")
+}
+
 /// The plan for this machine; where `needs` (protocol 5) and `codex login status` says Codex
 /// is not logged in, its sign-in ([`crate::sign_in::need`]).
 pub async fn plan(
@@ -170,6 +175,13 @@ fn static_entries(root: &Path, steery_config: &Path, setup: &Setup, protocol: u3
             at: None,
             value: mcp_value.clone(),
             carries: vec![Part::Mcp],
+        },
+        Entry {
+            path: door_file(steery_config),
+            format: Format::Text,
+            at: None,
+            value: json!(setup.door),
+            carries: vec![Part::Plugin],
         },
         // The command the skill teaches, which must run where the Keychain is.
         Entry {

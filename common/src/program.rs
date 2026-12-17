@@ -22,14 +22,6 @@ pub fn executable(path: PathBuf) -> Option<PathBuf> {
         .then_some(path)
 }
 
-/// The program protocols the drivers speak, newest first: every version from 25 down to 4.
-/// Every runtime Steery supports offers 4 (it came in runtime 7.0.130; the oldest supported
-/// is later), so no driver answers an older one. Each driver keeps the version it picked and
-/// guards optional fields and methods against older runtimes with the predicates below.
-pub const PROTOCOLS: [u32; 22] = [
-    25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4,
-];
-
 /// The first protocol with needs: `setup/plan`'s `needs` and `needs/give`.
 pub const NEEDS: u32 = 5;
 
@@ -37,17 +29,15 @@ pub const NEEDS: u32 = 5;
 /// waited on.
 pub const WAITED: u32 = 6;
 
-/// The newest of [`PROTOCOLS`] the runtime `offered`; none where it offered none of them.
-pub fn protocol(offered: &[u32]) -> Option<u32> {
-    PROTOCOLS
-        .into_iter()
-        .find(|version| offered.contains(version))
-}
-
 /// Whether the protocol `picked` has `start`'s `bare`: 16 or newer. A driver says
 /// `bare: true` in `initialize` only then; the runtime sends an older one no `bare`.
 pub fn bare(picked: u32) -> bool {
     picked >= steery_sdk::BARE
+}
+
+/// Whether the protocol `picked` has `bare.tools` and `harness.bare_tools`: 26 or newer.
+pub fn bare_tools(picked: u32) -> bool {
+    picked >= steery_sdk::BARE_TOOLS
 }
 
 /// Whether the protocol `picked` has Steery's words fitted to the harness: 17 or newer. A
@@ -74,10 +64,10 @@ pub fn quota(picked: u32) -> bool {
     picked >= steery_sdk::QUOTA
 }
 
-/// Whether the protocol `picked` has a model's `runs`: 23 or newer. A driver says none to an
-/// older one, whose `Model` rejects the whole list for it.
-pub fn model_runs(picked: u32) -> bool {
-    picked >= steery_sdk::MODEL_RUNS
+/// Whether the protocol `picked` has `capacity` in place of `models` and `quota`, outcomes,
+/// and the methods a driver declares: 27 or newer.
+pub fn capacity(picked: u32) -> bool {
+    picked >= steery_sdk::CAPACITY
 }
 
 /// Whether the protocol `picked` has `setup/plan`'s `track_external`: 20 or newer.
@@ -97,12 +87,6 @@ pub fn should_track_external(picked: u32, flag: bool) -> bool {
 /// protocol; a driver ignores one it was given.
 pub fn asks(picked: u32, ask: &[String], id: &str) -> bool {
     picked >= steery_sdk::ASK && ask.iter().any(|asked| asked == id)
-}
-
-/// The refusal of an `initialize` that offered none of [`PROTOCOLS`], as a person reads it.
-pub fn unspoken() -> String {
-    let spoken: Vec<_> = PROTOCOLS.iter().rev().map(u32::to_string).collect();
-    format!("this driver speaks protocols {}", spoken.join(", "))
 }
 
 /// Why the programs `names` are not all on `PATH`, as a line a person reads (`["sh",
@@ -227,6 +211,8 @@ pub struct Answer {
     pub stdout: Vec<u8>,
     /// The first line standard error holds, trimmed; empty where it holds none.
     pub said: String,
+    /// All that standard error holds.
+    pub stderr: String,
 }
 
 /// `command` (a [`helper`], its arguments given) run to its end within [`PROBE`], its
@@ -249,15 +235,17 @@ pub async fn ask_within(mut command: Command, within: Duration) -> Result<Answer
     .await
     .map_err(|_| format!("did not answer within {} s", within.as_secs()))?
     .map_err(|error| format!("did not start: {error}"))?;
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     Ok(Answer {
         code: output.status.code(),
         stdout: output.stdout,
-        said: String::from_utf8_lossy(&output.stderr)
+        said: stderr
             .lines()
             .map(str::trim)
             .find(|line| !line.is_empty())
             .unwrap_or_default()
             .to_owned(),
+        stderr,
     })
 }
 
@@ -289,26 +277,6 @@ mod tests {
         assert_eq!(release_within("1.2 then 3.4.5"), Some((3, 4, 5)));
         assert_eq!(release_within("1.2.3.4"), None);
         assert_eq!(release_within("none"), None);
-    }
-
-    #[test]
-    fn picks_newest_supported_protocol_through_25() {
-        assert_eq!(protocol(&[25]), Some(25));
-        assert_eq!(protocol(&[4, 14, 22, 25]), Some(25));
-        assert_eq!(protocol(&[4, 14, 22, 23]), Some(23));
-        assert_eq!(protocol(&[4, 14, 15, 16]), Some(16));
-        assert_eq!(protocol(&[4, 14]), Some(14));
-        assert_eq!(protocol(&[3]), None);
-        assert!(bare(16) && !bare(15));
-        assert!(words(17) && !words(16));
-        assert!(signed_in_at(18) && !signed_in_at(17));
-        assert!(call_error(19) && !call_error(18));
-        assert!(track_external(20) && !track_external(19));
-        assert!(should_track_external(19, false));
-        assert!(!should_track_external(20, false));
-        assert!(should_track_external(20, true));
-        assert!(quota(22) && !quota(21));
-        assert!(model_runs(23) && !model_runs(22));
     }
 
     #[test]

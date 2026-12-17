@@ -37,7 +37,7 @@ use steery_sdk::wire::harness::{
     Event, Events, Execution, Failure, List, Listed, Locate, Located, Read, Sample, Session,
     SubAgent, TurnState,
 };
-use steery_sdk::{Error, refusal};
+use steery_sdk::Error;
 
 use super::events;
 
@@ -199,6 +199,8 @@ impl IdleAcc {
             model: self.model.clone(),
             thinking: None,
             error,
+            account: None,
+            vendor_model: None,
             vacant: true,
             if_unheld: true,
         })
@@ -545,10 +547,7 @@ impl Store {
     /// than opening a fresh SQLite connection on every `terminal` call.
     pub(super) fn folder(&self, id: &str) -> Result<Option<PathBuf>, Error> {
         let index = self.try_index().map_err(|error| {
-            Error::refused(
-                refusal::REFUSED,
-                format!("cannot read Antigravity's {DATABASE}: {error}"),
-            )
+            steery_driver_common::outcome::unclassified(format!("cannot read Antigravity's {DATABASE}: {error}"))
         })?;
         Ok(index.rows.get(id).and_then(|row| row.cwd.clone()))
     }
@@ -1267,10 +1266,7 @@ fn sqlite_millis(at: &str) -> Option<u64> {
 }
 
 fn not_found(id: &str) -> Error {
-    Error::refused(
-        refusal::NOT_FOUND,
-        format!("Antigravity keeps no conversation `{id}` that a person typed into or drove here"),
-    )
+    Error::refused(steery_sdk::refusal::Word::Gone, format!("Antigravity keeps no conversation `{id}` that a person typed into or drove here"))
 }
 
 /// Mark the conversation `id` as one a turn this driver ran opened ([`DRIVEN`]).
@@ -1965,5 +1961,34 @@ mod tests {
         let s4 = store.idle(id, 5000).unwrap();
         assert_eq!(s4.state, Execution::Finished);
         assert!(s4.error.is_none());
+    }
+
+    #[test]
+    fn planner_response_tokens_add_cache_reads_into_total_input() {
+        let tmp = TempRoot::new("tokens-cache-split");
+        let id = "tok-1";
+        let path = tmp.write_transcript(
+            id,
+            &[
+                r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-13T16:49:01Z","content":"<USER_REQUEST>hi</USER_REQUEST>"}"#,
+                r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-13T16:49:05Z","input_tokens":19983,"cache_read_tokens":0,"output_tokens":849,"content":"step one"}"#,
+                r#"{"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-13T16:49:10Z","input_tokens":10397,"cache_read_tokens":19984,"output_tokens":363,"content":"step two"}"#,
+            ],
+        );
+        let read = events::read(&path, None, None, None, events::Settle::Ended).unwrap();
+        let tokens: Vec<(u64, u64, u64)> = read
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Tokens {
+                    input,
+                    cached,
+                    output,
+                    ..
+                } => Some((*input, *cached, *output)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tokens, vec![(19983, 0, 849), (30381, 19984, 363)]);
     }
 }

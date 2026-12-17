@@ -54,7 +54,7 @@ export type Door = {
   readonly awaited: (id: string, ms: number) => Promise<Frame | undefined>;
   readonly post: (one: Moment) => void;
   readonly moment: (event: string, doc: Record<string, unknown>) => string;
-  readonly welcome: (entries: unknown, relays: unknown, programStatus: unknown) => void;
+  readonly welcome: (entries: unknown, relays: unknown, programStatus: unknown, acceptsDialog: unknown) => void;
   readonly detached: () => void;
   readonly arrived: (data: unknown) => void;
   readonly dial: () => void;
@@ -139,12 +139,13 @@ export function door(s: Session): Door {
      * last one it holds; and, where it takes them (`live`), the agent's messages as they are
      * written from now on.
      */
-    welcome: (entries: unknown, relays: unknown, programStatus: unknown) => {
+    welcome: (entries: unknown, relays: unknown, programStatus: unknown, acceptsDialog: unknown) => {
       door.welcomed = true;
       s.relay.takesLive = relays === true;
       door.takesProgramStatus = programStatus === true;
       door.backoff = REDIAL_MIN_MS;
       for (const one of moments().queue.splice(0)) door.post(one);
+      s.dialogs.welcomed(acceptsDialog);
       if (s.ending) return;
       if (!door.stopOsc) door.stopOsc = osc7501().subscribe(() => s.feed.noteState());
       s.feed.stateSent = "";
@@ -176,6 +177,7 @@ export function door(s: Session): Door {
       s.feed.entriesTimer = undefined;
       s.relay.takesLive = false;
       door.takesProgramStatus = false;
+      s.dialogs.takes = false;
       s.relay.speaking = undefined;
       clearTimeout(s.relay.liveTimer);
       s.relay.liveTimer = undefined;
@@ -194,7 +196,10 @@ export function door(s: Session): Door {
       const said = frame as Frame;
       switch (said.t) {
         case "welcome":
-          if (said.door === DOOR_VERSION && !door.welcomed) door.welcome(said.entries, said.live, said.program_status);
+          if (said.door === DOOR_VERSION && !door.welcomed) door.welcome(said.entries, said.live, said.program_status, said.dialog);
+          return;
+        case "dialog":
+          s.dialogs.answered(said.id, said.reply);
           return;
         case "answer": {
           if (typeof said.id !== "string" || !said.ok || typeof said.ok !== "object") return;

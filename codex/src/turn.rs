@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use steery_sdk::start::{Command, Stdio};
-use steery_sdk::wire::harness::HEARD;
+use steery_sdk::wire::harness::{BareTools, HEARD};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
@@ -40,6 +40,9 @@ pub struct Asked {
     pub thinking: Option<String>,
     pub inbox: Option<PathBuf>,
     pub bare: Option<String>,
+    pub bare_file: Option<PathBuf>,
+    pub bare_tools: BareTools,
+    pub door: Option<String>,
     pub steery_config: Option<PathBuf>,
 }
 
@@ -59,11 +62,20 @@ impl Asked {
             ("--model", &self.model),
             ("--thinking", &self.thinking),
             ("--bare", &self.bare),
+            ("--door", &self.door),
         ] {
             if let Some(value) = value {
                 args.push(flag.into());
                 args.push(value.clone());
             }
+        }
+        if let Some(bare_file) = &self.bare_file {
+            args.push("--bare-file".into());
+            args.push(bare_file.to_string_lossy().into_owned());
+        }
+        if self.bare_tools == BareTools::None {
+            args.push("--bare-tools".into());
+            args.push("none".into());
         }
         if let Some(inbox) = &self.inbox {
             args.push("--inbox".into());
@@ -87,6 +99,15 @@ impl Asked {
                 "--thinking" => asked.thinking = Some(value("--thinking")?),
                 "--inbox" => asked.inbox = Some(PathBuf::from(value("--inbox")?)),
                 "--bare" => asked.bare = Some(value("--bare")?),
+                "--bare-file" => asked.bare_file = Some(PathBuf::from(value("--bare-file")?)),
+                "--bare-tools" => {
+                    asked.bare_tools = match value("--bare-tools")?.as_str() {
+                        "shell" => BareTools::Shell,
+                        "none" => BareTools::None,
+                        other => return Err(format!("unexpected --bare-tools {other}")),
+                    };
+                }
+                "--door" => asked.door = Some(value("--door")?),
                 "--steery-config" => asked.steery_config = Some(PathBuf::from(value("--steery-config")?)),
                 _ if asked.act.is_empty() => asked.act = arg,
                 _ if asked.id.is_none() => asked.id = Some(arg),
@@ -98,10 +119,21 @@ impl Asked {
         }
         Ok(asked)
     }
+    pub(crate) fn bare_system(&self) -> Result<Option<String>, String> {
+        if let Some(file) = &self.bare_file {
+            return std::fs::read_to_string(file)
+                .map(Some)
+                .map_err(|e| format!("cannot read {}: {e}", file.display()));
+        }
+        Ok(self.bare.clone())
+    }
 }
 
 /// Run one turn; the error is the line for standard error.
 pub async fn run(asked: Asked) -> Result<(), String> {
+    if asked.door.is_some() {
+        return crate::door::keep(asked).await;
+    }
     let mut words = String::new();
     tokio::io::stdin()
         .read_to_string(&mut words)
@@ -119,11 +151,15 @@ pub async fn run(asked: Asked) -> Result<(), String> {
     let mut server = AppServer::open(command, true)
         .await
         .map_err(|e| e.to_string())?;
-    let (sandbox, has_global_mcp) = config_state(&mut server, place, asked.bare.is_some()).await;
-    let bare = match &asked.bare {
+    let bare_system = asked.bare_system()?;
+    let (mut sandbox, has_global_mcp) = config_state(&mut server, place, bare_system.is_some()).await;
+    if bare_system.is_some() && asked.bare_tools == BareTools::None {
+        sandbox = Some("read-only");
+    }
+    let bare = match &bare_system {
         Some(system) => Some((
             system.as_str(),
-            crate::drive::bare_config(&asked.codex, place)
+            crate::drive::bare_config(&asked.codex, place, asked.bare_tools)
                 .await
                 .map_err(|e| e.to_string())?,
         )),
@@ -207,7 +243,12 @@ async fn start(
 
 /// `turn/start` of the words in the thread, on the `model` and `effort` picked, and
 /// nothing of either where nothing was.
-fn turn_start(thread: &str, words: &str, model: Option<&str>, effort: Option<&str>) -> Value {
+pub(crate) fn turn_start(
+    thread: &str,
+    words: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Value {
     let mut request = json!({"threadId": thread, "input": appserver::said(words)});
     if let Some(model) = model {
         request["model"] = json!(model);
@@ -267,7 +308,7 @@ fn ends(message: &Value, thread: &str, turn: &str) -> bool {
 /// own) and its configuration ([`crate::drive::bare_config`]): the same for a start, a
 /// fork and a resume. For a non-bare turn when global `mcp_servers.steery` is absent,
 /// `extra_config` injects Steery's MCP server per-thread.
-fn opening(
+pub(crate) fn opening(
     act: &str,
     id: Option<&str>,
     place: &Path,
@@ -474,6 +515,9 @@ mod tests {
             thinking: Some("high".into()),
             inbox: Some("/f/inbox".into()),
             bare: Some("Answer only: BARE".into()),
+            bare_file: Some("/f/bare-system.txt".into()),
+            bare_tools: BareTools::None,
+            door: Some("ws://127.0.0.1:7777/door".into()),
             steery_config: Some("/home/a/.config/steery".into()),
         };
         assert_eq!(Asked::parse(asked.args().into_iter()).unwrap(), asked);
