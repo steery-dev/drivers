@@ -458,8 +458,7 @@ async fn antigravity_kept_door_handles_config_options_mid_turn_steer_and_quota_f
     let binary = root.join("harness");
     let log = root.join("log");
     std::fs::write(&binary, FAKE_DOOR).unwrap();
-    std::fs::set_permissions(&binary, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-        .unwrap();
+    std::fs::set_permissions(&binary, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -690,7 +689,13 @@ async fn antigravity_kept_door_handles_config_options_mid_turn_steer_and_quota_f
 
     // 7. SIGTERM closes cleanly and releases lock.
     let pid = child.id().to_string();
-    assert!(Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
     let status = child.wait().unwrap();
     assert!(status.success(), "kept turn exited cleanly: {status}");
     let _ = std::fs::remove_dir_all(&root);
@@ -882,8 +887,12 @@ for line in sys.stdin:
     assert_eq!(live_stop, Some(LiveStop::Stop));
 
     let prompt_log = std::fs::read_to_string(&seen_prompts).unwrap();
-    assert!(prompt_log.contains("SYSTEM: draw strokes only"));
-    assert!(prompt_log.contains("draw a circle"));
+    let first_prompt: String =
+        serde_json::from_str(prompt_log.lines().next().expect("logged prompt")).unwrap();
+    assert_eq!(
+        first_prompt,
+        "<steery kind=\"context\">\nSYSTEM: draw strokes only\n</steery>\n\ndraw a circle"
+    );
     let perm_log = std::fs::read_to_string(&seen_perms).unwrap();
     assert!(
         perm_log.contains("reject_once"),
@@ -891,7 +900,13 @@ for line in sys.stdin:
     );
 
     let pid = child.id().to_string();
-    assert!(Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
     let status = child.wait().unwrap();
     assert!(status.success(), "kept bare turn exited cleanly: {status}");
     let _ = std::fs::remove_dir_all(&root);
