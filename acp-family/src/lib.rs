@@ -61,6 +61,8 @@ pub async fn serve(harness: Harness) -> std::io::Result<()> {
                         "shield_home_paths": [".gemini/antigravity-cli"],
                         "include_paths": [
                             "home/.gemini/antigravity-cli/antigravity-oauth-token",
+                            "home/.gemini/antigravity-cli/antigravity-oauth-token-unified",
+                            "home/.gemini/antigravity-cli/jetski-standalone-oauth-token",
                             "home/.gemini/antigravity-cli/installation_id",
                             "home/.gemini/antigravity-cli/settings.json",
                             "home/.gemini/antigravity-cli/jetski_state.pbtxt"
