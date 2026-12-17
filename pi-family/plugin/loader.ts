@@ -4,7 +4,7 @@
 // afresh for every extension runtime it builds — at start, at `/reload`, and for every
 // session it replaces the last one with — and tears that runtime down with
 // `session_shutdown`. Either way it holds nothing of Steery's own: it runs Steery's
-// extension (`extension.ts`) — the copy the runtime names in the file below, one per
+// extension (`extension/index.ts`) — the copy the runtime names in the file below, one per
 // version — and moves every session it runs onto a newer copy as soon as the runtime
 // names one. A session opened before an upgrade so has what the upgrade brought, the
 // door its person's words come in by above all, without a restart. The harness holds
