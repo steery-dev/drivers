@@ -75,7 +75,7 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
     let mut interrupts = signal(SignalKind::interrupt()).map_err(failed)?;
     let bare_mode = asked.bare.as_ref().map(|_| asked.bare_tools);
     let no_tools = bare_mode == Some(BareTools::None);
-    let bare_system = (asked.act == "new")
+    let bare_system = (!host.native_bare_system() && asked.act == "new")
         .then(|| {
             asked
                 .bare
@@ -594,7 +594,7 @@ impl<'h, H: Host> Copy<'h, H> {
             .collect::<Vec<_>>()
             .join("\n\n");
         let words = match self.pending_system.take() {
-            Some(system) => format!("{system}\n\n{joined}"),
+            Some(system) => super::wrap_bare_system(&system, &joined),
             None => joined,
         };
         let prompt = acp.prompt(&self.session, &words).await?;
@@ -771,29 +771,30 @@ impl<'h, H: Host> Copy<'h, H> {
             return Ok(());
         };
         let label = self.host.harness().label();
-        let (failed, error, stop) = match (answer.get("error"), answer.pointer("/result/stopReason")) {
-            (Some(error), _) => (true, Some(said(error)), LiveStop::Error),
-            (None, Some(Value::String(reason))) if reason == "end_turn" => {
-                match turn.answering.failure() {
-                    Some(line) => (true, Some(line.to_owned()), LiveStop::Error),
-                    None => (false, None, LiveStop::Stop),
+        let (failed, error, stop) =
+            match (answer.get("error"), answer.pointer("/result/stopReason")) {
+                (Some(error), _) => (true, Some(said(error)), LiveStop::Error),
+                (None, Some(Value::String(reason))) if reason == "end_turn" => {
+                    match turn.answering.failure() {
+                        Some(line) => (true, Some(line.to_owned()), LiveStop::Error),
+                        None => (false, None, LiveStop::Stop),
+                    }
                 }
-            }
-            (None, Some(Value::String(reason))) if reason == "max_tokens" => {
-                (false, None, LiveStop::Length)
-            }
-            (None, Some(Value::String(reason))) if reason == "cancelled" => {
-                (false, None, LiveStop::Aborted)
-            }
-            (None, reason) => (
-                true,
-                Some(format!(
-                    "{label} stopped the turn: {}",
-                    reason.and_then(Value::as_str).unwrap_or("no reason")
-                )),
-                LiveStop::Error,
-            ),
-        };
+                (None, Some(Value::String(reason))) if reason == "max_tokens" => {
+                    (false, None, LiveStop::Length)
+                }
+                (None, Some(Value::String(reason))) if reason == "cancelled" => {
+                    (false, None, LiveStop::Aborted)
+                }
+                (None, reason) => (
+                    true,
+                    Some(format!(
+                        "{label} stopped the turn: {}",
+                        reason.and_then(Value::as_str).unwrap_or("no reason")
+                    )),
+                    LiveStop::Error,
+                ),
+            };
         let now_ms = super::drive::now();
         if self.streams_live()
             && let Some(frame) = turn.live.finish(stop, now_ms, std::time::Instant::now())

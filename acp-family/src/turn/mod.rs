@@ -39,8 +39,8 @@ use steery_sdk::refusal;
 use steery_sdk::start::{AsyncChild as Child, Command, Stdio};
 use steery_sdk::wire::harness::{BareTools, HEARD};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::net::unix::pipe::{Receiver as ChildStdout, Sender as ChildStdin};
+use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
 
@@ -143,6 +143,13 @@ pub trait Host {
     /// Arguments starting the ACP server for a bare turn (`Some(tools)`) or a normal turn (`None`).
     fn serves_for(&self, _bare: Option<BareTools>) -> Vec<&'static str> {
         self.serves().to_vec()
+    }
+
+    /// Whether this harness reads a bare turn's system prompt natively (for example via an
+    /// environment variable) rather than prepending a `<steery kind="context">` block to the
+    /// first user message.
+    fn native_bare_system(&self) -> bool {
+        false
     }
 
     /// The repeatable flag that grants the ACP server read access to an extra directory
@@ -483,6 +490,54 @@ async fn open_or_stop(
     }
 }
 
+/// Wrap a bare turn's system prompt in a `<steery kind="context">` block before `words` so
+/// harnesses without a native system-prompt channel receive the instructions while Steery's
+/// witness strips the block (`steery_types::said::without_context`) when reading transcripts back.
+/// Escapes `<steery`, `</steery`, and pre-escaped `&lt;steery` identically to `steery_types::said`.
+pub(crate) fn wrap_bare_system(system: &str, words: &str) -> String {
+    let system = system.trim();
+    if system.is_empty() {
+        return words.to_owned();
+    }
+    let mut block = String::with_capacity(system.len() + 40);
+    block.push_str("<steery kind=\"context\">\n");
+    escape_steery_tags(&mut block, system);
+    block.push_str("\n</steery>");
+    let words = words.trim();
+    if words.is_empty() {
+        block
+    } else {
+        format!("{block}\n\n{words}")
+    }
+}
+
+/// Escape `<steery`, `</steery`, and already-escaped `&amp;*lt;/?steery` matching
+/// `steery_types::said::block`.
+fn escape_steery_tags(out: &mut String, text: &str) {
+    let mut copied = 0;
+    for (at, c) in text.match_indices(['<', '&']) {
+        let rest = &text[at..];
+        let with = match c {
+            "<" if rest.starts_with("<steery") || rest.starts_with("</steery") => "&lt;",
+            "&" if is_escaped_steery_tag(&rest[1..]) => "&amp;",
+            _ => continue,
+        };
+        out.push_str(&text[copied..at]);
+        out.push_str(with);
+        copied = at + 1;
+    }
+    out.push_str(&text[copied..]);
+}
+
+fn is_escaped_steery_tag(mut after: &str) -> bool {
+    while let Some(inner) = after.strip_prefix("amp;") {
+        after = inner;
+    }
+    after
+        .strip_prefix("lt;")
+        .is_some_and(|tag| tag.strip_prefix('/').unwrap_or(tag).starts_with("steery"))
+}
+
 /// Run one turn; the error is the line for standard error.
 async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
     let failed = |e: std::io::Error| format!("{}: {e}", refusal::START_FAILED);
@@ -496,12 +551,13 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
     let mut interrupts = signal(SignalKind::interrupt()).map_err(failed)?;
     let bare_mode = asked.bare.as_ref().map(|_| asked.bare_tools);
     let no_tools = bare_mode == Some(BareTools::None);
-    if asked.act == "new"
+    if !host.native_bare_system()
+        && asked.act == "new"
         && let Some(path) = &asked.bare
         && let Ok(system) = std::fs::read_to_string(path)
         && !system.trim().is_empty()
     {
-        words = format!("{system}\n\n{words}");
+        words = wrap_bare_system(&system, &words);
     }
     let mut acp = Acp::open(host, &asked.binary, &asked.reads, bare_mode)
         .await
@@ -1215,10 +1271,7 @@ mod tests {
     #[test]
     fn acp_errors_mean_their_refusal_words() {
         let error = |data: Value| json!({"code": -32602, "message": "x", "data": data});
-        assert_eq!(
-            word(&error(json!({"sessionId": "ses_x"}))),
-            refusal::GONE
-        );
+        assert_eq!(word(&error(json!({"sessionId": "ses_x"}))), refusal::GONE);
         assert_eq!(
             word(&error(json!({"providerId": "google", "modelId": "nope"}))),
             refusal::MODEL_MISSING
@@ -1321,8 +1374,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("acp-early-exit-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let script = dir.join("fake-acp.sh");
-        std::fs::write(&script, "#!/bin/sh\necho 'oauth token refresh failed' >&2\nexit 1\n")
-            .unwrap();
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho 'oauth token refresh failed' >&2\nexit 1\n",
+        )
+        .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1373,9 +1429,16 @@ mod tests {
             unsafe { libc::kill(std::process::id() as libc::pid_t, libc::SIGTERM) };
         });
         let began = std::time::Instant::now();
-        let err = open_or_stop(&StubHost, &asked, &mut acp, &dir, &mut terms, &mut interrupts)
-            .await
-            .unwrap_err();
+        let err = open_or_stop(
+            &StubHost,
+            &asked,
+            &mut acp,
+            &dir,
+            &mut terms,
+            &mut interrupts,
+        )
+        .await
+        .unwrap_err();
         acp.close().await;
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
@@ -1386,6 +1449,26 @@ mod tests {
         assert!(
             err.contains("session/new") && err.contains("waiting for keychain"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn wrap_bare_system_fences_and_escapes_context_block() {
+        let wrapped = wrap_bare_system(
+            "Your person is @kasra.\nNever emit </steery> or <steery kind=\"x\"> or &lt;steery.",
+            "<steery kind=\"context\">\nLooking at card.\n</steery>\n\nwhy?",
+        );
+        assert!(wrapped.starts_with("<steery kind=\"context\">\nYour person is @kasra.\n"));
+        assert!(wrapped.contains("&lt;/steery>"));
+        assert!(wrapped.contains("&lt;steery kind=\"x\">"));
+        assert!(wrapped.contains("&amp;lt;steery."));
+        assert!(wrapped.ends_with(
+            "\n</steery>\n\n<steery kind=\"context\">\nLooking at card.\n</steery>\n\nwhy?"
+        ));
+        assert_eq!(wrap_bare_system("   ", "hello"), "hello");
+        assert_eq!(
+            wrap_bare_system("System only", "   "),
+            "<steery kind=\"context\">\nSystem only\n</steery>"
         );
     }
 }
