@@ -55,14 +55,19 @@ fn main() -> std::process::ExitCode {
                     "shield_home_paths": [".claude", ".claude.json"],
                     "keychain_service_template": "Claude Code-credentials-{sha256_8:CLAUDE_CONFIG_DIR}",
                     "exclude_globs": [
-                        "**/projects/**",
-                        "**/debug/**",
-                        "**/todos/**",
-                        "**/file-history/**",
-                        "**/statsig/**",
+                        "projects/",
+                        "debug/",
+                        "todos/",
+                        "file-history/",
+                        "statsig/",
                         "*.jsonl",
                         "*.log",
-                        "*.sqlite*"
+                        "*.sqlite",
+                        "*.sqlite-wal",
+                        "*.sqlite-shm",
+                        "*.db",
+                        "*.db-wal",
+                        "*.db-shm"
                     ],
                     "scrub_env": [
                         "ANTHROPIC_API_KEY",
