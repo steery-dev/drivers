@@ -587,6 +587,58 @@ test("pi Steery-started RPC relays ctx.ui dialogs over the door with cancel, rec
   });
 });
 
+test("observed reads thinking, leaves Steery's own calls out but offers their addresses, and keeps words over tool output", async () => {
+  const { observed } = (await import(pathToFileURL(join(EXTENSION, "observed.ts")).href)) as {
+    observed(
+      branch: unknown[],
+      after: string | undefined,
+    ): { text: string; last?: string; asked?: string; links: string[] };
+  };
+  const session = "steery://session/0198?workspace=01";
+  const branch = [
+    { type: "message", id: "u1", message: { role: "user", content: "Why do jobs vanish?" } },
+    {
+      type: "message",
+      id: "a1",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "The retry count looks off by one." },
+          { type: "toolCall", id: "c1", name: "mcp__steery__sessions_describe", arguments: { topic: "Jobs" } },
+          { type: "toolCall", id: "c2", name: "bash", arguments: { command: "gh pr view 12" } },
+        ],
+      },
+    },
+    { type: "message", id: "r1", message: { role: "toolResult", toolCallId: "c1", toolName: "mcp__steery__sessions_describe", content: [{ type: "text", text: `{"near": "[the queue session](${session})"}` }] } },
+    { type: "message", id: "r2", message: { role: "toolResult", toolCallId: "c2", toolName: "bash", content: [{ type: "text", text: `${"x".repeat(2000)} https://github.com/acme/api/pull/12 https://registry.npmjs.org/left-pad 3 passed` }] } },
+  ];
+  const seen = observed(branch, "u1");
+  assert.equal(seen.asked, "Why do jobs vanish?");
+  assert.match(seen.text, /^THINK: The retry count looks off by one\.$/m);
+  assert.doesNotMatch(seen.text, /sessions_describe|near/);
+  // A result keeps its end, where a command says how it went.
+  assert.match(seen.text, /RESULT bash: x+ … .*3 passed$/m);
+  assert.deepEqual(seen.links, [`[the queue session](${session})`, "https://github.com/acme/api/pull/12"]);
+  assert.equal(seen.last, "r2");
+
+  // A long window keeps the agent's words and drops the oldest tool output first.
+  const long = [
+    ...branch,
+    ...Array.from({ length: 200 }, (_, at) => ({
+      type: "message",
+      id: `t${at}`,
+      message: { role: "toolResult", toolCallId: `c${at + 3}`, toolName: "read", content: [{ type: "text", text: "y".repeat(400) }] },
+    })),
+    { type: "message", id: "a2", message: { role: "assistant", content: [{ type: "text", text: "The retry count is off by one." }] } },
+  ];
+  const trimmed = observed(long, undefined);
+  assert.ok(trimmed.text.length <= 24_000);
+  assert.match(trimmed.text, /^PERSON: Why do jobs vanish\?\n\[Entries left out\.\]/);
+  assert.match(trimmed.text, /THINK: The retry count looks off by one\./);
+  assert.match(trimmed.text, /AGENT: The retry count is off by one\.$/);
+  assert.equal(trimmed.asked, undefined);
+});
+
 /** Wait until `done` holds, for at most 2 s. */
 async function until(done: () => boolean): Promise<void> {
   for (let waited = 0; !done() && waited < 2000; waited += 10) await delay(10);
@@ -646,6 +698,8 @@ test("pi observer writes a turn's lines through Steery's MCP entry, not the sess
         const asked: string[] = [];
         const systems: string[] = [];
         const told: string[] = [];
+        let calls = 0;
+        let failing = false;
         const ctx = makeCtx("pi-observer");
         ctx.mode = "rpc";
         ctx.sessionManager.getBranch = () => branch;
@@ -657,6 +711,9 @@ test("pi observer writes a turn's lines through Steery's MCP entry, not the sess
             context: { systemPrompt: string; messages: { role: string; content: string; usage?: unknown }[] },
           ) => ({
             result: async () => {
+              calls++;
+              // As a provider whose safeguards refuse the conversation.
+              if (failing) return { content: [], stopReason: "error", errorMessage: "Cyber safeguards flagged this message." };
               // As a provider does: an answer of the model goes back with its usage, or the call fails.
               if (context.messages.some((one) => one.role === "assistant" && !one.usage)) {
                 return { content: [], stopReason: "error", errorMessage: "Cannot read properties of undefined" };
@@ -704,6 +761,42 @@ test("pi observer writes a turn's lines through Steery's MCP entry, not the sess
         // The second run reads only what came after the line opened.
         assert.doesNotMatch(asked[1], /PERSON:/);
         assert.match(asked[1], /AGENT: Jobs drop after 3 tries\./);
+
+        // The next run reads the chapter's concluded lines and the agent's thinking.
+        branch.push({ type: "message", id: "u2", message: { role: "user", content: "And the dead letters?" } });
+        branch.push({
+          type: "message",
+          id: "a3",
+          message: {
+            role: "assistant",
+            content: [
+              { type: "thinking", thinking: "The dead letter table never gets read back." },
+              { type: "toolCall", name: "read", arguments: { path: "dead.ts" } },
+            ],
+          },
+        });
+        const runs = asked.length;
+        await pi.emit("turn_end", { turnIndex: 1 }, ctx);
+        await until(() => asked.length === runs + 1);
+        assert.match(asked[runs], /Lines the chapter in hand concluded:\n- The retry queue drops jobs after 3 tries\./);
+        assert.match(asked[runs], /THINK: The dead letter table never gets read back\./);
+
+        // A model that keeps failing gives the timeline back to the session's model.
+        failing = true;
+        const before = calls;
+        await pi.emit("agent_settled", { aborted: false }, ctx);
+        await until(() => calls === before + 1);
+        await pi.emit("agent_settled", { aborted: false }, ctx);
+        await until(() => calls === before + 2);
+        await pi.emit("agent_settled", { aborted: false }, ctx);
+        await until(() => calls === before + 3);
+        const [unobserved] = (await pi.emit("before_agent_start", { prompt: "Go on.", systemPrompt: "sys" }, ctx)) as {
+          systemPrompt?: string;
+        }[];
+        assert.doesNotMatch(unobserved?.systemPrompt ?? "", /<steery-observer>/);
+        await pi.emit("agent_settled", { aborted: false }, ctx);
+        await delay(50);
+        assert.equal(calls, before + 3);
 
         await pi.emit("session_shutdown", { reason: "exit" }, ctx);
         await running.stop();

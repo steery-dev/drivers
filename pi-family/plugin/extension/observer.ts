@@ -6,7 +6,9 @@
 // What the observer wrote last, and the newest entry it accounts for, is a custom entry on
 // the conversation's branch ([`MARK`]): a reload, a `/tree` move or a resume reads the
 // timeline from the branch it is on. The mark moves only once Steery took a describe, so a
-// failed call is read again, with what came after it, at the next turn's end.
+// failed call is read again, with what came after it, at the next turn's end. Where the
+// observer's model keeps failing (a provider refusing the conversation), the observer lets
+// go until the next restore, and the session's model keeps its own timeline again.
 
 import type { Api, Context, Model } from "./api.ts";
 import { describe, spec, type Spec } from "./describe.ts";
@@ -30,11 +32,20 @@ const ATTEMPTS = 3;
 /** How long the conversation's end waits for the observer's last describe. */
 const LAST_MS = 5000;
 
+/** How many consecutive runs whose model failed before the session's model keeps its own timeline again. */
+const FAILURES = 3;
+
+/** The most concluded lines of the chapter in hand the observer reads back. */
+const LINES = 12;
+
 /** The line in hand, as the observer opened it. */
 type Line = { text: string; work: string; at: number };
 
-/** What the observer wrote last on this branch ([`MARK`]). */
-type Mark = { session: string; upTo?: string; line?: Line; chapter?: string };
+/**
+ * What the observer wrote last on this branch ([`MARK`]): the line and chapter in hand, and
+ * the lines the chapter concluded so far, which its outcome sums up.
+ */
+type Mark = { session: string; upTo?: string; line?: Line; chapter?: string; lines?: string[] };
 
 /** What the observer decided: the line to conclude, the one to open, and the chapter's result. */
 type Decision = {
@@ -79,15 +90,19 @@ Steery's observer keeps this session's timeline. It reads the transcript and sen
 function rules(told: Spec): string {
   return `You are Steery's observer for one coding-agent session. You do not do the session's work. You read what the session did, and you keep its Steery timeline: its lines and chapters, as the skill above says a session keeps them. Every word you write follows the skill's rules for words a person reads.
 
+The transcript gives the person's words (PERSON), the agent's replies (AGENT), the agent's own thinking (THINK), and its tool calls and their results (CALL, RESULT), cut short.
+
 Answer with one JSON object and nothing else:
 {"conclude": {"text": "...", "work": "..." or null} or null, "open": {"text": "...", "work": "...", "chapter": "..." or null} or null, "outcome": "..." or null}
 
-- conclude: ends the line in hand. Its text says what came of the line's work: results, numbers, names. Where no line is in hand, it says work already finished, and names its work.
-- open: starts the next line. Its text says the work the agent does now. Its chapter starts a new chapter, only where the phase of the work changed: 2 to 6 everyday words.
-- outcome: the result of the chapter in hand, only where open.chapter starts a new chapter or all the work is over.
+- conclude: ends the line in hand. Its text says what came of the line's work: the cause found, the decision made, the number measured, the state reached. Never the steps taken: not "Read X", "Ran Y", "Staged Z", "Checked W". Where no line is in hand, it says work already finished, and names its work.
+- open: starts the next line. Its text says the work the agent does now, and what for. Its chapter starts a new chapter, only where the phase of the work changed: 2 to 6 everyday words.
+- outcome: the result of the chapter in hand, from all of its lines: what the phase found or produced, never its last step. Only where open.chapter starts a new chapter or all the work is over.
 - Trigger "end": the agent stopped and waits for its person. Conclude the line in hand, or say the finished work where no line is in hand. Open nothing.
-- Trigger "progress": the agent goes on. Where no line is in hand, open one. Keep the line in hand while its work goes on: answer all null. Conclude it and open the next where its work moved on, or where it is older than 10 minutes.
-- Write only what the transcript shows. Name files, commands and results exactly.${
+- Trigger "progress": the agent goes on. Where no line is in hand, open one. Keep the line in hand while its work goes on and nothing came of it yet: answer all null. Conclude it and open the next where its work found or finished something, or where it is older than 10 minutes: then say what is known now.
+- Say what the agent found and decided, as its THINK and AGENT words and the results show. A cause that THINK only guesses is a guess: say "likely", or wait for the result.
+- Leave out trouble that did not change the work: a command run again, a tool's own errors, the agent's calls to Steery.
+- Name a thing that has an address as a mention, \`[label](address)\`, from the links listed. Name nothing by an id, hash or number that a person cannot read.${
     told.works.length ? `\n- work is one of: ${told.works.join(", ")}.` : ""
   }${Object.entries(told.fields)
     .map(([name, said]) => `\n\nSteery holds each ${name} to this:\n${said}`)
@@ -203,6 +218,8 @@ export function observer(host: Host): Observer {
    */
   let ending = false;
   let restingUntil = 0;
+  /** Runs in a row whose model failed; at [`FAILURES`] the session's model keeps its own timeline again. */
+  let failures = 0;
   /** Letting go: no new run starts, and the end asked for still runs. */
   let closing = false;
   let stopped = false;
@@ -211,7 +228,7 @@ export function observer(host: Host): Observer {
 
   /** The observer's model, where the observer keeps the timeline of the conversation open in `ctx` now. */
   const ready = (ctx: Context): Model | undefined => {
-    if (stopped) return undefined;
+    if (stopped || failures >= FAILURES) return undefined;
     try {
       if (!host.keeps(ctx) || !ctx.modelRegistry?.streamSimple) return undefined;
       return modelOf(pi, ctx);
@@ -246,12 +263,17 @@ export function observer(host: Host): Observer {
     const line = was?.line;
     const headers = host.headers(ctx);
     const told = await spec(host.url, headers);
+    const list = (title: string, items: readonly string[] | undefined) =>
+      items?.length ? [title, ...items.map((item) => `- ${item}`)] : [];
     const state = [
       `Trigger: "${why}".`,
+      ...(seen.asked ? [`The person asked last: ${JSON.stringify(seen.asked)}`] : []),
       `Chapter in hand: ${was?.chapter ? JSON.stringify(was.chapter) : "none"}.`,
+      ...list("Lines the chapter in hand concluded:", was?.lines),
       line
         ? `Line in hand: ${JSON.stringify(line.text)} (${line.work}), opened ${Math.round((Date.now() - line.at) / 60_000)} minutes ago.`
         : "Line in hand: none.",
+      ...list("Links you may use:", seen.links),
       "",
       "Transcript since the line in hand opened:",
       seen.text,
@@ -273,6 +295,7 @@ export function observer(host: Host): Observer {
           },
         ).result();
       } catch {
+        if (began === epoch) failures++;
         rest();
         return;
       }
@@ -288,9 +311,13 @@ export function observer(host: Host): Observer {
         // The usage goes unsaid, as without the observer.
       }
       if (answer.stopReason === "error" || answer.stopReason === "aborted") {
+        // A model that refuses the conversation (a provider's safeguards) refuses it again:
+        // after a few, the session's model keeps its own timeline.
+        if (answer.stopReason === "error" && began === epoch) failures++;
         rest();
         return;
       }
+      failures = 0;
       const last = attempt === ATTEMPTS;
       const again = (reason: string) =>
         messages.push(answer, { role: "user", content: `${reason}\nAnswer again, fixed.`, timestamp: Date.now() });
@@ -319,11 +346,16 @@ export function observer(host: Host): Observer {
       const answered = await describe(host.url, headers, made.fields, signal);
       if (began !== epoch) return;
       if (answered.ok) {
+        // A new chapter starts with no lines; a concluded line joins the chapter in hand.
+        const lines = decision.open?.chapter
+          ? []
+          : [...(was?.lines ?? []), ...(decision.conclude ? [decision.conclude.text] : [])].slice(-LINES);
         mark = {
           session,
           upTo: made.line === line ? was?.upTo : seen.last,
           ...(made.line ? { line: made.line } : {}),
           ...((decision.open?.chapter ?? was?.chapter) ? { chapter: decision.open?.chapter ?? was?.chapter } : {}),
+          ...(lines.length ? { lines } : {}),
         };
         try {
           pi.appendEntry?.(MARK, mark);
@@ -376,6 +408,7 @@ export function observer(host: Host): Observer {
       controller?.abort();
       ending = false;
       restingUntil = 0;
+      failures = 0;
       try {
         mark = markOf(ctx.sessionManager.getBranch?.() ?? []);
       } catch {
