@@ -16,5 +16,5 @@
     "erasableSyntaxOnly": true,
     "noEmit": true
   },
-  "include": ["extension/*.ts", "loader.ts", "extension.test.ts"]
+  "include": ["extension/*.ts", "loader.ts", "extension.test.ts", "observer-replay.ts", "observer-judge.ts"]
 }
