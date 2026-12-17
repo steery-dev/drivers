@@ -36,7 +36,8 @@ pub async fn serve(harness: Harness) -> std::io::Result<()> {
                             "*.jsonl",
                             "*.log",
                             "*.sqlite*",
-                            "*.db"
+                            "*.db",
+                            "*.db-*"
                         ],
                         "scrub_env": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
                         "login_command": ["gemini"]
@@ -58,17 +59,33 @@ pub async fn serve(harness: Harness) -> std::io::Result<()> {
                         "project_home": true,
                         "home_overlays": [".gemini/antigravity-cli"],
                         "shield_home_paths": [".gemini/antigravity-cli"],
+                        "include_paths": [
+                            "home/.gemini/antigravity-cli/antigravity-oauth-token",
+                            "home/.gemini/antigravity-cli/installation_id",
+                            "home/.gemini/antigravity-cli/settings.json",
+                            "home/.gemini/antigravity-cli/jetski_state.pbtxt"
+                        ],
                         "exclude_globs": [
+                            "**/annotations/**",
+                            "**/bin/**",
                             "**/brain/**",
-                            "**/logs/**",
+                            "**/builtin/**",
                             "**/cache/**",
+                            "**/conversations/**",
+                            "**/crashes/**",
+                            "**/log/**",
+                            "**/logs/**",
                             "*.db",
+                            "*.db-*",
+                            "*.pb",
+                            "*.pb.*",
                             "*.sqlite*",
-                            "history.jsonl",
-                            "*.log"
+                            "*.jsonl",
+                            "*.log",
+                            "*.tmp"
                         ],
                         "scrub_env": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-                        "login_command": ["agy"]
+                        "login_command": ["agy", "login"]
                     }
                 });
                 println!("{spec}");
