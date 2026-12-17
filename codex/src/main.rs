@@ -68,14 +68,18 @@ async fn main() -> std::io::Result<()> {
                     },
                     "shield_home_paths": [".codex"],
                     "exclude_globs": [
-                        "**/sessions/**",
-                        "**/log/**",
-                        "**/logs/**",
-                        "**/shell_snapshots/**",
+                        "sessions/",
+                        "log/",
+                        "logs/",
+                        "shell_snapshots/",
                         "*.jsonl",
                         "*.log",
-                        "*.sqlite*",
-                        "*.db"
+                        "*.sqlite",
+                        "*.sqlite-wal",
+                        "*.sqlite-shm",
+                        "*.db",
+                        "*.db-wal",
+                        "*.db-shm"
                     ],
                     "scrub_env": [
                         "OPENAI_API_KEY",

@@ -30,13 +30,17 @@ pub async fn serve(harness: Harness) -> std::io::Result<()> {
                         "home_overlays": [".gemini"],
                         "shield_home_paths": [".gemini"],
                         "exclude_globs": [
-                            "**/antigravity-cli/**",
-                            "**/tmp/**",
-                            "**/logs/**",
+                            "antigravity-cli/",
+                            "tmp/",
+                            "logs/",
                             "*.jsonl",
                             "*.log",
-                            "*.sqlite*",
-                            "*.db"
+                            "*.sqlite",
+                            "*.sqlite-wal",
+                            "*.sqlite-shm",
+                            "*.db",
+                            "*.db-wal",
+                            "*.db-shm"
                         ],
                         "scrub_env": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
                         "login_command": ["gemini"]
@@ -59,16 +63,37 @@ pub async fn serve(harness: Harness) -> std::io::Result<()> {
                         "home_overlays": [".gemini/antigravity-cli"],
                         "shield_home_paths": [".gemini/antigravity-cli"],
                         "exclude_globs": [
-                            "**/brain/**",
-                            "**/logs/**",
-                            "**/cache/**",
+                            "annotations/",
+                            "bin/",
+                            "brain/",
+                            "builtin/",
+                            "cache/",
+                            "conversations/",
+                            "crashes/",
+                            "daemon/",
+                            "implicit/",
+                            "log/",
+                            "logs/",
+                            "mcp/",
+                            "persistent_terminals/",
+                            "plugin_cli_shims/",
+                            "presence/",
+                            "steery/",
+                            "updater/",
                             "*.db",
-                            "*.sqlite*",
-                            "history.jsonl",
-                            "*.log"
+                            "*.db-wal",
+                            "*.db-shm",
+                            "*.pb",
+                            "*.sqlite",
+                            "*.sqlite-wal",
+                            "*.sqlite-shm",
+                            "*.jsonl",
+                            "*.log",
+                            "*.tmp",
+                            "last_check.timestamp"
                         ],
                         "scrub_env": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-                        "login_command": ["agy"]
+                        "login_command": ["agy", "login"]
                     }
                 });
                 println!("{spec}");

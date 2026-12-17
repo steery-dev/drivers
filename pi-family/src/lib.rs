@@ -49,12 +49,16 @@ pub async fn serve(harness: Harness) -> std::io::Result<()> {
                     },
                     "shield_home_paths": [".omp"],
                     "exclude_globs": [
-                        "**/sessions/**",
-                        "**/logs/**",
+                        "sessions/",
+                        "logs/",
                         "*.jsonl",
                         "*.log",
-                        "*.sqlite*",
-                        "*.db"
+                        "*.sqlite",
+                        "*.sqlite-wal",
+                        "*.sqlite-shm",
+                        "*.db",
+                        "*.db-wal",
+                        "*.db-shm"
                     ],
                     "scrub_env": [
                         "ANTHROPIC_API_KEY",
@@ -77,12 +81,16 @@ pub async fn serve(harness: Harness) -> std::io::Result<()> {
                     },
                     "shield_home_paths": [".pi"],
                     "exclude_globs": [
-                        "**/sessions/**",
-                        "**/logs/**",
+                        "sessions/",
+                        "logs/",
                         "*.jsonl",
                         "*.log",
-                        "*.sqlite*",
-                        "*.db"
+                        "*.sqlite",
+                        "*.sqlite-wal",
+                        "*.sqlite-shm",
+                        "*.db",
+                        "*.db-wal",
+                        "*.db-shm"
                     ],
                     "scrub_env": [
                         "ANTHROPIC_API_KEY",
