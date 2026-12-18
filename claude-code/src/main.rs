@@ -45,6 +45,7 @@ fn main() -> std::process::ExitCode {
         Some(turn::HEARD) => return turn::heard(args),
         Some("bundle-spec") => {
             let spec = serde_json::json!({
+                "provider_setup_url": "https://code.claude.com/docs/en/setup",
                 "description": "Isolated Claude Code account overlay via CLAUDE_CONFIG_DIR and isolated Keychain slot.",
                 "recommended_tier": "member",
                 "recommended_lease_mode": "exclusive",
