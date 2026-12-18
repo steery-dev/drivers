@@ -895,9 +895,37 @@ pub(crate) async fn bundle_probe() -> steery_driver_common::bundle_probe::Bundle
         .unwrap_or_default()
 }
 
+pub(crate) async fn bundle_refresh() -> Result<(), (u8, String)> {
+    use steery_driver_common::bundle_probe::{
+        REFRESH_EXIT_PERMANENT, REFRESH_EXIT_TRANSIENT, RefreshOutcome, refresh_claude_credentials,
+        write_json_0600,
+    };
+
+    let Some((root, doc)) = bundle_credentials_json().await else {
+        return Err((
+            REFRESH_EXIT_PERMANENT,
+            "Claude Code bundle has no credentials to refresh. Sign in again on Mac.".into(),
+        ));
+    };
+    match refresh_claude_credentials(&doc).await {
+        RefreshOutcome::Refreshed(updated) => {
+            write_json_0600(&root.join(".credentials.json"), &updated)
+                .map_err(|err| (REFRESH_EXIT_TRANSIENT, format!("writing refreshed credentials: {err}")))
+        }
+        RefreshOutcome::Permanent(why) => Err((REFRESH_EXIT_PERMANENT, why)),
+        RefreshOutcome::Transient(why) => Err((REFRESH_EXIT_TRANSIENT, why)),
+    }
+}
+
 async fn bundle_credentials() -> Option<(String, Option<String>)> {
     use steery_driver_common::bundle_probe::parse_claude_credentials;
 
+    let (_, doc) = bundle_credentials_json().await?;
+    let bytes = serde_json::to_vec(&doc).ok()?;
+    parse_claude_credentials(&bytes)
+}
+
+async fn bundle_credentials_json() -> Option<(PathBuf, Value)> {
     let config = std::env::var_os("CLAUDE_CONFIG_DIR");
     let root = match &config {
         Some(dir) if dir.is_empty() => return None,
@@ -905,9 +933,10 @@ async fn bundle_credentials() -> Option<(String, Option<String>)> {
         None => claude::default_root(&PathBuf::from(std::env::var_os("HOME")?)),
     };
     if let Ok(bytes) = std::fs::read(root.join(".credentials.json"))
-        && let Some(creds) = parse_claude_credentials(&bytes)
+        && let Ok(doc) = serde_json::from_slice::<Value>(&bytes)
+        && doc["claudeAiOauth"].is_object()
     {
-        return Some(creds);
+        return Some((root, doc));
     }
     #[cfg(target_os = "macos")]
     {
@@ -927,9 +956,10 @@ async fn bundle_credentials() -> Option<(String, Option<String>)> {
             command.args(["find-generic-password", "-s", &service_for(folder), "-w"]);
             if let Ok(answer) = ask(command).await
                 && answer.code == Some(0)
-                && let Some(creds) = parse_claude_credentials(&answer.stdout)
+                && let Ok(doc) = serde_json::from_slice::<Value>(&answer.stdout)
+                && doc["claudeAiOauth"].is_object()
             {
-                return Some(creds);
+                return Some((root, doc));
             }
         }
     }

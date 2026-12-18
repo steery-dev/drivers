@@ -46,6 +46,7 @@ fn main() -> std::process::ExitCode {
         Some("bundle-spec") => {
             let spec = serde_json::json!({
                 "provider_setup_url": "https://code.claude.com/docs/en/setup",
+                "supports_refresh": true,
                 "description": "Isolated Claude Code account overlay via CLAUDE_CONFIG_DIR and isolated Keychain slot.",
                 "recommended_tier": "member",
                 "recommended_lease_mode": "exclusive",
@@ -73,7 +74,8 @@ fn main() -> std::process::ExitCode {
                     "scrub_env": [
                         "ANTHROPIC_API_KEY",
                         "CLAUDE_CODE_OAUTH_TOKEN",
-                        "ANTHROPIC_AUTH_TOKEN"
+                        "ANTHROPIC_AUTH_TOKEN",
+                        "ANTHROPIC_BASE_URL"
                     ],
                     "login_command": ["claude", "auth", "login"],
                     "expiry_hints": [
@@ -93,6 +95,25 @@ fn main() -> std::process::ExitCode {
                 .unwrap_or_default();
             println!("{}", probe.to_json());
             return std::process::ExitCode::SUCCESS;
+        }
+        Some("bundle-refresh") => {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|err| {
+                    (
+                        steery_driver_common::bundle_probe::REFRESH_EXIT_TRANSIENT,
+                        format!("starting refresh runtime: {err}"),
+                    )
+                })
+                .and_then(|rt| rt.block_on(drive::bundle_refresh()));
+            return match result {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err((code, why)) => {
+                    eprintln!("{why}");
+                    std::process::ExitCode::from(code)
+                }
+            };
         }
         _ => {}
     }
