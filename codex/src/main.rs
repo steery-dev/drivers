@@ -59,6 +59,7 @@ async fn main() -> std::io::Result<()> {
         }
         Some("bundle-spec") => {
             let spec = serde_json::json!({
+                "provider_setup_url": "https://developers.openai.com/codex/cli/",
                 "description": "Isolated OpenAI Codex account overlay via CODEX_HOME.",
                 "recommended_tier": "member",
                 "recommended_lease_mode": "exclusive",

@@ -17,6 +17,8 @@ pub use harness::Harness;
 pub fn bundle_spec(harness: Harness) -> serde_json::Value {
     match harness {
         Harness::Gemini => serde_json::json!({
+            "provider_setup_url": "https://geminicli.com/docs/get-started/installation/",
+            "terminal_login": true,
             "description": "Isolated Gemini CLI account overlay via projected HOME shielding ~/.gemini.",
             "recommended_tier": "member",
             "recommended_lease_mode": "exclusive",
@@ -42,6 +44,7 @@ pub fn bundle_spec(harness: Harness) -> serde_json::Value {
             }
         }),
         Harness::Antigravity => serde_json::json!({
+            "provider_setup_url": "https://antigravity.google/docs/getting-started",
             "description": "Isolated Antigravity CLI account overlay via projected HOME with portable file token storage.",
             "recommended_tier": "member",
             "recommended_lease_mode": "exclusive",
