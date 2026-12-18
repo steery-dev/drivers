@@ -107,9 +107,45 @@ pub fn bundle_spec(harness: Harness) -> serde_json::Value {
     }
 }
 
+/// Probe safe account and plan display metadata (`<driver> bundle-probe`) inside an isolated
+/// bundle overlay. Never returns credentials or tokens.
+async fn bundle_probe(harness: Harness) -> steery_driver_common::bundle_probe::BundleProbe {
+    use steery_driver_common::bundle_probe::{
+        BundleProbe, PROBE_WITHIN, parse_antigravity_login_status, parse_gemini_accounts,
+    };
+    use steery_driver_common::program::{ask_within, helper};
+
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        return BundleProbe::default();
+    };
+    match harness {
+        Harness::Gemini => {
+            let path = home.join(".gemini").join("google_accounts.json");
+            match std::fs::read_to_string(path) {
+                Ok(text) => parse_gemini_accounts(&text),
+                Err(_) => BundleProbe::default(),
+            }
+        }
+        Harness::Antigravity => {
+            let Some(binary) = antigravity::binary(&home) else {
+                return BundleProbe::default();
+            };
+            let mut command = helper(&binary);
+            command.args(["login", "--status"]).env("HOME", &home);
+            match ask_within(command, PROBE_WITHIN).await {
+                Ok(answer) if answer.code == Some(0) => {
+                    parse_antigravity_login_status(&String::from_utf8_lossy(&answer.stdout))
+                }
+                _ => BundleProbe::default(),
+            }
+        }
+    }
+}
+
 /// Serve the driver for `harness` on standard input and output. Each binary is also the
-/// turn mode that its `start` plans (`<binary> turn ...`) and emits its declarative AI bundle
-/// mount preset via `<binary> bundle-spec`.
+/// turn mode that its `start` plans (`<binary> turn ...`), emits its declarative AI bundle
+/// mount preset via `<binary> bundle-spec`, and probes safe display metadata via
+/// `<binary> bundle-probe`.
 pub async fn serve(harness: Harness) -> std::io::Result<()> {
     match harness {
         Harness::Gemini => match std::env::args().nth(1).as_deref() {
@@ -118,12 +154,20 @@ pub async fn serve(harness: Harness) -> std::io::Result<()> {
                 println!("{}", bundle_spec(Harness::Gemini));
                 Ok(())
             }
+            Some("bundle-probe") => {
+                println!("{}", bundle_probe(Harness::Gemini).await.to_json());
+                Ok(())
+            }
             _ => steery_sdk::serve(|_notifier| gemini::Driver::default()).await,
         },
         Harness::Antigravity => match std::env::args().nth(1).as_deref() {
             Some("turn") => turn::main(antigravity::drive::Turns, std::env::args().skip(2)).await,
             Some("bundle-spec") => {
                 println!("{}", bundle_spec(Harness::Antigravity));
+                Ok(())
+            }
+            Some("bundle-probe") => {
+                println!("{}", bundle_probe(Harness::Antigravity).await.to_json());
                 Ok(())
             }
             _ => steery_sdk::serve(antigravity::Driver::new).await,

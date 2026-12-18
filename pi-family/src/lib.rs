@@ -106,6 +106,31 @@ pub async fn serve(harness: Harness) -> std::io::Result<()> {
         println!("{spec}");
         return Ok(());
     }
+    if std::env::args().nth(1).as_deref() == Some("bundle-probe") {
+        use steery_driver_common::bundle_probe::{BundleProbe, PROBE_WITHIN, parse_omp_usage};
+        use steery_driver_common::program::{ask_within, helper};
+
+        let probe = match harness {
+            Harness::Omp => match harness.binary() {
+                Some(binary) => {
+                    let mut command = helper(&binary);
+                    command.args(["usage", "--json"]);
+                    match ask_within(command, PROBE_WITHIN).await {
+                        Ok(answer) if answer.code == Some(0) => {
+                            serde_json::from_slice::<Value>(&answer.stdout)
+                                .map(|val| parse_omp_usage(&val))
+                                .unwrap_or_default()
+                        }
+                        _ => BundleProbe::default(),
+                    }
+                }
+                None => BundleProbe::default(),
+            },
+            Harness::Pi => BundleProbe::default(),
+        };
+        println!("{}", probe.to_json());
+        return Ok(());
+    }
     steery_sdk::serve(move |_notifier| Driver::new(harness)).await
 }
 
