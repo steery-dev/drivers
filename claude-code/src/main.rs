@@ -83,6 +83,17 @@ fn main() -> std::process::ExitCode {
             println!("{spec}");
             return std::process::ExitCode::SUCCESS;
         }
+        Some("bundle-probe") => {
+            let probe = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()
+                .and_then(|rt| rt.block_on(drive::auth_status(true)))
+                .map(|status| steery_driver_common::bundle_probe::parse_claude_auth_status(&status))
+                .unwrap_or_default();
+            println!("{}", probe.to_json());
+            return std::process::ExitCode::SUCCESS;
+        }
         _ => {}
     }
     // Many threads: most calls read files without yielding, and on one thread a slow one
