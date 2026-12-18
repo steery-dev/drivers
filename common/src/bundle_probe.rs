@@ -279,6 +279,21 @@ pub fn parse_claude_auth_status(value: &Value) -> BundleProbe {
     }
 }
 
+/// Extract the OAuth access token and normalized plan tier from Claude Code credentials JSON
+/// (`.credentials.json` or its isolated Keychain item). Never returns the token in `BundleProbe`.
+pub fn parse_claude_credentials(bytes: &[u8]) -> Option<(String, Option<String>)> {
+    let credentials: Value = serde_json::from_slice(bytes).ok()?;
+    let oauth = &credentials["claudeAiOauth"];
+    let token = oauth["accessToken"]
+        .as_str()
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let plan = ["rateLimitTier", "subscriptionType"]
+        .into_iter()
+        .find_map(|key| normalize_plan(oauth[key].as_str()?));
+    Some((token, plan))
+}
+
 pub async fn claude_usage(probe: &mut BundleProbe, token: &str) {
     let bearer = format!("Bearer {token}");
     let headers = [
@@ -286,7 +301,8 @@ pub async fn claude_usage(probe: &mut BundleProbe, token: &str) {
         ("anthropic-beta", "oauth-2025-04-20"),
         ("Accept", "application/json"),
     ];
-    let missing_identity = probe.account.is_none() || probe.org.is_none();
+    let missing_identity =
+        probe.account.is_none() || probe.org.is_none() || probe.plan.is_none();
     let (usage, profile) = tokio::join!(
         https_json("https://api.anthropic.com/api/oauth/usage", &headers),
         async {
@@ -314,6 +330,24 @@ fn apply_claude_profile(probe: &mut BundleProbe, profile: &Value) {
     }
     if probe.org.is_none() {
         probe.org = profile["organization"]["name"].as_str().and_then(sanitize);
+    }
+    if probe.plan.is_none() {
+        probe.plan = [
+            &profile["organization"]["rate_limit_tier"],
+            &profile["organization"]["organization_type"],
+            &profile["organization"]["plan_display_name"],
+        ]
+        .into_iter()
+        .find_map(|tier| normalize_plan(tier.as_str()?))
+        .or_else(|| {
+            if profile["account"]["has_claude_max"].as_bool() == Some(true) {
+                Some("Max".into())
+            } else if profile["account"]["has_claude_pro"].as_bool() == Some(true) {
+                Some("Pro".into())
+            } else {
+                None
+            }
+        });
     }
 }
 
@@ -612,6 +646,24 @@ mod tests {
             probe.to_json(),
             json!({"account":"alternate@example.org","org":"Remote"})
         );
+        let mut with_plan = BundleProbe::default();
+        apply_claude_profile(
+            &mut with_plan,
+            &json!({
+                "account":{"email":"alex@example.org","has_claude_max":true},
+                "organization":{"name":"Alex Org","rate_limit_tier":"default_claude_max_20x","organization_type":"claude_max"}
+            }),
+        );
+        assert_eq!(
+            with_plan.to_json(),
+            json!({"account":"alex@example.org","org":"Alex Org","plan":"Max 20x"})
+        );
+        let creds = parse_claude_credentials(
+            br#"{"claudeAiOauth":{"accessToken":"tok","subscriptionType":"max","rateLimitTier":"default_claude_max_20x"}}"#,
+        )
+        .unwrap();
+        assert_eq!(creds.0, "tok");
+        assert_eq!(creds.1.as_deref(), Some("Max 20x"));
     }
 
     #[test]
