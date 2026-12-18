@@ -4,6 +4,7 @@
 //! carries emails), `bundle-probe` runs locally inside a single bundle's isolated overlay and emits
 //! only display metadata and counted quota windows for the owner's Settings list.
 
+use std::path::Path;
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -11,6 +12,22 @@ use serde_json::{Map, Value, json};
 use steery_sdk::start::Stdio;
 use steery_sdk::wire::harness::QuotaGroup;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// Exit code emitted by `<driver> bundle-refresh` when the OAuth refresh token is missing,
+/// revoked, reused, or permanently rejected and the user must sign in again on Mac.
+pub const REFRESH_EXIT_PERMANENT: u8 = 2;
+
+/// Exit code emitted by `<driver> bundle-refresh` on transient network, rate-limit, 5xx,
+/// or ambiguous decode faults where Steery should retry later without revoking the bundle.
+pub const REFRESH_EXIT_TRANSIENT: u8 = 3;
+
+/// Result of one isolated OAuth refresh attempt inside `<driver> bundle-refresh`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshOutcome {
+    Refreshed(Value),
+    Permanent(String),
+    Transient(String),
+}
 
 /// Bound for a local CLI identity probe inside an isolated overlay.
 pub const PROBE_WITHIN: Duration = Duration::from_secs(8);
@@ -300,6 +317,7 @@ pub async fn claude_usage(probe: &mut BundleProbe, token: &str) {
         ("Authorization", bearer.as_str()),
         ("anthropic-beta", "oauth-2025-04-20"),
         ("Accept", "application/json"),
+        ("Cache-Control", "no-cache"),
     ];
     let missing_identity =
         probe.account.is_none() || probe.org.is_none() || probe.plan.is_none();
@@ -508,6 +526,393 @@ pub fn omp_report(value: &Value) -> Option<&Value> {
         .iter()
         .find(|row| row["metadata"].is_object())
         .or_else(|| reports.first())
+}
+
+const CLAUDE_REFRESH_URL: &str = "https://platform.claude.com/v1/oauth/token";
+const CLAUDE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+const CLAUDE_OAUTH_SCOPE: &str =
+    "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload";
+
+const CODEX_REFRESH_URL: &str = "https://auth.openai.com/oauth/token";
+const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+
+/// Refresh Claude Code OAuth credentials JSON using its 28-day single-use `refreshToken`
+/// against `platform.claude.com/v1/oauth/token` (matching native Claude Code 2.1.220+ and
+/// CLIProxyAPI's JSON refresh wire format). Never prints or leaks secrets in error text.
+pub async fn refresh_claude_credentials(credentials: &Value) -> RefreshOutcome {
+    refresh_claude_credentials_at(credentials, CLAUDE_REFRESH_URL).await
+}
+
+async fn refresh_claude_credentials_at(credentials: &Value, url: &str) -> RefreshOutcome {
+    let Some(refresh_token) = credentials
+        .pointer("/claudeAiOauth/refreshToken")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return RefreshOutcome::Permanent(
+            "Claude Code bundle has no OAuth refresh token. Sign in again on Mac.".into(),
+        );
+    };
+
+    let body = json!({
+        "client_id": CLAUDE_CLIENT_ID,
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "scope": CLAUDE_OAUTH_SCOPE,
+    })
+    .to_string();
+    let headers = [
+        ("Accept", "application/json, text/plain, */*"),
+        ("Content-Type", "application/json"),
+        ("User-Agent", "axios/1.15.2"),
+    ];
+    let (status, raw) = match https_post_status(url, &headers, &body, &[refresh_token]).await {
+        Ok(res) => res,
+        Err(why) => return RefreshOutcome::Transient(why),
+    };
+
+    if status != 200 {
+        return classify_oauth_http_error("Claude Code", status, &raw, &[refresh_token]);
+    }
+
+    let Ok(resp) = serde_json::from_slice::<Value>(&raw) else {
+        return RefreshOutcome::Transient(
+            "Claude Code OAuth token response was not valid JSON.".into(),
+        );
+    };
+    let Some(access_token) = resp["access_token"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return RefreshOutcome::Transient(
+            "Claude Code OAuth token response omitted access_token.".into(),
+        );
+    };
+    let next_refresh = resp["refresh_token"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(refresh_token);
+    let expires_in = resp["expires_in"]
+        .as_i64()
+        .map(|secs| secs.clamp(60, 365 * 24 * 60 * 60))
+        .unwrap_or(8 * 60 * 60);
+    let now = DateTime::<Utc>::from(std::time::SystemTime::now());
+    let expires_at_ms = now.timestamp_millis().saturating_add(expires_in * 1000);
+
+    let mut updated = credentials.clone();
+    if !updated["claudeAiOauth"].is_object() {
+        updated["claudeAiOauth"] = Value::Object(Map::new());
+    }
+    if let Some(oauth) = updated["claudeAiOauth"].as_object_mut() {
+        oauth.insert("accessToken".into(), Value::String(access_token.to_owned()));
+        oauth.insert("refreshToken".into(), Value::String(next_refresh.to_owned()));
+        oauth.insert("expiresAt".into(), json!(expires_at_ms));
+    }
+    RefreshOutcome::Refreshed(updated)
+}
+
+/// Refresh OpenAI Codex `auth.json` credentials using its rotating single-use `refresh_token`
+/// against `auth.openai.com/oauth/token`. Never prints or leaks secrets in error text.
+pub async fn refresh_codex_auth(auth: &Value) -> RefreshOutcome {
+    refresh_codex_auth_at(auth, CODEX_REFRESH_URL).await
+}
+
+async fn refresh_codex_auth_at(auth: &Value, url: &str) -> RefreshOutcome {
+    let Some(refresh_token) = auth
+        .pointer("/tokens/refresh_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return RefreshOutcome::Permanent(
+            "Codex bundle has no OAuth refresh token. Sign in again on Mac.".into(),
+        );
+    };
+    let client_id = auth
+        .pointer("/tokens/oauth_provenance/client_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(CODEX_CLIENT_ID);
+
+    let body = format!(
+        "client_id={}&grant_type=refresh_token&refresh_token={}&scope=openid+profile+email",
+        form_encode(client_id),
+        form_encode(refresh_token),
+    );
+    let headers = [
+        ("Content-Type", "application/x-www-form-urlencoded"),
+        ("Accept", "application/json"),
+    ];
+    let (status, raw) = match https_post_status(url, &headers, &body, &[refresh_token]).await {
+        Ok(res) => res,
+        Err(why) => return RefreshOutcome::Transient(why),
+    };
+
+    if status != 200 {
+        return classify_oauth_http_error("Codex", status, &raw, &[refresh_token]);
+    }
+
+    let Ok(resp) = serde_json::from_slice::<Value>(&raw) else {
+        return RefreshOutcome::Transient("Codex OAuth token response was not valid JSON.".into());
+    };
+    let Some(access_token) = resp["access_token"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return RefreshOutcome::Transient(
+            "Codex OAuth token response omitted access_token.".into(),
+        );
+    };
+    let next_refresh = resp["refresh_token"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(refresh_token);
+    let next_id_token = resp["id_token"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let expires_in = resp["expires_in"]
+        .as_i64()
+        .map(|secs| secs.clamp(60, 365 * 24 * 60 * 60))
+        .unwrap_or(60 * 60);
+    let now = DateTime::<Utc>::from(std::time::SystemTime::now());
+    let expires_at = utc(now + chrono::Duration::seconds(expires_in));
+
+    let mut updated = auth.clone();
+    if !updated["tokens"].is_object() {
+        updated["tokens"] = Value::Object(Map::new());
+    }
+    if let Some(tokens) = updated["tokens"].as_object_mut() {
+        tokens.insert("access_token".into(), Value::String(access_token.to_owned()));
+        tokens.insert(
+            "refresh_token".into(),
+            Value::String(next_refresh.to_owned()),
+        );
+        if let Some(id_token) = next_id_token {
+            tokens.insert("id_token".into(), Value::String(id_token.to_owned()));
+        }
+        tokens.insert("expires_at".into(), Value::String(expires_at));
+    }
+    if let Some(root) = updated.as_object_mut() {
+        root.insert("last_refresh".into(), Value::String(utc(now)));
+    }
+    RefreshOutcome::Refreshed(updated)
+}
+
+/// Atomically write refreshed credentials JSON to `path` with owner-only `0600` permissions.
+pub fn write_json_0600(path: &Path, value: &Value) -> std::io::Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    std::fs::write(&tmp, &bytes)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    std::fs::rename(&tmp, path)
+}
+
+fn classify_oauth_http_error(
+    provider: &str,
+    status: u16,
+    raw: &[u8],
+    secrets: &[&str],
+) -> RefreshOutcome {
+    if status == 429 || status >= 500 {
+        return RefreshOutcome::Transient(format!(
+            "{provider} OAuth token endpoint unavailable (HTTP {status})."
+        ));
+    }
+    let parsed = serde_json::from_slice::<Value>(raw).ok();
+    let code = parsed
+        .as_ref()
+        .and_then(|v| {
+            v["error"]
+                .as_str()
+                .or_else(|| v["error"]["code"].as_str())
+                .or_else(|| v["code"].as_str())
+        })
+        .unwrap_or("");
+    let desc = parsed
+        .as_ref()
+        .and_then(|v| {
+            v["error_description"]
+                .as_str()
+                .or_else(|| v["error"]["message"].as_str())
+                .or_else(|| v["message"].as_str())
+        })
+        .unwrap_or("");
+    let mut detail = if !code.is_empty() && !desc.is_empty() {
+        format!("{provider} token refresh rejected ({code}): {desc}")
+    } else if !code.is_empty() {
+        format!("{provider} token refresh rejected ({code}, HTTP {status}).")
+    } else {
+        format!("{provider} token refresh rejected (HTTP {status}).")
+    };
+    for secret in secrets {
+        if !secret.is_empty() {
+            detail = detail.replace(secret, "[REDACTED]");
+        }
+    }
+    let detail: String = detail.chars().take(200).collect();
+    let lower = format!("{code} {desc}").to_ascii_lowercase();
+    let permanent = status == 401
+        || matches!(
+            code,
+            "invalid_grant"
+                | "unauthorized_client"
+                | "invalid_client"
+                | "access_denied"
+                | "token_revoked"
+                | "refresh_token_reused"
+                | "refresh_token_expired"
+                | "refresh_token_invalidated"
+        )
+        || [
+            "invalid_grant",
+            "refresh_token_reused",
+            "refresh_token_expired",
+            "refresh_token_invalidated",
+            "token_revoked",
+            "account_on_hold",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+        || status == 400;
+    if permanent {
+        RefreshOutcome::Permanent(detail)
+    } else {
+        RefreshOutcome::Transient(detail)
+    }
+}
+
+fn form_encode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            b' ' => out.push('+'),
+            other => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{other:02X}");
+            }
+        }
+    }
+    out
+}
+
+fn quote_curl(word: &str) -> Option<String> {
+    if word.contains(['\r', '\n', '\0']) {
+        return None;
+    }
+    Some(format!(
+        "\"{}\"",
+        word.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
+}
+
+async fn https_post_status(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+    secrets: &[&str],
+) -> Result<(u16, Vec<u8>), String> {
+    let allow_http = cfg!(test) && url.starts_with("http://127.0.0.1:");
+    if !url.starts_with("https://") && !allow_http {
+        return Err("OAuth token endpoint must use https://.".into());
+    }
+    let Some(curl) = crate::program::on_path("curl") else {
+        return Err("`curl` is not on PATH for OAuth refresh.".into());
+    };
+    let mut config = String::new();
+    let quoted_url = quote_curl(url).ok_or_else(|| "invalid OAuth endpoint URL".to_owned())?;
+    config.push_str(&format!("url = {quoted_url}\n"));
+    config.push_str("request = \"POST\"\n");
+    for (name, value) in headers {
+        let line = quote_curl(&format!("{name}: {value}"))
+            .ok_or_else(|| "invalid OAuth request header".to_owned())?;
+        config.push_str(&format!("header = {line}\n"));
+    }
+    let quoted_body =
+        quote_curl(body).ok_or_else(|| "invalid OAuth request payload".to_owned())?;
+    config.push_str(&format!("data-raw = {quoted_body}\n"));
+
+    let proto = if allow_http { "=http,https" } else { "=https" };
+    let ran = tokio::time::timeout(Duration::from_secs(22), async {
+        let mut child = crate::program::helper(&curl)
+            .args(["--disable", "--globoff", "--proto", proto, "--compressed"])
+            .args(["-sS", "--connect-timeout", "10", "--max-time", "20", "-K", "-"])
+            .args(["--write-out", "%{http_code}"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn_async()
+            .map_err(|err| format!("failed to start curl: {err}"))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "curl stdin unavailable".to_owned())?;
+        stdin
+            .write_all(config.as_bytes())
+            .await
+            .map_err(|err| format!("failed to send curl config: {err}"))?;
+        drop(stdin);
+        let mut out = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            stdout
+                .take((MAX_BODY + 4) as u64)
+                .read_to_end(&mut out)
+                .await
+                .map_err(|err| format!("failed reading OAuth response: {err}"))?;
+        }
+        let mut err_bytes = Vec::new();
+        if let Some(stderr) = child.stderr.take() {
+            let _ = stderr.take(4096).read_to_end(&mut err_bytes).await;
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|err| format!("curl wait failed: {err}"))?;
+        if !status.success() {
+            let mut why = String::from_utf8_lossy(&err_bytes).trim().to_owned();
+            for secret in secrets {
+                if !secret.is_empty() {
+                    why = why.replace(secret, "[REDACTED]");
+                }
+            }
+            return Err(if why.is_empty() {
+                "OAuth token request failed.".into()
+            } else {
+                why.chars().take(180).collect()
+            });
+        }
+        if out.len() < 3 {
+            return Err("OAuth token endpoint returned empty response.".into());
+        }
+        let (resp_body, code_bytes) = out.split_at(out.len() - 3);
+        let code = std::str::from_utf8(code_bytes)
+            .ok()
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or_else(|| "OAuth token endpoint returned invalid HTTP status.".to_owned())?;
+        Ok((code, resp_body.to_vec()))
+    })
+    .await;
+    match ran {
+        Ok(res) => res,
+        Err(_) => Err("OAuth token refresh timed out.".into()),
+    }
 }
 
 #[cfg(test)]
@@ -789,5 +1194,110 @@ mod tests {
             sanitize("alex@steery.dev").as_deref(),
             Some("alex@steery.dev")
         );
+    }
+
+    async fn mock_post_server(status: &str, body: &str) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).await.unwrap();
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        (format!("http://{addr}/v1/oauth/token"), handle)
+    }
+
+    #[tokio::test]
+    async fn claude_refresh_rotates_tokens_and_preserves_metadata() {
+        let (url, req_task) = mock_post_server(
+            "200 OK",
+            r#"{"access_token":"new-at","refresh_token":"new-rt","expires_in":28800}"#,
+        )
+        .await;
+        let input = json!({
+            "claudeAiOauth": {
+                "accessToken": "old-at",
+                "refreshToken": "old-rt-secret",
+                "expiresAt": 1700000000000i64,
+                "subscriptionType": "max",
+                "rateLimitTier": "default_claude_max_20x",
+                "scopes": ["user:inference"]
+            }
+        });
+        let outcome = refresh_claude_credentials_at(&input, &url).await;
+        let req = req_task.await.unwrap();
+        assert!(req.contains("POST /v1/oauth/token"), "{req}");
+        assert!(req.to_ascii_lowercase().contains("content-type: application/json"), "{req}");
+        assert!(req.contains(CLAUDE_CLIENT_ID), "{req}");
+        assert!(req.contains("old-rt-secret"), "{req}");
+        let RefreshOutcome::Refreshed(updated) = outcome else {
+            panic!("expected Refreshed, got {outcome:?}");
+        };
+        assert_eq!(updated["claudeAiOauth"]["accessToken"], "new-at");
+        assert_eq!(updated["claudeAiOauth"]["refreshToken"], "new-rt");
+        assert_eq!(updated["claudeAiOauth"]["subscriptionType"], "max");
+        assert_eq!(updated["claudeAiOauth"]["rateLimitTier"], "default_claude_max_20x");
+        assert!(updated["claudeAiOauth"]["expiresAt"].as_i64().unwrap() > 1700000000000i64);
+    }
+
+    #[tokio::test]
+    async fn claude_refresh_classifies_permanent_and_transient_and_scrubs_secrets() {
+        let (url, _) = mock_post_server(
+            "400 Bad Request",
+            r#"{"error":"invalid_grant","error_description":"revoked old-rt-secret"}"#,
+        )
+        .await;
+        let input = json!({"claudeAiOauth": {"refreshToken": "old-rt-secret"}});
+        let RefreshOutcome::Permanent(msg) = refresh_claude_credentials_at(&input, &url).await
+        else {
+            panic!("expected Permanent");
+        };
+        assert!(!msg.contains("old-rt-secret"), "{msg}");
+        assert!(msg.contains("invalid_grant"), "{msg}");
+
+        let (url_429, _) = mock_post_server("429 Too Many Requests", r#"{"error":"rate_limit"}"#).await;
+        assert!(matches!(
+            refresh_claude_credentials_at(&input, &url_429).await,
+            RefreshOutcome::Transient(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn codex_refresh_rotates_tokens_with_form_encoding() {
+        let (url, req_task) = mock_post_server(
+            "200 OK",
+            r#"{"access_token":"codex-new-at","refresh_token":"codex-new-rt","id_token":"codex-new-id","expires_in":3600}"#,
+        )
+        .await;
+        let input = json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "access_token": "old-at",
+                "refresh_token": "old+rt/secret=",
+                "id_token": "old-id",
+                "account_id": "acct-123"
+            }
+        });
+        let outcome = refresh_codex_auth_at(&input, &url).await;
+        let req = req_task.await.unwrap();
+        assert!(req.to_ascii_lowercase().contains("application/x-www-form-urlencoded"), "{req}");
+        assert!(req.contains("refresh_token=old%2Brt%2Fsecret%3D"), "{req}");
+        let RefreshOutcome::Refreshed(updated) = outcome else {
+            panic!("expected Refreshed, got {outcome:?}");
+        };
+        assert_eq!(updated["tokens"]["access_token"], "codex-new-at");
+        assert_eq!(updated["tokens"]["refresh_token"], "codex-new-rt");
+        assert_eq!(updated["tokens"]["id_token"], "codex-new-id");
+        assert_eq!(updated["tokens"]["account_id"], "acct-123");
+        assert!(updated["tokens"]["expires_at"].as_str().is_some());
+        assert!(updated["last_refresh"].as_str().is_some());
     }
 }

@@ -60,6 +60,7 @@ async fn main() -> std::io::Result<()> {
         Some("bundle-spec") => {
             let spec = serde_json::json!({
                 "provider_setup_url": "https://developers.openai.com/codex/cli/",
+                "supports_refresh": true,
                 "description": "Isolated OpenAI Codex account overlay via CODEX_HOME.",
                 "recommended_tier": "member",
                 "recommended_lease_mode": "exclusive",
@@ -84,11 +85,13 @@ async fn main() -> std::io::Result<()> {
                     ],
                     "scrub_env": [
                         "OPENAI_API_KEY",
-                        "CODEX_API_KEY"
+                        "CODEX_API_KEY",
+                        "OPENAI_BASE_URL"
                     ],
                     "login_command": ["codex", "login"],
                     "expiry_hints": [
-                        {"path": "codex/auth.json", "json_path": "tokens.expires_at"}
+                        {"path": "codex/auth.json", "json_path": "tokens.expires_at"},
+                        {"path": "codex/auth.json", "json_path": "tokens.access_token"}
                     ]
                 }
             });
@@ -109,6 +112,44 @@ async fn main() -> std::io::Result<()> {
             };
             println!("{}", probe.to_json());
             return Ok(());
+        }
+        Some("bundle-refresh") => {
+            use steery_driver_common::bundle_probe::{
+                REFRESH_EXIT_PERMANENT, REFRESH_EXIT_TRANSIENT, RefreshOutcome, refresh_codex_auth,
+                write_json_0600,
+            };
+            let Some(auth_path) = std::env::var_os("CODEX_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))
+                .map(|dir| dir.join("auth.json"))
+            else {
+                eprintln!("Codex bundle has no CODEX_HOME or HOME configured.");
+                std::process::exit(REFRESH_EXIT_PERMANENT as i32);
+            };
+            let Some(auth) = std::fs::read(&auth_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            else {
+                eprintln!("Codex bundle has no auth.json credentials to refresh. Sign in again on Mac.");
+                std::process::exit(REFRESH_EXIT_PERMANENT as i32);
+            };
+            match refresh_codex_auth(&auth).await {
+                RefreshOutcome::Refreshed(updated) => {
+                    if let Err(err) = write_json_0600(&auth_path, &updated) {
+                        eprintln!("writing refreshed Codex credentials: {err}");
+                        std::process::exit(REFRESH_EXIT_TRANSIENT as i32);
+                    }
+                    return Ok(());
+                }
+                RefreshOutcome::Permanent(why) => {
+                    eprintln!("{why}");
+                    std::process::exit(REFRESH_EXIT_PERMANENT as i32);
+                }
+                RefreshOutcome::Transient(why) => {
+                    eprintln!("{why}");
+                    std::process::exit(REFRESH_EXIT_TRANSIENT as i32);
+                }
+            }
         }
         _ => {}
     }
