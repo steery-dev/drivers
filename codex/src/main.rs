@@ -99,11 +99,13 @@ async fn main() -> std::io::Result<()> {
                 .map(PathBuf::from)
                 .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))
                 .map(|dir| dir.join("auth.json"));
-            let probe = auth_path
-                .and_then(|path| std::fs::read_to_string(path).ok())
-                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-                .map(|val| steery_driver_common::bundle_probe::parse_codex_auth_json(&val))
-                .unwrap_or_default();
+            let auth = auth_path
+                .and_then(|path| std::fs::read(path).ok())
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            let probe = match auth {
+                Some(auth) => steery_driver_common::bundle_probe::codex_probe(&auth).await,
+                None => Default::default(),
+            };
             println!("{}", probe.to_json());
             return Ok(());
         }

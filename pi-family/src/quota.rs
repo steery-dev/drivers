@@ -368,7 +368,7 @@ fn from_usage(usage: &Value, listed: &[Model], groups: &mut Vec<QuotaGroup>) {
 /// The groups of one usage report: the account's own windows, and one more for each model
 /// family that the provider counts apart (`scope.tier`, `scope.modelId`), which spends it
 /// only.
-fn from_report(report: &Value, listed: &[Model]) -> Vec<QuotaGroup> {
+pub(crate) fn from_report(report: &Value, listed: &[Model]) -> Vec<QuotaGroup> {
     let Some(provider) = report.get("provider").and_then(Value::as_str) else {
         return Vec::new();
     };

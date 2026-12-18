@@ -132,12 +132,22 @@ async fn bundle_probe(harness: Harness) -> steery_driver_common::bundle_probe::B
             };
             let mut command = helper(&binary);
             command.args(["login", "--status"]).env("HOME", &home);
-            match ask_within(command, PROBE_WITHIN).await {
+            let (login, usage) = tokio::join!(
+                ask_within(command, PROBE_WITHIN),
+                tokio::time::timeout(PROBE_WITHIN, antigravity::quota::read(&home, &[])),
+            );
+            let mut probe = match login {
                 Ok(answer) if answer.code == Some(0) => {
                     parse_antigravity_login_status(&String::from_utf8_lossy(&answer.stdout))
                 }
                 _ => BundleProbe::default(),
+            };
+            if let Ok(Ok(quota)) = usage {
+                for group in quota.groups {
+                    probe.add_quota_group(group);
+                }
             }
+            probe
         }
     }
 }

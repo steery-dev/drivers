@@ -290,7 +290,7 @@ fn timed_out(within: Duration) -> String {
 
 /// `curl`'s configuration for one `GET`: its address and each header, one to a line, quoted.
 /// None where a word holds a control character, which could end its line.
-fn config(url: &str, headers: &[(&str, &str)]) -> Option<String> {
+pub(crate) fn config(url: &str, headers: &[(&str, &str)]) -> Option<String> {
     let mut text = format!("url = {}\n", quoted(url)?);
     for (name, value) in headers {
         text.push_str(&format!(

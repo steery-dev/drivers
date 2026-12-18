@@ -688,16 +688,10 @@ pub(crate) async fn auth_status(key: bool) -> Option<Value> {
         .filter(|status| status.get("loggedIn").is_some_and(Value::is_boolean));
     if said.is_none() {
         eprintln!(
-            "claude auth status: exit {}, no `loggedIn` in its output{}, so nothing is claimed of \
-             its sign-in",
+            "claude auth status: exit {}, no `loggedIn` in its output",
             answer
                 .code
-                .map_or("by signal".to_owned(), |code| code.to_string()),
-            if answer.said.is_empty() {
-                String::new()
-            } else {
-                format!(" (it said: {})", answer.said)
-            }
+                .map_or("by signal".to_owned(), |code| code.to_string())
         );
     }
     said
@@ -849,11 +843,15 @@ const KEYCHAIN: &str = "Claude Code-credentials";
 /// and the first 8 hex digits of that name's SHA-256. Claude Code hashes the name in Unicode
 /// NFC: a folder named otherwise finds no item here.
 fn keychain_service() -> String {
-    use sha2::{Digest, Sha256};
-    use std::fmt::Write;
     let folder = std::env::var_os("CLAUDE_SECURESTORAGE_CONFIG_DIR")
         .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR"))
         .unwrap_or_default();
+    service_for(&folder)
+}
+
+fn service_for(folder: &std::ffi::OsStr) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
     let mut service = KEYCHAIN.to_owned();
     if !folder.is_empty() {
         service.push('-');
@@ -862,6 +860,68 @@ fn keychain_service() -> String {
         }
     }
     service
+}
+
+pub(crate) async fn bundle_probe() -> steery_driver_common::bundle_probe::BundleProbe {
+    use steery_driver_common::bundle_probe::{claude_usage, parse_claude_auth_status};
+
+    let mut probe = auth_status(true)
+        .await
+        .as_ref()
+        .map(parse_claude_auth_status)
+        .unwrap_or_default();
+    if let Some(token) = bundle_token().await {
+        claude_usage(&mut probe, &token).await;
+    }
+    probe
+}
+
+fn oauth_token(bytes: &[u8]) -> Option<String> {
+    let credentials: Value = serde_json::from_slice(bytes).ok()?;
+    credentials
+        .pointer("/claudeAiOauth/accessToken")?
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+async fn bundle_token() -> Option<String> {
+    let config = std::env::var_os("CLAUDE_CONFIG_DIR");
+    let root = match &config {
+        Some(dir) if dir.is_empty() => return None,
+        Some(dir) => PathBuf::from(dir),
+        None => claude::default_root(&PathBuf::from(std::env::var_os("HOME")?)),
+    };
+    if let Ok(bytes) = std::fs::read(root.join(".credentials.json"))
+        && let Some(token) = oauth_token(&bytes)
+    {
+        return Some(token);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use steery_driver_common::program::{ask, helper};
+        // An isolated overlay must never fall through to the user's default keychain item.
+        let canonical = config
+            .as_ref()
+            .and_then(|_| root.canonicalize().ok())
+            .filter(|path| path.as_os_str() != root.as_os_str());
+        let raw = config.unwrap_or_default();
+        for folder in canonical
+            .iter()
+            .map(|p| p.as_os_str())
+            .chain([raw.as_os_str()])
+        {
+            let mut command = helper(Path::new("/usr/bin/security"));
+            command.args(["find-generic-password", "-s", &service_for(folder), "-w"]);
+            if let Ok(answer) = ask(command).await
+                && answer.code == Some(0)
+                && let Some(token) = oauth_token(&answer.stdout)
+            {
+                return Some(token);
+            }
+        }
+    }
+    None
 }
 
 /// The ids of the models [`models`] lists, in the configuration folder `root`: each one
