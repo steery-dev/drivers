@@ -863,29 +863,41 @@ fn service_for(folder: &std::ffi::OsStr) -> String {
 }
 
 pub(crate) async fn bundle_probe() -> steery_driver_common::bundle_probe::BundleProbe {
-    use steery_driver_common::bundle_probe::{claude_usage, parse_claude_auth_status};
+    use steery_driver_common::bundle_probe::{BundleProbe, claude_usage, parse_claude_auth_status};
 
-    let mut probe = auth_status(true)
+    if let Some((token, plan)) = bundle_credentials().await {
+        let mut probe = BundleProbe {
+            plan,
+            ..BundleProbe::default()
+        };
+        claude_usage(&mut probe, &token).await;
+        if probe.account.is_some() || !probe.buckets.is_empty() {
+            return probe;
+        }
+        if let Some(status) = auth_status(true).await {
+            let fallback = parse_claude_auth_status(&status);
+            if probe.account.is_none() {
+                probe.account = fallback.account;
+            }
+            if probe.org.is_none() {
+                probe.org = fallback.org;
+            }
+            if probe.plan.is_none() {
+                probe.plan = fallback.plan;
+            }
+        }
+        return probe;
+    }
+    auth_status(true)
         .await
         .as_ref()
         .map(parse_claude_auth_status)
-        .unwrap_or_default();
-    if let Some(token) = bundle_token().await {
-        claude_usage(&mut probe, &token).await;
-    }
-    probe
+        .unwrap_or_default()
 }
 
-fn oauth_token(bytes: &[u8]) -> Option<String> {
-    let credentials: Value = serde_json::from_slice(bytes).ok()?;
-    credentials
-        .pointer("/claudeAiOauth/accessToken")?
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-}
+async fn bundle_credentials() -> Option<(String, Option<String>)> {
+    use steery_driver_common::bundle_probe::parse_claude_credentials;
 
-async fn bundle_token() -> Option<String> {
     let config = std::env::var_os("CLAUDE_CONFIG_DIR");
     let root = match &config {
         Some(dir) if dir.is_empty() => return None,
@@ -893,9 +905,9 @@ async fn bundle_token() -> Option<String> {
         None => claude::default_root(&PathBuf::from(std::env::var_os("HOME")?)),
     };
     if let Ok(bytes) = std::fs::read(root.join(".credentials.json"))
-        && let Some(token) = oauth_token(&bytes)
+        && let Some(creds) = parse_claude_credentials(&bytes)
     {
-        return Some(token);
+        return Some(creds);
     }
     #[cfg(target_os = "macos")]
     {
@@ -915,9 +927,9 @@ async fn bundle_token() -> Option<String> {
             command.args(["find-generic-password", "-s", &service_for(folder), "-w"]);
             if let Ok(answer) = ask(command).await
                 && answer.code == Some(0)
-                && let Some(token) = oauth_token(&answer.stdout)
+                && let Some(creds) = parse_claude_credentials(&answer.stdout)
             {
-                return Some(token);
+                return Some(creds);
             }
         }
     }
