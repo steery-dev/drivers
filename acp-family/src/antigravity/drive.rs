@@ -103,7 +103,7 @@ impl crate::turn::Host for Turns {
 pub fn held(place: &Place, held: &Held) -> Result<HeldBy, Error> {
     let store = &place.store;
     let id = &held.external_id;
-    if !store.transcript(id).is_file() {
+    if !store.transcript(id).is_file() && !store.steps(id).is_file() {
         return Ok(HeldBy::Holder(Holder::Nobody {
             proof: "Antigravity has no such conversation".into(),
         }));
@@ -469,6 +469,21 @@ mod tests {
             ),
             "missing conversation must return NotFound, got: {missing:?}"
         );
+        let missing_held = held(
+            &place,
+            &Held {
+                external_id: "00000000-0000-0000-0000-000000000000".into(),
+            },
+        )
+        .expect("held on missing conversation");
+        assert!(
+            matches!(
+                missing_held,
+                HeldBy::Holder(Holder::Nobody { ref proof })
+                    if proof == "Antigravity has no such conversation"
+            ),
+            "missing conversation must report absent, got: {missing_held:?}"
+        );
 
         // 2. Pruned `brain/<id>/` while `conversations/<id>.db` still exists (live 2026-12-16
         //    Antigravity bounce incident): `mark` returns `steps:<idx>` instead of ENOENT.
@@ -499,6 +514,41 @@ mod tests {
         )
         .expect("pruned brain with live step db must give a mark");
         assert_eq!(marked.mark, "steps:1672");
+
+        // While a resumed turn holds its driven lock before `transcript_full.jsonl` is recreated,
+        // `held` must still report the active lock instead of claiming no such conversation.
+        let lock_file = super::store::hold(&root, id).expect("acquire driven turn lock");
+        let active = held(
+            &place,
+            &Held {
+                external_id: id.into(),
+            },
+        )
+        .expect("held on pruned brain with active driven lock");
+        assert!(
+            matches!(
+                active,
+                HeldBy::Look(Looked { ref look })
+                    if look.transcripts == vec![place.store.driven_lock(id)]
+            ),
+            "pruned brain with live step db and held driven lock must report Look, got: {active:?}"
+        );
+        drop(lock_file);
+        let unheld = held(
+            &place,
+            &Held {
+                external_id: id.into(),
+            },
+        )
+        .expect("held on pruned brain after lock release");
+        assert!(
+            matches!(
+                unheld,
+                HeldBy::Holder(Holder::Nobody { ref proof })
+                    if proof == "no process holds the conversation's presence or turn lock"
+            ),
+            "pruned brain with live step db and no lock must report unheld, got: {unheld:?}"
+        );
 
         // Before new delivery arrives: old marker is ignored, new marker is not found.
         let before = find(
