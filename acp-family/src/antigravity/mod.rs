@@ -10,7 +10,7 @@ mod hooks;
 mod live;
 mod mcp;
 mod models;
-mod quota;
+pub(crate) mod quota;
 mod setup;
 mod steps;
 mod store;

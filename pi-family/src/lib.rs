@@ -107,7 +107,9 @@ pub async fn serve(harness: Harness) -> std::io::Result<()> {
         return Ok(());
     }
     if std::env::args().nth(1).as_deref() == Some("bundle-probe") {
-        use steery_driver_common::bundle_probe::{BundleProbe, PROBE_WITHIN, parse_omp_usage};
+        use steery_driver_common::bundle_probe::{
+            BundleProbe, PROBE_WITHIN, omp_report, parse_omp_usage,
+        };
         use steery_driver_common::program::{ask_within, helper};
 
         let probe = match harness {
@@ -118,7 +120,15 @@ pub async fn serve(harness: Harness) -> std::io::Result<()> {
                     match ask_within(command, PROBE_WITHIN).await {
                         Ok(answer) if answer.code == Some(0) => {
                             serde_json::from_slice::<Value>(&answer.stdout)
-                                .map(|val| parse_omp_usage(&val))
+                                .map(|val| {
+                                    let mut probe = parse_omp_usage(&val);
+                                    if let Some(report) = omp_report(&val) {
+                                        for group in quota::from_report(report, &[]) {
+                                            probe.add_quota_group(group);
+                                        }
+                                    }
+                                    probe
+                                })
                                 .unwrap_or_default()
                         }
                         _ => BundleProbe::default(),

@@ -88,8 +88,7 @@ fn main() -> std::process::ExitCode {
                 .enable_all()
                 .build()
                 .ok()
-                .and_then(|rt| rt.block_on(drive::auth_status(true)))
-                .map(|status| steery_driver_common::bundle_probe::parse_claude_auth_status(&status))
+                .map(|rt| rt.block_on(drive::bundle_probe()))
                 .unwrap_or_default();
             println!("{}", probe.to_json());
             return std::process::ExitCode::SUCCESS;
