@@ -471,11 +471,14 @@ impl Program for ClaudeCode {
 fn info(protocol: u32) -> wire::HarnessInfo {
     wire::HarnessInfo {
         levels: wire::Level::ALL.to_vec(),
-        // The first release whose `claude agents --json --all` lists a background session
-        // that has ended (2.1.168's `agents` has no `--all`), which is how a turn is seen
-        // to end.
+        // The first release whose `claude --bg --resume <id>` goes on in conversation `<id>`
+        // itself. 2.1.252 and older start a copy under a new session id with no note, for a
+        // stopped job and a removed one alike, so every continue landed in a session nobody
+        // asked for (`other-session`, Alis-Mac-mini on 2.1.220, 2026-12-19); 2.1.253 to
+        // 2.1.256 were never published. Its `agents --json --all` also lists a background
+        // session that has ended, which is how a turn is seen to end.
         minimum: Some(wire::Minimum {
-            release: "2.1.169".into(),
+            release: "2.1.257".into(),
             update: Some("claude update".into()),
         }),
         // What a person does at the machine, read on their phone: `/login` works only inside

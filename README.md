@@ -38,7 +38,7 @@ All seven first-class drivers support **Observe**, **Drive**, and **Live** contr
 |---|---|---|---|---|---|---|---|
 | `omp` | omp | [`pi-family`](pi-family/) | `steery-driver-omp` | `18.13.0` | `plugin` | Yes | v20 |
 | `pi` | pi | [`pi-family`](pi-family/) | `steery-driver-pi` | `1.0.4` | `plugin` | Yes | v20 |
-| `claude-code` | Claude Code | [`claude-code`](claude-code/) | `steery-driver-claude-code` | `2.1.169` | `keeps` | Yes | v20 |
+| `claude-code` | Claude Code | [`claude-code`](claude-code/) | `steery-driver-claude-code` | `2.1.257` | `keeps` | Yes | v20 |
 | `codex` | Codex | [`codex`](codex/) | `steery-driver-codex` | `0.155.1` | `picks` | Yes | v20 |
 | `gemini` | Gemini CLI | [`acp-family`](acp-family/) | `steery-driver-gemini` | `0.67.0` | `plugin` | No | v20 |
 | `antigravity` | Antigravity | [`acp-family`](acp-family/) | `steery-driver-antigravity` | `1.5.5` | `keeps` | No | v20 |
