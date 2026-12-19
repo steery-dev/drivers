@@ -63,9 +63,11 @@ pub fn bundle_spec(harness: Harness) -> serde_json::Value {
                     "crashes/",
                     "daemon/",
                     "implicit/",
+                    "installation_id",
                     "log/",
                     "logs/",
                     "mcp/",
+                    "media_cas/",
                     "persistent_terminals/",
                     "plugin_cli_shims/",
                     "presence/",
@@ -218,6 +220,8 @@ mod tests {
             .filter_map(|v| v.as_str())
             .collect();
         assert!(excludes.contains(&"*.pbtxt"));
+        assert!(excludes.contains(&"media_cas/"));
+        assert!(excludes.contains(&"installation_id"));
         assert!(
             excludes.iter().all(|g| !g.contains("**")),
             "exclude_globs should stick to dir/ and suffix globs"
