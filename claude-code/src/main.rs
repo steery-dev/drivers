@@ -46,6 +46,7 @@ fn main() -> std::process::ExitCode {
         Some("bundle-spec") => {
             let spec = serde_json::json!({
                 "provider_setup_url": "https://code.claude.com/docs/en/setup",
+                "supports_bundle_login": true,
                 "supports_refresh": true,
                 "description": "Isolated Claude Code account overlay via CLAUDE_CONFIG_DIR and isolated Keychain slot.",
                 "recommended_tier": "member",
@@ -57,11 +58,29 @@ fn main() -> std::process::ExitCode {
                     "shield_home_paths": [".claude", ".claude.json"],
                     "keychain_service_template": "Claude Code-credentials-{sha256_8:CLAUDE_CONFIG_DIR}",
                     "exclude_globs": [
-                        "projects/",
+                        "backups/",
+                        "bridge-spawn/",
+                        "cache/",
+                        "chrome/",
+                        "daemon/",
                         "debug/",
-                        "todos/",
+                        "downloads/",
                         "file-history/",
+                        "ide/",
+                        "jobs/",
+                        "paste-cache/",
+                        "plugins/",
+                        "projects/",
+                        "scheduled-tasks/",
+                        "session-env/",
+                        "sessions/",
+                        "shell-snapshots/",
                         "statsig/",
+                        "tasks/",
+                        "telemetry/",
+                        "todos/",
+                        "*.bak",
+                        "*.bak.*",
                         "*.jsonl",
                         "*.log",
                         "*.sqlite",
@@ -69,7 +88,8 @@ fn main() -> std::process::ExitCode {
                         "*.sqlite-shm",
                         "*.db",
                         "*.db-wal",
-                        "*.db-shm"
+                        "*.db-shm",
+                        "*.tmp"
                     ],
                     "scrub_env": [
                         "ANTHROPIC_API_KEY",
@@ -85,6 +105,28 @@ fn main() -> std::process::ExitCode {
             });
             println!("{spec}");
             return std::process::ExitCode::SUCCESS;
+        }
+        Some("bundle-login") => {
+            let root = std::env::var_os("CLAUDE_CONFIG_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")));
+            let Some(root) = root else {
+                eprintln!("Claude Code login requires CLAUDE_CONFIG_DIR or HOME.");
+                return std::process::ExitCode::FAILURE;
+            };
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|err| format!("starting login runtime: {err}"))
+                .and_then(|rt| rt.block_on(steery_driver_common::bundle_login::login_claude(&root)));
+            return match result {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(why) => {
+                    eprintln!("{why}");
+                    std::process::ExitCode::FAILURE
+                }
+            };
         }
         Some("bundle-probe") => {
             let probe = tokio::runtime::Builder::new_current_thread()

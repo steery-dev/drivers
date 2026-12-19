@@ -22,6 +22,7 @@
 
 pub mod access;
 pub mod anthropic;
+pub mod bundle_login;
 pub mod bundle_probe;
 pub mod capacity;
 pub mod claude;

@@ -60,6 +60,7 @@ async fn main() -> std::io::Result<()> {
         Some("bundle-spec") => {
             let spec = serde_json::json!({
                 "provider_setup_url": "https://developers.openai.com/codex/cli/",
+                "supports_bundle_login": true,
                 "supports_refresh": true,
                 "description": "Isolated OpenAI Codex account overlay via CODEX_HOME.",
                 "recommended_tier": "member",
@@ -70,10 +71,25 @@ async fn main() -> std::io::Result<()> {
                     },
                     "shield_home_paths": [".codex"],
                     "exclude_globs": [
-                        "sessions/",
+                        ".tmp/",
+                        "archived_sessions/",
+                        "attachments/",
+                        "automations/",
+                        "backups/",
+                        "browser/",
+                        "cache/",
+                        "code-review-plugin/",
+                        "computer-use/",
+                        "dictation-history/",
+                        "ipc/",
                         "log/",
                         "logs/",
+                        "packages/",
+                        "sessions/",
                         "shell_snapshots/",
+                        "worktrees/",
+                        "*.bak",
+                        "*.bak.*",
                         "*.jsonl",
                         "*.log",
                         "*.sqlite",
@@ -81,7 +97,9 @@ async fn main() -> std::io::Result<()> {
                         "*.sqlite-shm",
                         "*.db",
                         "*.db-wal",
-                        "*.db-shm"
+                        "*.db-shm",
+                        "*.tmp",
+                        "*.tmp-*"
                     ],
                     "scrub_env": [
                         "OPENAI_API_KEY",
@@ -96,6 +114,21 @@ async fn main() -> std::io::Result<()> {
                 }
             });
             println!("{spec}");
+            return Ok(());
+        }
+        Some("bundle-login") => {
+            let Some(root) = std::env::var_os("CODEX_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))
+            else {
+                eprintln!("Codex login requires CODEX_HOME or HOME.");
+                std::process::exit(1);
+            };
+            if let Err(why) = steery_driver_common::bundle_login::login_codex(&root).await {
+                eprintln!("{why}");
+                std::process::exit(1);
+            }
             return Ok(());
         }
         Some("bundle-probe") => {
