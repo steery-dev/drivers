@@ -116,14 +116,14 @@ impl BundleProbe {
     }
 }
 
-fn utc(time: DateTime<Utc>) -> String {
+pub(crate) fn utc(time: DateTime<Utc>) -> String {
     time.to_rfc3339_opts(SecondsFormat::AutoSi, true)
 }
 
 const MAX_BODY: usize = 256 * 1024;
 
 /// The caller supplies a fixed provider URL. Never follow redirects or load a user's curlrc.
-async fn https_json(url: &'static str, headers: &[(&str, &str)]) -> Option<Value> {
+pub(crate) async fn https_json(url: &'static str, headers: &[(&str, &str)]) -> Option<Value> {
     if !url.starts_with("https://") {
         return None;
     }
@@ -528,13 +528,13 @@ pub fn omp_report(value: &Value) -> Option<&Value> {
         .or_else(|| reports.first())
 }
 
-const CLAUDE_REFRESH_URL: &str = "https://platform.claude.com/v1/oauth/token";
-const CLAUDE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
-const CLAUDE_OAUTH_SCOPE: &str =
+pub(crate) const CLAUDE_REFRESH_URL: &str = "https://platform.claude.com/v1/oauth/token";
+pub(crate) const CLAUDE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+pub(crate) const CLAUDE_OAUTH_SCOPE: &str =
     "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload";
 
-const CODEX_REFRESH_URL: &str = "https://auth.openai.com/oauth/token";
-const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+pub(crate) const CODEX_REFRESH_URL: &str = "https://auth.openai.com/oauth/token";
+pub(crate) const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 
 /// Refresh Claude Code OAuth credentials JSON using its 28-day single-use `refreshToken`
 /// against `platform.claude.com/v1/oauth/token` (matching native Claude Code 2.1.220+ and
@@ -796,7 +796,7 @@ fn classify_oauth_http_error(
     }
 }
 
-fn form_encode(raw: &str) -> String {
+pub(crate) fn form_encode(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for byte in raw.bytes() {
         match byte {
@@ -823,7 +823,7 @@ fn quote_curl(word: &str) -> Option<String> {
     ))
 }
 
-async fn https_post_status(
+pub(crate) async fn https_post_status(
     url: &str,
     headers: &[(&str, &str)],
     body: &str,
