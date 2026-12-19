@@ -4,9 +4,11 @@
 //! One connection carries one `{"type":"auth","token":…}` line, where the session
 //! published a peer token, and one `{"type":"user","message":{"role":"user","content":…}}`
 //! line, and the session takes the message as a person's: a turn starts if it is idle,
-//! and a running one reads it between tool calls. Delivered by default; a session that
-//! bypasses permission prompts holds it for its person, and a message never answers a
-//! permission prompt. The socket says nothing back. The session keeps its own model.
+//! and a running one reads it between tool calls. A session that bypasses permission
+//! prompts holds inbox messages unless launched with `"crossSessionInbound": "accept"`
+//! in its settings (which [`crate::turn`] always sets for Steery-started turns), and a
+//! message never answers a permission prompt. The socket says nothing back. The session
+//! keeps its own model.
 
 use std::path::Path;
 use std::time::Duration;
