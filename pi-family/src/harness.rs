@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use steery_driver_common::program::{
-    ask, executable, helper, lacks, on_path, others_note, release_within,
+    ask, helper, lacks, newest, on_path, others_note, release_within,
 };
 use steery_sdk::wire::{self, harness};
 
@@ -316,10 +316,10 @@ impl Harness {
         })
     }
 
-    /// The harness's executable: the first on `PATH`, else the one in its installer's folder
+    /// The harness's executable: the newest copy on `PATH` or in its installer's folder
     /// ([`Self::installer_folder`]).
     pub fn binary(self) -> Option<PathBuf> {
-        on_path(self.id()).or_else(|| executable(self.installer_folder()?.join(self.id())))
+        newest(self.id(), self.installer_folder().as_deref())
     }
 
     /// A line for a person where the harness is installed in more than one place: which

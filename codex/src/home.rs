@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use steery_driver_common::program::{executable, on_path};
+use steery_driver_common::program::newest;
 
 /// Codex's home: `CODEX_HOME`, else `~/.codex`. A value naming several roots is
 /// ambiguous; the first is the one Codex reads first, and guessing among the rest would
@@ -42,9 +42,9 @@ fn installer_folder() -> Option<PathBuf> {
     }
 }
 
-/// Codex's executable: the first `codex` on `PATH`, else the one in its installer's folder.
+/// Codex's executable: the newest copy on `PATH` or in its installer's folder.
 pub(crate) fn binary() -> Option<PathBuf> {
-    on_path("codex").or_else(|| executable(installer_folder()?.join("codex")))
+    newest("codex", installer_folder().as_deref())
 }
 
 /// A line for a person where `codex` is installed in more than one place here: which one

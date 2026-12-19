@@ -33,7 +33,7 @@ use std::time::Duration;
 use serde_json::{Map, Value};
 use steery_driver_common::access::Endpoint;
 use steery_driver_common::reach::Proxies;
-use steery_driver_common::{anthropic, claude, program};
+use steery_driver_common::{anthropic, claude};
 use steery_sdk::wire::harness::FailureKind;
 
 use crate::{code, gemini, messages};
@@ -245,7 +245,9 @@ impl Source {
                 bearer,
                 key,
             }),
-            None => program::on_path(CLAUDE).map_or(Self::None, Self::Plan),
+            None => std::env::var_os("HOME")
+                .and_then(|home| crate::home::claude(&PathBuf::from(home)))
+                .map_or(Self::None, Self::Plan),
         }
     }
 

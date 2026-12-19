@@ -66,11 +66,10 @@ pub(crate) fn config(home: &Path) -> PathBuf {
     home.join(".gemini/config")
 }
 
-/// The `agy` that Steery runs: the first on `PATH`, else where its installer puts it, which
-/// a runtime started outside a login shell may not have on its `PATH`.
+/// The `agy` that Steery runs: the newest copy on `PATH` or where its installer puts it,
+/// which a runtime started outside a login shell may not have on its `PATH`.
 pub(crate) fn binary(home: &Path) -> Option<PathBuf> {
-    steery_driver_common::program::on_path("agy")
-        .or_else(|| steery_driver_common::program::executable(home.join(".local/bin/agy")))
+    steery_driver_common::program::newest("agy", Some(&home.join(".local/bin")))
 }
 
 impl Driver {

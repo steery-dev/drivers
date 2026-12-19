@@ -1,8 +1,11 @@
 //! The harness's executable: where it is, how the driver starts it for itself, and what
 //! release it says it is.
 
+use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use steery_sdk::start::{Command, Stdio};
 
@@ -20,6 +23,101 @@ pub fn executable(path: PathBuf) -> Option<PathBuf> {
     std::fs::metadata(&path)
         .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         .then_some(path)
+}
+
+/// Every copy of the executable `name` here, in the order a tie between their releases
+/// goes: each folder on `PATH`, then `installed`, the folder the harness's own installer
+/// writes it to, which a shell that has not read its profile since may not have on `PATH`.
+/// A copy reached through a link to a file already listed is that copy.
+pub fn copies(name: &str, installed: Option<&Path>) -> Vec<PathBuf> {
+    let folders = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .chain(installed.map(Path::to_path_buf));
+    let mut copies: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    for folder in folders {
+        let Some(copy) = executable(folder.join(name)) else {
+            continue;
+        };
+        let file = copy.canonicalize().ok();
+        let listed = copies.iter().any(|(seen, seen_file)| match (seen_file, &file) {
+            (Some(seen_file), Some(file)) => seen_file == file,
+            _ => *seen == copy,
+        });
+        if !listed {
+            copies.push((copy, file));
+        }
+    }
+    copies.into_iter().map(|(copy, _)| copy).collect()
+}
+
+/// The copy of `name` that Steery runs: the newest release among its [`copies`], so a copy
+/// that a person updated runs even where an older one comes first on `PATH`. A copy whose
+/// `--version` names no release ranks below each one that names one; a tie goes to the
+/// first in [`copies`]' order. A lone copy is never asked its release.
+pub fn newest(name: &str, installed: Option<&Path>) -> Option<PathBuf> {
+    let copies = copies(name, installed);
+    if copies.len() < 2 {
+        return copies.into_iter().next();
+    }
+    copies
+        .into_iter()
+        .enumerate()
+        .max_by_key(|(order, copy)| (release_of(copy), std::cmp::Reverse(*order)))
+        .map(|(_, copy)| copy)
+}
+
+/// The file a copy is, through any link: an update that replaces the file, or moves the
+/// link to another, changes it.
+type Stamp = (u64, u64, u64, SystemTime);
+
+fn stamp(copy: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(copy).ok()?;
+    Some((meta.dev(), meta.ino(), meta.len(), meta.modified().ok()?))
+}
+
+type Release = (u64, u64, u64);
+
+/// Each copy's release as its `--version` said it, with the file the copy was then.
+type Releases = HashMap<PathBuf, (Stamp, Option<Release>)>;
+
+static RELEASES: LazyLock<Mutex<Releases>> = LazyLock::new(Mutex::default);
+
+/// `copy`'s release: the one its `--version` said while it was the same file, else asked
+/// again ([`version`]) on a thread and a runtime of its own, so a caller on a runtime's
+/// thread, or on none, only waits for it.
+fn release_of(copy: &Path) -> Option<Release> {
+    let stamp = stamp(copy)?;
+    let known = RELEASES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(copy)
+        .filter(|(then, _)| *then == stamp)
+        .map(|(_, release)| *release);
+    if let Some(release) = known {
+        return release;
+    }
+    let release = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok()?
+                    .block_on(version(copy))
+                    .as_deref()
+                    .and_then(release_within)
+            })
+            .join()
+            .ok()
+            .flatten()
+    });
+    RELEASES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(copy.to_owned(), (stamp, release));
+    release
 }
 
 /// The first protocol with needs: `setup/plan`'s `needs` and `needs/give`.
@@ -110,44 +208,30 @@ pub fn lacks(names: &[&str]) -> Option<String> {
     ))
 }
 
-/// A line for a person where `name` is installed in more than one place here: the one the
-/// driver runs, `used`, and the others, which it never does. The places are each folder on
-/// `PATH` and the installer's folder `installed`; one reached through a link to the same
-/// file is the same place. None where there is only `used`.
+/// A line for a person where `name` is installed in more than one place here ([`copies`]):
+/// the one the driver runs, `used`, and the others, which it does not run while `used` is
+/// the newest. None where there is only `used`.
 pub fn others_note(
     label: &str,
     name: &str,
     installed: Option<&Path>,
     used: &Path,
 ) -> Option<String> {
-    let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
-    };
-    let mut others: Vec<PathBuf> = Vec::new();
-    let folders = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-        .unwrap_or_default()
+    let used_file = used.canonicalize().ok();
+    let others: Vec<String> = copies(name, installed)
         .into_iter()
-        .chain(installed.map(Path::to_path_buf));
-    for folder in folders {
-        let Some(found) = executable(folder.join(name)) else {
-            continue;
-        };
-        if !same(&found, used) && !others.iter().any(|other| same(other, &found)) {
-            others.push(found);
-        }
-    }
+        .filter(|copy| match (copy.canonicalize().ok(), &used_file) {
+            (Some(file), Some(used_file)) => file != *used_file,
+            _ => copy != used,
+        })
+        .map(|copy| copy.display().to_string())
+        .collect();
     if others.is_empty() {
         return None;
     }
-    let others: Vec<String> = others
-        .iter()
-        .map(|path| path.display().to_string())
-        .collect();
     Some(format!(
-        "{label} is installed in more than one place here. Steery runs {}: the first on PATH, \
-         else the one in its installer's folder. Steery never runs {}.",
+        "{label} is installed in more than one place here. Steery runs {}, the newest. \
+         Steery does not run {}.",
         used.display(),
         others.join(", ")
     ))
