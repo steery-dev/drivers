@@ -77,11 +77,12 @@ fn stamp(copy: &Path) -> Option<Stamp> {
     Some((meta.dev(), meta.ino(), meta.len(), meta.modified().ok()?))
 }
 
-/// Each copy's release as its `--version` said it, with the file the copy was then.
-static RELEASES: LazyLock<Mutex<HashMap<PathBuf, (Stamp, Option<Release>)>>> =
-    LazyLock::new(Mutex::default);
-
 type Release = (u64, u64, u64);
+
+/// Each copy's release as its `--version` said it, with the file the copy was then.
+type Releases = HashMap<PathBuf, (Stamp, Option<Release>)>;
+
+static RELEASES: LazyLock<Mutex<Releases>> = LazyLock::new(Mutex::default);
 
 /// `copy`'s release: the one its `--version` said while it was the same file, else asked
 /// again ([`version`]) on a thread and a runtime of its own, so a caller on a runtime's
