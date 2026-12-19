@@ -213,7 +213,7 @@ const STEPS_MARK_PREFIX: &str = "steps:";
 /// `receipt/mark`: how many times the person has spoken in the conversation, or the newest
 /// `USER_INPUT` step index in `<root>/conversations/<id>.db` when Antigravity pruned
 /// `brain/<id>/.system_generated/logs/transcript_full.jsonl` while keeping the conversation
-/// resumable. Returns `not-found` when neither the transcript nor the step database exists.
+/// resumable. Returns `gone` when neither the transcript nor the step database exists.
 pub fn mark(place: &Place, mark: &ReceiptMark) -> Result<Marked, Error> {
     if place.store.transcript(&mark.external_id).is_file() {
         return Ok(Marked {
@@ -229,7 +229,7 @@ pub fn mark(place: &Place, mark: &ReceiptMark) -> Result<Marked, Error> {
         });
     }
     Err(Error::refused(
-        steery_sdk::refusal::Word::NotFound,
+        steery_sdk::refusal::Word::Gone,
         format!("Antigravity has no conversation {} here", mark.external_id),
     ))
 }
@@ -259,7 +259,7 @@ pub fn find(place: &Place, find: &ReceiptFind) -> Result<Receipt, Error> {
             return shared::find(&words, &find.delivery);
         }
         return Err(Error::refused(
-            steery_sdk::refusal::Word::NotFound,
+            steery_sdk::refusal::Word::Gone,
             format!("Antigravity has no conversation {} here", find.external_id),
         ));
     }
@@ -277,7 +277,7 @@ pub fn find(place: &Place, find: &ReceiptFind) -> Result<Receipt, Error> {
         return shared::find(&words, &find.delivery);
     }
     Err(Error::refused(
-        steery_sdk::refusal::Word::NotFound,
+        steery_sdk::refusal::Word::Gone,
         format!("Antigravity has no conversation {} here", find.external_id),
     ))
 }
@@ -453,7 +453,7 @@ mod tests {
             store: Store::new(&root),
         };
 
-        // 1. Neither transcript nor step DB exists -> clean `NotFound` refusal, never unclassified.
+        // 1. Neither transcript nor step DB exists -> clean `Gone` refusal, never unclassified.
         let missing = mark(
             &place,
             &ReceiptMark {
@@ -465,9 +465,9 @@ mod tests {
             matches!(
                 missing,
                 Error::Refused(ref outcome)
-                    if outcome.word == steery_sdk::refusal::Word::NotFound
+                    if outcome.word == steery_sdk::refusal::Word::Gone
             ),
-            "missing conversation must return NotFound, got: {missing:?}"
+            "missing conversation must return Gone, got: {missing:?}"
         );
         let missing_held = held(
             &place,
