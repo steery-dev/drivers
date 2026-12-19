@@ -388,12 +388,27 @@ async fn open(
         ("continue", Some(id)) => {
             let params = json!({"sessionId": id, "cwd": cwd, "mcpServers": []});
             let opened = match host.opens() {
-                Opens::Resume => acp.call("session/resume", params).await?,
+                Opens::Resume => match acp.call("session/resume", params.clone()).await {
+                    Ok(opened) => opened,
+                    Err(resume_err) if should_fallback_to_load(&resume_err) => {
+                        acp.replaying = true;
+                        let loaded = acp.call("session/load", params).await;
+                        acp.replaying = false;
+                        match loaded {
+                            Ok(opened) => opened,
+                            Err(load_err) => return Err(classify_missing_session(load_err)),
+                        }
+                    }
+                    Err(resume_err) => return Err(classify_missing_session(resume_err)),
+                },
                 Opens::Load => {
                     acp.replaying = true;
                     let loaded = acp.call("session/load", params).await;
                     acp.replaying = false;
-                    loaded?
+                    match loaded {
+                        Ok(opened) => opened,
+                        Err(load_err) => return Err(classify_missing_session(load_err)),
+                    }
                 }
             };
             (id.to_owned(), opened)
@@ -1167,8 +1182,39 @@ fn rejected(options: Option<&Value>) -> Value {
 pub(super) const SIGNED_OUT: &str = "signed-out";
 pub(super) const LIMITED: &str = "limited";
 
+/// Whether a `session/resume` error should fall back to `session/load` before failing.
+/// Antigravity explicitly returns `"Failed to read session <id>; retry, or load it with session/load"`.
+fn should_fallback_to_load(err: &str) -> bool {
+    if err.starts_with(&format!("{SIGNED_OUT}:")) || err.starts_with(&format!("{LIMITED}:")) {
+        return false;
+    }
+    let lower = err.to_ascii_lowercase();
+    lower.contains("session/load") || lower.contains("failed to read session")
+}
+
+/// Reclassify a generic `refused:` error from `session/resume` or `session/load` as `gone:`
+/// when the harness reports that the target session does not exist or cannot be read.
+fn classify_missing_session(err: String) -> String {
+    let prefix = format!("{}: ", refusal::REFUSED);
+    let Some(rest) = err.strip_prefix(&prefix) else {
+        return err;
+    };
+    let lower = rest.to_ascii_lowercase();
+    let missing = lower.contains("failed to read session")
+        || lower.contains("session not found")
+        || lower.contains("no such session")
+        || lower.contains("no conversation")
+        || lower.contains("does not exist");
+    if missing {
+        format!("{}: {rest}", refusal::GONE)
+    } else {
+        err
+    }
+}
+
 /// Classify a structured service failure line (`Error 401`, `Error 429`, `Status: UNAUTHENTICATED`,
-/// `Status: RESOURCE_EXHAUSTED`, etc.) into a turn-level refusal class (`signed-out` or `limited`).
+/// `Status: RESOURCE_EXHAUSTED`, `"Authentication required"`, etc.) into a turn-level refusal class
+/// (`signed-out` or `limited`).
 pub(super) fn service_refusal(line: &str) -> Option<&'static str> {
     let http_status = line
         .split_once("Error ")
@@ -1183,7 +1229,17 @@ pub(super) fn service_refusal(line: &str) -> Option<&'static str> {
         (Some(401 | 403), _) | (_, Some("UNAUTHENTICATED" | "PERMISSION_DENIED")) => {
             Some(SIGNED_OUT)
         }
-        _ => None,
+        _ => {
+            let lower = line.to_ascii_lowercase();
+            if lower.contains("authentication required")
+                || lower.contains("not logged into")
+                || lower.contains("not signed in")
+            {
+                Some(SIGNED_OUT)
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -1470,5 +1526,90 @@ mod tests {
             wrap_bare_system("System only", "   "),
             "<steery kind=\"context\">\nSystem only\n</steery>"
         );
+    }
+
+    #[test]
+    fn resume_load_fallback_and_missing_session_classification() {
+        let agy_resume_err =
+            "refused: Antigravity's session/resume: Failed to read session 3a85d1dc-0122-44d7-a795-7f97a3b408e9; retry, or load it with session/load";
+        assert!(should_fallback_to_load(agy_resume_err));
+        assert!(!should_fallback_to_load("signed-out: Antigravity's session/resume: Authentication required"));
+        assert!(!should_fallback_to_load("limited: Antigravity's session/resume: Error 429"));
+
+        let classified = classify_missing_session(agy_resume_err.to_owned());
+        assert!(
+            classified.starts_with(&format!("{}: ", refusal::GONE)),
+            "expected gone prefix, got: {classified}"
+        );
+        assert_eq!(
+            classify_missing_session("refused: Antigravity's session/resume: socket closed".to_owned()),
+            "refused: Antigravity's session/resume: socket closed"
+        );
+        assert_eq!(
+            word(&json!({"code": -32000, "message": "Authentication required"})),
+            SIGNED_OUT
+        );
+    }
+
+    #[tokio::test]
+    async fn continue_falls_back_to_session_load_when_resume_refuses() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("acp-resume-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-acp");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             while IFS= read -r line; do\n\
+               case \"$line\" in\n\
+                 *'\"initialize\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}\\n'\n\
+                   ;;\n\
+                 *'\"session/resume\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32603,\"message\":\"Failed to read session ses-fallback; retry, or load it with session/load\"}}\\n'\n\
+                   ;;\n\
+                 *'\"session/load\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"sessionId\":\"ses-fallback\"}}\\n'\n\
+                   ;;\n\
+               esac\n\
+             done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        struct ResumeHost;
+        impl Host for ResumeHost {
+            fn harness(&self) -> crate::Harness {
+                crate::Harness::Antigravity
+            }
+            fn told(&self) -> Told {
+                Told::Prompt
+            }
+            fn serves(&self) -> &'static [&'static str] {
+                &[]
+            }
+            fn opens(&self) -> Opens {
+                Opens::Resume
+            }
+            fn thinking(&self) -> &'static str {
+                "thought_level"
+            }
+        }
+
+        let mut acp = Acp::open(&ResumeHost, &script, &[], None).await.unwrap();
+        let asked = Asked {
+            binary: script.clone(),
+            act: "continue".into(),
+            id: Some("ses-fallback".into()),
+            ..Asked::default()
+        };
+        let (session, _opened, _lock) = open(&ResumeHost, &asked, &mut acp, &dir)
+            .await
+            .expect("session/resume failure must fall back cleanly to session/load");
+        assert_eq!(session, "ses-fallback");
+        acp.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
