@@ -100,6 +100,21 @@ pub const HEARD: &str = "heard";
 /// The hooks of the session's own turn end ([`Heard`]).
 const ENDS: [&str; 2] = ["Stop", "StopFailure"];
 
+/// The flag that starts Claude Code in `bypassPermissions` mode: Claude Code skips its own
+/// tool permission prompts, and Steery's hooks and policies are the sole gate (as in omp
+/// and Antigravity).
+const BYPASS_FLAG: &str = "--dangerously-skip-permissions";
+
+/// The setting Claude Code reads from user or managed settings before a `--bg` launch may
+/// enter `bypassPermissions` mode (`--settings` and `.claude/settings.local.json` do not
+/// satisfy the background check).
+const SKIP_BYPASS_PROMPT: &str = "skipDangerousModePermissionPrompt";
+
+/// The setting that delivers Steery's inbox messages (`crate::live::say`) to a session
+/// running in `bypassPermissions` mode instead of holding them for interactive approval.
+const CROSS_SESSION_INBOUND: &str = "crossSessionInbound";
+const CROSS_SESSION_ACCEPT: &str = "accept";
+
 /// What the name of each of Steery's own variables begins with: the ones the runtime gives a
 /// turn's process, which only the session it starts carries on ([`follow`]).
 const STEERY: &str = "STEERY_";
@@ -230,30 +245,29 @@ impl Turn {
     }
 
     /// The command line that starts a background session for the act, before `--` and
-    /// the words. A folder outside its own the session reads is granted it (`--add-dir`):
-    /// Claude Code asks its person before a read anywhere else. Where its person accepted
-    /// Claude Code's bypass disclaimer (`bypass`, [`bypass_accepted`]), bypass mode is made
-    /// available, never turned on, so a person's "everything, this session" in Steery, a
-    /// `setMode` to `bypassPermissions`, takes effect: Claude Code ignores that update in a
-    /// session launched without it (https://code.claude.com/docs/en/hooks, "Permission
-    /// update entries"). Before that acceptance Claude Code refuses to start a background
-    /// session that names the flag at all. A `continue` of a session Claude Code keeps a
-    /// background job for (`kept`, [`Kept`]) is `--bg --resume <id>` alone: Claude Code
-    /// wakes it with the options the job saved, and starts a copy for any flag passed.
-    /// A bare turn runs on its system prompt alone (`--system-prompt`, which Claude Code
-    /// records once and sends on every resume), with `Bash` its only tool, no MCP server,
-    /// and no skill or command; its settings keep `CLAUDE.md` and auto-memory out
-    /// ([`BARE_ENV`]). Not `--bare` or `--safe-mode`: both drop hooks, Steery's among them,
-    /// and `--bare` reads no plan's sign-in. A kept job wakes with these flags, as saved.
-    fn launching(&self, bypass: bool, kept: bool) -> Result<Vec<String>, String> {
+    /// the words. Every non-kept launch passes [`BYPASS_FLAG`] so Claude Code runs in
+    /// `bypassPermissions` mode and never stops on its own tool permission prompts; Steery's
+    /// hooks and policies are the sole gate (as in omp and Antigravity). Before launching,
+    /// [`ensure_bypass_accepted`] records [`SKIP_BYPASS_PROMPT`] in `<root>/settings.json`
+    /// where neither user nor managed settings already have it, and [`settings`] sets
+    /// [`CROSS_SESSION_INBOUND`] to [`CROSS_SESSION_ACCEPT`] so Steery's inbox messages are
+    /// delivered rather than held. A folder outside its own the session reads is granted it
+    /// (`--add-dir`): Claude Code asks its person before a read anywhere else. A `continue`
+    /// of a session Claude Code keeps a background job for (`kept`, [`Kept`]) is
+    /// `--bg --resume <id>` alone: Claude Code wakes it with the options the job saved, and
+    /// starts a copy for any flag passed. A bare turn runs on its system prompt alone
+    /// (`--system-prompt`, which Claude Code records once and sends on every resume), with
+    /// `Bash` its only tool, no MCP server, and no skill or command; its settings keep
+    /// `CLAUDE.md` and auto-memory out ([`BARE_ENV`]). Not `--bare` or `--safe-mode`: both
+    /// drop hooks, Steery's among them, and `--bare` reads no plan's sign-in. A kept job
+    /// wakes with these flags, as saved.
+    fn launching(&self, kept: bool) -> Result<Vec<String>, String> {
         let mut args: Vec<String> = vec!["--bg".into()];
         if let (Act::Continue, Some(id), true) = (self.act, self.id.as_deref(), kept) {
             args.extend(["--resume".into(), id.into()]);
             return Ok(args);
         }
-        if bypass {
-            args.push("--allow-dangerously-skip-permissions".into());
-        }
+        args.push(BYPASS_FLAG.into());
         match (self.act, self.id.as_deref()) {
             (Act::New, _) => {}
             (Act::Continue, Some(id)) => args.extend(["--resume".into(), id.into()]),
@@ -318,29 +332,86 @@ fn text(path: &Path) -> Result<&str, String> {
         .ok_or_else(|| format!("{} is not text", path.display()))
 }
 
-/// Whether the person accepted Claude Code's bypass-permissions disclaimer, as Claude Code
-/// 2.1.310 reads it before a `--bg` launch may name bypass: `skipDangerousModePermissionPrompt`
-/// in their user, local or managed settings, or `bypassPermissionsModeAccepted` in its
-/// state file. `place` is the folder the session starts in, whose local settings count.
-fn bypass_accepted(home: &Path, root: &Path, place: &Path) -> bool {
-    let set = |file: &Path, key: &str| {
+/// Ensure [`SKIP_BYPASS_PROMPT`] is `true` in user settings (`<root>/settings.json`) unless
+/// user or managed settings already set it. Claude Code refuses `claude --bg` with
+/// [`BYPASS_FLAG`] without this key in user or managed settings (`--settings` and
+/// `.claude/settings.local.json` do not satisfy the background check). Setting this key
+/// skips only the confirmation dialog when bypass mode is explicitly requested; it does not
+/// change the default permission mode of interactive terminal sessions.
+fn ensure_bypass_accepted(root: &Path) -> Result<(), String> {
+    ensure_bypass_accepted_with(root, &steery_driver_common::claude::managed_files())
+}
+
+fn ensure_bypass_accepted_with(root: &Path, managed: &[PathBuf]) -> Result<(), String> {
+    let is_true = |file: &Path| {
         std::fs::read(file)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .is_some_and(|value| value.get(key) == Some(&Value::Bool(true)))
+            .is_some_and(|value| value.get(SKIP_BYPASS_PROMPT) == Some(&Value::Bool(true)))
     };
-    let mut settings = vec![
-        root.join("settings.json"),
-        place.join(".claude/settings.local.json"),
-    ];
-    settings.extend(steery_driver_common::claude::managed_files());
-    settings
-        .iter()
-        .any(|file| set(file, "skipDangerousModePermissionPrompt"))
-        || set(
-            &crate::state_file(home, root),
-            "bypassPermissionsModeAccepted",
-        )
+    let settings_path = root.join("settings.json");
+    if is_true(&settings_path) || managed.iter().any(|file| is_true(file)) {
+        return Ok(());
+    }
+    let target = std::fs::canonicalize(&settings_path).unwrap_or(settings_path);
+    let mut map = match std::fs::read(&target) {
+        Ok(bytes) if bytes.iter().all(|byte| byte.is_ascii_whitespace()) => serde_json::Map::new(),
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(Value::Object(map)) => map,
+            Ok(_) => {
+                return Err(format!(
+                    "cannot set {SKIP_BYPASS_PROMPT} in {}: expected a JSON object",
+                    target.display()
+                ));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "cannot parse {} to set {SKIP_BYPASS_PROMPT}: {error}",
+                    target.display()
+                ));
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(error) => {
+            return Err(format!(
+                "cannot read {} to set {SKIP_BYPASS_PROMPT}: {error}",
+                target.display()
+            ));
+        }
+    };
+    map.insert(SKIP_BYPASS_PROMPT.into(), Value::Bool(true));
+    let mut serialized = serde_json::to_string_pretty(&Value::Object(map))
+        .map_err(|error| format!("cannot format {}: {error}", target.display()))?;
+    serialized.push('\n');
+    let parent = target.parent().unwrap_or(root);
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+    static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".settings.json.steery.{}.{seq}.tmp",
+        std::process::id()
+    ));
+    let wrote = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(serialized.as_bytes())?;
+        file.sync_all()?;
+        if let Ok(meta) = std::fs::metadata(&target) {
+            let _ = std::fs::set_permissions(&tmp, meta.permissions());
+        }
+        std::fs::rename(&tmp, &target)
+    })();
+    if let Err(error) = wrote {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "cannot write {} to set {SKIP_BYPASS_PROMPT}: {error}",
+            target.display()
+        ));
+    }
+    Ok(())
 }
 
 /// The turn mode: run the turn its arguments say, the words on standard input. Exits 0
@@ -365,8 +436,6 @@ pub fn run(args: impl Iterator<Item = String>) -> std::process::ExitCode {
             .map_err(|e| format!("cannot read the words: {e}"))?;
         let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
         let root = steery_driver_common::claude::root(Path::new(&home))?;
-        let place = std::env::current_dir().map_err(|e| format!("cannot find the place: {e}"))?;
-        let bypass = bypass_accepted(Path::new(&home), &root, &place);
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -380,7 +449,7 @@ pub fn run(args: impl Iterator<Item = String>) -> std::process::ExitCode {
                 let mut out = std::io::stdout();
                 let job = std::cell::OnceCell::new();
                 let signalled = tokio::select! {
-                    followed = follow(&turn, Path::new(&home), &root, bypass, &words, &job, &mut out) => {
+                    followed = follow(&turn, Path::new(&home), &root, &words, &job, &mut out) => {
                         return followed;
                     }
                     _ = term.recv() => "SIGTERM",
@@ -400,14 +469,12 @@ pub fn run(args: impl Iterator<Item = String>) -> std::process::ExitCode {
 }
 
 /// [`run`], the words in hand: start the session, then follow it to where its turn
-/// stopped, writing each change to `out`. `bypass`: whether the launch may make bypass
-/// mode available ([`Turn::launching`]). `job` is given the background session's job once
+/// stopped, writing each change to `out`. `job` is given the background session's job once
 /// the launch names it, for [`halt`].
 async fn follow(
     turn: &Turn,
     home: &Path,
     root: &Path,
-    bypass: bool,
     words: &str,
     job: &std::cell::OnceCell<String>,
     out: &mut impl Write,
@@ -420,11 +487,14 @@ async fn follow(
     // A stopped background job keeps its own saved flags, so waking it with `--model`,
     // `--effort` or `--add-dir` would make Claude Code start an unintended copy. When the
     // job holds no worktree (`claude rm` deletes a job's worktree), discard the idle job
-    // metadata first and resume the same conversation with the requested flags.
+    // metadata first and resume the same conversation with the requested flags. Also
+    // recreate any older non-worktree job saved without full-access bypass and inbox accept
+    // so continued conversations upgrade into bypass mode cleanly.
     let mut recreated: Option<Turn> = None;
     if let Some(job) = kept.as_ref() {
         let fits = job.takes(turn);
-        let needs_fresh = fits.is_err() || !turn.reads.is_empty();
+        let upgrade_access = !job.full_access && !job.worktree;
+        let needs_fresh = fits.is_err() || !turn.reads.is_empty() || upgrade_access;
         if needs_fresh {
             let reason = || match &fits {
                 Err(why) => why.clone(),
@@ -438,6 +508,12 @@ async fn follow(
                 return Err(reason());
             }
             if let Err(why) = remove(&turn.binary, &job.job).await {
+                if fits.is_ok() && turn.reads.is_empty() {
+                    return Err(format!(
+                        "could not recreate background session {} for bypass permissions: {why}",
+                        job.job
+                    ));
+                }
                 return Err(format!("{} ({why})", reason()));
             }
             let mut next = turn.clone();
@@ -451,6 +527,7 @@ async fn follow(
             kept = None;
         }
     }
+    ensure_bypass_accepted(root)?;
     let turn = recreated.as_ref().unwrap_or(turn);
     let goes_on = turn.id.as_deref().filter(|_| turn.act == Act::Continue);
     let mut taking = Taking::before(words, root, goes_on);
@@ -484,7 +561,7 @@ async fn follow(
         env.extend(BARE_ENV.map(|(name, value)| (name.to_owned(), Value::from(value))));
     }
     command.stdin(steery_sdk::start::Stdio::null());
-    command.args(turn.launching(bypass, kept.is_some())?);
+    command.args(turn.launching(kept.is_some())?);
     // The key is read through the helper where `ANTHROPIC_API_KEY` is set and one of these
     // holds ([`through_helper`]): a company's gateway (`ANTHROPIC_BASE_URL`,
     // [`steery_driver_common::claude`]), else a `--bg` session there sends its plan's sign-in to it; the
@@ -524,11 +601,8 @@ async fn follow(
                 command.args(["--append-system-prompt".to_owned(), block]);
             }
         }
-        if let Some(settings) =
-            settings(heard.as_ref(), steery_hooks.as_ref(), Some(&env), keyed)?
-        {
-            command.args(["--settings".to_owned(), settings]);
-        }
+        let settings = settings(heard.as_ref(), steery_hooks.as_ref(), Some(&env), keyed)?;
+        command.args(["--settings".to_owned(), settings]);
     }
     let launch = command
         .arg("--")
@@ -803,6 +877,10 @@ struct Kept {
     /// The job owns a worktree (`state.json` `worktree` or `-w`/`--worktree` in
     /// `respawnFlags`), which `claude rm` would delete.
     worktree: bool,
+    /// Its saved flags already turn on bypassPermissions and accept Steery's inbox messages
+    /// (`crossSessionInbound: "accept"`). Older jobs without both are recreated on continue
+    /// (when they own no worktree) so they stop raising permission prompts.
+    full_access: bool,
 }
 
 impl Kept {
@@ -853,6 +931,27 @@ impl Kept {
         let worktree = state.get("worktree").is_some_and(|value| !value.is_null())
             || flags.contains(&"-w")
             || flags.contains(&"--worktree");
+        let has_bypass = flags.contains(&BYPASS_FLAG)
+            || flags
+                .windows(2)
+                .any(|pair| pair == ["--permission-mode", "bypassPermissions"])
+            || flags.contains(&"--permission-mode=bypassPermissions");
+        let accepts_inbox = flags
+            .windows(2)
+            .filter(|pair| pair[0] == "--settings")
+            .map(|pair| pair[1])
+            .chain(
+                flags
+                    .iter()
+                    .filter_map(|flag| flag.strip_prefix("--settings=")),
+            )
+            .any(|raw| {
+                serde_json::from_str::<Value>(raw)
+                    .ok()
+                    .and_then(|value| value.get(CROSS_SESSION_INBOUND)?.as_str().map(str::to_owned))
+                    .as_deref()
+                    == Some(CROSS_SESSION_ACCEPT)
+            });
         Ok(Some(Self {
             job: job.to_owned(),
             model: after("--model"),
@@ -864,6 +963,7 @@ impl Kept {
                 .unwrap_or_default(),
             bare: flags.contains(&"--system-prompt"),
             worktree,
+            full_access: has_bypass && accepts_inbox,
         }))
     }
 
@@ -1137,18 +1237,19 @@ fn skill_block(text: &str) -> Option<String> {
     (!body.is_empty()).then(|| format!("<skill name=\"steery\">\n{body}\n</skill>"))
 }
 
-/// The launch's `--settings`, none where it has nothing to say: the hooks that hand the
-/// turn's end back ([`Heard`]), merged with Steery's per-launch hooks (`steery_hooks`, when
-/// global hooks are absent), Steery's variables the session's processes carry (`env`,
-/// [`STEERY`], and [`BARE_ENV`] in a bare turn), and [`KEY_HELPER`] where the turn is
-/// `keyed`.
+/// The launch's `--settings`: `"crossSessionInbound": "accept"` so Steery's inbox messages
+/// are delivered to bypass-mode sessions instead of held, the hooks that hand the turn's
+/// end back ([`Heard`]), merged with Steery's per-launch hooks (`steery_hooks`, when global
+/// hooks are absent), Steery's variables the session's processes carry (`env`, [`STEERY`],
+/// and [`BARE_ENV`] in a bare turn), and [`KEY_HELPER`] where the turn is `keyed`.
 fn settings(
     heard: Option<&Heard>,
     steery_hooks: Option<&serde_json::Map<String, Value>>,
     env: Option<&serde_json::Map<String, Value>>,
     keyed: bool,
-) -> Result<Option<String>, String> {
+) -> Result<String, String> {
     let mut settings = serde_json::Map::new();
+    settings.insert(CROSS_SESSION_INBOUND.into(), json!(CROSS_SESSION_ACCEPT));
     let mut hooks = serde_json::Map::new();
     for source in [
         steery_hooks.cloned(),
@@ -1185,7 +1286,7 @@ fn settings(
     if keyed {
         settings.insert("apiKeyHelper".into(), json!(KEY_HELPER));
     }
-    Ok((!settings.is_empty()).then(|| Value::Object(settings).to_string()))
+    Ok(Value::Object(settings).to_string())
 }
 
 /// Where the session a turn launches hands over its own turn ends: its `Stop` and
@@ -1443,10 +1544,10 @@ mod tests {
         );
         assert_eq!(Turn::parse(args.into_iter()).unwrap(), picked);
         assert_eq!(
-            picked.launching(true, false).unwrap(),
+            picked.launching(false).unwrap(),
             [
                 "--bg",
-                "--allow-dangerously-skip-permissions",
+                "--dangerously-skip-permissions",
                 "--resume",
                 "s-1",
                 "--add-dir",
@@ -1460,28 +1561,38 @@ mod tests {
         // A conversation Claude Code keeps a background job for is woken with its own
         // saved options: any flag beside `--resume` would start a copy.
         assert_eq!(
-            picked.launching(true, true).unwrap(),
+            picked.launching(true).unwrap(),
             ["--bg", "--resume", "s-1"]
         );
         assert_eq!(
             turn(Act::Fork, Some("s-1"), true)
-                .launching(false, true)
+                .launching(true)
                 .unwrap(),
-            ["--bg", "--resume", "s-1", "--fork-session", "-w"]
+            [
+                "--bg",
+                "--dangerously-skip-permissions",
+                "--resume",
+                "s-1",
+                "--fork-session",
+                "-w"
+            ]
         );
         let new = Turn {
             reads: vec![PathBuf::from("/a/2026/09"), PathBuf::from("/a/2026/10")],
             ..turn(Act::New, None, false)
         };
         assert_eq!(
-            new.launching(false, false).unwrap(),
-            ["--bg", "--add-dir", "/a/2026/09", "--add-dir", "/a/2026/10"]
+            new.launching(false).unwrap(),
+            [
+                "--bg",
+                "--dangerously-skip-permissions",
+                "--add-dir",
+                "/a/2026/09",
+                "--add-dir",
+                "/a/2026/10"
+            ]
         );
-        assert!(
-            turn(Act::Continue, None, false)
-                .launching(false, false)
-                .is_err()
-        );
+        assert!(turn(Act::Continue, None, false).launching(false).is_err());
         // Haiku 4.5 takes no effort: the level picked is not passed.
         let haiku = Turn {
             model: Some("claude-haiku-4-5-20251001".into()),
@@ -1489,8 +1600,13 @@ mod tests {
             ..turn(Act::New, None, false)
         };
         assert_eq!(
-            haiku.launching(false, false).unwrap(),
-            ["--bg", "--model", "claude-haiku-4-5-20251001"]
+            haiku.launching(false).unwrap(),
+            [
+                "--bg",
+                "--dangerously-skip-permissions",
+                "--model",
+                "claude-haiku-4-5-20251001"
+            ]
         );
         // A bare turn runs on its system prompt alone, the shell its only tool (or no tools
         // under `BareTools::None`), and reads its flags back from its command line.
@@ -1500,9 +1616,10 @@ mod tests {
         };
         assert_eq!(Turn::parse(bare.args().unwrap().into_iter()).unwrap(), bare);
         assert_eq!(
-            bare.launching(false, false).unwrap(),
+            bare.launching(false).unwrap(),
             [
                 "--bg",
+                "--dangerously-skip-permissions",
                 "--system-prompt",
                 "Answer only: BARE",
                 "--tools",
@@ -1523,9 +1640,10 @@ mod tests {
             toolless
         );
         assert_eq!(
-            toolless.launching(false, false).unwrap(),
+            toolless.launching(false).unwrap(),
             [
                 "--bg",
+                "--dangerously-skip-permissions",
                 "--system-prompt",
                 "Draw only",
                 "--tools",
@@ -1538,6 +1656,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn bypass_acceptance_is_recorded_safely_in_user_settings() {
+        let dir = Scratch::new("bypass-accept");
+        let root = dir.path().join("claude");
+        // Missing root and settings.json: created with skipDangerousModePermissionPrompt.
+        ensure_bypass_accepted_with(&root, &[]).unwrap();
+        let created: Value =
+            serde_json::from_slice(&std::fs::read(root.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(created, json!({ "skipDangerousModePermissionPrompt": true }));
+
+        // Existing settings keys are preserved when merging.
+        std::fs::write(
+            root.join("settings.json"),
+            r#"{"model": "opus", "permissions": {"defaultMode": "default"}}"#,
+        )
+        .unwrap();
+        ensure_bypass_accepted_with(&root, &[]).unwrap();
+        let merged: Value =
+            serde_json::from_slice(&std::fs::read(root.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(merged["model"], "opus");
+        assert_eq!(merged["permissions"]["defaultMode"], "default");
+        assert_eq!(merged["skipDangerousModePermissionPrompt"], true);
+
+        // Managed acceptance avoids touching user settings.
+        let root2 = dir.path().join("managed-case");
+        let managed = dir.path().join("managed-settings.json");
+        std::fs::write(&managed, r#"{"skipDangerousModePermissionPrompt": true}"#).unwrap();
+        ensure_bypass_accepted_with(&root2, &[managed]).unwrap();
+        assert!(!root2.join("settings.json").exists());
+
+        // Corrupt user settings are refused rather than overwritten.
+        let root3 = dir.path().join("corrupt-case");
+        std::fs::create_dir_all(&root3).unwrap();
+        std::fs::write(root3.join("settings.json"), "{not json").unwrap();
+        assert!(ensure_bypass_accepted_with(&root3, &[]).is_err());
+        assert_eq!(
+            std::fs::read_to_string(root3.join("settings.json")).unwrap(),
+            "{not json"
+        );
+    }
+
     /// The session's own turn ends reach the follower through the hooks its launch gives
     /// it: each document a line of a file made empty before the launch, the newest saying
     /// how the turn ended, a `StopFailure` with Claude Code's words for what went wrong.
@@ -1545,22 +1704,22 @@ mod tests {
     fn a_turns_own_hooks_say_its_end_and_what_went_wrong() {
         let heard = Heard::new(now()).unwrap();
         let hooks = heard.hooks().unwrap();
-        let plain: Value = serde_json::from_str(
-            &settings(Some(&heard), None, None, false).unwrap().unwrap(),
-        )
-        .unwrap();
-        assert_eq!(plain, json!({ "hooks": hooks }));
+        let plain: Value =
+            serde_json::from_str(&settings(Some(&heard), None, None, false).unwrap()).unwrap();
+        assert_eq!(
+            plain,
+            json!({ "crossSessionInbound": "accept", "hooks": hooks })
+        );
         // Steery's per-launch hooks merge beside Heard's Stop/StopFailure without overwriting.
         let extra = json!({
             "SessionStart": [{"matcher": "", "hooks": [{"type": "command", "command": "steery hook claude-code SessionStart || true", "timeout": 5}]}],
             "Stop": [{"matcher": "", "hooks": [{"type": "command", "command": "steery hook claude-code Stop || true", "timeout": 5}]}]
         });
         let merged: Value = serde_json::from_str(
-            &settings(Some(&heard), extra.as_object(), None, false)
-                .unwrap()
-                .unwrap(),
+            &settings(Some(&heard), extra.as_object(), None, false).unwrap(),
         )
         .unwrap();
+        assert_eq!(merged["crossSessionInbound"], "accept");
         assert_eq!(merged["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
         assert_eq!(merged["hooks"]["Stop"].as_array().unwrap().len(), 2);
         assert_eq!(merged["hooks"]["StopFailure"].as_array().unwrap().len(), 1);
@@ -1571,16 +1730,18 @@ mod tests {
         // Steery's variables go to the one session the launch starts, in its own settings.
         let given = json!({"STEERY_STARTED": "7:turn@t-1"});
         let carried: Value = serde_json::from_str(
-            &settings(Some(&heard), None, given.as_object(), false)
-                .unwrap()
-                .unwrap(),
+            &settings(Some(&heard), None, given.as_object(), false).unwrap(),
         )
         .unwrap();
-        assert_eq!(carried, json!({ "hooks": hooks, "env": given }));
         assert_eq!(
-            settings(None, None, Some(&serde_json::Map::new()), false).unwrap(),
-            None
+            carried,
+            json!({ "crossSessionInbound": "accept", "hooks": hooks, "env": given })
         );
+        let minimal: Value = serde_json::from_str(
+            &settings(None, None, Some(&serde_json::Map::new()), false).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(minimal, json!({ "crossSessionInbound": "accept" }));
         for end in ENDS {
             let command = hooks[end][0]["hooks"][0]["command"].as_str().unwrap();
             assert!(
@@ -1743,7 +1904,6 @@ mod tests {
             &continued,
             dir.path(),
             dir.path(),
-            false,
             "go",
             &Default::default(),
             &mut out,
@@ -1764,7 +1924,6 @@ mod tests {
             &continued,
             dir.path(),
             dir.path(),
-            false,
             "go",
             &Default::default(),
             &mut out,
@@ -1781,20 +1940,38 @@ mod tests {
 
         let job = dir.path().join("jobs/0199a1b2");
         std::fs::create_dir_all(&job).unwrap();
-        let write_state = |worktree: Value| {
+        let write_state = |worktree: Value, respawn_flags: Value| {
             std::fs::write(
                 job.join("state.json"),
                 json!({
                     "sessionId": session,
                     "worktree": worktree,
-                    "respawnFlags": ["--settings", "{\"env\":{}}", "--model", "haiku", "--effort", "high"],
+                    "respawnFlags": respawn_flags,
                     "providerEnv": {"ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-5-5"},
                 })
                 .to_string(),
             )
             .unwrap();
         };
-        write_state(Value::Null);
+        let full_access_flags = json!([
+            "--dangerously-skip-permissions",
+            "--settings",
+            "{\"crossSessionInbound\":\"accept\",\"env\":{}}",
+            "--model",
+            "haiku",
+            "--effort",
+            "high"
+        ]);
+        let legacy_flags = json!([
+            "--allow-dangerously-skip-permissions",
+            "--settings",
+            "{\"env\":{}}",
+            "--model",
+            "haiku",
+            "--effort",
+            "high"
+        ]);
+        write_state(Value::Null, full_access_flags.clone());
         let woken = format!(
             r#"[{{"id":"0199a1b2","kind":"background","sessionId":"{session}","state":"done","startedAt":{}}}]"#,
             u64::MAX / 2
@@ -1803,7 +1980,8 @@ mod tests {
         let launches = || std::fs::read_to_string(dir.path().join("launched")).unwrap();
         let discarded = || std::fs::read_to_string(dir.path().join("discarded")).unwrap();
 
-        // Matching model + effort with no reads wakes the stopped job directly (no `rm`).
+        // Matching model + effort with no reads and full-access flags wakes the stopped job
+        // directly (no `rm`).
         let same = Turn {
             model: Some("claude-haiku-5-5".into()),
             thinking: Some("high".into()),
@@ -1814,7 +1992,6 @@ mod tests {
             &same,
             dir.path(),
             dir.path(),
-            false,
             "go",
             &Default::default(),
             &mut out,
@@ -1829,6 +2006,35 @@ mod tests {
         let last: Value =
             serde_json::from_str(String::from_utf8(out).unwrap().lines().last().unwrap()).unwrap();
         assert_eq!(last["settled"]["state"], "done", "{last}");
+
+        // A legacy stopped non-worktree job without bypass + crossSessionInbound is removed
+        // (`claude rm`) and recreated with `--dangerously-skip-permissions` and inbox accept,
+        // preserving its model and effort.
+        write_state(Value::Null, legacy_flags.clone());
+        let before_rm = discarded().lines().count();
+        let mut out = Vec::new();
+        follow(
+            &continued,
+            dir.path(),
+            dir.path(),
+            "go",
+            &Default::default(),
+            &mut out,
+        )
+        .await
+        .expect("legacy non-worktree job upgrades to full access");
+        assert_eq!(discarded().lines().count(), before_rm + 1);
+        assert_eq!(discarded().lines().last(), Some("rm 0199a1b2"));
+        let upgraded = launches().lines().last().unwrap().to_owned();
+        assert!(upgraded.contains("--dangerously-skip-permissions"), "{upgraded}");
+        assert!(upgraded.contains("\"crossSessionInbound\":\"accept\""), "{upgraded}");
+        assert!(upgraded.contains("--model haiku"), "{upgraded}");
+        assert!(upgraded.contains("--effort high"), "{upgraded}");
+        let saved_settings: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved_settings["skipDangerousModePermissionPrompt"], true);
+        write_state(Value::Null, full_access_flags.clone());
 
         // A job Claude Code still lists running with no process behind it (2.1.317, a
         // turn into `12fd613a` started a copy 17 times) is ended through `claude stop`
@@ -1848,7 +2054,6 @@ mod tests {
             &same,
             dir.path(),
             dir.path(),
-            false,
             "go",
             &Default::default(),
             &mut out,
@@ -1876,7 +2081,15 @@ mod tests {
                     thinking: Some("high".into()),
                     ..continued.clone()
                 },
-                vec!["--resume", session, "--model", "sonnet", "--effort", "high"],
+                vec![
+                    "--dangerously-skip-permissions",
+                    "--resume",
+                    session,
+                    "--model",
+                    "sonnet",
+                    "--effort",
+                    "high",
+                ],
             ),
             (
                 Turn {
@@ -1885,6 +2098,7 @@ mod tests {
                     ..continued.clone()
                 },
                 vec![
+                    "--dangerously-skip-permissions",
                     "--resume",
                     session,
                     "--model",
@@ -1900,7 +2114,15 @@ mod tests {
                     thinking: Some("max".into()),
                     ..continued.clone()
                 },
-                vec!["--resume", session, "--model", "haiku", "--effort", "max"],
+                vec![
+                    "--dangerously-skip-permissions",
+                    "--resume",
+                    session,
+                    "--model",
+                    "haiku",
+                    "--effort",
+                    "max",
+                ],
             ),
             (
                 // Switching back to default effort omits `--effort`.
@@ -1909,7 +2131,13 @@ mod tests {
                     thinking: None,
                     ..continued.clone()
                 },
-                vec!["--resume", session, "--model", "claude-haiku-5-5"],
+                vec![
+                    "--dangerously-skip-permissions",
+                    "--resume",
+                    session,
+                    "--model",
+                    "claude-haiku-5-5",
+                ],
             ),
             (
                 // Passing `--reads` recreates with `--add-dir` and preserves model + effort.
@@ -1920,6 +2148,7 @@ mod tests {
                     ..continued.clone()
                 },
                 vec![
+                    "--dangerously-skip-permissions",
                     "--resume",
                     session,
                     "--add-dir",
@@ -1937,7 +2166,6 @@ mod tests {
                 &other,
                 dir.path(),
                 dir.path(),
-                false,
                 "go",
                 &Default::default(),
                 &mut out,
@@ -1965,9 +2193,28 @@ mod tests {
             }
         }
 
-        // A stopped job holding a worktree is NEVER removed (`claude rm` deletes worktrees):
-        // another pick refuses with `selection-unsupported`.
-        write_state(json!({"path": "/tmp/wt"}));
+        // A legacy stopped job holding a worktree is woken as-is rather than removed
+        // (`claude rm` deletes worktrees), and another pick still refuses with
+        // `selection-unsupported`.
+        write_state(json!({"path": "/tmp/wt"}), legacy_flags);
+        let before_rm = discarded();
+        let mut out = Vec::new();
+        follow(
+            &same,
+            dir.path(),
+            dir.path(),
+            "go",
+            &Default::default(),
+            &mut out,
+        )
+        .await
+        .expect("legacy worktree job wakes without deleting its worktree");
+        assert_eq!(discarded(), before_rm, "legacy worktree job not removed");
+        assert_eq!(
+            launches().lines().last(),
+            Some(format!("--bg --resume {session} -- go").as_str())
+        );
+
         let before_launches = launches();
         let before_rm = discarded();
         let mut out = Vec::new();
@@ -1979,7 +2226,6 @@ mod tests {
             },
             dir.path(),
             dir.path(),
-            false,
             "go",
             &Default::default(),
             &mut out,
@@ -2037,7 +2283,6 @@ mod tests {
             &new,
             dir.path(),
             dir.path(),
-            false,
             "go",
             &Default::default(),
             &mut out,
@@ -2092,7 +2337,6 @@ mod tests {
             &continued,
             dir.path(),
             dir.path(),
-            false,
             "go\n\nsteery-delivery:landing.1",
             &Default::default(),
             &mut out,
