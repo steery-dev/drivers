@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use steery_driver_common::program::{executable, on_path};
+use steery_driver_common::program::newest;
 use steery_sdk::Error;
 
 /// The variable that moves the canvas's folder.
@@ -83,8 +83,8 @@ pub fn holder(root: &Path, id: &str) -> PathBuf {
     sessions(root).join(format!("{id}.{PID}"))
 }
 
-/// Claude Code, through which the canvas runs on a Claude plan: the first `claude` on
-/// `PATH`, else the one its own installer puts in `~/.local/bin`.
+/// Claude Code, through which the canvas runs on a Claude plan: the newest `claude` on
+/// `PATH` or in `~/.local/bin`, where its own installer puts it.
 pub fn claude(home: &Path) -> Option<PathBuf> {
-    on_path("claude").or_else(|| executable(home.join(".local/bin/claude")))
+    newest("claude", Some(&home.join(".local/bin")))
 }

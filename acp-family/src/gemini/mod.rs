@@ -64,9 +64,9 @@ pub(crate) fn root(home: &Path) -> PathBuf {
         .join(".gemini")
 }
 
-/// The `gemini` that Steery runs: the first on `PATH`.
+/// The `gemini` that Steery runs: the newest copy on `PATH`.
 pub(crate) fn binary() -> Option<PathBuf> {
-    steery_driver_common::program::on_path("gemini")
+    steery_driver_common::program::newest("gemini", None)
 }
 
 impl Driver {

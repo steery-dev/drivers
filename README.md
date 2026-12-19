@@ -111,11 +111,13 @@ Every driver crate is an **independent Cargo workspace** with its own `Cargo.loc
 
 ## Harness Discovery & Installation
 
-Each driver locates its harness executable in order:
-1. First matching executable on `PATH`.
-2. The vendor's default installer directory (covering shells that haven't reloaded their profile).
+Each driver runs the newest copy of its harness executable. It looks for copies:
+1. In each folder on `PATH`, in order.
+2. In the vendor's default installer directory (covering shells that haven't reloaded their profile).
 
-If a harness is missing, `setup/plan` returns its official `install` command for user confirmation — or a single-line `refused` reason if prerequisites are missing. If multiple binaries exist across `PATH` and the installer folder, `setup/plan` emits a note naming the active binary and the ignored copies.
+It asks each copy for `--version` and runs the highest release; a tie goes to the copy found first, and a copy that names no release ranks last. A lone copy is never asked. A copy is asked again only after its file changes, so an update of any copy takes effect at the next lookup.
+
+If a harness is missing, `setup/plan` returns its official `install` command for user confirmation — or a single-line `refused` reason if prerequisites are missing. If copies exist in more than one place, `setup/plan` emits a note naming the copy it runs and the others.
 
 | Driver | Fallback Directory | Official Install Command | Prerequisites |
 |---|---|---|---|

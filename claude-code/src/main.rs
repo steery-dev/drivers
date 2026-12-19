@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
-use steery_driver_common::program::{executable, on_path};
+use steery_driver_common::program::newest;
 use steery_sdk::wire::{self, harness};
 use steery_sdk::{Error, Notifier, Program, method, result};
 
@@ -576,12 +576,15 @@ fn info(protocol: u32) -> wire::HarnessInfo {
     }
 }
 
-/// Claude Code's executable: the first `claude` on `PATH`, else the one its own installer
-/// writes, `~/.local/bin/claude`, which a shell that has not read its profile since may
-/// not have on `PATH`.
+/// The folder Claude Code's own installer writes `claude` to, `~/.local/bin`, which a shell
+/// that has not read its profile since may not have on `PATH`.
+fn installer_folder() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/bin"))
+}
+
+/// Claude Code's executable: the newest copy on `PATH` or in its installer's folder.
 pub(crate) fn binary() -> Option<PathBuf> {
-    on_path("claude")
-        .or_else(|| executable(PathBuf::from(std::env::var_os("HOME")?).join(".local/bin/claude")))
+    newest("claude", installer_folder().as_deref())
 }
 
 /// The file Claude Code keeps its state and its user- and local-scope MCP servers in:
@@ -598,8 +601,7 @@ pub(crate) fn state_file(home: &Path, root: &Path) -> PathBuf {
 /// A line for a person where `claude` is installed in more than one place here: which one
 /// Steery runs and which it does not.
 pub(crate) fn others_note(used: &Path) -> Option<String> {
-    let installer = PathBuf::from(std::env::var_os("HOME")?).join(".local/bin");
-    steery_driver_common::program::others_note("claude", "claude", Some(&installer), used)
+    steery_driver_common::program::others_note("claude", "claude", installer_folder().as_deref(), used)
 }
 
 /// Claude Code's own installer, where `bash` and `curl` are here: its native build into
