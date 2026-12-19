@@ -381,24 +381,19 @@ fn open_browser(url: &str) {
         return;
     }
     #[cfg(target_os = "macos")]
-    {
-        let _ = crate::program::helper(Path::new("/usr/bin/open"))
+    let opener = Some(Path::new("/usr/bin/open").to_path_buf());
+    #[cfg(target_os = "linux")]
+    let opener = crate::program::on_path("xdg-open");
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(opener) = opener {
+        // The launcher must outlive the handle we drop while we wait for the callback.
+        let _ = crate::program::helper(&opener)
             .arg(url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .kill_on_drop(false)
             .spawn_async();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(opener) = crate::program::on_path("xdg-open") {
-            let _ = crate::program::helper(&opener)
-                .arg(url)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn_async();
-        }
     }
 }
 
