@@ -1133,7 +1133,7 @@ fn read_from(
                 held,
             ))
         })
-        .map_err(|why| steery_driver_common::outcome::unclassified(why))
+        .map_err(steery_driver_common::outcome::unclassified)
 }
 
 /// Whether the transcript stamped `stamp` stood still for [`events::SETTLE`].
