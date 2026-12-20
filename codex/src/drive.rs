@@ -131,6 +131,9 @@ impl Drive {
         if let Some(turn) = queued {
             return Some(Owned::Queue(turn));
         }
+        if home != self.store.root() {
+            return None;
+        }
         let router = self.followers.router()?.to_owned();
         let window = match self.followers.execution(thread) {
             Some(execution) => Some(execution),
@@ -267,12 +270,13 @@ impl Drive {
                 return Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "Codex has no hand-over"));
             }
         };
+        let mut rollout = None;
         if start.act != Act::New {
             let id = start.external_id.as_deref().ok_or_else(|| {
                 Error::invalid(format!("a {act} must name the conversation it acts on"))
             })?;
             uuid(id)?;
-            self.store.current(id)?;
+            rollout = Some(self.store.current(id)?);
             // Codex resumes a thread in the folder it opened in, whatever folder the turn
             // runs from: where that folder is gone, every command of the turn fails to
             // start ("No such file or directory"), and Codex finishes the turn anyway.
@@ -332,6 +336,7 @@ impl Drive {
         let asked = crate::turn::Asked {
             codex,
             act: act.to_owned(),
+            rollout,
             id: (start.act != Act::New)
                 .then(|| start.external_id.clone())
                 .flatten(),
@@ -1525,6 +1530,15 @@ fn taken(tools: ReaderTools, known: &[String]) -> impl Iterator<Item = &'static 
         .filter(|feature| known.iter().any(|known| known == feature))
 }
 
+pub(crate) fn server_name(name: &str) -> Result<(), Error> {
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
+        return Err(steery_driver_common::outcome::unclassified(format!(
+            "the driver cannot isolate Codex's MCP server {name:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// The MCP servers the read would reach from `cwd` with the features `off` taken away, as
 /// `codex mcp list --json` names them: each is turned off for the read, since
 /// `-c mcp_servers={}` merges into them rather than replacing them (Codex 0.163). Listed
@@ -1539,13 +1553,7 @@ async fn servers(codex: &Path, cwd: &Path, off: &[&str]) -> Result<Vec<String>, 
             .get("name")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
-            return Err(steery_driver_common::outcome::unclassified(format!("the driver cannot disable Codex's MCP server {name:?} for one read")));
-        }
+        server_name(name)?;
         names.push(name.to_owned());
     }
     Ok(names)

@@ -150,6 +150,18 @@ pub async fn plan(
     })
 }
 
+pub(crate) fn mcp_entry(url: &str, headers: serde_json::Value, timeout: Option<u64>) -> serde_json::Value {
+    let mut entry = json!({
+        "url": url,
+        "default_tools_approval_mode": "approve",
+        "http_headers": headers,
+    });
+    if let Some(timeout) = timeout {
+        entry["tool_timeout_sec"] = json!(timeout);
+    }
+    entry
+}
+
 /// The entries planned without running Codex: Steery's per-launch MCP file, the sandbox
 /// rule, hooks, and — only when `should_track_external` is true — global `mcp_servers.steery`
 /// in `config.toml` and `skills/steery/SKILL.md`.
@@ -162,12 +174,9 @@ fn static_entries(root: &Path, steery_config: &Path, setup: &Setup, protocol: u3
     // A Codex table is a URL and has nowhere to put a transport. Its one MCP client
     // serves every thread, so the header names the harness alone and each call's
     // `_meta` the conversation (`identity.call_meta`).
-    let mcp_value = json!({
-        "url": setup.mcp_url,
-        "tool_timeout_sec": setup.timeout,
-        "default_tools_approval_mode": "approve",
-        "http_headers": {"Steery-Harness": "codex"},
-    });
+    let mcp_value = mcp_entry(
+        &setup.mcp_url, json!({"Steery-Harness": "codex"}), Some(u64::from(setup.timeout)),
+    );
     let mut entries = vec![
         Entry {
             path: mcp_file(steery_config),

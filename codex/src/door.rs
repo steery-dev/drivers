@@ -683,15 +683,7 @@ pub async fn keep(asked: Asked) -> Result<(), String> {
         None => None,
     };
     let (method, params) = opening(&asked.act, asked.id.as_deref(), &cwd, sandbox, bare, None)?;
-    let opened = server
-        .call(method, params)
-        .await
-        .map_err(|e| e.to_string())?;
-    let thread = opened
-        .pointer("/thread/id")
-        .and_then(Value::as_str)
-        .ok_or("codex app-server named no thread")?
-        .to_owned();
+    let thread = asked.open_thread(&mut server, method, params).await?;
     let began = now_ms();
     let (out, outgoing) = mpsc::unbounded_channel();
     let (state, watched) = watch::channel(LiveState::default());
@@ -1148,6 +1140,7 @@ for line in sys.stdin:
             inbox: None,
             door: Some(url),
             steery_config: None,
+            rollout: None,
         };
         let _ = keep(asked).await;
         server.await.unwrap();

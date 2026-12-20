@@ -2,8 +2,7 @@
 //! input, an app server of Codex's own (`codex app-server`) spoken to — `thread/start`,
 //! `thread/resume` or `thread/fork`, then `turn/start` with the words — every message it
 //! sends written verbatim to standard output, and out once `turn/completed` says the
-//! turn's last turn ended. What runs is the conversation the Codex app would have run: the
-//! person's configuration, MCP servers, hooks and skills; it is in the app's sidebar. A
+//! turn's last turn ended. Each workspace owns its background history. A
 //! bare turn keeps only the hooks, the shell and its own system prompt ([`opening`]).
 //!
 //! While the turn runs, more words told on its inbox (a unix socket in the turn's folder)
@@ -35,6 +34,7 @@ pub struct Asked {
     pub codex: PathBuf,
     pub act: String,
     pub id: Option<String>,
+    pub rollout: Option<PathBuf>,
     pub worktree: bool,
     pub model: Option<String>,
     pub thinking: Option<String>,
@@ -55,6 +55,10 @@ impl Asked {
             self.act.clone(),
         ];
         args.extend(self.id.clone());
+        if let Some(path) = &self.rollout {
+            args.push("--rollout".into());
+            args.push(path.to_string_lossy().into_owned());
+        }
         if self.worktree {
             args.push("--worktree".into());
         }
@@ -94,6 +98,7 @@ impl Asked {
             let mut value = |flag: &str| args.next().ok_or(format!("{flag} needs a value"));
             match arg.as_str() {
                 "--codex" => asked.codex = PathBuf::from(value("--codex")?),
+                "--rollout" => asked.rollout = Some(PathBuf::from(value("--rollout")?)),
                 "--worktree" => asked.worktree = true,
                 "--model" => asked.model = Some(value("--model")?),
                 "--thinking" => asked.thinking = Some(value("--thinking")?),
@@ -119,6 +124,52 @@ impl Asked {
         }
         Ok(asked)
     }
+    // Resolve the native file before a turn switches accounts. Codex may otherwise resolve
+    // the id against a different index. Never send input before the server confirms the id.
+    pub(crate) async fn open_thread(
+        &self,
+        server: &mut AppServer,
+        method: &str,
+        mut params: Value,
+    ) -> Result<String, String> {
+        if let Some(path) = &self.rollout {
+            if self.act == "new" || !path.is_absolute() {
+                return Err("invalid Codex history path".into());
+            }
+            let path = path.canonicalize().map_err(|e| e.to_string())?;
+            if let Some(config) = &self.steery_config {
+                let base = config.join("session-state");
+                if base.exists() && path.starts_with(base.canonicalize().map_err(|e| e.to_string())?) {
+                    let sessions = std::env::var_os("CODEX_HOME")
+                        .map(PathBuf::from)
+                        .ok_or("a workspace thread needs its turn home")?
+                        .join("sessions")
+                        .canonicalize()
+                        .map_err(|e| e.to_string())?;
+                    if !path.starts_with(sessions) {
+                        return Err("Codex history belongs to another workspace".into());
+                    }
+                }
+            }
+            params["path"] = json!(path);
+        }
+        let opened = server.call(method, params).await.map_err(|e| e.to_string())?;
+        let thread = opened.pointer("/thread/id").and_then(Value::as_str)
+            .filter(|id| !id.is_empty()).ok_or("Codex did not name the thread")?;
+        if let Some(source) = self.id.as_deref() {
+            let parent = opened.pointer("/thread/forkedFromId").and_then(Value::as_str);
+            let valid = match self.act.as_str() {
+                "continue" => thread == source,
+                "fork" => thread != source && parent == Some(source),
+                _ => false,
+            };
+            if !valid {
+                return Err("Codex returned an unexpected thread".into());
+            }
+        }
+        Ok(thread.to_owned())
+    }
+
     pub(crate) fn bare_system(&self) -> Result<Option<String>, String> {
         if let Some(file) = &self.bare_file {
             return std::fs::read_to_string(file)
@@ -152,7 +203,7 @@ pub async fn run(asked: Asked) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     let bare_system = asked.bare_system()?;
-    let (mut sandbox, has_global_mcp) = config_state(&mut server, place, bare_system.is_some()).await;
+    let (mut sandbox, servers) = config_state(&mut server, place, bare_system.is_some()).await?;
     if bare_system.is_some() && asked.bare_tools == BareTools::None {
         sandbox = Some("read-only");
     }
@@ -165,8 +216,8 @@ pub async fn run(asked: Asked) -> Result<(), String> {
         )),
         None => None,
     };
-    let extra_config = match (bare.is_none() && !has_global_mcp, asked.steery_config.as_deref()) {
-        (true, Some(config)) => load_steery_mcp(config),
+    let extra_config = match (bare.is_none(), asked.steery_config.as_deref()) {
+        (true, Some(config)) => Some(steery_mcp(config, servers)?),
         _ => None,
     };
     let (method, params) = opening(
@@ -177,15 +228,7 @@ pub async fn run(asked: Asked) -> Result<(), String> {
         bare,
         extra_config,
     )?;
-    let opened = server
-        .call(method, params)
-        .await
-        .map_err(|e| e.to_string())?;
-    let thread = opened
-        .pointer("/thread/id")
-        .and_then(Value::as_str)
-        .ok_or("the app server named no thread")?
-        .to_owned();
+    let thread = asked.open_thread(&mut server, method, params).await?;
     let mut current = start(
         &mut server,
         &thread,
@@ -306,8 +349,8 @@ fn ends(message: &Value, thread: &str, turn: &str) -> bool {
 /// The request that opens the thread for an act, in `place`, in the `sandbox` named, and
 /// for a bare turn on its system prompt alone (`baseInstructions`, which replaces Codex's
 /// own) and its configuration ([`crate::drive::bare_config`]): the same for a start, a
-/// fork and a resume. For a non-bare turn when global `mcp_servers.steery` is absent,
-/// `extra_config` injects Steery's MCP server per-thread.
+/// fork and a resume. For a managed turn,
+/// `extra_config` binds Steery's MCP server to this thread.
 pub(crate) fn opening(
     act: &str,
     id: Option<&str>,
@@ -342,15 +385,37 @@ pub(crate) fn opening(
     Ok((method, params))
 }
 
-/// Read `<config>/codex/mcp.json` and flatten it into Codex dotted override keys under
-/// `mcp_servers.steery.*` for `thread/start`, `thread/resume`, and `thread/fork`.
-fn load_steery_mcp(config: &Path) -> Option<Value> {
-    let raw: Value = serde_json::from_slice(&std::fs::read(crate::setup::mcp_file(config)).ok()?)
-        .ok()?;
-    let object = raw.as_object()?;
+/// Bind the runtime's current loopback endpoint to the turn, independent of global Codex settings.
+fn steery_mcp(config: &Path, servers: Vec<String>) -> Result<Value, String> {
     let mut flat = serde_json::Map::new();
-    flatten_dotted("mcp_servers.steery", object, &mut flat);
-    (!flat.is_empty()).then_some(Value::Object(flat))
+    let mut entry = if let Some(file) = std::env::var_os("STEERY_ISOLATED_MCP_CONFIG") {
+        let bytes = std::fs::read(file).map_err(|e| format!("cannot read session MCP settings: {e}"))?;
+        let scoped: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let server = scoped.pointer("/mcpServers/steery").ok_or("missing Steery session endpoint")?;
+        let url = server["url"].as_str().ok_or("missing Steery session address")?;
+        if url.split('?').next().and_then(|base| base.strip_prefix("http://127.0.0.1:"))
+            .and_then(|s| s.strip_suffix("/mcp")).and_then(|port| port.parse::<u16>().ok())
+            .is_none_or(|port| port == 0) {
+            return Err("invalid Steery runtime address".into());
+        }
+        let headers = server["headers"].as_object().ok_or("missing session headers")?;
+        if headers.keys().any(|key| !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) {
+            return Err("invalid session header".into());
+        }
+        for name in servers.into_iter().filter(|name| name != "steery") {
+            crate::drive::server_name(&name).map_err(|error| error.to_string())?;
+            flat.insert(format!("mcp_servers.{name}.enabled"), Value::Bool(false));
+        }
+        crate::setup::mcp_entry(url, json!(headers), server["timeout"].as_u64())
+    } else {
+        let descriptor = std::fs::read(crate::setup::mcp_file(config))
+            .map_err(|e| format!("cannot read Codex MCP settings: {e}"))?;
+        serde_json::from_slice(&descriptor).map_err(|e| format!("invalid Codex MCP settings: {e}"))?
+    };
+    let entry = entry.as_object_mut().ok_or("invalid Steery MCP descriptor")?;
+    entry.insert("enabled".to_owned(), Value::Bool(true));
+    flatten_dotted("mcp_servers.steery", entry, &mut flat);
+    Ok(Value::Object(flat))
 }
 
 fn flatten_dotted(
@@ -369,35 +434,26 @@ fn flatten_dotted(
     }
 }
 
-/// The sandbox a turn asks for and whether Codex's config already defines
-/// `mcp_servers.steery`: none where the person's configuration, as Codex reads it
-/// for `place`, names one, else `workspace-write`, the sandbox Codex gives a project its
-/// person trusts and the Codex app gives each thread it starts. Without it Codex runs a
-/// folder nobody trusted in its `read-only` sandbox, and the turn writes nothing (2026-11-08:
-/// asked to write a file, a Steery turn wrote nothing in 3 of 3 tries). A `bare` turn
-/// needs the network for `steery`, which only `workspace-write` (with its network on) and
-/// `danger-full-access` give: it takes `workspace-write` over any other the person named.
+/// Read policy and MCP names together. A failed read cannot establish isolation.
 async fn config_state(
     server: &mut AppServer,
     place: &Path,
     bare: bool,
-) -> (Option<&'static str>, bool) {
-    let Ok(read) = server
+) -> Result<(Option<&'static str>, Vec<String>), String> {
+    let read = server
         .call(
             "config/read",
             json!({"cwd": place.to_string_lossy(), "includeLayers": false}),
         )
-        .await
-    else {
-        return (None, false);
-    };
-    let has_mcp = read.pointer("/config/mcp_servers/steery").is_some();
+        .await.map_err(|e| e.to_string())?;
+    let servers = read.pointer("/config/mcp_servers").and_then(Value::as_object)
+        .map(|servers| servers.keys().cloned().collect()).unwrap_or_default();
     let sandbox = match read.pointer("/config/sandbox_mode").and_then(Value::as_str) {
         None => Some("workspace-write"),
         Some("danger-full-access") => None,
         Some(_) => bare.then_some("workspace-write"),
     };
-    (sandbox, has_mcp)
+    Ok((sandbox, servers))
 }
 
 /// A new worktree of the repository `cwd` is in, where Codex makes its own, and the folder
@@ -519,6 +575,7 @@ mod tests {
             bare_tools: BareTools::None,
             door: Some("ws://127.0.0.1:7777/door".into()),
             steery_config: Some("/home/a/.config/steery".into()),
+            rollout: Some("/history/thread.jsonl".into()),
         };
         assert_eq!(Asked::parse(asked.args().into_iter()).unwrap(), asked);
         assert!(Asked::parse(["new".to_owned()].into_iter()).is_err());
