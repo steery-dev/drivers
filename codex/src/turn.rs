@@ -153,7 +153,13 @@ impl Asked {
             }
             params["path"] = json!(path);
         }
+        let managed = params.get("permissions").and_then(Value::as_str) == Some(CLI_PROFILE);
         let opened = server.call(method, params).await.map_err(|e| e.to_string())?;
+        if managed && (opened.pointer("/activePermissionProfile/id").and_then(Value::as_str) != Some(CLI_PROFILE)
+            || opened.pointer("/sandbox/type").and_then(Value::as_str) != Some("workspaceWrite"))
+        {
+            return Err("Codex did not apply Steery's private CLI permissions".into());
+        }
         let thread = opened.pointer("/thread/id").and_then(Value::as_str)
             .filter(|id| !id.is_empty()).ok_or("Codex did not name the thread")?;
         if let Some(source) = self.id.as_deref() {
@@ -168,6 +174,15 @@ impl Asked {
             }
         }
         Ok(thread.to_owned())
+    }
+
+    pub(crate) fn command(&self) -> Command {
+        let mut command = Command::new(&self.codex);
+        for feature in ["apps", "plugins", "remote_plugin", "skill_mcp_dependency_install"] {
+            command.arg("--disable").arg(feature);
+        }
+        command.stderr(Stdio::null());
+        command
     }
 
     pub(crate) fn bare_system(&self) -> Result<Option<String>, String> {
@@ -197,16 +212,25 @@ pub async fn run(asked: Asked) -> Result<(), String> {
         false => None,
     };
     let place = place.as_deref().unwrap_or(&cwd);
-    let mut command = Command::new(&asked.codex);
-    command.stderr(Stdio::null());
+    let bare_system = asked.bare_system()?;
+    let socket = asked.steery_config.as_deref()
+        .filter(|_| bare_system.is_none())
+        .and_then(cli_socket);
+    let mut command = asked.command();
+    if socket.is_some() {
+        command.arg("--enable").arg("network_proxy");
+    }
     let mut server = AppServer::open(command, true)
         .await
         .map_err(|e| e.to_string())?;
-    let bare_system = asked.bare_system()?;
-    let (mut sandbox, servers) = config_state(&mut server, place, bare_system.is_some()).await?;
-    if bare_system.is_some() && asked.bare_tools == BareTools::None {
-        sandbox = Some("read-only");
-    }
+    let config = config_state(&mut server, place).await?;
+    let sandbox = if bare_system.is_some() && asked.bare_tools == BareTools::None {
+        Some("read-only")
+    } else if config["sandbox_mode"].is_null() && config["default_permissions"].is_null() {
+        Some("workspace-write")
+    } else {
+        None
+    };
     let bare = match &bare_system {
         Some(system) => Some((
             system.as_str(),
@@ -216,11 +240,13 @@ pub async fn run(asked: Asked) -> Result<(), String> {
         )),
         None => None,
     };
+    let servers = config.get("mcp_servers").and_then(Value::as_object)
+        .map(|servers| servers.keys().cloned().collect()).unwrap_or_default();
     let extra_config = match (bare.is_none(), asked.steery_config.as_deref()) {
         (true, Some(config)) => Some(steery_mcp(config, servers)?),
         _ => None,
     };
-    let (method, params) = opening(
+    let (method, mut params) = opening(
         &asked.act,
         asked.id.as_deref(),
         place,
@@ -228,6 +254,14 @@ pub async fn run(asked: Asked) -> Result<(), String> {
         bare,
         extra_config,
     )?;
+    if let Some(socket) = socket
+        && sandbox == Some("workspace-write")
+        && config["sandbox_workspace_write"].is_null()
+        && config["permissions"].is_null()
+        && config.pointer("/features/network_proxy") == Some(&Value::Bool(true))
+    {
+        private_cli(&mut params, &socket)?;
+    }
     let thread = asked.open_thread(&mut server, method, params).await?;
     let mut current = start(
         &mut server,
@@ -434,26 +468,44 @@ fn flatten_dotted(
     }
 }
 
-/// Read policy and MCP names together. A failed read cannot establish isolation.
-async fn config_state(
-    server: &mut AppServer,
-    place: &Path,
-    bare: bool,
-) -> Result<(Option<&'static str>, Vec<String>), String> {
-    let read = server
-        .call(
-            "config/read",
-            json!({"cwd": place.to_string_lossy(), "includeLayers": false}),
-        )
-        .await.map_err(|e| e.to_string())?;
-    let servers = read.pointer("/config/mcp_servers").and_then(Value::as_object)
-        .map(|servers| servers.keys().cloned().collect()).unwrap_or_default();
-    let sandbox = match read.pointer("/config/sandbox_mode").and_then(Value::as_str) {
-        None => Some("workspace-write"),
-        Some("danger-full-access") => None,
-        Some(_) => bare.then_some("workspace-write"),
-    };
-    Ok((sandbox, servers))
+const CLI_PROFILE: &str = "steery-cli";
+
+fn cli_socket(config: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let dir = config.canonicalize().ok()?;
+    let parent = dir.metadata().ok()?;
+    let socket = dir.join("cli.sock");
+    let meta = socket.symlink_metadata().ok()?;
+    (meta.file_type().is_socket() && meta.uid() == parent.uid()
+        && (meta.mode() | parent.mode()) & 0o077 == 0).then_some(socket)
+}
+
+/// Codex applies socket rules through its network proxy. No destination domain
+/// or local TCP address is allowed. Never turn on networking without that proxy.
+fn private_cli(params: &mut Value, socket: &Path) -> Result<(), String> {
+    let path = socket.to_str().ok_or("Steery's CLI socket path is not UTF-8")?;
+    let object = params.as_object_mut().ok_or("invalid Codex thread request")?;
+    object.remove("sandbox");
+    params["permissions"] = json!(CLI_PROFILE);
+    params["config"][format!("permissions.{CLI_PROFILE}")] = json!({
+        "filesystem": {":root": "read", ":workspace_roots": "write", ":tmpdir": "write", ":slash_tmp": "write"},
+        "network": {
+            "enabled": true, "allow_local_binding": false, "allow_upstream_proxy": false,
+            "domains": {}, "unix_sockets": {(path): "allow"}
+        }
+    });
+    Ok(())
+}
+
+async fn config_state(server: &mut AppServer, place: &Path) -> Result<Value, String> {
+    let read = server.call("config/read", json!({
+        "cwd": place.to_string_lossy(), "includeLayers": false
+    })).await.map_err(|e| e.to_string())?;
+    read.get("config").filter(|config| config.is_object()).cloned()
+        .ok_or_else(|| "Codex did not report its launch settings".to_owned())
 }
 
 /// A new worktree of the repository `cwd` is in, where Codex makes its own, and the folder
@@ -521,16 +573,22 @@ mod tests {
             (method, params["sandbox"].as_str()),
             ("thread/start", Some("workspace-write"))
         );
-        let (method, params) = opening(
+        let (method, mut params) = opening(
             "new",
             None,
             place,
-            None,
+            Some("workspace-write"),
             None,
             Some(json!({"mcp_servers.steery.url": "http://127.0.0.1:7777/mcp"})),
         )
         .unwrap();
+        private_cli(&mut params, Path::new("/private/cli.sock")).unwrap();
         assert_eq!(method, "thread/start");
+        assert!(params.get("sandbox").is_none());
+        assert_eq!(params["permissions"], CLI_PROFILE);
+        let network = &params["config"]["permissions.steery-cli"]["network"];
+        assert_eq!(network["unix_sockets"], json!({"/private/cli.sock": "allow"}));
+        assert_eq!(network["domains"], json!({}));
         assert_eq!(
             params["config"]["mcp_servers.steery.url"],
             "http://127.0.0.1:7777/mcp"

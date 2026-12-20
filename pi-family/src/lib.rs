@@ -39,6 +39,8 @@ pub async fn serve(harness: Harness) -> std::io::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("bundle-spec") {
         let spec = match harness {
             Harness::Omp => serde_json::json!({
+                "workspace_state": true,
+                "history_dirs": ["omp/agent/sessions"],
                 "description": "Isolated omp account & provider auth overlay via PI_CONFIG_DIR and PI_CODING_AGENT_DIR.",
                 "recommended_tier": "member",
                 "recommended_lease_mode": "exclusive",
@@ -66,6 +68,7 @@ pub async fn serve(harness: Harness) -> std::io::Result<()> {
                         "GEMINI_API_KEY",
                         "OPENROUTER_API_KEY",
                         "OMP_PROFILE",
+                        "PI_CODING_AGENT_SESSION_DIR",
                         "PI_PROFILE"
                     ],
                     "login_command": ["omp", "login"]
@@ -239,7 +242,7 @@ impl Program for Driver {
                 let chosen = std::env::var_os("PI_CODING_AGENT_SESSION_DIR")
                     .filter(|dir| !dir.is_empty())
                     .map(PathBuf::from);
-                transcripts::Store::new(harness, &params.home, root, chosen)
+                transcripts::Store::new(harness, &params.home, root, chosen).with_workspaces(&params.config)
             }),
         });
         self.changes.picked(self.place()?.protocol);

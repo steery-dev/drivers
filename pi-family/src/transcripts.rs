@@ -51,6 +51,7 @@ pub struct Store {
     harness: Harness,
     home: PathBuf,
     root: PathBuf,
+    workspaces: Option<PathBuf>,
     /// `PI_CODING_AGENT_SESSION_DIR`, where this driver was started with it.
     chosen: Option<PathBuf>,
     named: Mutex<BTreeSet<PathBuf>>,
@@ -71,12 +72,31 @@ struct Filed {
     complete: bool,
 }
 
+fn directories(parent: &Path, complete: &mut bool) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    match std::fs::read_dir(parent) {
+        Ok(entries) => {
+            for entry in entries {
+                match entry.and_then(|e| Ok((e.file_type()?, e.path()))) {
+                    Ok((kind, path)) if kind.is_dir() => dirs.push(path),
+                    Ok(_) => {}
+                    Err(_) => *complete = false,
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => *complete = false,
+    }
+    dirs
+}
+
 impl Store {
     pub fn new(harness: Harness, home: &Path, root: PathBuf, chosen: Option<PathBuf>) -> Self {
         Self {
             harness,
             home: home.to_owned(),
             root,
+            workspaces: None,
             chosen,
             named: Mutex::new(BTreeSet::new()),
             filing: Mutex::new(Arc::new(BTreeMap::new())),
@@ -88,6 +108,13 @@ impl Store {
             listings: Listings::default(),
             sessions: Sessions::default(),
         }
+    }
+
+    pub fn with_workspaces(mut self, config: &Path) -> Self {
+        if self.harness == Harness::Omp {
+            self.workspaces = Some(config.join("session-state"));
+        }
+        self
     }
 
     pub fn harness(&self) -> Harness {
@@ -405,23 +432,8 @@ impl Store {
     /// and those the harness's moments named, each once, none a sub-agent's.
     fn folders(&self) -> (Vec<PathBuf>, bool) {
         let mut complete = true;
-        let mut folders = Vec::new();
         let sessions = self.root.join("sessions");
-        match std::fs::read_dir(&sessions) {
-            Ok(entries) => {
-                for entry in entries {
-                    match entry {
-                        Ok(entry) if entry.file_type().is_ok_and(|kind| kind.is_dir()) => {
-                            folders.push(entry.path());
-                        }
-                        Ok(_) => {}
-                        Err(_) => complete = false,
-                    }
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => complete = false,
-        }
+        let mut folders = directories(&sessions, &mut complete);
         let own = sessions.canonicalize().ok();
         // Each of the harness's own folders is a directory (never a link) right in
         // `sessions`, so it resolves to `own/<name>`: a folder named elsewhere whose parent
@@ -443,7 +455,29 @@ impl Store {
             .filter(|dir| dir.is_absolute())
             .filter_map(|dir| dir.canonicalize().ok());
         let named = self.named.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        for folder in chosen.chain(named) {
+        let mut managed = Vec::new();
+        if let Some(base) = &self.workspaces {
+            for workspace in directories(base, &mut complete) {
+                if !workspace.file_name().is_some_and(|name| {
+                    uuid::Uuid::parse_str(&name.to_string_lossy()).is_ok()
+                }) {
+                    continue;
+                }
+                let sessions = self.harness.default_root(&workspace).join("sessions");
+                // Never follow a link out of a workspace, including at a parent.
+                if sessions.ancestors().take_while(|dir| *dir != workspace)
+                    .all(|dir| dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()))
+                {
+                    for folder in directories(&sessions, &mut complete) {
+                        match folder.canonicalize() {
+                            Ok(path) => managed.push(path),
+                            Err(_) => complete = false,
+                        }
+                    }
+                }
+            }
+        }
+        for folder in chosen.chain(named).chain(managed) {
             let filed_by_harness = own.is_some() && folder.parent() == own.as_deref();
             if filed_by_harness || companion(&folder).is_file() || !seen.insert(folder.clone()) {
                 continue;
@@ -2156,7 +2190,14 @@ pub(crate) mod tests {
             )
             .unwrap();
         };
-        let pi = home.store(Harness::Pi, None);
+        let managed = transcript(
+            "session-state/00000000-0000-4000-8000-000000000001/.omp/agent/sessions/--tmp--",
+            "managed",
+        );
+        let restart = || home.store(Harness::Omp, None).with_workspaces(&home.0);
+        assert_eq!(ids(&listed(&restart(), std::slice::from_ref(&managed))), ["managed"]);
+        assert_eq!(restart().find("managed").unwrap(), managed.canonicalize().unwrap());
+        let pi = home.store(Harness::Pi, None).with_workspaces(&home.0);
 
         settings("~/elsewhere");
         let file = transcript("elsewhere", "p1");

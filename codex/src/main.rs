@@ -208,10 +208,8 @@ const TRANSCRIPT: &str = "One JSON record on each line. `session_meta` opens the
 records hold the messages, the tool calls and their output in `payload`. `event_msg` records repeat \
 them as the terminal showed them.";
 
-/// The oldest Codex this driver speaks to, and the command that updates it: 0.155.1 is the
-/// first whose app server lists a running server's loaded threads and queue, and whose
-/// hooks Steery read; 0.162.0 is the release this driver was checked against.
-const MINIMUM: &str = "0.155.1";
+/// Managed launches require permission profiles and the network proxy.
+const MINIMUM: &str = "0.179.0";
 const UPDATE: &str = "codex update";
 
 /// The driver: the protocol it picked, Codex's home and conversations, from `initialize`,

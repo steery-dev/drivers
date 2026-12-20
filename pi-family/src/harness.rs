@@ -56,15 +56,10 @@ impl Harness {
     }
 
     /// The oldest release this driver speaks to: the first that accepts every flag the driver
-    /// passes. omp 18.13.0 is the first that knows `--no-context-files`, which a bare turn
-    /// passes ([`crate::drive`]'s `bared`); an older omp exits 2 on it before it opens a
-    /// session. 18.4.12 was the first that dials Steery's door from every process, writes the
-    /// run's end the plugin reads and classifies a context overflow. pi 1.0.4 is the first
-    /// that knows `--no-mcp`, which a bare turn and read-only reader pass so provider
-    /// extensions stay loaded while built-in MCP stays off.
+    /// passes. Managed omp launches require explicit extension discovery and `--only-mcp`.
     fn minimum(self) -> &'static str {
         match self {
-            Self::Omp => "18.13.0",
+            Self::Omp => "19.8.4",
             Self::Pi => "1.0.4",
         }
     }
