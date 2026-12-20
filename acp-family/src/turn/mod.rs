@@ -378,11 +378,12 @@ async fn open(
 ) -> Result<(String, Value, Option<std::fs::File>), String> {
     let failed = |e: std::io::Error| format!("{}: {e}", refusal::START_FAILED);
     let label = host.harness().label();
-    acp.call(
-        "initialize",
-        json!({"protocolVersion": 1, "clientCapabilities": {}}),
-    )
-    .await?;
+    let initialized = acp
+        .call(
+            "initialize",
+            json!({"protocolVersion": 1, "clientCapabilities": {}}),
+        )
+        .await?;
     let cwd = cwd.to_string_lossy();
     let (session, mut opened) = match (asked.act.as_str(), asked.id.as_deref()) {
         ("continue", Some(id)) => {
@@ -421,13 +422,26 @@ async fn open(
                 ),
                 None => ("session/new", json!({"cwd": cwd, "mcpServers": []})),
             };
-            let opened = acp.call(method, params).await?;
+            if id.is_some()
+                && !initialized
+                    .pointer("/agentCapabilities/sessionCapabilities/fork")
+                    .is_some_and(Value::is_object)
+            {
+                return Err(format!("{}: {label} offers no fork", refusal::ACT_UNSUPPORTED));
+            }
+            let opened = match acp.call(method, params).await {
+                Err(error) if id.is_some() => return Err(classify_missing_session(error)),
+                result => result?,
+            };
             let session = opened
                 .get("sessionId")
                 .and_then(Value::as_str)
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned)
                 .ok_or_else(|| format!("{}: {label}'s {act} named no session", refusal::REFUSED))?;
+            if id == Some(session.as_str()) {
+                return Err(format!("{}: {label} returned the original session for a fork", refusal::REFUSED));
+            }
             (session, opened)
         }
     };

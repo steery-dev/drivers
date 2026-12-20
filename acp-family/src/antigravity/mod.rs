@@ -191,7 +191,16 @@ impl Driver {
         }
     }
 
-    fn info(protocol: u32) -> wire::HarnessInfo {
+    fn info(protocol: u32, home: &Path) -> wire::HarnessInfo {
+        let mut acts = vec![harness::Act::Continue, harness::Act::New];
+        // 1.6.1 advertises session/fork. The actual ACP peer must also offer it at launch.
+        if binary(home)
+            .as_deref()
+            .and_then(steery_driver_common::program::release_of)
+            .is_some_and(|release| release >= (1, 6, 1))
+        {
+            acts.push(harness::Act::Fork);
+        }
         wire::HarnessInfo {
             levels: vec![wire::Level::Observe, wire::Level::Drive, wire::Level::Live],
             minimum: Some(wire::Minimum {
@@ -240,7 +249,7 @@ impl Driver {
                 door: Some(harness::LiveDoor::Keeps),
                 checks_idle: false,
                 worktrees: false,
-                acts: vec![harness::Act::Continue, harness::Act::New],
+                acts,
                 touches: false,
             },
             // Antigravity's own hooks, and the moments of a turn this driver runs.
@@ -315,7 +324,7 @@ impl Program for Driver {
         Ok(wire::Initialized {
             protocol,
             program: Harness::Antigravity.program()?,
-            harness: Some(Box::new(Self::info(protocol))),
+            harness: Some(Box::new(Self::info(protocol, &params.home))),
             machine: None,
             settings: Vec::new(),
         })

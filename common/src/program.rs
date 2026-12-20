@@ -87,7 +87,7 @@ static RELEASES: LazyLock<Mutex<Releases>> = LazyLock::new(Mutex::default);
 /// `copy`'s release: the one its `--version` said while it was the same file, else asked
 /// again ([`version`]) on a thread and a runtime of its own, so a caller on a runtime's
 /// thread, or on none, only waits for it.
-fn release_of(copy: &Path) -> Option<Release> {
+pub fn release_of(copy: &Path) -> Option<Release> {
     let stamp = stamp(copy)?;
     let known = RELEASES
         .lock()
