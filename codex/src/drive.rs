@@ -43,6 +43,7 @@ const WATCH_AFTER: [u64; 8] = [500, 1_000, 2_000, 4_000, 8_000, 15_000, 30_000, 
 pub struct Drive {
     pub home: PathBuf,
     pub config: PathBuf,
+    pub runtime_release: String,
     pub store: Arc<Store>,
     pub followers: Arc<Followers>,
 }
@@ -261,6 +262,12 @@ impl Drive {
     /// `start`: the launch plan of a turn, which runs this binary in its turn mode
     /// speaking to `codex app-server`.
     pub fn start(&self, start: Start) -> Result<Launch, Error> {
+        if start.bare.is_none()
+            && let Some(why) =
+                steery_driver_common::program::runtime_mismatch(&self.runtime_release)
+        {
+            return Err(Error::refused(steery_sdk::refusal::Word::StartFailed, why));
+        }
         let codex = binary()?;
         let act = match start.act {
             Act::Continue => "continue",

@@ -213,11 +213,16 @@ pub async fn run(asked: Asked) -> Result<(), String> {
     };
     let place = place.as_deref().unwrap_or(&cwd);
     let bare_system = asked.bare_system()?;
-    let socket = asked.steery_config.as_deref()
+    let socket = match asked
+        .steery_config
+        .as_deref()
         .filter(|_| bare_system.is_none())
-        .and_then(cli_socket);
+    {
+        Some(config) => Some(ready_cli_socket(config).await),
+        None => None,
+    };
     let mut command = asked.command();
-    if socket.is_some() {
+    if matches!(socket, Some(Ok(_))) {
         command.arg("--enable").arg("network_proxy");
     }
     let mut server = AppServer::open(command, true)
@@ -228,6 +233,36 @@ pub async fn run(asked: Asked) -> Result<(), String> {
         Some("read-only")
     } else if config["sandbox_mode"].is_null() && config["default_permissions"].is_null() {
         Some("workspace-write")
+    } else {
+        None
+    };
+    let default_sandboxed_managed = bare_system.is_none()
+        && asked.steery_config.is_some()
+        && sandbox == Some("workspace-write")
+        && config["sandbox_workspace_write"].is_null()
+        && config["permissions"].is_null();
+    let cli_socket = if default_sandboxed_managed {
+        match socket {
+            Some(Ok(path)) => {
+                if config.pointer("/features/network_proxy") != Some(&Value::Bool(true)) {
+                    server.close().await;
+                    return Err(
+                        "Codex did not enable network_proxy; refusing to launch a default \
+                         sandboxed turn without Steery CLI transport"
+                            .into(),
+                    );
+                }
+                Some(path)
+            }
+            Some(Err(why)) => {
+                server.close().await;
+                return Err(format!(
+                    "{why}; refusing to launch a default sandboxed turn without Steery CLI \
+                     transport"
+                ));
+            }
+            None => None,
+        }
     } else {
         None
     };
@@ -254,12 +289,7 @@ pub async fn run(asked: Asked) -> Result<(), String> {
         bare,
         extra_config,
     )?;
-    if let Some(socket) = socket
-        && sandbox == Some("workspace-write")
-        && config["sandbox_workspace_write"].is_null()
-        && config["permissions"].is_null()
-        && config.pointer("/features/network_proxy") == Some(&Value::Bool(true))
-    {
+    if let Some(socket) = cli_socket {
         private_cli(&mut params, &socket)?;
     }
     let thread = asked.open_thread(&mut server, method, params).await?;
@@ -469,18 +499,105 @@ fn flatten_dotted(
 }
 
 const CLI_PROFILE: &str = "steery-cli";
+const CLI_SOCKET_CONNECT: Duration = Duration::from_millis(250);
+const CLI_SOCKET_RETRY: Duration = Duration::from_millis(100);
+const CLI_SOCKET_ATTEMPTS: usize = 3;
 
-fn cli_socket(config: &Path) -> Option<PathBuf> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    if !cfg!(target_os = "macos") {
-        return None;
-    }
-    let dir = config.canonicalize().ok()?;
-    let parent = dir.metadata().ok()?;
+/// Verify Steery's private `cli.sock` exists, is owned and private to this user, and accepts
+/// connections on both macOS and Linux. Retries briefly on missing/refused sockets to absorb
+/// a runtime restart without masking an absent or outdated runtime.
+async fn ready_cli_socket(config: &Path) -> Result<PathBuf, String> {
+    let dir = config.canonicalize().map_err(|e| {
+        format!(
+            "Steery's config folder {} is unavailable ({e}); cannot verify cli.sock",
+            config.display()
+        )
+    })?;
+    let parent = dir
+        .metadata()
+        .map_err(|e| format!("cannot inspect Steery's config folder {} ({e})", dir.display()))?;
     let socket = dir.join("cli.sock");
-    let meta = socket.symlink_metadata().ok()?;
-    (meta.file_type().is_socket() && meta.uid() == parent.uid()
-        && (meta.mode() | parent.mode()) & 0o077 == 0).then_some(socket)
+    let min = steery_driver_common::program::runtime_minimum();
+    let mut last_err = String::new();
+    for attempt in 0..CLI_SOCKET_ATTEMPTS {
+        match probe_cli_socket(&dir, &parent, &socket, min).await {
+            Ok(()) => return Ok(socket),
+            Err((retryable, message)) => {
+                last_err = message;
+                if !retryable || attempt + 1 == CLI_SOCKET_ATTEMPTS {
+                    return Err(last_err);
+                }
+                tokio::time::sleep(CLI_SOCKET_RETRY).await;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+async fn probe_cli_socket(
+    dir: &Path,
+    parent: &std::fs::Metadata,
+    socket: &Path,
+    min: &str,
+) -> Result<(), (bool, String)> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let meta = match socket.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) => {
+            let retryable = e.kind() == ErrorKind::NotFound;
+            return Err((
+                retryable,
+                format!(
+                    "Steery's private CLI socket {} is unavailable ({e}); start or update the \
+                     Steery runtime to {min} or newer",
+                    socket.display()
+                ),
+            ));
+        }
+    };
+    if !meta.file_type().is_socket() {
+        return Err((
+            false,
+            format!(
+                "Steery's private CLI socket {} is not a Unix socket",
+                socket.display()
+            ),
+        ));
+    }
+    if meta.uid() != parent.uid() || (meta.mode() | parent.mode()) & 0o077 != 0 {
+        return Err((
+            false,
+            format!(
+                "Steery's private CLI socket {} or its folder {} has unsafe ownership or \
+                 permissions",
+                socket.display(),
+                dir.display()
+            ),
+        ));
+    }
+    match tokio::time::timeout(CLI_SOCKET_CONNECT, UnixStream::connect(socket)).await {
+        Ok(Ok(_stream)) => Ok(()),
+        Ok(Err(e)) => {
+            let retryable = matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound);
+            Err((
+                retryable,
+                format!(
+                    "Steery's private CLI socket {} is not listening ({e}); start or update the \
+                     Steery runtime to {min} or newer",
+                    socket.display()
+                ),
+            ))
+        }
+        Err(_) => Err((
+            true,
+            format!(
+                "Steery's private CLI socket {} did not accept a connection in time",
+                socket.display()
+            ),
+        )),
+    }
 }
 
 /// Codex applies socket rules through its network proxy. No destination domain

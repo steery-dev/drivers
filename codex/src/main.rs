@@ -298,6 +298,7 @@ impl Program for Codex {
             drive::Drive {
                 home: params.home.clone(),
                 config: params.config.clone(),
+                runtime_release: params.runtime.release.clone(),
                 followers: router::Followers::new(
                     Some(root.join("ipc").join("ipc.sock")),
                     self.notifier.clone(),
