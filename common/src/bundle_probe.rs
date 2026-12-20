@@ -296,10 +296,8 @@ pub fn parse_claude_auth_status(value: &Value) -> BundleProbe {
     }
 }
 
-/// Extract the OAuth access token and normalized plan tier from Claude Code credentials JSON
-/// (`.credentials.json` or its isolated Keychain item). Never returns the token in `BundleProbe`.
-pub fn parse_claude_credentials(bytes: &[u8]) -> Option<(String, Option<String>)> {
-    let credentials: Value = serde_json::from_slice(bytes).ok()?;
+/// Only the usage request receives the token. `BundleProbe` carries the plan.
+pub fn parse_claude_credentials(credentials: &Value) -> Option<(String, Option<String>)> {
     let oauth = &credentials["claudeAiOauth"];
     let token = oauth["accessToken"]
         .as_str()
@@ -1064,7 +1062,7 @@ mod tests {
             json!({"account":"alex@example.org","org":"Alex Org","plan":"Max 20x"})
         );
         let creds = parse_claude_credentials(
-            br#"{"claudeAiOauth":{"accessToken":"tok","subscriptionType":"max","rateLimitTier":"default_claude_max_20x"}}"#,
+            &json!({"claudeAiOauth":{"accessToken":"tok","subscriptionType":"max","rateLimitTier":"default_claude_max_20x"}}),
         )
         .unwrap();
         assert_eq!(creds.0, "tok");

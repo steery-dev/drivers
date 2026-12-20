@@ -48,7 +48,7 @@ fn main() -> std::process::ExitCode {
                 "provider_setup_url": "https://code.claude.com/docs/en/setup",
                 "supports_bundle_login": true,
                 "supports_refresh": true,
-                "description": "Isolated Claude Code account overlay via CLAUDE_CONFIG_DIR and isolated Keychain slot.",
+                "description": "Private Claude Code account in CLAUDE_CONFIG_DIR.",
                 "recommended_tier": "member",
                 "recommended_lease_mode": "exclusive",
                 "mount": {
@@ -56,7 +56,7 @@ fn main() -> std::process::ExitCode {
                         "CLAUDE_CONFIG_DIR": "claude"
                     },
                     "shield_home_paths": [".claude", ".claude.json"],
-                    "keychain_service_template": "Claude Code-credentials-{sha256_8:CLAUDE_CONFIG_DIR}",
+                    "static_env": {"STEERY_CLAUDE_BUNDLE": "1"},
                     "exclude_globs": [
                         "backups/",
                         "bridge-spawn/",
@@ -92,6 +92,7 @@ fn main() -> std::process::ExitCode {
                         "*.tmp"
                     ],
                     "scrub_env": [
+                        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
                         "ANTHROPIC_API_KEY",
                         "CLAUDE_CODE_OAUTH_TOKEN",
                         "ANTHROPIC_AUTH_TOKEN",
