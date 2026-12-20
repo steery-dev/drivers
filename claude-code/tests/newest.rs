@@ -89,5 +89,25 @@ async fn setup_plan_names_the_newest_copy_of_claude() {
     assert_eq!(planned["found"]["release"], "2.1.400", "{planned}");
 
     driver.shutdown().await.unwrap();
+
+    // A probe with no bundle credentials must never ask the host login.
+    let overlay = home.join("empty-account");
+    std::fs::create_dir(&overlay).unwrap();
+    let called = home.join("host-auth");
+    for binary in [&installed, &brew] {
+        std::fs::write(binary, format!("#!/bin/sh\ntouch '{}'\n", called.display())).unwrap();
+    }
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_steery-driver-claude-code"))
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", format!("{}:/usr/bin:/bin", brew.parent().unwrap().display()))
+        .env("CLAUDE_CONFIG_DIR", &overlay)
+        .arg("bundle-probe")
+        .output()
+        .unwrap();
+    assert!(run.status.success());
+    assert!(!called.exists());
+    let probe: Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert!(probe["account"].is_null());
     let _ = std::fs::remove_dir_all(&home);
 }

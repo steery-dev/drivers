@@ -624,6 +624,9 @@ fn allows(allowed: Option<&[String]>, model: &str) -> bool {
 /// `"loggedIn": true, "authMethod": "api_key"` (Claude Code 2.1.310); `key: false` asks
 /// with that variable taken away, so it says whether Claude Code is signed in by itself.
 pub(crate) async fn auth_status(key: bool) -> Option<Value> {
+    if in_bundle() {
+        return Some(bundle_status(bundle_credentials_json().as_ref()));
+    }
     let binary = crate::binary()?;
     let mut command = steery_driver_common::program::helper(&binary);
     command.args(["auth", "status", "--json"]);
@@ -784,6 +787,9 @@ pub async fn capacity(home: &Path, root: &Path) -> Result<Capacity, Error> {
 async fn signed_in_at(root: &Path) -> Option<u64> {
     use steery_driver_common::credentials;
     let file = credentials::file_written(&root.join(".credentials.json"));
+    if in_bundle() {
+        return file;
+    }
     let keychain = credentials::keychain_written(&keychain_service(), None).await;
     file.max(keychain)
 }
@@ -816,37 +822,53 @@ fn service_for(folder: &std::ffi::OsStr) -> String {
     service
 }
 
-pub(crate) async fn bundle_probe() -> steery_driver_common::bundle_probe::BundleProbe {
-    use steery_driver_common::bundle_probe::{BundleProbe, claude_usage, parse_claude_auth_status};
+fn in_bundle() -> bool {
+    std::env::var_os("STEERY_CLAUDE_BUNDLE").is_some()
+}
 
-    if let Some((token, plan)) = bundle_credentials().await {
-        let mut probe = BundleProbe {
-            plan,
-            ..BundleProbe::default()
-        };
-        claude_usage(&mut probe, &token).await;
-        if probe.account.is_some() || !probe.buckets.is_empty() {
-            return probe;
-        }
-        if let Some(status) = auth_status(true).await {
-            let fallback = parse_claude_auth_status(&status);
-            if probe.account.is_none() {
-                probe.account = fallback.account;
-            }
-            if probe.org.is_none() {
-                probe.org = fallback.org;
-            }
-            if probe.plan.is_none() {
-                probe.plan = fallback.plan;
-            }
-        }
-        return probe;
+// Login writes both files in the same private directory. A missing file never authorizes
+// a query against a different login or an interactive Keychain read.
+fn bundle_credentials_json() -> Option<(PathBuf, Value)> {
+    let root = PathBuf::from(std::env::var_os("CLAUDE_CONFIG_DIR")?);
+    if !root.is_absolute() {
+        return None;
     }
-    auth_status(true)
-        .await
-        .as_ref()
-        .map(parse_claude_auth_status)
-        .unwrap_or_default()
+    let bytes = std::fs::read(root.join(".credentials.json")).ok()?;
+    let doc: Value = serde_json::from_slice(&bytes).ok()?;
+    doc["claudeAiOauth"].is_object().then_some((root, doc))
+}
+
+fn bundle_status(credentials: Option<&(PathBuf, Value)>) -> Value {
+    let Some((root, doc)) = credentials else {
+        return serde_json::json!({"loggedIn": false});
+    };
+    let oauth = &doc["claudeAiOauth"];
+    let config = std::fs::read(root.join(".claude.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .unwrap_or_default();
+    let account = &config["oauthAccount"];
+    serde_json::json!({
+        "loggedIn": oauth["accessToken"].as_str().is_some_and(|s| !s.is_empty()),
+        "email": account["emailAddress"],
+        "orgName": account["organizationName"],
+        "orgId": oauth["organizationUuid"].as_str().or_else(|| account["organizationUuid"].as_str()),
+        "subscriptionType": oauth["subscriptionType"]
+    })
+}
+
+pub(crate) async fn bundle_probe() -> steery_driver_common::bundle_probe::BundleProbe {
+    use steery_driver_common::bundle_probe::{claude_usage, parse_claude_auth_status, parse_claude_credentials};
+
+    let credentials = bundle_credentials_json();
+    let mut probe = parse_claude_auth_status(&bundle_status(credentials.as_ref()));
+    if let Some((_, doc)) = credentials
+        && let Some((token, plan)) = parse_claude_credentials(&doc)
+    {
+        probe.plan = plan;
+        claude_usage(&mut probe, &token).await;
+    }
+    probe
 }
 
 pub(crate) async fn bundle_refresh() -> Result<(), (u8, String)> {
@@ -855,7 +877,7 @@ pub(crate) async fn bundle_refresh() -> Result<(), (u8, String)> {
         write_json_0600,
     };
 
-    let Some((root, doc)) = bundle_credentials_json().await else {
+    let Some((root, doc)) = bundle_credentials_json() else {
         return Err((
             REFRESH_EXIT_PERMANENT,
             "Claude Code bundle has no credentials to refresh. Sign in again on Mac.".into(),
@@ -869,55 +891,6 @@ pub(crate) async fn bundle_refresh() -> Result<(), (u8, String)> {
         RefreshOutcome::Permanent(why) => Err((REFRESH_EXIT_PERMANENT, why)),
         RefreshOutcome::Transient(why) => Err((REFRESH_EXIT_TRANSIENT, why)),
     }
-}
-
-async fn bundle_credentials() -> Option<(String, Option<String>)> {
-    use steery_driver_common::bundle_probe::parse_claude_credentials;
-
-    let (_, doc) = bundle_credentials_json().await?;
-    let bytes = serde_json::to_vec(&doc).ok()?;
-    parse_claude_credentials(&bytes)
-}
-
-async fn bundle_credentials_json() -> Option<(PathBuf, Value)> {
-    let config = std::env::var_os("CLAUDE_CONFIG_DIR");
-    let root = match &config {
-        Some(dir) if dir.is_empty() => return None,
-        Some(dir) => PathBuf::from(dir),
-        None => claude::default_root(&PathBuf::from(std::env::var_os("HOME")?)),
-    };
-    if let Ok(bytes) = std::fs::read(root.join(".credentials.json"))
-        && let Ok(doc) = serde_json::from_slice::<Value>(&bytes)
-        && doc["claudeAiOauth"].is_object()
-    {
-        return Some((root, doc));
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use steery_driver_common::program::{ask, helper};
-        // An isolated overlay must never fall through to the user's default keychain item.
-        let canonical = config
-            .as_ref()
-            .and_then(|_| root.canonicalize().ok())
-            .filter(|path| path.as_os_str() != root.as_os_str());
-        let raw = config.unwrap_or_default();
-        for folder in canonical
-            .iter()
-            .map(|p| p.as_os_str())
-            .chain([raw.as_os_str()])
-        {
-            let mut command = helper(Path::new("/usr/bin/security"));
-            command.args(["find-generic-password", "-s", &service_for(folder), "-w"]);
-            if let Ok(answer) = ask(command).await
-                && answer.code == Some(0)
-                && let Ok(doc) = serde_json::from_slice::<Value>(&answer.stdout)
-                && doc["claudeAiOauth"].is_object()
-            {
-                return Some((root, doc));
-            }
-        }
-    }
-    None
 }
 
 /// The ids of the models [`models`] lists, in the configuration folder `root`: each one
