@@ -242,6 +242,8 @@ fn antigravity_hears_words_told_mid_turn_while_its_first_prompt_runs() {
     // ended would never answer, and the runtime would stop it to put them in.
     let said = heard(turn.tell("and also this"), Duration::from_secs(5));
     assert_eq!(said, "heard");
+    // The inbox acknowledges the pipe write before the ACP peer records it.
+    until(|| turn.prompts().len() >= 2);
     assert_eq!(
         turn.prompts(),
         ["the first words", "and also this"],
