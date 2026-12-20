@@ -278,8 +278,8 @@ pub(crate) async fn blocking<T: Send + 'static>(
 }
 
 impl Program for ClaudeCode {
-    /// 4 to 20 (up to `track_external`); 22 (`quota`), 23 (`runs`), 24 (`access`), 25 (OSC
-    /// 7501 statuses), 26 (`bare.tools`), 27 (`capacity`).
+    /// 4 to 20; 22 (`quota`), 23 (`runs`), 24 (`access`), 25 (OSC 7501 statuses),
+    /// 26 (`bare.tools`), 27 (`capacity`).
     fn protocols(&self) -> &[u32] {
         &[
             4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26, 27,
@@ -639,7 +639,6 @@ mod tests {
         for protocol in [
             steery_sdk::BARE,
             steery_sdk::WORDS,
-            steery_sdk::TRACK_EXTERNAL,
             steery_sdk::BARE_TOOLS,
             steery_sdk::CAPACITY,
         ] {

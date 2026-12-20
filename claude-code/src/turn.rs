@@ -1166,8 +1166,7 @@ fn has_global_mcp(home: &Path, root: &Path) -> bool {
 }
 
 /// Load Steery's per-launch hooks from `<launch_dir>/hooks.json` when global
-/// `<root>/settings.json` does not already declare them, so hooks are never duplicated when
-/// `track_external` is enabled.
+/// `<root>/settings.json` does not already declare them, so hooks are never duplicated.
 fn load_steery_hooks(
     root: &Path,
     launch_dir: &Path,

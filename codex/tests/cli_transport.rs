@@ -258,18 +258,18 @@ async fn managed_codex_gates_on_runtime_minimum_and_working_cli_socket() {
     );
     old_driver.shutdown().await.unwrap();
 
-    // 3. Compatible runtime (7.1.762): setup/plan emits no broad CLI exemption, start produces argv.
-    let driver = spawn_driver(&root, &config, &path_env, "7.1.762+g256685b42878").await;
+    // 3. Compatible runtime (runtime-minimum): setup/plan emits no broad CLI exemption, start produces argv.
+    let compatible_release = format!("{manifest_min}+g256685b42878");
+    let driver = spawn_driver(&root, &config, &path_env, &compatible_release).await;
     let setup = Setup {
         mcp_url: "http://127.0.0.1:7777/mcp".into(),
         timeout: 300,
         skill: "# steery".into(),
         hook: "/usr/local/bin/steery".into(),
         door: "ws://127.0.0.1:7777/door".into(),
-        release: "7.1.762".into(),
+        release: manifest_min.into(),
         trusts: Vec::new(),
         ask: Vec::new(),
-        track_external: false,
     };
     let planned = driver
         .call(method::SETUP_PLAN, serde_json::to_value(&setup).unwrap(), Duration::from_secs(15))

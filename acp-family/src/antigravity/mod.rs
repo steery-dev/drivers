@@ -288,7 +288,7 @@ fn vendor(model: &str) -> Option<&'static str> {
 }
 
 impl Program for Driver {
-    /// 4 to 14; 20 (`track_external`), 21 (taste), 22 (`quota`); 23 and 24, whose models
+    /// 4 to 14; 20, 21 (taste), 22 (`quota`); 23 and 24, whose models
     /// run themselves and say their road; 25 (OSC 7501 statuses); 26 (`bare.tools`); 27 (`capacity`).
     fn protocols(&self) -> &[u32] {
         &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 20, 21, 22, 23, 24, 25, 26, 27]
@@ -347,7 +347,6 @@ impl Program for Driver {
                         &place.root,
                         &place.steery_config,
                         steery_sdk::params(params)?,
-                        place.protocol,
                     )
                     .await,
                 )

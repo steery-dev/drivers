@@ -36,7 +36,7 @@ const LIST_WITHIN: Duration = Duration::from_secs(15);
 
 /// Steery's per-launch MCP configuration for Codex, stored under Steery's own config folder
 /// so Steery-started turns attach Steery's MCP server without writing `mcp_servers.steery`
-/// into global `config.toml` when `track_external` is false.
+/// into global `config.toml`.
 pub(crate) fn mcp_file(config: &Path) -> PathBuf {
     config.join("codex/mcp.json")
 }
@@ -95,7 +95,7 @@ pub async fn plan(
     }
     notes.extend(crate::home::others_note(&binary));
     let config = root.join("config.toml");
-    let mut entries = static_entries(&root, steery_config, &setup, protocol);
+    let mut entries = static_entries(&root, steery_config, &setup);
     let lacks = async { needs && lacks(&SIGNED, crate::drive::signed_in(&binary, &root).await) };
     let (hooks, lacks) = tokio::join!(steery_hooks(&binary, &root, &setup.hook), lacks);
     let mut asked = Vec::new();
@@ -154,13 +154,10 @@ pub(crate) fn mcp_entry(url: &str, headers: serde_json::Value, timeout: Option<u
     entry
 }
 
-/// The entries planned without running Codex: Steery's per-launch MCP file, hooks, and — only when `should_track_external` is true — global `mcp_servers.steery`
-/// in `config.toml` and `skills/steery/SKILL.md`.
-fn static_entries(root: &Path, steery_config: &Path, setup: &Setup, protocol: u32) -> Vec<Entry> {
+/// The entries planned without running Codex: Steery's per-launch MCP file, door file, and
+/// hooks. Never writes global `mcp_servers.steery` in `config.toml` or `skills/steery/SKILL.md`.
+fn static_entries(root: &Path, steery_config: &Path, setup: &Setup) -> Vec<Entry> {
     let hooks_file = root.join("hooks.json");
-    let config = root.join("config.toml");
-    let external =
-        steery_driver_common::program::should_track_external(protocol, setup.track_external);
     // Codex ends a tool call at 300 seconds unless the server's entry says otherwise.
     // A Codex table is a URL and has nowhere to put a transport. Its one MCP client
     // serves every thread, so the header names the harness alone and each call's
@@ -173,7 +170,7 @@ fn static_entries(root: &Path, steery_config: &Path, setup: &Setup, protocol: u3
             path: mcp_file(steery_config),
             format: Format::Json,
             at: None,
-            value: mcp_value.clone(),
+            value: mcp_value,
             carries: vec![Part::Mcp],
         },
         Entry {
@@ -184,22 +181,6 @@ fn static_entries(root: &Path, steery_config: &Path, setup: &Setup, protocol: u3
             carries: vec![Part::Plugin],
         },
     ];
-    if external {
-        entries.push(Entry {
-            path: config,
-            format: Format::Toml,
-            at: Some("mcp_servers.steery".into()),
-            value: mcp_value,
-            carries: vec![Part::Mcp],
-        });
-        entries.push(Entry {
-            path: root.join("skills/steery/SKILL.md"),
-            format: Format::Text,
-            at: None,
-            value: json!(setup.skill),
-            carries: vec![Part::Skill],
-        });
-    }
     // Codex reads a `SessionStart` matcher against how the session started, so a group
     // for every start carries none at all rather than an empty one.
     entries.extend(hooks::events().map(|event| Entry {
@@ -486,34 +467,18 @@ mod tests {
             timeout: 120,
             trusts: Vec::new(),
             ask: ask.iter().map(|id| (*id).to_owned()).collect(),
-            track_external: false,
         }
     }
 
     #[test]
-    fn codex_omits_global_mcp_and_skill_when_track_external_is_false() {
+    fn codex_omits_global_mcp_and_skill() {
         let root = Path::new("/home/a/.codex");
         let cfg = Path::new("/home/a/.config/steery");
-        let isolated = static_entries(root, cfg, &setup(&[]), steery_sdk::TRACK_EXTERNAL);
+        let isolated = static_entries(root, cfg, &setup(&[]));
         assert!(isolated.iter().any(|e| e.path == cfg.join("codex/mcp.json")));
         assert!(!isolated.iter().any(|e| e.path == root.join("config.toml")));
         assert!(
             !isolated
-                .iter()
-                .any(|e| e.path == root.join("skills/steery/SKILL.md"))
-        );
-        let tracked = static_entries(
-            root,
-            cfg,
-            &Setup {
-                track_external: true,
-                ..setup(&[])
-            },
-            steery_sdk::TRACK_EXTERNAL,
-        );
-        assert!(tracked.iter().any(|e| e.path == root.join("config.toml")));
-        assert!(
-            tracked
                 .iter()
                 .any(|e| e.path == root.join("skills/steery/SKILL.md"))
         );

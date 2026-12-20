@@ -1,14 +1,9 @@
 //! `setup/plan`: what sets Antigravity CLI up for Steery, each an entry the runtime writes
-//! and records, all in `~/.gemini/config/`, which Antigravity's app and IDE read too:
-//! Steery's MCP server under `/mcpServers/steery` of `mcp_config.json`; Steery's hooks as
-//! one named group, `/steery` of `hooks.json`, one hook per event Steery reads
-//! ([`super::hooks::EVENTS`]); Steery's skill in `skills/steery/SKILL.md`. And the folders
-//! the runtime names, in `trustedWorkspaces` of `<root>/settings.json`, and Steery's hook
-//! command line in `<root>/steery/hook`, which a turn this driver runs asks at a permission.
-//!
-//! Antigravity runs the hooks and MCP servers of these files in any folder, trusted or not
-//! (seen in runs with `-p` in folders never trusted); its terminal asks once whether to
-//! trust a folder before it opens a conversation there.
+//! and records: Steery's staged ACP MCP config, skill, hook command line, and door address
+//! under Steery's own config directory (`<steery_config>/antigravity/`); Steery's hooks as
+//! one named group, `/steery` of `~/.gemini/config/hooks.json`; and on remote hosts the
+//! folders the runtime names in `trustedWorkspaces` of `<root>/settings.json`. Never writes
+//! global `mcp_config.json` or `skills/steery/SKILL.md` so manual sessions stay untouched.
 
 use std::path::{Path, PathBuf};
 
@@ -16,18 +11,27 @@ use serde_json::{Map, Value, json};
 use steery_driver_common::program::{lacks, release_within, version};
 use steery_sdk::wire::harness::{Entry, Format, Found, Install, Part, Planned, Setup};
 
-/// Steery's hook command line, which a turn this driver runs ([`super::drive`]) gives the
-/// permissions Antigravity asks its ACP client for. Antigravity reads nothing under its
-/// root's `steery`.
-pub(crate) fn hook_file(root: &Path) -> PathBuf {
-    root.join("steery").join("hook")
+/// Steery's staged ACP `mcpServers` entry under Steery's config folder, passed per launch
+/// on Steery-started Antigravity turns.
+pub(crate) fn mcp_file(steery_config: &Path) -> PathBuf {
+    steery_config.join("antigravity").join("mcp.json")
 }
 
-/// The address of the runtime's plugin door, which a kept turn this driver runs
-/// ([`super::drive`]) dials as the conversation's copy. Antigravity reads nothing under its
-/// root's `steery`.
-pub(crate) fn door_file(root: &Path) -> PathBuf {
-    root.join("steery").join("door")
+/// Steery's hook command line under Steery's config folder, which a turn this driver runs
+/// ([`super::drive`]) gives the permissions Antigravity asks its ACP client for.
+pub(crate) fn hook_file(steery_config: &Path) -> PathBuf {
+    steery_config.join("antigravity").join("hook")
+}
+
+/// The address of the runtime's plugin door under Steery's config folder, which a kept turn
+/// this driver runs ([`super::drive`]) dials as the conversation's copy.
+pub(crate) fn door_file(steery_config: &Path) -> PathBuf {
+    steery_config.join("antigravity").join("door")
+}
+
+/// Steery's staged skill copy under Steery's config folder.
+pub(crate) fn skill_file(steery_config: &Path) -> PathBuf {
+    steery_config.join("antigravity").join("SKILL.md")
 }
 
 /// The plan for this machine, with the person's home `home`, Antigravity's root `root`, and
@@ -38,7 +42,6 @@ pub async fn plan(
     root: &Path,
     steery_config: &Path,
     setup: Setup,
-    protocol: u32,
 ) -> Planned {
     let Some(binary) = super::binary(home) else {
         let (install, refused) = match install() {
@@ -58,7 +61,7 @@ pub async fn plan(
             needs: Vec::new(),
         };
     };
-    found(binary, home, root, steery_config, setup, protocol).await
+    found(binary, home, root, steery_config, setup).await
 }
 
 /// The plan where `binary` is the `agy` Steery runs.
@@ -68,7 +71,6 @@ async fn found(
     root: &Path,
     steery_config: &Path,
     setup: Setup,
-    protocol: u32,
 ) -> Planned {
     let release = version(&binary).await.as_deref().and_then(release_within);
     let mut notes = Vec::new();
@@ -77,7 +79,7 @@ async fn found(
             "`--version` named no release, so the driver says nothing about this build.".into(),
         );
     }
-    let entries = self::entries(&super::config(home), root, steery_config, &setup, protocol);
+    let entries = self::entries(&super::config(home), root, steery_config, &setup);
     notes.push(
         "Antigravity's app and IDE read the same MCP servers, hooks and skills as its CLI.".into(),
     );
@@ -103,48 +105,31 @@ async fn found(
     }
 }
 
-fn entries(
-    config: &Path,
-    root: &Path,
-    steery_config: &Path,
-    setup: &Setup,
-    protocol: u32,
-) -> Vec<Entry> {
-    let external =
-        steery_driver_common::program::should_track_external(protocol, setup.track_external);
-    // `serverUrl` is the streamable HTTP transport, the only remote one Antigravity speaks.
-    // Its MCP client serves every conversation, so the header names the harness alone.
-    // `timeoutSeconds` bounds the connection and each call.
-    let mut entries = vec![Entry {
-        path: config.join("mcp_config.json"),
-        format: Format::Json,
-        at: Some("/mcpServers/steery".into()),
-        value: json!({
-            "serverUrl": setup.mcp_url,
-            "headers": {"Steery-Harness": "antigravity"},
-            "timeoutSeconds": setup.timeout,
-        }),
-        carries: vec![Part::Mcp],
-    }];
-    // Global skill is written only when external tracking is enabled; otherwise the runtime
-    // delivers the skill to Steery-started runs and leaves manual sessions untouched.
-    if external {
-        entries.push(Entry {
-            path: config.join("skills/steery/SKILL.md"),
+fn entries(config: &Path, root: &Path, steery_config: &Path, setup: &Setup) -> Vec<Entry> {
+    // Stage Steery's ACP HTTP MCP server entry and skill under Steery's own config directory so
+    // Steery-started turns pass Steery's MCP server via ACP `mcpServers` without writing global
+    // `mcp_config.json` or `skills/steery/SKILL.md`.
+    let mut entries = vec![
+        Entry {
+            path: mcp_file(steery_config),
+            format: Format::Json,
+            at: None,
+            value: json!({
+                "type": "http",
+                "name": "steery",
+                "url": setup.mcp_url,
+                "headers": [{"name": "Steery-Harness", "value": "antigravity"}],
+            }),
+            carries: vec![Part::Mcp],
+        },
+        Entry {
+            path: skill_file(steery_config),
             format: Format::Text,
             at: None,
             value: json!(setup.skill),
             carries: vec![Part::Skill],
-        });
-    } else {
-        entries.push(Entry {
-            path: steery_config.join("antigravity/SKILL.md"),
-            format: Format::Text,
-            at: None,
-            value: json!(setup.skill),
-            carries: vec![Part::Skill],
-        });
-    }
+        },
+    ];
     // One group of Steery's own beside the person's groups, so the person can switch it off
     // with its `enabled`. A tool's event matches every tool (`*`). Antigravity hands the
     // command to a shell, so a hook whose command cannot run (a machine mid-upgrade, a filled
@@ -174,14 +159,14 @@ fn entries(
         carries: vec![Part::Hooks],
     });
     entries.push(Entry {
-        path: hook_file(root),
+        path: hook_file(steery_config),
         format: Format::Text,
         at: None,
         value: json!(setup.hook),
         carries: vec![Part::Hooks],
     });
     entries.push(Entry {
-        path: door_file(root),
+        path: door_file(steery_config),
         format: Format::Text,
         at: None,
         value: json!(setup.door),
@@ -246,17 +231,8 @@ mod tests {
             timeout: 600,
             trusts: vec!["/home/daytona/work".into()],
             ask: Vec::new(),
-            track_external: true,
         };
-        let planned = found(
-            agy.clone(),
-            &home,
-            &root,
-            &steery_cfg,
-            setup.clone(),
-            steery_sdk::TRACK_EXTERNAL,
-        )
-        .await;
+        let planned = found(agy, &home, &root, &steery_cfg, setup).await;
         let release = planned.found.unwrap().release;
         let minimum = steery_driver_common::program::release_within(super::super::MINIMUM);
         assert!(
@@ -266,24 +242,25 @@ mod tests {
         assert_eq!((planned.refused, planned.install), (None, None));
         let mut entries = planned.entries.into_iter();
         let mcp = entries.next().unwrap();
-        assert_eq!(
-            (mcp.path, mcp.at.as_deref()),
-            (config.join("mcp_config.json"), Some("/mcpServers/steery"))
-        );
+        assert_eq!((mcp.path, mcp.at.as_deref()), (mcp_file(&steery_cfg), None));
         assert_eq!(
             mcp.value,
-            json!({"serverUrl": "http://127.0.0.1:7777/mcp",
-                   "headers": {"Steery-Harness": "antigravity"}, "timeoutSeconds": 600})
+            json!({
+                "type": "http",
+                "name": "steery",
+                "url": "http://127.0.0.1:7777/mcp",
+                "headers": [{"name": "Steery-Harness", "value": "antigravity"}],
+            })
         );
         let skill = entries.next().unwrap();
-        assert_eq!(skill.path, config.join("skills/steery/SKILL.md"));
+        assert_eq!(skill.path, skill_file(&steery_cfg));
         // What setup writes is what the hooks read: one hook per declared event.
         let hooks = entries.next().unwrap();
         assert_eq!(
             (hooks.path, hooks.at.as_deref()),
             (config.join("hooks.json"), Some("/steery"))
         );
-        for hook in super::super::hooks::table(steery_sdk::TRACK_EXTERNAL) {
+        for hook in super::super::hooks::table(steery_sdk::PROTOCOLS[0]) {
             let command = json!({"type": "command",
                 "command": format!("/opt/steery/hook {} || true", hook.event),
                 "timeout": hook.waits.unwrap()});
@@ -301,13 +278,13 @@ mod tests {
         let hook = entries.next().unwrap();
         assert_eq!(
             (hook.path, hook.value),
-            (root.join("steery/hook"), json!("/opt/steery/hook"))
+            (hook_file(&steery_cfg), json!("/opt/steery/hook"))
         );
         let door = entries.next().unwrap();
         assert_eq!(
             (door.path, door.value, door.carries),
             (
-                root.join("steery/door"),
+                door_file(&steery_cfg),
                 json!("http://127.0.0.1:7777/door"),
                 vec![Part::Plugin]
             )
@@ -322,30 +299,5 @@ mod tests {
             )
         );
         assert!(entries.next().is_none());
-        // With track_external=false, no global SKILL.md is written.
-        let isolated = found(
-            agy,
-            &home,
-            &root,
-            &steery_cfg,
-            Setup {
-                track_external: false,
-                ..setup
-            },
-            steery_sdk::TRACK_EXTERNAL,
-        )
-        .await;
-        assert!(
-            !isolated
-                .entries
-                .iter()
-                .any(|entry| entry.path == config.join("skills/steery/SKILL.md"))
-        );
-        assert!(
-            isolated
-                .entries
-                .iter()
-                .any(|entry| entry.path == steery_cfg.join("antigravity/SKILL.md"))
-        );
     }
 }
