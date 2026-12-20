@@ -115,7 +115,7 @@ Each driver runs the newest copy of its harness executable. It looks for copies:
 1. In each folder on `PATH`, in order.
 2. In the vendor's default installer directory (covering shells that haven't reloaded their profile).
 
-It asks each copy for `--version` and runs the highest release; a tie goes to the copy found first, and a copy that names no release ranks last. A lone copy is never asked. A copy is asked again only after its file changes, so an update of any copy takes effect at the next lookup.
+It asks each copy for `--version` and runs the highest release; a tie goes to the copy found first, and a copy that names no release ranks last. A lone copy is never asked. A verified release stays cached until its file changes, so an update of any copy takes effect at the next lookup; a failed probe expires after a short retry delay, and concurrent probes for the same file coalesce.
 
 If a harness is missing, `setup/plan` returns its official `install` command for user confirmation — or a single-line `refused` reason if prerequisites are missing. If copies exist in more than one place, `setup/plan` emits a note naming the copy it runs and the others.
 

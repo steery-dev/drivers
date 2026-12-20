@@ -4,13 +4,20 @@
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use steery_sdk::start::{Command, Stdio};
 
 /// How long a probe — `--version` — has to answer before nothing is claimed of it.
 pub const PROBE: Duration = Duration::from_secs(5);
+
+/// How long a failed `--version` probe is remembered before the first retry, so a broken or
+/// hanging copy does not stall rapid calls while a transient failure recovers on its own.
+pub const PROBE_RETRY: Duration = Duration::from_secs(2);
+
+/// Upper bound on the retry delay when a copy keeps failing `--version` probes.
+const PROBE_RETRY_MAX: Duration = Duration::from_secs(60);
 
 /// The first executable named `name` on `PATH`.
 pub fn on_path(name: &str) -> Option<PathBuf> {
@@ -79,26 +86,128 @@ fn stamp(copy: &Path) -> Option<Stamp> {
 
 type Release = (u64, u64, u64);
 
-/// Each copy's release as its `--version` said it, with the file the copy was then.
-type Releases = HashMap<PathBuf, (Stamp, Option<Release>)>;
+enum ProbeState {
+    Probing,
+    Verified(Release),
+    Failed { retry_at: Instant, failures: u32 },
+}
 
-static RELEASES: LazyLock<Mutex<Releases>> = LazyLock::new(Mutex::default);
+struct ReleaseCache {
+    state: Mutex<HashMap<Stamp, ProbeState>>,
+    ready: Condvar,
+    retry_base: Duration,
+    retry_max: Duration,
+}
 
-/// `copy`'s release: the one its `--version` said while it was the same file, else asked
-/// again ([`version`]) on a thread and a runtime of its own, so a caller on a runtime's
-/// thread, or on none, only waits for it.
-fn release_of(copy: &Path) -> Option<Release> {
-    let stamp = stamp(copy)?;
-    let known = RELEASES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(copy)
-        .filter(|(then, _)| *then == stamp)
-        .map(|(_, release)| *release);
-    if let Some(release) = known {
-        return release;
+impl ReleaseCache {
+    fn new(retry_base: Duration, retry_max: Duration) -> Self {
+        Self {
+            state: Mutex::default(),
+            ready: Condvar::new(),
+            retry_base,
+            retry_max,
+        }
     }
-    let release = std::thread::scope(|scope| {
+
+    fn retry_delay(&self, failures: u32) -> Duration {
+        let factor = 1u32 << failures.saturating_sub(1).min(30);
+        self.retry_base.saturating_mul(factor).min(self.retry_max)
+    }
+
+    fn get_or_probe(
+        &self,
+        stamp: Stamp,
+        probe: impl FnOnce() -> Option<Release>,
+    ) -> Option<Release> {
+        let mut map = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let prior_failures = loop {
+            match map.get(&stamp) {
+                Some(ProbeState::Verified(release)) => return Some(*release),
+                Some(ProbeState::Failed { retry_at, .. }) if Instant::now() < *retry_at => {
+                    return None;
+                }
+                Some(ProbeState::Failed { failures, .. }) => break *failures,
+                Some(ProbeState::Probing) => {
+                    map = self
+                        .ready
+                        .wait(map)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    match map.get(&stamp) {
+                        Some(ProbeState::Probing) => continue,
+                        Some(ProbeState::Verified(release)) => return Some(*release),
+                        Some(ProbeState::Failed { .. }) => return None,
+                        None => continue,
+                    }
+                }
+                None => break 0,
+            }
+        };
+        map.insert(stamp, ProbeState::Probing);
+        drop(map);
+
+        let mut guard = ProbeGuard {
+            cache: self,
+            stamp,
+            prior_failures,
+            finished: false,
+        };
+        let release = probe();
+        guard.finish(release);
+        release
+    }
+}
+
+struct ProbeGuard<'a> {
+    cache: &'a ReleaseCache,
+    stamp: Stamp,
+    prior_failures: u32,
+    finished: bool,
+}
+
+impl ProbeGuard<'_> {
+    fn finish(&mut self, release: Option<Release>) {
+        self.finished = true;
+        let next = match release {
+            Some(release) => ProbeState::Verified(release),
+            None => {
+                let failures = self.prior_failures.saturating_add(1);
+                ProbeState::Failed {
+                    retry_at: Instant::now() + self.cache.retry_delay(failures),
+                    failures,
+                }
+            }
+        };
+        self.cache
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(self.stamp, next);
+        self.cache.ready.notify_all();
+    }
+}
+
+impl Drop for ProbeGuard<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let mut map = self
+            .cache
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if matches!(map.get(&self.stamp), Some(ProbeState::Probing)) {
+            map.remove(&self.stamp);
+        }
+        self.cache.ready.notify_all();
+    }
+}
+
+static RELEASES: LazyLock<ReleaseCache> =
+    LazyLock::new(|| ReleaseCache::new(PROBE_RETRY, PROBE_RETRY_MAX));
+
+fn probe_release(copy: &Path) -> Option<Release> {
+    std::thread::scope(|scope| {
         scope
             .spawn(|| {
                 tokio::runtime::Builder::new_current_thread()
@@ -112,12 +221,15 @@ fn release_of(copy: &Path) -> Option<Release> {
             .join()
             .ok()
             .flatten()
-    });
-    RELEASES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(copy.to_owned(), (stamp, release));
-    release
+    })
+}
+
+/// `copy`'s release: cached by file identity once `--version` names a release; a failed
+/// probe expires after a short bounded retry delay and concurrent probes for the same file
+/// coalesce onto one `--version` run on a thread and runtime of its own.
+fn release_of(copy: &Path) -> Option<Release> {
+    let stamp = stamp(copy)?;
+    RELEASES.get_or_probe(stamp, || probe_release(copy))
 }
 
 /// The first protocol with needs: `setup/plan`'s `needs` and `needs/give`.
@@ -387,6 +499,118 @@ mod tests {
         assert!(!asks(14, &ask, "sign-in"));
         assert!(!asks(15, &ask, "other"));
         assert!(!asks(15, &[], "sign-in"));
+    }
+
+    #[test]
+    fn release_cache_coalesces_retries_backs_off_and_recovers() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = Arc::new(ReleaseCache::new(
+            Duration::from_millis(40),
+            Duration::from_millis(160),
+        ));
+        assert_eq!(cache.retry_delay(1), Duration::from_millis(40));
+        assert_eq!(cache.retry_delay(2), Duration::from_millis(80));
+        assert_eq!(cache.retry_delay(3), Duration::from_millis(160));
+        assert_eq!(cache.retry_delay(10), Duration::from_millis(160));
+
+        let now = SystemTime::UNIX_EPOCH;
+        let transient = (1, 10, 100, now);
+        let probes = Arc::new(AtomicUsize::new(0));
+
+        // Four concurrent callers on a failing probe coalesce onto one execution.
+        let results: Vec<Option<Release>> = std::thread::scope(|scope| {
+            (0..4)
+                .map(|_| {
+                    let cache = Arc::clone(&cache);
+                    let probes = Arc::clone(&probes);
+                    scope.spawn(move || {
+                        cache.get_or_probe(transient, || {
+                            probes.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(25));
+                            None
+                        })
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect()
+        });
+        assert_eq!(results, vec![None; 4]);
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+        // Within the retry window, another call reuses the negative cache without probing.
+        assert_eq!(
+            cache.get_or_probe(transient, || {
+                probes.fetch_add(1, Ordering::SeqCst);
+                Some((2, 1, 300))
+            }),
+            None
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+        // A replaced file (different identity) probes immediately without waiting on backoff.
+        let replaced = (1, 11, 100, now);
+        assert_eq!(
+            cache.get_or_probe(replaced, || Some((2, 1, 400))),
+            Some((2, 1, 400))
+        );
+
+        // Once the retry delay expires, concurrent callers coalesce onto one recovery probe,
+        // and the verified release stays cached for that file identity.
+        std::thread::sleep(Duration::from_millis(50));
+        let recovered: Vec<Option<Release>> = std::thread::scope(|scope| {
+            (0..4)
+                .map(|_| {
+                    let cache = Arc::clone(&cache);
+                    let probes = Arc::clone(&probes);
+                    scope.spawn(move || {
+                        cache.get_or_probe(transient, || {
+                            probes.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(25));
+                            Some((2, 1, 300))
+                        })
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect()
+        });
+        assert_eq!(recovered, vec![Some((2, 1, 300)); 4]);
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            cache.get_or_probe(transient, || {
+                probes.fetch_add(1, Ordering::SeqCst);
+                Some((9, 9, 9))
+            }),
+            Some((2, 1, 300))
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+
+        // A panicking probe clears `Probing` so waiters wake and finish cleanly.
+        let panicking = (1, 12, 100, now);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let recovered_after_panic = std::thread::scope(|scope| {
+            let cache_a = Arc::clone(&cache);
+            let h1 = scope.spawn(move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    cache_a.get_or_probe(panicking, || {
+                        tx.send(()).unwrap();
+                        std::thread::sleep(Duration::from_millis(20));
+                        panic!("simulated probe panic");
+                    })
+                }));
+            });
+            rx.recv().unwrap();
+            let cache_b = Arc::clone(&cache);
+            let h2 = scope.spawn(move || cache_b.get_or_probe(panicking, || Some((3, 0, 0))));
+            h1.join().unwrap();
+            h2.join().unwrap()
+        });
+        assert_eq!(recovered_after_panic, Some((3, 0, 0)));
     }
 
     /// A probe that never answers is given up on within [`PROBE`] and killed then: a
