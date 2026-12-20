@@ -65,6 +65,7 @@ async fn main() -> std::io::Result<()> {
                 "description": "Isolated OpenAI Codex account overlay via CODEX_HOME.",
                 "recommended_tier": "member",
                 "recommended_lease_mode": "exclusive",
+                "history_dirs": ["codex/sessions", "codex/archived_sessions"],
                 "mount": {
                     "env_dirs": {
                         "CODEX_HOME": "codex"
