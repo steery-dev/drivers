@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use steery_sdk::wire::harness::{
-    Act, BareTools, Event, Held, HeldBy, Holder, Launch, Look, Looked, Marked, Model, Receipt,
+    BareTools, Event, Held, HeldBy, Holder, Launch, Look, Looked, Marked, Model, Receipt,
     ReceiptFind, ReceiptMark, Sampled, Start, Terminal, TerminalCommand, Voice,
 };
 use steery_sdk::Error;
@@ -163,7 +163,7 @@ fn said(store: &Store, id: &str) -> Result<Vec<String>, Error> {
 }
 
 /// `start`: the launch plan of a turn ([`shared::launch`]). Antigravity's ACP server resumes
-/// a conversation or starts one; it has no fork and no hand-over. A model that Antigravity
+/// a conversation, forks it, or starts one. A model that Antigravity
 /// names with its level written on (`gemini-4-carbon-low`, as a conversation started before
 /// models were listed with their levels still runs on) is that listed model at that level
 /// ([`super::models::run_of`]). A model or thinking level its last list (`listed`) does not
@@ -176,9 +176,6 @@ pub fn start(
     signed_out: bool,
     mut start: Start,
 ) -> Result<Launch, Error> {
-    if matches!(start.act, Act::Fork | Act::Hand) {
-        return Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "Antigravity continues a conversation or starts one; it has no fork or hand-over"));
-    }
     if signed_out {
         return Err(Error::refused(steery_sdk::refusal::Word::SignedOut, SIGNED_OUT));
     }
@@ -313,6 +310,8 @@ fn quoted(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
+
+    use steery_sdk::wire::harness::Act;
 
     use super::*;
 

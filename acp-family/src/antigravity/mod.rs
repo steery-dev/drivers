@@ -240,7 +240,7 @@ impl Driver {
                 door: Some(harness::LiveDoor::Keeps),
                 checks_idle: false,
                 worktrees: false,
-                acts: vec![harness::Act::Continue, harness::Act::New],
+                acts: vec![harness::Act::Continue, harness::Act::Fork, harness::Act::New],
                 touches: false,
             },
             // Antigravity's own hooks, and the moments of a turn this driver runs.

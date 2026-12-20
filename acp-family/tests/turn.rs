@@ -52,11 +52,17 @@ for line in sys.stdin:
     message = json.loads(line)
     method, id = message.get("method"), message.get("id")
     if method == "initialize":
-        send({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+        features = {} if mode == "no-fork" else {"sessionCapabilities": {"fork": {}}}
+        send({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": 1, "agentCapabilities": features}})
     elif method == "session/new":
         send({"jsonrpc": "2.0", "id": id, "result": {"sessionId": "sess-1"}})
+    elif method == "session/fork":
+        assert message["params"]["sessionId"] == "parent"
+        child = "parent" if mode == "same-id" else "child"
+        send({"jsonrpc": "2.0", "id": id, "result": {"sessionId": child}})
     elif method == "session/prompt":
-        note({"prompt": message["params"]["prompt"][0]["text"], "cancelled": cancelled})
+        note({"prompt": message["params"]["prompt"][0]["text"], "cancelled": cancelled,
+              "session": message["params"]["sessionId"]})
         if mode == "quota":
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "sess-1",
                   "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text",
@@ -94,14 +100,14 @@ struct Turn {
 
 impl Turn {
     fn start(driver: &str, mode: &str, name: &str) -> Self {
-        let turn = Self::spawn(driver, mode, name, &[]);
+        let turn = Self::spawn(driver, mode, name, &["new"], &[]);
         // Its inbox is bound once the session is named and the first words are in.
         until(|| turn.inbox.exists() && turn.asked().len() == 1);
         turn
     }
 
     /// The turn, its first words written; `args` go after the rest.
-    fn spawn(driver: &str, mode: &str, name: &str, args: &[&str]) -> Self {
+    fn spawn(driver: &str, mode: &str, name: &str, act: &[&str], args: &[&str]) -> Self {
         let root = std::env::temp_dir().join(format!("steery-turn-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
@@ -113,7 +119,7 @@ impl Turn {
         let mut child = Command::new(bin(driver))
             .args(["turn", "--binary"])
             .arg(&binary)
-            .arg("new")
+            .args(act)
             .arg("--inbox")
             .arg(&inbox)
             .args(args)
@@ -236,6 +242,8 @@ fn antigravity_hears_words_told_mid_turn_while_its_first_prompt_runs() {
     // ended would never answer, and the runtime would stop it to put them in.
     let said = heard(turn.tell("and also this"), Duration::from_secs(5));
     assert_eq!(said, "heard");
+    // The inbox acknowledges the pipe write before the ACP peer records it.
+    until(|| turn.prompts().len() >= 2);
     assert_eq!(
         turn.prompts(),
         ["the first words", "and also this"],
@@ -267,6 +275,19 @@ fn antigravity_hears_words_told_mid_turn_while_its_first_prompt_runs() {
         ["end_turn", "end_turn"],
         "both prompts were answered"
     );
+
+    let fork = |mode: &str| Turn::spawn("antigravity", mode, mode, &["fork", "parent"], &[]);
+    let child = fork("folds");
+    until(|| child.inbox.exists() && !child.asked().is_empty());
+    assert_eq!(child.asked()[0]["session"], "child");
+    assert_eq!(heard(child.tell("one more"), Duration::from_secs(5)), "heard");
+    assert!(child.ended().0.success());
+    for mode in ["same-id", "no-fork"] {
+        let mut refused = fork(mode);
+        until(|| refused.child.try_wait().unwrap().is_some() || !refused.prompts().is_empty());
+        assert!(refused.prompts().is_empty(), "{mode}");
+        assert!(!refused.ended().0.success(), "{mode}");
+    }
 }
 
 #[test]
@@ -317,7 +338,7 @@ fn antigravity_ends_a_turn_failed_on_a_quota_it_says_only_in_words() {
     let ended =
         std::env::temp_dir().join(format!("steery-turn-{name}-{}.json", std::process::id()));
     let hook = format!("sh -c 'cat > {}' --", ended.display());
-    let turn = Turn::spawn("antigravity", "quota", name, &["--hook", &hook]);
+    let turn = Turn::spawn("antigravity", "quota", name, &["new"], &["--hook", &hook]);
     let (status, lines) = turn.ended();
     assert!(status.success(), "the turn ended well: {status}");
     // Right after the harness's `end_turn`, the turn's own line says the turn failed, with

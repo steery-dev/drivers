@@ -60,6 +60,19 @@ fn uuid(id: &str) -> Result<(), Error> {
         })
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mark {
+    home: PathBuf,
+    queue: bool,
+    before: Option<String>,
+    // Steery may have taken the mark before a driver update.
+    #[serde(default)]
+    thread: Option<String>,
+    #[serde(default)]
+    seen: Vec<String>,
+}
+
 /// The native owner of a thread now, and the turn it runs.
 enum Owned {
     /// The window of the Codex app that owns it.
@@ -523,70 +536,60 @@ impl Drive {
         })
     }
 
-    /// `receipt/mark`: the newest turn of the thread before words go, and the owner whose
-    /// history it is.
+    /// Read the input boundary before a steer can add to a running turn.
     pub async fn mark(&self, mark: ReceiptMark) -> Result<Marked, Error> {
         let thread = &mark.external_id;
         uuid(thread)?;
         let home = self.thread_home(thread)?;
         let codex = binary()?;
         let marked = tokio::time::timeout(native::WITHIN, async {
-            let (mut server, queue) = match native::queue(&codex, &home, thread).await {
-                Ok(server) => (native::Server::Owned(server), true),
-                Err(_) => (
-                    native::Server::Pooled(native::reader(&codex, &home).await?),
-                    false,
-                ),
-            };
-            let latest = native::latest(&mut server, thread).await;
+            let mut server = native::history(&codex, &home, thread, true)
+                .await
+                .map_err(steery_driver_common::outcome::failed)?;
+            let queue = matches!(&server, native::Server::Owned(_));
+            let before = native::point(&mut server, thread).await;
             server.close().await;
-            Ok::<_, String>((latest?.map(|turn| turn.id), queue))
+            let (before, seen) = match before? {
+                Some(point) => (Some(point.turn), point.seen),
+                None => (None, Vec::new()),
+            };
+            Ok::<_, Error>(Mark {
+                home,
+                queue,
+                before,
+                thread: Some(thread.clone()),
+                seen,
+            })
         })
         .await
         .map_err(|_| {
             Error::refused(steery_sdk::refusal::Word::NoAnswer, "Codex did not list the thread's turns in time")
-        })?
-        .map_err(steery_driver_common::outcome::failed)?;
+        })??;
         Ok(Marked {
-            mark: json!({"home": home, "before": marked.0, "queue": marked.1}).to_string(),
+            mark: serde_json::to_string(&marked).map_err(|e| Error::invalid(e.to_string()))?,
         })
     }
 
-    /// `receipt/find`: the one turn from the mark on whose person input carries the
-    /// delivery marker, and the owner that ran it.
+    /// Find a single new input and the owner that ran it.
     pub async fn find(&self, find: ReceiptFind) -> Result<Receipt, Error> {
         let thread = &find.external_id;
-        let mark: Value = serde_json::from_str(&find.mark)
+        uuid(thread)?;
+        let mark: Mark = serde_json::from_str(&find.mark)
             .map_err(|_| Error::invalid("a mark this driver did not give"))?;
-        let home = mark
-            .get("home")
-            .and_then(Value::as_str)
-            .map(PathBuf::from)
-            .ok_or_else(|| Error::invalid("a mark this driver did not give"))?;
-        let before = mark
-            .get("before")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let queue = mark.get("queue").and_then(Value::as_bool) == Some(true);
+        let home = self.thread_home(thread)?;
+        if mark.home != home || mark.thread.as_ref().is_some_and(|id| id != thread) {
+            return Err(Error::invalid("the mark belongs to another thread"));
+        }
+        let before = mark.before.map(|turn| native::Point {
+            turn,
+            seen: mark.seen,
+        });
         let marker = format!("{DELIVERED}{}", find.delivery);
         let codex = binary()?;
         let found = tokio::time::timeout(std::time::Duration::from_secs(18), async {
-            // The owner may have gone after the words went: a read of the same home proves
-            // the history as well.
-            let (mut server, queued) = match queue {
-                true => match native::queue(&codex, &home, thread).await {
-                    Ok(server) => (native::Server::Owned(server), true),
-                    Err(_) => (
-                        native::Server::Pooled(native::reader(&codex, &home).await?),
-                        false,
-                    ),
-                },
-                false => (
-                    native::Server::Pooled(native::reader(&codex, &home).await?),
-                    false,
-                ),
-            };
-            let found = native::carrying(&mut server, thread, before.as_deref(), &marker).await;
+            let mut server = native::history(&codex, &home, thread, mark.queue).await?;
+            let queued = matches!(&server, native::Server::Owned(_));
+            let found = native::carrying(&mut server, thread, before.as_ref(), &marker).await;
             server.close().await;
             Ok::<_, String>((found?, queued))
         })

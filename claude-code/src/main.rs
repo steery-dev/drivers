@@ -446,7 +446,7 @@ impl Program for ClaudeCode {
             method::RECEIPT_MARK => {
                 result(drive::mark(self.root()?, self.store()?, given(params)?)?)
             }
-            method::RECEIPT_FIND => result(drive::find(given(params)?)?),
+            method::RECEIPT_FIND => result(drive::find(self.store()?, given(params)?)?),
             method::READER => result(drive::reader(given(params)?)?),
             method::TERMINAL => result(drive::terminal(
                 &self.place()?.home,

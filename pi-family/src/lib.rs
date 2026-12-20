@@ -435,7 +435,7 @@ impl Program for Driver {
             method::RECEIPT_MARK => {
                 result(drive::mark(self.store()?, steery_sdk::params(params)?)?)
             }
-            method::RECEIPT_FIND => result(drive::find(steery_sdk::params(params)?)?),
+            method::RECEIPT_FIND => result(drive::find(self.store()?, steery_sdk::params(params)?)?),
             method::READER => result(drive::reader(harness, steery_sdk::params(params)?)?),
             method::TERMINAL => result(drive::terminal(
                 &self.place()?.home,
