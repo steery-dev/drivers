@@ -4,11 +4,16 @@
 //! driver says of its own harness's records.
 
 use std::fs::File;
-use std::io::{self, BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
+use std::io::{self, BufReader, Read as _, Seek as _, SeekFrom};
 use std::os::unix::fs::MetadataExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use steery_sdk::Error;
+use steery_sdk::wire::harness::{Marked, Receipt, ReceiptFind};
+
+use crate::lines::{self, Line};
 
 /// The most of a transcript's end read back for its last whole record.
 const BOUNDARY_MOST: u64 = 1024 * 1024;
@@ -17,11 +22,66 @@ const BOUNDARY_MOST: u64 = 1024 * 1024;
 pub const DELIVERED: &str = "steery-delivery:";
 
 /// Where a transcript ends: the file's identity and the end of its last whole record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct End {
     pub dev: u64,
     pub ino: u64,
     pub bytes: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileMark {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<String>,
+}
+
+/// Take the last complete input boundary before delivery.
+pub fn mark_file(path: PathBuf, owner: Option<String>) -> Result<Marked, Error> {
+    let End { dev, ino, bytes } = end(&path).map_err(|e| {
+        Error::refused(
+            steery_sdk::refusal::Word::SelectionUnsupported,
+            format!("{}: {e}", path.display()),
+        )
+    })?;
+    let mark = FileMark {
+        path,
+        dev,
+        ino,
+        bytes,
+        owner,
+    };
+    Ok(Marked {
+        mark: serde_json::to_string(&mark).map_err(|e| Error::invalid(e.to_string()))?,
+    })
+}
+
+/// Resolve the conversation again. A mark cannot choose which file to read.
+pub fn find_file(
+    path: &Path,
+    find: &ReceiptFind,
+    input: impl Fn(&Value, &str) -> bool,
+) -> Result<Receipt, Error> {
+    let mark: FileMark = serde_json::from_str(&find.mark)
+        .map_err(|_| Error::invalid("this driver did not make the mark"))?;
+    if mark.path != path {
+        return Err(Error::invalid("the mark belongs to another transcript"));
+    }
+    let end = End {
+        dev: mark.dev,
+        ino: mark.ino,
+        bytes: mark.bytes,
+    };
+    let found = found(path, &end, &find.delivery, input).map_err(crate::outcome::unclassified)?;
+    Ok(Receipt {
+        found,
+        owner: mark.owner.filter(|_| found),
+    })
 }
 
 /// Where the transcript at `path` ends now.
@@ -74,19 +134,18 @@ pub fn found(
     let mut file = File::open(path).map_err(unread)?;
     let meta = file.metadata().map_err(unread)?;
     let same = meta.dev() == end.dev && meta.ino() == end.ino && meta.len() >= end.bytes;
-    file.seek(SeekFrom::Start(if same { end.bytes } else { 0 }))
-        .map_err(unread)?;
+    let start = if same { end.bytes } else { 0 };
+    file.seek(SeekFrom::Start(start)).map_err(unread)?;
     let marker = format!("{DELIVERED}{delivery}");
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::new(file.take(meta.len() - start));
     let mut line = Vec::new();
     let mut matches = 0;
     loop {
-        line.clear();
-        reader.read_until(b'\n', &mut line).map_err(unread)?;
-        if line.last() != Some(&b'\n') {
-            break;
+        match lines::capped(&mut reader, &mut line, lines::RECORD).map_err(unread)? {
+            Line::Partial => break,
+            Line::Long => return Err("the transcript has an oversized record".into()),
+            Line::Whole => matches += usize::from(carries(&line, &marker, &input)?),
         }
-        matches += usize::from(carries(&line, &marker, &input)?);
     }
     once(matches)
 }
@@ -128,7 +187,7 @@ fn carries(
 }
 
 /// Found once, not found, or found twice: an error.
-fn once(matches: usize) -> Result<bool, String> {
+pub fn once(matches: usize) -> Result<bool, String> {
     match matches {
         0 | 1 => Ok(matches == 1),
         _ => Err("two inputs carry the delivery marker".into()),
@@ -171,6 +230,34 @@ mod tests {
         let len = open.metadata().unwrap().len();
         assert_eq!(boundary(&mut open, len).unwrap(), 16);
         assert_eq!(boundary(&mut open, 0).unwrap(), 0);
+        let marker = mark_file(path.clone(), Some("job".into())).unwrap();
+        let find = ReceiptFind {
+            external_id: "session".into(),
+            mark: marker.mark,
+            delivery: "d1".into(),
+        };
+        let read = |file: &Path| {
+            find_file(file, &find, |record, marker| {
+                record["c"].as_str().is_some_and(|text| marked(text, marker))
+            })
+        };
+        assert!(!read(&path).unwrap().found);
+        assert!(read(&path.with_extension("other")).is_err());
+        let append = |text: &str| {
+            use std::io::Write;
+            let mut file = File::options().append(true).open(&path).unwrap();
+            file.write_all(text.as_bytes()).unwrap();
+        };
+        append("\"steery-delivery:d1\"}\n");
+        assert_eq!(
+            read(&path).unwrap(),
+            Receipt {
+                found: true,
+                owner: Some("job".into()),
+            }
+        );
+        append("{\"c\":\"steery-delivery:d1\"}\n");
+        assert!(read(&path).is_err());
         let _ = std::fs::remove_file(&path);
     }
 }

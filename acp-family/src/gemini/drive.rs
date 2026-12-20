@@ -12,7 +12,6 @@ use std::io::{BufReader, Read as _, Seek as _, SeekFrom};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use steery_driver_common::lines::{self, Line, RECORD};
 use steery_driver_common::receipt::{self, DELIVERED, marked};
@@ -320,16 +319,6 @@ fn merge_settings(base: &mut Value, overlay: &Value) {
     }
 }
 
-/// A point in a conversation's newest chat file: its identity and the end of its last
-/// whole record.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Mark {
-    dev: u64,
-    ino: u64,
-    bytes: u64,
-}
-
 /// `receipt/mark`: where the conversation's newest chat file ends now.
 pub fn mark(store: &Store, mark: &ReceiptMark) -> Result<Marked, Error> {
     let (files, _) = store.files(&mark.external_id)?;
@@ -340,13 +329,8 @@ pub fn mark(store: &Store, mark: &ReceiptMark) -> Result<Marked, Error> {
             format!("{}: {e}", path.display()),
         )
     })?;
-    let mark = Mark {
-        dev: end.dev,
-        ino: end.ino,
-        bytes: end.bytes,
-    };
     Ok(Marked {
-        mark: serde_json::to_string(&mark).map_err(|e| Error::invalid(e.to_string()))?,
+        mark: serde_json::to_string(&end).map_err(|e| Error::invalid(e.to_string()))?,
     })
 }
 
@@ -356,7 +340,7 @@ pub fn mark(store: &Store, mark: &ReceiptMark) -> Result<Marked, Error> {
 /// file that is not the marked one (Gemini moved an older release's `.json` into a
 /// `.jsonl`) is read whole.
 pub fn find(store: &Store, find: &ReceiptFind) -> Result<Receipt, Error> {
-    let mark: Mark = serde_json::from_str(&find.mark)
+    let mark: receipt::End = serde_json::from_str(&find.mark)
         .map_err(|_| Error::invalid("this driver did not make the mark"))?;
     let (files, _) = store.files(&find.external_id)?;
     let path = files.last().ok_or_else(|| Error::invalid("no chat file"))?;
@@ -390,13 +374,9 @@ pub fn find(store: &Store, find: &ReceiptFind) -> Result<Receipt, Error> {
             }
         }
     }
-    if carrying.len() > 1 {
-        return Err(steery_driver_common::outcome::unclassified(
-            "two inputs carry the delivery marker",
-        ));
-    }
     Ok(Receipt {
-        found: carrying.len() == 1,
+        found: steery_driver_common::receipt::once(carrying.len())
+            .map_err(steery_driver_common::outcome::unclassified)?,
         owner: None,
     })
 }
