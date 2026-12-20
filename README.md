@@ -221,7 +221,7 @@ cd pi-family/plugin && npm i && npm run check
 | Step | Action | Requirements |
 |---|---|---|
 | **1. Cross-compile** | Builds all 7 binaries (`--release --locked`) into `dist/<target>/` for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu.2.30`, and `aarch64-unknown-linux-gnu.2.30`. | `cargo-zigbuild`, `zig`, all 4 `rustup` targets |
-| **2. Pack** | Runs `steery programs pack` to generate per-target archives and `steery-programs.json` in `dist/release/`. Skipped with `--no-pack`. | `steery` on `PATH` (or `STEERY=...`) |
+| **2. Pack** | Runs `steery programs pack` to generate per-target archives and `steery-programs.json` in `dist/release/`. A `runtime-minimum` file at the root, where present, becomes the manifest's `runtime_minimum`: the oldest Steery runtime that reads what these drivers send. Skipped with `--no-pack`. | `steery` on `PATH` (or `STEERY=...`) |
 | **3. Publish** | With `--publish`, creates the non-interactive GitHub release (`gh release create --generate-notes`) and records `build` → `shipped` (or `failed`) on Steery's `drivers-releases` via `steery weaves call --address resource/drivers-releases`. | Pushed commit, `gh`, `steery` signed in to `steery-dev` |
 
 ### Writing & Publishing Your Own Driver

@@ -527,7 +527,7 @@ pub fn find(find: ReceiptFind) -> Result<Receipt, Error> {
         bytes: mark.bytes,
     };
     let found = receipt::found(&mark.path, &end, &find.delivery, input_carries)
-        .map_err(|line| steery_driver_common::outcome::unclassified(line))?;
+        .map_err(steery_driver_common::outcome::unclassified)?;
     Ok(Receipt {
         found,
         owner: found.then_some(mark.owner).flatten(),

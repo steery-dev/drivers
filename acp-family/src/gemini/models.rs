@@ -63,8 +63,8 @@ async fn listed(root: &Path, setup: Setup) -> Result<Models, Error> {
         .ok_or_else(|| Error::refused(steery_sdk::refusal::Word::NoBinary, "gemini is not installed here"))?;
     let out = printed(&binary, root)
         .await
-        .map_err(|why| steery_driver_common::outcome::unclassified(why))?;
-    let mut models = models(&out).map_err(|why| steery_driver_common::outcome::unclassified(why))?;
+        .map_err(steery_driver_common::outcome::unclassified)?;
+    let mut models = models(&out).map_err(steery_driver_common::outcome::unclassified)?;
     // The model the settings name is Gemini's default; else the first it lists, `auto`.
     if let Some(chosen) = setup.chosen
         && let Some(at) = models.iter().position(|model| model.model == chosen)
@@ -114,7 +114,7 @@ fn setup(root: &Path) -> Setup {
     Setup {
         chosen,
         address,
-        proxies: steery_driver_common::reach::proxies(&env),
+        proxies: steery_driver_common::reach::proxies(env),
         signed_in: signed_in(auth, &env, root.join("oauth_creds.json").is_file()),
         watch: vec![
             defaults,

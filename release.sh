@@ -7,7 +7,9 @@
 #
 # Needs cargo-zigbuild and zig, the four targets installed with rustup, and `steery`
 # on PATH (or STEERY=/path/to/steery) for the pack step; --publish also needs `steery`
-# signed in to the steery-dev workspace.
+# signed in to the steery-dev workspace. A `runtime-minimum` file at the root names the
+# oldest Steery runtime that reads what these drivers send; the manifest carries it, so an
+# older runtime keeps the drivers it runs.
 set -euo pipefail
 
 usage() { echo "usage: $0 <tag> [--publish] [--no-pack]" >&2; exit 2; }
@@ -90,7 +92,10 @@ for zig_target in "${targets[@]}"; do
   folders+=("$target=dist/$target")
 done
 step=packing
-"${STEERY:-steery}" programs pack --release "$tag" --out dist/release "${folders[@]}"
+minimum=()
+[[ -f runtime-minimum ]] && minimum=(--runtime-minimum "$(tr -d '[:space:]' < runtime-minimum)")
+"${STEERY:-steery}" programs pack --release "$tag" ${minimum[@]+"${minimum[@]}"} \
+  --out dist/release "${folders[@]}"
 
 [[ $publish -eq 1 ]] || exit 0
 step="publishing on GitHub"

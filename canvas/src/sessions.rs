@@ -97,7 +97,7 @@ pub fn find(root: &Path, find: ReceiptFind) -> Result<Receipt, Error> {
         .ok_or_else(|| Error::invalid(format!("{} is not a mark of the canvas's", find.mark)))?;
     let path = home::transcript(root, &find.external_id)?;
     let found = receipt::found(&path, &end, &find.delivery, transcript::carries)
-        .map_err(|why| steery_driver_common::outcome::unclassified(why))?;
+        .map_err(steery_driver_common::outcome::unclassified)?;
     Ok(Receipt {
         found,
         owner: None,

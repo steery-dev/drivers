@@ -300,7 +300,7 @@ impl Store {
                     })
                     .collect()
             })
-            .map_err(|why| steery_driver_common::outcome::unclassified(why))
+            .map_err(steery_driver_common::outcome::unclassified)
     }
 
     /// The lead's transcript, and what reading the conversation, or one of its sub-agents,
@@ -1406,7 +1406,7 @@ fn read_from(
                     .map(str::to_owned),
             })
         })
-        .map_err(|why| steery_driver_common::outcome::unclassified(why))
+        .map_err(steery_driver_common::outcome::unclassified)
 }
 
 /// How many bytes of JSON `records` hold.
