@@ -63,9 +63,14 @@ fn uuid(id: &str) -> Result<(), Error> {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Mark {
-    thread: String,
-    before: Option<native::Point>,
+    home: PathBuf,
     queue: bool,
+    before: Option<String>,
+    // Steery may have taken the mark before a driver update.
+    #[serde(default)]
+    thread: Option<String>,
+    #[serde(default)]
+    seen: Vec<String>,
 }
 
 /// The native owner of a thread now, and the turn it runs.
@@ -544,10 +549,16 @@ impl Drive {
             let queue = matches!(&server, native::Server::Owned(_));
             let before = native::point(&mut server, thread).await;
             server.close().await;
+            let (before, seen) = match before? {
+                Some(point) => (Some(point.turn), point.seen),
+                None => (None, Vec::new()),
+            };
             Ok::<_, Error>(Mark {
-                thread: thread.clone(),
-                before: before?,
+                home,
                 queue,
+                before,
+                thread: Some(thread.clone()),
+                seen,
             })
         })
         .await
@@ -565,16 +576,20 @@ impl Drive {
         uuid(thread)?;
         let mark: Mark = serde_json::from_str(&find.mark)
             .map_err(|_| Error::invalid("a mark this driver did not give"))?;
-        if mark.thread != *thread {
+        let home = self.thread_home(thread)?;
+        if mark.home != home || mark.thread.as_ref().is_some_and(|id| id != thread) {
             return Err(Error::invalid("the mark belongs to another thread"));
         }
-        let home = self.thread_home(thread)?;
+        let before = mark.before.map(|turn| native::Point {
+            turn,
+            seen: mark.seen,
+        });
         let marker = format!("{DELIVERED}{}", find.delivery);
         let codex = binary()?;
         let found = tokio::time::timeout(std::time::Duration::from_secs(18), async {
             let mut server = native::history(&codex, &home, thread, mark.queue).await?;
             let queued = matches!(&server, native::Server::Owned(_));
-            let found = native::carrying(&mut server, thread, mark.before.as_ref(), &marker).await;
+            let found = native::carrying(&mut server, thread, before.as_ref(), &marker).await;
             server.close().await;
             Ok::<_, String>((found?, queued))
         })

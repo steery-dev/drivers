@@ -375,8 +375,7 @@ pub async fn latest(server: &mut AppServer, thread: &str) -> Result<Option<Turn>
 /// that turn held then. Words told into a turn that runs go into that same turn
 /// (`turn/steer`), so what came after the point is a newer turn, or a person input of the
 /// point's turn that it did not hold.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Point {
     pub turn: String,
     pub seen: Vec<String>,
