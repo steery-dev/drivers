@@ -216,7 +216,7 @@ impl Driver {
 }
 
 impl Program for Driver {
-    /// 4 to 17 (up to Steery's words), 19 (`call_ended`'s `error`), 20 (`track_external`), 22
+    /// 4 to 17 (up to Steery's words), 19 (`call_ended`'s `error`), 20, 22
     /// (`quota`); 23, whose models run themselves; 24 (`access`); 25 (OSC 7501 statuses); 26
     /// (`bare.tools`); 27 (`capacity`).
     fn protocols(&self) -> &[u32] {

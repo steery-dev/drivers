@@ -193,8 +193,10 @@ pub fn start(
         start.model.as_deref(),
         start.thinking.as_deref(),
     )?;
-    let hook = shared::hook(&super::setup::hook_file(&place.root));
-    let door = shared::hook(&super::setup::door_file(&place.root));
+    let hook = shared::hook(&super::setup::hook_file(&place.steery_config));
+    let door = shared::hook(&super::setup::door_file(&place.steery_config));
+    let mcp_path = super::setup::mcp_file(&place.steery_config);
+    let mcp = mcp_path.is_file().then_some(mcp_path);
     shared::launch(
         LABEL,
         super::binary(&place.home).as_deref(),
@@ -202,6 +204,7 @@ pub fn start(
         |id| place.store.folder(id),
         hook,
         door,
+        mcp,
         BTreeMap::from([("HOME".to_owned(), place.home.to_string_lossy().into_owned())]),
     )
 }
@@ -328,7 +331,7 @@ mod tests {
         let root = super::super::root(&home);
         std::fs::create_dir_all(&root).unwrap();
         let place = Place {
-            protocol: steery_sdk::TRACK_EXTERNAL,
+            protocol: steery_sdk::PROTOCOLS[0],
             home: home.clone(),
             steery_config: home.join(".config/steery"),
             root: root.clone(),
@@ -404,11 +407,11 @@ mod tests {
             Some("--add-dir"),
             "Antigravity passes --reads as --add-dir to agy acp"
         );
-        // Without `<root>/steery/door`, launch falls back to one-shot `Stdin::Words`.
+        // Without `<steery_config>/antigravity/door`, launch falls back to one-shot `Stdin::Words`.
         assert_eq!(moved.stdin, steery_sdk::wire::harness::Stdin::Words);
         assert!(moved.inbox);
-        // With `<root>/steery/door`, launch starts a kept process behind the plugin door.
-        let door_path = super::super::setup::door_file(&root);
+        // With `<steery_config>/antigravity/door`, launch starts a kept process behind the plugin door.
+        let door_path = super::super::setup::door_file(&place.steery_config);
         std::fs::create_dir_all(door_path.parent().unwrap()).unwrap();
         std::fs::write(&door_path, "ws://127.0.0.1:7777/door\n").unwrap();
         let kept = start(
@@ -446,7 +449,7 @@ mod tests {
         let root = super::super::root(&home);
         std::fs::create_dir_all(&root).unwrap();
         let place = Place {
-            protocol: steery_sdk::TRACK_EXTERNAL,
+            protocol: steery_sdk::PROTOCOLS[0],
             home: home.clone(),
             steery_config: home.join(".config/steery"),
             root: root.clone(),

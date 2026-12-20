@@ -160,10 +160,10 @@ pub fn idle(store: &Store, held: &Held) -> Sampled {
 /// `start`: the launch plan of a turn ([`shared::launch`]), kept past its words behind the
 /// door whose address setup wrote. Gemini has no fork, no hand-over and no thinking level an
 /// ACP client can pick; a model its last list (`listed`) does not have is refused before
-/// anything runs. When `track_external` is false, Steery's staged `settings.json` is passed
-/// per launch through `GEMINI_CLI_SYSTEM_DEFAULTS_PATH`.
+/// anything runs. Steery's staged `settings.json` is passed per launch through
+/// `GEMINI_CLI_SYSTEM_DEFAULTS_PATH`.
 pub fn start(
-    root: &Path,
+    _root: &Path,
     config: &Path,
     store: &Store,
     listed: &[Model],
@@ -183,20 +183,16 @@ pub fn start(
     }
     shared::offered("Gemini CLI", listed, start.model.as_deref(), None)?;
     let staged_door = super::setup::staged_door_file(config);
-    let global_door = super::setup::door_file(root);
-    let door = shared::hook(&staged_door)
-        .or_else(|| shared::hook(&global_door))
-        .ok_or_else(|| {
-            Error::refused(
-                steery_sdk::refusal::Word::NoDoor,
-                format!(
-                    "{} names no door: Steery's setup has not run for Gemini CLI",
-                    staged_door.display()
-                ),
-            )
-        })?;
-    let hook = shared::hook(&super::setup::staged_hook_file(config))
-        .or_else(|| shared::hook(&super::setup::hook_file(root)));
+    let door = shared::hook(&staged_door).ok_or_else(|| {
+        Error::refused(
+            steery_sdk::refusal::Word::NoDoor,
+            format!(
+                "{} names no door: Steery's setup has not run for Gemini CLI",
+                staged_door.display()
+            ),
+        )
+    })?;
+    let hook = shared::hook(&super::setup::staged_hook_file(config));
     let env = if let Some(bare) = &start.bare {
         bare_env(&start.folder, &bare.system)
     } else {
@@ -209,6 +205,7 @@ pub fn start(
         |id| store.files(id).map(|(_, cwd)| cwd),
         hook,
         Some(door),
+        None,
         env,
     )
 }
@@ -239,9 +236,9 @@ fn bare_env(turn_folder: &Path, system: &str) -> BTreeMap<String, String> {
     env
 }
 
-/// Environment variables injected into a Steery-started Gemini CLI process when running in
-/// isolated mode (`track_external == false`): points `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` at
-/// Steery's staged settings (merging with any pre-existing system defaults file when present).
+/// Environment variables injected into a Steery-started Gemini CLI process: points
+/// `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` at Steery's staged settings (merging with any
+/// pre-existing system defaults file when present).
 fn launch_env(config: &Path, turn_folder: Option<&Path>) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     let staged = super::setup::staged_settings_file(config);

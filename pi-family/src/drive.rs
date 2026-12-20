@@ -327,11 +327,10 @@ autolearn:
 /// The file a bare omp turn's overlay is written to, in the turn's folder.
 const OMP_BARE_FILE: &str = "omp-bare.yml";
 
-/// Per-launch `-e` flag for a normal turn when global `extensions/steery.ts` is absent
-/// (non-Steery sessions isolated, `track_external == false`): omp loads the extension package
-/// directory (`omp-pkg`, bringing both `index.ts` and unprefixed `.mcp.json`); pi loads
-/// `pi-loader.ts`. Empty when global `extensions/steery.ts` is present, so the extension is
-/// never loaded twice.
+/// Per-launch `-e` flag for a normal turn when global `extensions/steery.ts` is absent:
+/// omp loads the extension package directory (`omp-pkg`, bringing both `index.ts` and
+/// unprefixed `.mcp.json`); pi loads `pi-loader.ts`. Empty when global `extensions/steery.ts`
+/// is present, so the extension is never loaded twice.
 fn isolated_extension(
     harness: Harness,
     root: &Path,

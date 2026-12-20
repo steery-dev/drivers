@@ -79,7 +79,7 @@ async fn hook_read_uses_disk_model_cache_without_spawning_agy() {
     };
 
     // 1. Cold config (no models.json): moment returned with model=None, `agy` never spawned.
-    let cold = spawn(vec![steery_sdk::TRACK_EXTERNAL]).await;
+    let cold = spawn(vec![steery_sdk::PROTOCOLS[0]]).await;
     let cold_out: wire::harness::HookMoment = serde_json::from_value(
         cold.call(method::HOOK_READ, hook_params(), Duration::from_secs(5))
             .await
@@ -114,7 +114,7 @@ async fn hook_read_uses_disk_model_cache_without_spawning_agy() {
     )
     .unwrap();
 
-    let warm = spawn(vec![steery_sdk::TRACK_EXTERNAL]).await;
+    let warm = spawn(vec![steery_sdk::PROTOCOLS[0]]).await;
     let warm_out: wire::harness::HookMoment = serde_json::from_value(
         warm.call(method::HOOK_READ, hook_params(), Duration::from_secs(5))
             .await

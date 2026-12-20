@@ -1,8 +1,7 @@
-//! `setup/plan`: what sets Claude Code up for Steery. Steery's MCP server among Claude
-//! Code's user-scope servers; Steery's skill in its skills folder; and one hook per event
-//! Steery reads under the protocol picked ([`crate::hooks::declared`]) in its
-//! `settings.json`, each added beside the person's own hooks on that event. Where `needs`
-//! (protocol 5) and Claude Code is not signed in, its sign-in ([`crate::sign_in::need`]).
+//! `setup/plan`: what sets Claude Code up for Steery. Steery stages its MCP server,
+//! skill, hooks, and door under Steery's own config directory so Steery-started turns
+//! inject them per launch while leaving `~/.claude` and `~/.claude.json` untouched. Where
+//! `needs` (protocol 5) and Claude Code is not signed in, its sign-in ([`crate::sign_in::need`]).
 
 use std::path::{Path, PathBuf};
 
@@ -13,8 +12,7 @@ use steery_sdk::Error;
 use steery_sdk::wire::harness::{Entry, Format, Found, Need, Part, Planned, Setup};
 
 /// Steery-owned folder holding per-launch Claude Code files (`mcp.json`, `SKILL.md`,
-/// `hooks.json`) so Steery-started turns work with zero files in `~/.claude` when
-/// `track_external` is false.
+/// `hooks.json`) so Steery-started turns work with zero files in `~/.claude`.
 pub(crate) fn launch_dir(config: &Path) -> PathBuf {
     config.join("claude-code")
 }
@@ -83,12 +81,11 @@ pub async fn plan(
 
 /// Every entry, in the order Claude Code reads them, under the protocol `picked`.
 ///
-/// Steery always writes per-launch files (`mcp.json`, `SKILL.md`, `hooks.json`) under
-/// Steery's own `config` folder. Global entries in `~/.claude.json`, `~/.claude/skills/`, and
-/// `~/.claude/settings.json` are written only when `should_track_external` is true.
+/// Steery stages per-launch files (`mcp.json`, `SKILL.md`, `hooks.json`, `door`) under
+/// Steery's own `config` folder and never writes global entries into `~/.claude.json`,
+/// `~/.claude/skills/`, or `~/.claude/settings.json` (except `trusts` on remote hosts).
 fn entries(home: &Path, root: &Path, config: &Path, setup: &Setup, picked: u32) -> Vec<Entry> {
     let state = crate::state_file(home, root);
-    let external = steery_driver_common::program::should_track_external(picked, setup.track_external);
     // A per-server `timeout`, in milliseconds, is at once the bound on one call and the
     // floor of Claude Code's idle watchdog on an `http` server. Claude Code reads no
     // per-conversation headers from this file.
@@ -116,38 +113,7 @@ fn entries(home: &Path, root: &Path, config: &Path, setup: &Setup, picked: u32) 
             )
         })
         .collect();
-    let mut entries = Vec::new();
-    if external {
-        entries.extend([
-            Entry {
-                path: state.clone(),
-                format: Format::Json,
-                at: Some(format!("/mcpServers/{}", crate::STEERY)),
-                value: mcp_server.clone(),
-                carries: vec![Part::Mcp],
-            },
-            Entry {
-                path: root.join("skills").join(crate::STEERY).join("SKILL.md"),
-                format: Format::Text,
-                at: None,
-                value: json!(setup.skill),
-                carries: vec![Part::Skill],
-            },
-        ]);
-        // One group per event, matching every tool, beside whatever the person hooked there.
-        // Claude Code hands the command to a shell, and reads a non-zero exit as a hook that
-        // failed — some events by refusing the call about to run — so a hook whose command
-        // cannot run (a machine mid-upgrade, a filled disk) says nothing instead.
-        let settings = root.join("settings.json");
-        entries.extend(crate::hooks::declared(picked).map(|(event, _)| Entry {
-            path: settings.clone(),
-            format: Format::Json,
-            at: Some(format!("/hooks/{}/-", event.name)),
-            value: hook_entry(event.name, event.waits),
-            carries: vec![Part::Hooks],
-        }));
-    }
-    entries.extend([
+    let mut entries = vec![
         Entry {
             path: launch.join("mcp.json"),
             format: Format::Json,
@@ -176,7 +142,7 @@ fn entries(home: &Path, root: &Path, config: &Path, setup: &Setup, picked: u32) 
             value: json!(setup.door),
             carries: vec![Part::Plugin],
         },
-    ]);
+    ];
     // Claude Code starts a background session only in a folder its person trusted, or one
     // under it: on a host made for its conversations nobody opens a terminal to answer
     // that, so the folders the runtime names are trusted as their person would.
@@ -232,7 +198,6 @@ mod tests {
             timeout: 120,
             trusts: Vec::new(),
             ask: Vec::new(),
-            track_external: false,
         }
     }
 
@@ -310,85 +275,49 @@ mod tests {
     fn claude_code_is_pointed_at_the_local_server_in_its_own_spelling() {
         let home = Path::new("/home/a");
         let cfg = Path::new("/home/a/.config/steery");
-        let entries = entries(home, &home.join(".claude"), cfg, &setup(), steery_sdk::WORDS);
-        let mcp = &entries[0];
-        assert_eq!(mcp.path, home.join(".claude.json"));
-        assert_eq!(mcp.at.as_deref(), Some("/mcpServers/steery"));
-        assert_eq!(
-            mcp.value,
-            json!({"type": "http", "url": "http://127.0.0.1:7777/mcp", "timeout": 120_000})
-        );
-        let moved = super::entries(
-            home,
-            Path::new("/srv/claude"),
-            cfg,
-            &setup(),
-            steery_sdk::WORDS,
-        );
-        assert_eq!(moved[0].path, Path::new("/srv/claude/.claude.json"));
-        assert_eq!(
-            moved[1].path,
-            Path::new("/srv/claude/skills/steery/SKILL.md")
-        );
-        // Protocol 20 with track_external=false writes only under Steery's own config folder.
         let isolated = super::entries(
             home,
             &home.join(".claude"),
             cfg,
             &setup(),
-            steery_sdk::TRACK_EXTERNAL,
+            steery_sdk::PROTOCOLS[0],
         );
         assert_eq!(isolated.len(), 4);
         assert!(isolated.iter().all(|entry| entry.path.starts_with(cfg)));
-        assert!(isolated.iter().any(|entry| entry.path == cfg.join("claude-code/mcp.json")));
+        let mcp = isolated
+            .iter()
+            .find(|entry| entry.path == cfg.join("claude-code/mcp.json"))
+            .expect("staged mcp.json");
+        assert_eq!(
+            mcp.value,
+            json!({"mcpServers": {"steery": {"type": "http", "url": "http://127.0.0.1:7777/mcp", "timeout": 120_000}}})
+        );
         assert!(isolated.iter().any(|entry| entry.path == cfg.join("claude-code/SKILL.md")));
         assert!(isolated.iter().any(|entry| entry.path == cfg.join("claude-code/hooks.json")));
         assert!(isolated.iter().any(|entry| entry.path == cfg.join("claude-code/door")));
-        // Protocol 20 with track_external=true writes global entries too.
-        let tracked = super::entries(
-            home,
-            &home.join(".claude"),
-            cfg,
-            &Setup {
-                track_external: true,
-                ..setup()
-            },
-            steery_sdk::TRACK_EXTERNAL,
-        );
-        assert!(tracked.iter().any(|entry| entry.path == home.join(".claude.json")));
-        assert!(
-            tracked
-                .iter()
-                .any(|entry| entry.path == home.join(".claude/skills/steery/SKILL.md"))
-        );
-        assert!(
-            tracked
-                .iter()
-                .any(|entry| entry.path == home.join(".claude/settings.json"))
-        );
     }
 
-    /// Every event Steery reads under the protocol picked is hooked once, running the
-    /// command the runtime named with the event added, within the bound the runtime is
-    /// told it has, and unable to fail as far as Claude Code can tell: from 17 a sub-agent's
-    /// end and a compaction too.
+    /// Every event Steery reads under the protocol picked is hooked once in staged
+    /// `hooks.json`, running the command the runtime named with the event added, within the
+    /// bound the runtime is told it has, and unable to fail as far as Claude Code can tell:
+    /// from 17 a sub-agent's end and a compaction too.
     #[test]
     fn what_setup_writes_is_what_the_command_reads() {
         let root = Path::new("/home/a/.claude");
         let cfg = Path::new("/home/a/.config/steery");
         for picked in [steery_sdk::BARE, steery_sdk::WORDS] {
             let entries = entries(Path::new("/home/a"), root, cfg, &setup(), picked);
-            let hooked: Vec<&Entry> = entries
+            let hooks_entry = entries
                 .iter()
-                .filter(|entry| entry.path == root.join("settings.json"))
-                .collect();
+                .find(|entry| entry.path == cfg.join("claude-code/hooks.json"))
+                .expect("staged hooks.json");
+            let hooks_map = hooks_entry.value.as_object().expect("hooks object");
             let table = crate::hooks::table(picked);
-            assert_eq!(hooked.len(), table.len());
-            for (entry, hook) in hooked.iter().zip(&table) {
-                assert_eq!(entry.path, root.join("settings.json"));
-                assert_eq!(entry.at, Some(format!("/hooks/{}/-", hook.event)));
-                assert_eq!(entry.value["matcher"], "");
-                let command = &entry.value["hooks"][0];
+            assert_eq!(hooks_map.len(), table.len());
+            for hook in &table {
+                let group = &hooks_map[&hook.event][0];
+                assert_eq!(group["matcher"], "");
+                let command = &group["hooks"][0];
                 assert_eq!(
                     command["command"],
                     format!(
@@ -398,9 +327,7 @@ mod tests {
                 );
                 assert_eq!(command["timeout"], json!(hook.waits));
             }
-            let compacts = hooked
-                .iter()
-                .any(|entry| entry.at.as_deref() == Some("/hooks/PreCompact/-"));
+            let compacts = hooks_map.contains_key("PreCompact");
             assert_eq!(compacts, picked >= steery_sdk::WORDS);
         }
     }

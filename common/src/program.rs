@@ -168,18 +168,6 @@ pub fn capacity(picked: u32) -> bool {
     picked >= steery_sdk::CAPACITY
 }
 
-/// Whether the protocol `picked` has `setup/plan`'s `track_external`: 20 or newer.
-pub fn track_external(picked: u32) -> bool {
-    picked >= steery_sdk::TRACK_EXTERNAL
-}
-
-/// Whether `setup/plan` writes global entries that reach sessions started outside Steery:
-/// always on protocols older than 20 (which do not send `track_external`), and on 20 or
-/// newer only where `track_external` is true.
-pub fn should_track_external(picked: u32, flag: bool) -> bool {
-    !track_external(picked) || flag
-}
-
 /// Whether the person asked to give the need `id` again: the protocol `picked` is 15 or
 /// newer, and `ask` of `setup/plan` names the need. The runtime sends no `ask` to an older
 /// protocol; a driver ignores one it was given.

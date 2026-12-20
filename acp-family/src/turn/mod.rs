@@ -260,6 +260,8 @@ pub struct Asked {
     /// The address of Steery's plugin door: a turn kept past its words, whose every word
     /// comes through that door ([`door`]).
     pub door: Option<String>,
+    /// Path to a JSON file holding Steery's ACP `mcpServers` entry, passed on non-bare turns.
+    pub mcp: Option<PathBuf>,
     /// Extra folders outside `cwd` that the turn may read (`Start.reads`, e.g. handoff
     /// context and source transcripts).
     pub reads: Vec<PathBuf>,
@@ -294,6 +296,10 @@ impl Asked {
                 args.push(value.clone());
             }
         }
+        if let Some(mcp) = &self.mcp {
+            args.push("--mcp".into());
+            args.push(mcp.to_string_lossy().into_owned());
+        }
         for folder in &self.reads {
             args.push("--reads".into());
             args.push(folder.to_string_lossy().into_owned());
@@ -320,6 +326,7 @@ impl Asked {
                 "--inbox" => asked.inbox = Some(PathBuf::from(value("--inbox")?)),
                 "--hook" => asked.hook = Some(value("--hook")?),
                 "--door" => asked.door = Some(value("--door")?),
+                "--mcp" => asked.mcp = Some(PathBuf::from(value("--mcp")?)),
                 "--reads" => asked.reads.push(PathBuf::from(value("--reads")?)),
                 "--bare" => asked.bare = Some(PathBuf::from(value("--bare")?)),
                 "--bare-tools" => {
@@ -384,9 +391,17 @@ async fn open(
     )
     .await?;
     let cwd = cwd.to_string_lossy();
+    let mcp_servers = match (&asked.bare, &asked.mcp) {
+        (None, Some(path)) => std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .map(|server| json!([server]))
+            .unwrap_or_else(|| json!([])),
+        _ => json!([]),
+    };
     let (session, mut opened) = match (asked.act.as_str(), asked.id.as_deref()) {
         ("continue", Some(id)) => {
-            let params = json!({"sessionId": id, "cwd": cwd, "mcpServers": []});
+            let params = json!({"sessionId": id, "cwd": cwd, "mcpServers": mcp_servers});
             let opened = match host.opens() {
                 Opens::Resume => match acp.call("session/resume", params.clone()).await {
                     Ok(opened) => opened,
@@ -417,9 +432,9 @@ async fn open(
             let (method, params) = match id {
                 Some(id) => (
                     "session/fork",
-                    json!({"sessionId": id, "cwd": cwd, "mcpServers": []}),
+                    json!({"sessionId": id, "cwd": cwd, "mcpServers": mcp_servers}),
                 ),
-                None => ("session/new", json!({"cwd": cwd, "mcpServers": []})),
+                None => ("session/new", json!({"cwd": cwd, "mcpServers": mcp_servers})),
             };
             let opened = acp.call(method, params).await?;
             let session = opened
@@ -1311,6 +1326,7 @@ mod tests {
             inbox: Some("/tmp/t/inbox".into()),
             hook: Some("'/opt/steery/bin/steery' hook antigravity".into()),
             door: Some("ws://127.0.0.1:7777/door".into()),
+            mcp: Some("/tmp/steery/antigravity/mcp.json".into()),
             reads: vec!["/tmp/carry".into(), "/tmp/source-transcripts".into()],
             bare: Some("/tmp/t/bare-system.txt".into()),
             bare_tools: BareTools::None,

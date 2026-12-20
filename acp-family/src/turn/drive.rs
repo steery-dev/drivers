@@ -112,6 +112,7 @@ pub fn launch(
     directory: impl FnOnce(&str) -> Result<Option<PathBuf>, Error>,
     hook: Option<String>,
     door: Option<String>,
+    mcp: Option<PathBuf>,
     env: BTreeMap<String, String>,
 ) -> Result<Launch, Error> {
     let binary = binary.ok_or_else(|| {
@@ -191,6 +192,7 @@ pub fn launch(
         inbox: (!held).then(|| start.folder.join("inbox")),
         hook: (bare_tools != BareTools::None).then_some(hook).flatten(),
         door,
+        mcp: bare.is_none().then_some(mcp).flatten(),
         reads: start.reads,
         bare,
         bare_tools,

@@ -277,7 +277,7 @@ impl Codex {
 }
 
 impl Program for Codex {
-    /// 4 to 20 (up to `track_external`); 22 and 23, whose `quota` Codex answers with no
+    /// 4 to 20; 22 and 23, whose `quota` Codex answers with no
     /// group; 24 (`access`); 25 (OSC 7501 statuses); 26 (`bare.tools`); 27 (`capacity`).
     fn protocols(&self) -> &[u32] {
         &[
