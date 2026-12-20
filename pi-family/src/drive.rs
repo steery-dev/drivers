@@ -93,10 +93,11 @@ pub async fn start(
 ) -> Result<Launch, Error> {
     let harness = store.harness();
     let binary = harness.need_binary()?;
-    // omp names a conversation by its id, pi by its transcript.
+    // Workspace conversations resolve by id inside the mounted account. An
+    // existing local transcript stays at its original path across the move.
     let named = |id: &str, file: PathBuf| match harness {
-        Harness::Omp => Ok(id.to_owned()),
-        Harness::Pi => file
+        Harness::Omp if !file.starts_with(store.root()) => Ok(id.to_owned()),
+        _ => file
             .into_os_string()
             .into_string()
             .map_err(|_| Error::invalid("the transcript's path is not UTF-8")),
@@ -163,8 +164,11 @@ pub async fn start(
             bare.tools,
         )
         .map_err(|why| Error::refused(steery_sdk::refusal::Word::StartFailed, why))?,
-        None => isolated_extension(harness, store.root(), config)
-            .map_err(|why| Error::refused(steery_sdk::refusal::Word::StartFailed, why))?,
+        None => match harness {
+            Harness::Omp => omp_flags(config, &start.folder, None),
+            Harness::Pi => pi_extension(store.root(), config),
+        }
+        .map_err(|why| Error::refused(steery_sdk::refusal::Word::StartFailed, why))?,
     };
     let mut argv: Vec<String> = vec![binary.to_string_lossy().into_owned()];
     argv.extend(args(
@@ -309,37 +313,45 @@ async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// omp's settings overlay for a bare turn (`--config`): every discovery source off, so no
-/// MCP server, extension, hook, rule or command of the person's or a project's loads, and
-/// the autolearn tools off. omp has no flag that turns MCP off, and `--tools` leaves MCP
-/// and extension tools on (omp 18.20.2). The list replaces the person's own
-/// `disabledProviders`, model backends among them, for the turn: the model is picked.
-const OMP_BARE: &str = "\
+/// Discovery stays off. Only an ordinary turn loads the MCP manifest next
+/// to the explicit Steery extension. A bare turn loads just the extension.
+fn omp_flags(config: &Path, folder: &Path, bare: Option<BareTools>) -> Result<Vec<String>, String> {
+    let path = |p: PathBuf| p.into_os_string().into_string()
+        .map_err(|_| "omp needs a UTF-8 path".to_owned());
+    let extension = crate::setup::launch_extension(Harness::Omp, config, bare.is_some());
+    if !extension.exists() {
+        return Err("Steery's omp extension is missing".into());
+    }
+    let package = if bare.is_some() { "omp-plugins, " } else { "" };
+    let settings = format!("\
 disabledProviders: [native, claude, codex, gemini, opencode, github, agents, agents-md, \
 claude-md, custom-context, cursor, windsurf, cline, vscode, mcp-json, claude-plugins, \
-omp-plugins, agent-plugins, ssh-json, ssh-config, builtin-defaults]
+{package}agent-plugins, ssh-json, ssh-config, builtin-defaults]
 enabledProviders: []
+mcp:
+  enableProjectConfig: false
 autolearn:
   enabled: false
-";
+");
+    let overlay = folder.join("omp.yml");
+    std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    std::fs::write(&overlay, settings).map_err(|e| format!("cannot write {}: {e}", overlay.display()))?;
+    let mut flags = ["--no-extensions", "--no-rules", "--no-skills", "--no-context-files"]
+        .map(String::from).to_vec();
+    match bare {
+        Some(BareTools::Shell) => flags.push("--tools=bash".into()),
+        Some(BareTools::None) => flags.push("--no-tools".into()),
+        None => flags.extend(["--only-mcp=steery", "--append-system-prompt", ""].map(String::from)),
+    }
+    flags.extend(["--config".into(), path(overlay)?, "-e".into(), path(extension)?]);
+    Ok(flags)
+}
 
-/// The file a bare omp turn's overlay is written to, in the turn's folder.
-const OMP_BARE_FILE: &str = "omp-bare.yml";
-
-/// Per-launch `-e` flag for a normal turn when global `extensions/steery.ts` is absent
-/// (non-Steery sessions isolated, `track_external == false`): omp loads the extension package
-/// directory (`omp-pkg`, bringing both `index.ts` and unprefixed `.mcp.json`); pi loads
-/// `pi-loader.ts`. Empty when global `extensions/steery.ts` is present, so the extension is
-/// never loaded twice.
-fn isolated_extension(
-    harness: Harness,
-    root: &Path,
-    config: &Path,
-) -> Result<Vec<String>, String> {
+fn pi_extension(root: &Path, config: &Path) -> Result<Vec<String>, String> {
     if root.join("extensions/steery.ts").exists() {
         return Ok(Vec::new());
     }
-    let ext = crate::setup::launch_extension(harness, config, false);
+    let ext = crate::setup::launch_extension(Harness::Pi, config, false);
     if !ext.exists() {
         return Ok(Vec::new());
     }
@@ -354,12 +366,7 @@ fn isolated_extension(
 /// and a continue): `system` alone as the system prompt; no rules, skills, context files,
 /// prompt templates or MCP servers; the shell as the only tool; and Steery's plugin so its
 /// door stays. `--steery-bare` tells Steery's plugin so: it adds no skill block, and in pi
-/// registers no MCP entry. For omp the overlay [`OMP_BARE`] is written into the turn's
-/// `folder` first; it drops omp's extension and package discovery, so Steery's plugin is
-/// passed explicitly. For pi, user extensions stay enabled because model providers may come
-/// from them (as `models` lists them), `--no-mcp` turns off built-in MCP, `--no-approve`
-/// keeps project extensions out, `--tools bash` limits active tools to bash, and
-/// [`isolated_extension`] passes `-e` only when global `extensions/steery.ts` is absent.
+/// registers no MCP entry. pi retains user extensions for provider access.
 fn bared(
     harness: Harness,
     root: &Path,
@@ -368,11 +375,6 @@ fn bared(
     system: &str,
     tools: BareTools,
 ) -> Result<Vec<String>, String> {
-    let path = |path: PathBuf| {
-        path.into_os_string()
-            .into_string()
-            .map_err(|path| format!("{} is not UTF-8", PathBuf::from(path).display()))
-    };
     // An explicit empty append keeps the person's `APPEND_SYSTEM.md` out.
     let mut flags = [
         "--system-prompt",
@@ -384,31 +386,7 @@ fn bared(
     .map(String::from)
     .to_vec();
     match harness {
-        Harness::Omp => {
-            let launch_ext = crate::setup::launch_extension(harness, config, true);
-            let extension = if launch_ext.exists() {
-                path(launch_ext)?
-            } else {
-                path(root.join("extensions/steery.ts"))?
-            };
-            let overlay = folder.join(OMP_BARE_FILE);
-            std::fs::write(&overlay, OMP_BARE)
-                .map_err(|e| format!("cannot write {}: {e}", overlay.display()))?;
-            flags.extend(
-                [
-                    "--no-rules",
-                    "--no-skills",
-                    "--no-context-files",
-                    match tools {
-                        BareTools::Shell => "--tools=bash",
-                        BareTools::None => "--no-tools",
-                    },
-                    "--config",
-                ]
-                .map(String::from),
-            );
-            flags.extend([path(overlay)?, "-e".to_owned(), extension]);
-        }
+        Harness::Omp => flags.extend(omp_flags(config, folder, Some(tools))?),
         // Keep user extensions so provider extensions stay available, matching `models` and
         // normal launches; `--no-mcp` disables built-in MCP, `--no-approve` keeps project
         // extensions out, and `--tools bash` / `--no-tools` restricts active tools.
@@ -427,7 +405,7 @@ fn bared(
                 BareTools::Shell => flags.extend(["--tools".to_owned(), "bash".to_owned()]),
                 BareTools::None => flags.push("--no-tools".to_owned()),
             }
-            flags.extend(isolated_extension(harness, root, config)?);
+            flags.extend(pi_extension(root, config)?);
         }
     }
     Ok(flags)
@@ -906,6 +884,14 @@ mod tests {
         assert!(toolless_pi.iter().any(|arg| arg == "--no-tools"));
         assert!(!toolless_pi.iter().any(|arg| arg == "--tools"));
 
+        let package = config.join("extension/omp-pkg");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("index.ts"), "").unwrap();
+        let normal = omp_flags(&config, &folder, None).unwrap();
+        for flag in ["--no-extensions", "--no-skills", "--only-mcp=steery"] {
+            assert!(normal.iter().any(|arg| arg == flag));
+        }
+        assert_eq!(normal.last().unwrap(), package.to_str().unwrap());
         let toolless_omp = bared(
             Harness::Omp,
             &root,

@@ -230,7 +230,7 @@ async fn ask(harness: Harness, root: &Path) -> Result<Vec<Model>, String> {
 /// gateway's `!printenv STEERY_OMP_GATEWAY_KEY` provider lists no models until
 /// `omp models refresh --json` runs with command credentials enabled.
 async fn omp_models(binary: &Path, gateway_configured: bool) -> Result<Vec<Model>, String> {
-    let models = omp_offers(&said(binary, &["models", "--json"], LISTED_WITHIN).await?)?;
+    let models = omp_offers(&said(binary, &["models", "--json", "--no-extensions"], LISTED_WITHIN).await?)?;
     let has_gateway = models.iter().any(|offer| {
         matches!(
             offer.provider.as_deref(),
@@ -239,7 +239,7 @@ async fn omp_models(binary: &Path, gateway_configured: bool) -> Result<Vec<Model
     });
     if gateway_configured
         && !has_gateway
-        && let Ok(refreshed) = said(binary, &["models", "refresh", "--json"], LISTED_WITHIN)
+        && let Ok(refreshed) = said(binary, &["models", "refresh", "--json", "--no-extensions"], LISTED_WITHIN)
             .await
             .and_then(|bytes| omp_offers(&bytes))
         && !refreshed.is_empty()
@@ -1150,21 +1150,21 @@ mod tests {
         assert_eq!(models[0].model, "claude-gateway/claude-opus-5-5");
         assert_eq!(
             std::fs::read_to_string(&log).unwrap(),
-            "models --json\nmodels refresh --json\n"
+            "models --json --no-extensions\nmodels refresh --json --no-extensions\n"
         );
 
         // Gateway NOT configured -> never calls refresh.
         std::fs::write(&log, "").unwrap();
         let models = omp_models(&script, false).await.unwrap();
         assert!(models.is_empty());
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), "models --json\n");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "models --json --no-extensions\n");
 
         // Gateway already present in cached list -> skips refresh.
         std::fs::write(&cached_flag, "").unwrap();
         std::fs::write(&log, "").unwrap();
         let models = omp_models(&script, true).await.unwrap();
         assert_eq!(models.len(), 1);
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), "models --json\n");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "models --json --no-extensions\n");
 
         // Refresh fails (e.g. older omp) -> falls back to initial list without error.
         std::fs::remove_file(&cached_flag).unwrap();
