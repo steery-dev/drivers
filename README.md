@@ -9,7 +9,7 @@ First-party agent harness drivers for [Steery](https://steery.dev). Each driver 
 
 > **Design rule:** A driver decides nothing and writes nothing of its own. It reads conversations, plans harness setup, and explains how to start, observe, steer, and stop turns. The Steery runtime names no harness directly.
 
-[Quick Start](#quick-start) · [Supported Drivers](#supported-drivers) · [Architecture](#architecture) · [Session Isolation](#session-isolation-protocol-20) · [Install & Sign-in](#harness-discovery--installation) · [MCP Discovery](#mcp-server-discovery) · [Develop & Release](#development--releasing) · [Driver Reference](#driver-reference)
+[Quick Start](#quick-start) · [Supported Drivers](#supported-drivers) · [Architecture](#architecture) · [Session Isolation](#session-isolation) · [Install & Sign-in](#harness-discovery--installation) · [MCP Discovery](#mcp-server-discovery) · [Develop & Release](#development--releasing) · [Driver Reference](#driver-reference)
 
 ---
 
@@ -36,10 +36,10 @@ All seven first-class drivers support **Observe**, **Drive**, and **Live** contr
 
 | Driver | Harness | Crate | Binary | Min Release | Live Door | Bare Turns | Protocol |
 |---|---|---|---|---|---|---|---|
-| `omp` | omp | [`pi-family`](pi-family/) | `steery-driver-omp` | `18.13.0` | `plugin` | Yes | v20 |
+| `omp` | omp | [`pi-family`](pi-family/) | `steery-driver-omp` | `19.8.4` | `plugin` | Yes | v20 |
 | `pi` | pi | [`pi-family`](pi-family/) | `steery-driver-pi` | `1.0.4` | `plugin` | Yes | v20 |
 | `claude-code` | Claude Code | [`claude-code`](claude-code/) | `steery-driver-claude-code` | `2.1.257` | `keeps` | Yes | v20 |
-| `codex` | Codex | [`codex`](codex/) | `steery-driver-codex` | `0.155.1` | `picks` | Yes | v20 |
+| `codex` | Codex | [`codex`](codex/) | `steery-driver-codex` | `0.179.0` | `picks` | Yes | v20 |
 | `gemini` | Gemini CLI | [`acp-family`](acp-family/) | `steery-driver-gemini` | `0.67.0` | `plugin` | No | v20 |
 | `antigravity` | Antigravity | [`acp-family`](acp-family/) | `steery-driver-antigravity` | `1.5.5` | `keeps` | No | v20 |
 | `canvas` | Canvas | [`canvas`](canvas/) | `steery-driver-canvas` | built-in | `plugin` | No | v19 |
@@ -102,7 +102,7 @@ Every driver crate is an **independent Cargo workspace** with its own `Cargo.loc
 | `omp` | Zero files written under `~/.omp/agent`, but the gateway block in `models.yml` where the person gave a company's gateway. Stages `omp-pkg/` (`index.ts` + `.mcp.json`) and `omp-SKILL.md` under Steery's config dir; injects `-e <config>/extension/omp-pkg` per launch (`-e .../index.ts` for bare turns). |
 | `pi` | Zero files written under `~/.pi/agent`. Stages `pi-loader.ts` and `pi-SKILL.md` under Steery's config dir; injects `-e <config>/extension/pi-loader.ts` per launch. |
 | `claude-code` | Zero files written under `~/.claude` or `~/.claude.json`. Stages `mcp.json`, `SKILL.md`, `hooks.json`, and `door` under `<config>/claude-code/` for per-launch injection. |
-| `codex` | Stages per-launch MCP in `<config>/codex/mcp.json` and `door` in `<config>/codex/door`; never writes global `mcp_servers.steery` in `config.toml` or `skills/steery/SKILL.md`. Keeps sandbox rule and hooks. |
+| `codex` | Stages per-launch MCP in `<config>/codex/mcp.json` and `door` in `<config>/codex/door`; never writes global `mcp_servers.steery` in `config.toml` or `skills/steery/SKILL.md`. Keeps hooks. Default sandboxed managed turns gate on the runtime’s private CLI socket on macOS and Linux. |
 | `gemini` | Zero Steery files written under `~/.gemini/`. Stages `settings.json`, `hook`, `door`, and `SKILL.md` under `<config>/gemini/`; injects `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` per launch. |
 | `antigravity` | Stages `mcp.json`, `SKILL.md`, `hook`, and `door` under `<config>/antigravity/`; passes `mcpServers` over ACP per launch and never writes global `mcp_config.json` or `skills/steery/SKILL.md`. Keeps `/steery` in `hooks.json`. |
 | `canvas` | Standalone Steery harness (`<CANVAS_HOME>/steery.json`). |
@@ -267,7 +267,7 @@ One crate, two binaries: `steery-driver-omp` and `steery-driver-pi` (no driver s
   - **Skill injection:** Plugin strips frontmatter and appends `<skill name="steery">…</skill>` to the system prompt (omitted for `quiet: true`, `--steery-bare`, and sub-agents).
 - **Moments & Turn Ends:** Plugin forwards `session_start`, forks (`forked_from`), compactions, and `settle` over the door. Leaves provider-owned Anthropic compaction summaries first in context so `messages[0]` stays valid.
 - **Drive & Live (`plugin` door):**
-  - `start` runs kept `--mode rpc` (`--no-ui` for `omp`, `stdin: held`). `omp` resumes via `--resume`; `pi` resumes via `--session <file>` and enforces `--steery-model`. Worktrees are created detached at `HEAD` under `OMP_WORKTREE_DIR` / `~/.omp/wt` (or `~/.pi/wt`).
+  - `start` runs kept `--mode rpc` (`--no-ui` for `omp`, `stdin: held`). Managed `omp` turns use the Steery extension and its MCP manifest with personal and project discovery disabled. `omp` resumes via `--resume`; `pi` resumes via `--session <file>` and enforces `--steery-model`. Worktrees are created detached at `HEAD` under `OMP_WORKTREE_DIR` / `~/.omp/wt` (or `~/.pi/wt`).
   - `say`, `pick`, `stop`, `force`, and `compact` run over the plugin door (v1). Steers apply between tool calls; `force` aborts the active turn so held words run next in the same process. `compacting` tracks both auto and manual compactions.
   - `say` hands words to `sendUserMessage` as a string. Words with a Markdown picture of a file under Steery's `blobs/<sha256>/` go as the words (one text part) plus each picture as an image part: PNG, JPEG, GIF or WebP by leading bytes, at most 20, each at most 20 MiB. Any other picture stays a path in the text.
   - `models`: `omp models --json` (filtered by `enabledModels`, default from `config.yml` / `config.yaml`) and `pi --list-models` + RPC `get_available_models`.
@@ -316,10 +316,10 @@ One crate, one binary: `steery-driver-codex` (no driver settings; `unsafe_code =
   - `sign-in`: `chatgpt` (`codex login`, loopback `127.0.0.1:1455`), `device` (`codex login --device-auth`), and `api-key` (`codex login --with-api-key` via stdin).
   - `hooks`: if `hooks/list` reports a Steery hook as `untrusted` or `modified`, offers a `trust` need that writes `hooks.state.<key>.trusted_hash` via `config/batchWrite` (never overrides admin-managed hooks). The hook line comes from the last plan of the process; a driver restarted since reads it back from the hooks Codex lists (`<steery> hook codex <event> || true`), so one answer is enough. It refuses only where those hooks run `steery` from more than one place.
 - **Transcripts (`sessions/*`):** Reads `sessions/<yyyy>/<mm>/<dd>/rollout-<started-at>-<thread>.jsonl`. Merges multi-rollout threads, nests sub-agent rollouts under their lead, skips `codex exec`, and stitches forked history (`history_base`) ahead of a `fork` event. Emits turns, user attachments, reasoning, calls, per-response tokens (`token_usage_record`), context left, compactions, models/efforts, sub-agents, and rollbacks.
-- **Setup (`setup/plan`):** Stages per-launch MCP config in `<config>/codex/mcp.json` and door in `<config>/codex/door`, and writes sandbox rule `rules/steery.rules` (allows `steery` outside macOS sandbox for Keychain access) and `hooks.json` entries (restoring positional hook trust if another tool shifted a hook). Never writes global `mcp_servers.steery` in `config.toml` or `skills/steery/SKILL.md`.
+- **Setup (`setup/plan`):** Stages per-launch MCP config in `<config>/codex/mcp.json` and door in `<config>/codex/door`, and writes `hooks.json` entries (restoring positional hook trust if another tool shifted a hook). Never writes global `mcp_servers.steery` in `config.toml` or `skills/steery/SKILL.md`.
 - **Hooks (`hook/read`, `hook/answer`):** Declares `room: 2500` on context hooks (protocol 17), maps `forked_from` from rollout `forked_from_id`, treats non-primary threads (`/review`, guardian, compaction) as sub-agents, and answers `SessionStart`, `UserPromptSubmit`, `Stop`, `PreToolUse`, and `PermissionRequest`.
 - **Drive & Live (`picks` door):**
-  - `start` runs `steery-driver-codex turn …` over `codex app-server` (defaulting untrusted folders to `workspace-write`, worktrees in `<CODEX_HOME>/worktrees/<4 hex>/<repo>`, refusing `no-place` if resume folder is gone). Streams app-server events on stdout and accepts mid-turn `turn/steer` or follow-up `turn/start` on its inbox socket.
+  - `start` runs `steery-driver-codex turn …` over `codex app-server` (defaulting untrusted folders to `workspace-write`, worktrees in `<CODEX_HOME>/worktrees/<4 hex>/<repo>`, refusing `no-place` if resume folder is gone). On macOS and Linux, default sandboxed managed turns require a live private `cli.sock` and permit only that socket through Codex’s network proxy, refusing launch rather than running with broken CLI transport. Explicit sandbox profiles remain in force. Streams app-server events on stdout and accepts mid-turn `turn/steer` or follow-up `turn/start` on its inbox socket.
   - `say`, `pick`, `stop`, and `session/changed` speak to the owning Codex app window (via router IPC) or running app server (`thread/settings/update`, `thread/queue/list`, `thread/status/changed`, without subscribing so approvals aren't intercepted).
   - `models`: `model/list` from `app-server`, watching `auth.json`, `secrets/codex_auth.age`, and macOS Keychain `Codex Auth` for `signed_in_at`.
   - `reader`: `codex exec --json --ephemeral` in a read-only sandbox with MCP and extra tools disabled.

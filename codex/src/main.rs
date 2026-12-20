@@ -65,6 +65,7 @@ async fn main() -> std::io::Result<()> {
                 "description": "Isolated OpenAI Codex account overlay via CODEX_HOME.",
                 "recommended_tier": "member",
                 "recommended_lease_mode": "exclusive",
+                "workspace_state": true,
                 "history_dirs": ["codex/sessions", "codex/archived_sessions"],
                 "mount": {
                     "env_dirs": {
@@ -207,10 +208,8 @@ const TRANSCRIPT: &str = "One JSON record on each line. `session_meta` opens the
 records hold the messages, the tool calls and their output in `payload`. `event_msg` records repeat \
 them as the terminal showed them.";
 
-/// The oldest Codex this driver speaks to, and the command that updates it: 0.155.1 is the
-/// first whose app server lists a running server's loaded threads and queue, and whose
-/// hooks Steery read; 0.162.0 is the release this driver was checked against.
-const MINIMUM: &str = "0.155.1";
+/// Managed launches require permission profiles and the network proxy.
+const MINIMUM: &str = "0.179.0";
 const UPDATE: &str = "codex update";
 
 /// The driver: the protocol it picked, Codex's home and conversations, from `initialize`,
@@ -295,10 +294,11 @@ impl Program for Codex {
         let _ = self.home.set(params.home.clone());
         let _ = self.config.set(params.config.clone());
         let _ = self.place.set(home::root(&params.home).map(|root| {
-            let store = Arc::new(rollout::Store::new(root.clone()));
+            let store = Arc::new(rollout::Store::new(root.clone()).with_workspaces(&params.config));
             drive::Drive {
                 home: params.home.clone(),
                 config: params.config.clone(),
+                runtime_release: params.runtime.release.clone(),
                 followers: router::Followers::new(
                     Some(root.join("ipc").join("ipc.sock")),
                     self.notifier.clone(),

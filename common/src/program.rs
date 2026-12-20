@@ -127,6 +127,35 @@ pub const NEEDS: u32 = 5;
 /// waited on.
 pub const WAITED: u32 = 6;
 
+/// The oldest Steery runtime release these drivers require, from `runtime-minimum` at the
+/// repository root so release manifests and driver launch checks share one source of truth.
+const RUNTIME_MINIMUM: &str = include_str!("../../runtime-minimum");
+
+/// The trimmed `major.minor.patch` floor from `runtime-minimum`.
+pub fn runtime_minimum() -> &'static str {
+    RUNTIME_MINIMUM.trim()
+}
+
+/// Why `runtime` (from `initialize`'s `runtime.release`) is too old for these drivers;
+/// `None` when it meets [`runtime_minimum`] or is a development build (`0.x` or `+dev.`).
+pub fn runtime_mismatch(runtime: &str) -> Option<String> {
+    let minimum = runtime_minimum();
+    if runtime.contains("+dev.") {
+        return None;
+    }
+    let current = release_within(runtime)?;
+    if current.0 == 0 {
+        return None;
+    }
+    let required = release_within(minimum)?;
+    (current < required).then(|| {
+        format!(
+            "Steery runtime {runtime} is older than {minimum}, which this driver requires for \
+             the private CLI socket and workspace history; update Steery first"
+        )
+    })
+}
+
 /// Whether the protocol `picked` has `start`'s `bare`: 16 or newer. A driver says
 /// `bare: true` in `initialize` only then; the runtime sends an older one no `bare`.
 pub fn bare(picked: u32) -> bool {

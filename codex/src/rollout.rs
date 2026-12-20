@@ -44,6 +44,7 @@ const TASK: usize = 200;
 /// say it stands.
 pub struct Store {
     root: PathBuf,
+    workspaces: Option<PathBuf>,
     named: Mutex<BTreeSet<PathBuf>>,
     index: Mutex<Option<Arc<Index>>>,
     listed: Mutex<Option<Arc<Index>>>,
@@ -163,6 +164,7 @@ impl Store {
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
+            workspaces: None,
             named: Mutex::new(BTreeSet::new()),
             index: Mutex::new(None),
             listed: Mutex::new(None),
@@ -170,6 +172,11 @@ impl Store {
             quiet: Quiet::default(),
             latest: Memo::default(),
         }
+    }
+
+    pub fn with_workspaces(mut self, config: &Path) -> Self {
+        self.workspaces = Some(config.join("session-state"));
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -525,6 +532,38 @@ impl Store {
         let mut folders = Some(Vec::new());
         let sessions = self.root.join("sessions");
         walk(&sessions, 3, &mut files, &mut folders, &mut complete);
+        if let Some(base) = &self.workspaces {
+            match (folders.as_mut(), Stamp::at(base)) {
+                (Some(stood), Some(stamp)) => stood.push((base.clone(), stamp)),
+                _ => folders = None,
+            }
+            match std::fs::read_dir(base) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let Ok(entry) = entry else {
+                            complete = false;
+                            continue;
+                        };
+                        if uuid::Uuid::parse_str(&entry.file_name().to_string_lossy()).is_err()
+                            || !entry.file_type().is_ok_and(|t| t.is_dir())
+                        {
+                            continue;
+                        }
+                        let root = crate::home::default_root(&entry.path());
+                        let dir = root.join("sessions");
+                        if root.symlink_metadata().is_ok_and(|m| m.is_dir())
+                            && dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+                        {
+                            walk(&dir, 3, &mut files, &mut folders, &mut complete);
+                        } else if let (Some(stood), Some(stamp)) = (folders.as_mut(), Stamp::at(&entry.path())) {
+                            stood.push((entry.path(), stamp));
+                        }
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => complete = false,
+            }
+        }
         // A rollout named outside the walk joins it unless the walk found it too; the walk's
         // own paths are resolved only then, which costs a lookup of every rollout here.
         let named = self.named.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1240,7 +1279,7 @@ mod tests {
         let home = home();
         let native = "11111111-1111-4111-8111-111111111111";
         let suffix = "22222222-2222-4222-8222-222222222222";
-        let dir = home.join("sessions/2026/09/28");
+        let dir = home.join("session-state").join(native).join(".codex/sessions/2026/09/28");
         let original = dir.join(format!("rollout-2026-09-28T10-00-00-{native}.jsonl"));
         write(
             &original,
@@ -1260,7 +1299,7 @@ mod tests {
             )],
             ago(60),
         );
-        let store = Store::new(home.clone());
+        let store = Store::new(home.clone()).with_workspaces(&home);
         let listed = store.list(List::default());
         assert!(listed.complete);
         let [session] = listed.sessions.as_slice() else {

@@ -1,6 +1,5 @@
 //! `setup/plan`: what sets Codex up for Steery, each an entry the runtime writes and
-//! records: Steery's MCP server in `config.toml`, its tools approved, Steery's skill, the
-//! rule that runs `steery` outside Codex's sandbox, one hook group per moment in
+//! records: Steery's MCP server, its tools, Steery's skill, one hook group per moment in
 //! `hooks.json` beside the person's own, and the trust a Steery hook its person already
 //! trusted lost by moving.
 //!
@@ -8,10 +7,6 @@
 //! `approval_policy = "never"` (every turn Steery starts) asking is refusing: "MCP tool
 //! call requires approval, but approval policy is never" (2026-10-27, every Steery tool).
 //! Steery's tools are Steery's to rule on, so its entry approves them all.
-//!
-//! Codex's macOS sandbox denies `com.apple.securityd.xpc`, so a `steery` run inside it
-//! cannot reach this Mac's Secure Enclave key and refuses every command (2026-10-27).
-//! A command a rule `allow`s runs outside the sandbox; Steery's rule allows `steery`.
 //!
 //! Codex runs a hook only while `config.toml` holds, under `[hooks.state."<file>:<event>:
 //! <group>:<hook>"]`, a `trusted_hash` equal to the hook's current hash, and the key is a
@@ -38,9 +33,6 @@ use crate::hooks;
 
 /// How long Codex's app server has to list its hooks.
 const LIST_WITHIN: Duration = Duration::from_secs(15);
-
-/// Codex's rule that runs `steery` outside its sandbox, without asking.
-const RULE: &str = "prefix_rule(pattern=[\"steery\"], decision=\"allow\", justification=\"Steery's CLI signs with this machine's Keychain key, which Codex's sandbox cannot reach\")\n";
 
 /// Steery's per-launch MCP configuration for Codex, stored under Steery's own config folder
 /// so Steery-started turns attach Steery's MCP server without writing `mcp_servers.steery`
@@ -150,21 +142,29 @@ pub async fn plan(
     })
 }
 
-/// The entries planned without running Codex: Steery's per-launch MCP file, door file, the
-/// sandbox rule, and hooks. Never writes global `mcp_servers.steery` in `config.toml` or
-/// `skills/steery/SKILL.md`.
+pub(crate) fn mcp_entry(url: &str, headers: serde_json::Value, timeout: Option<u64>) -> serde_json::Value {
+    let mut entry = json!({
+        "url": url,
+        "default_tools_approval_mode": "approve",
+        "http_headers": headers,
+    });
+    if let Some(timeout) = timeout {
+        entry["tool_timeout_sec"] = json!(timeout);
+    }
+    entry
+}
+
+/// The entries planned without running Codex: Steery's per-launch MCP file, door file, and
+/// hooks. Never writes global `mcp_servers.steery` in `config.toml` or `skills/steery/SKILL.md`.
 fn static_entries(root: &Path, steery_config: &Path, setup: &Setup) -> Vec<Entry> {
     let hooks_file = root.join("hooks.json");
     // Codex ends a tool call at 300 seconds unless the server's entry says otherwise.
     // A Codex table is a URL and has nowhere to put a transport. Its one MCP client
     // serves every thread, so the header names the harness alone and each call's
     // `_meta` the conversation (`identity.call_meta`).
-    let mcp_value = json!({
-        "url": setup.mcp_url,
-        "tool_timeout_sec": setup.timeout,
-        "default_tools_approval_mode": "approve",
-        "http_headers": {"Steery-Harness": "codex"},
-    });
+    let mcp_value = mcp_entry(
+        &setup.mcp_url, json!({"Steery-Harness": "codex"}), Some(u64::from(setup.timeout)),
+    );
     let mut entries = vec![
         Entry {
             path: mcp_file(steery_config),
@@ -179,14 +179,6 @@ fn static_entries(root: &Path, steery_config: &Path, setup: &Setup) -> Vec<Entry
             at: None,
             value: json!(setup.door),
             carries: vec![Part::Plugin],
-        },
-        // The command the skill teaches, which must run where the Keychain is.
-        Entry {
-            path: root.join("rules/steery.rules"),
-            format: Format::Text,
-            at: None,
-            value: json!(RULE),
-            carries: vec![Part::Skill],
         },
     ];
     // Codex reads a `SessionStart` matcher against how the session started, so a group
