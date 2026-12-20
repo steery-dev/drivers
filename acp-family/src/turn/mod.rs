@@ -1477,7 +1477,7 @@ mod tests {
         // Answer initialize, then stall on session/new after writing to stderr.
         std::fs::write(
             &script,
-            "#!/bin/sh\nread -r _\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'\necho 'waiting for keychain' >&2\nsleep 60\n",
+            "#!/bin/sh\nread -r _\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'\nread -r _\necho 'waiting for keychain' >&2\nexec sleep 60\n",
         )
         .unwrap();
         #[cfg(unix)]
@@ -1493,22 +1493,29 @@ mod tests {
             act: "new".into(),
             ..Asked::default()
         };
-        tokio::spawn(async {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            // SAFETY: self-signal to test `open_or_stop`'s SIGTERM handler.
+        let stderr = acp.stderr.clone();
+        let stop = async {
+            while stderr.last().as_deref() != Some("waiting for keychain") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // SAFETY: the handlers above are installed in this process.
             unsafe { libc::kill(std::process::id() as libc::pid_t, libc::SIGTERM) };
-        });
+        };
         let began = std::time::Instant::now();
-        let err = open_or_stop(
+        let opening = open_or_stop(
             &StubHost,
             &asked,
             &mut acp,
             &dir,
             &mut terms,
             &mut interrupts,
-        )
+        );
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(opening, stop)
+        })
         .await
-        .unwrap_err();
+        .expect("session/new must block and respond to SIGTERM");
+        let err = result.unwrap_err();
         acp.close().await;
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
