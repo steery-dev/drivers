@@ -19,7 +19,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use steery_driver_common::receipt::{DELIVERED, marked};
+use steery_driver_common::receipt::{self, DELIVERED, marked};
+use steery_sdk::{Error, refusal::Word};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::appserver::{AppServer, Failed};
@@ -340,6 +341,19 @@ pub async fn queue_empty(server: &mut AppServer, thread: &str) -> Result<bool, S
     Ok(data.is_empty() && page.get("nextCursor").is_none_or(Value::is_null))
 }
 
+/// A queue can disappear between mark and find. The same home still owns its history.
+pub(crate) async fn history(
+    binary: &Path,
+    home: &Path,
+    thread: &str,
+    queued: bool,
+) -> Result<Server, String> {
+    if queued && let Ok(owner) = queue(binary, home, thread).await {
+        return Ok(Server::Owned(owner));
+    }
+    reader(binary, home).await.map(Server::Pooled)
+}
+
 /// The newest turn of a thread.
 pub async fn latest(server: &mut AppServer, thread: &str) -> Result<Option<Turn>, String> {
     let page = read(
@@ -368,15 +382,26 @@ pub struct Point {
 }
 
 /// The point of `thread` now, none where it has no turn yet.
-pub async fn point(server: &mut AppServer, thread: &str) -> Result<Option<Point>, String> {
-    let page = read(
-        server
-            .call(
-                "thread/turns/list",
-                json!({"threadId": thread, "sortDirection": "desc", "limit": 1, "itemsView": "full"}),
-            )
-            .await,
-    )?;
+pub async fn point(server: &mut AppServer, thread: &str) -> Result<Option<Point>, Error> {
+    let page = server
+        .call(
+            "thread/turns/list",
+            json!({"threadId": thread, "sortDirection": "desc", "limit": 1, "itemsView": "full"}),
+        )
+        .await
+        .map_err(|error| {
+            // Only a rejection of this exact thread before delivery permits replacement.
+            if let Failed::Rpc { code: Some(-32600), message, .. } = &error
+                && message.strip_prefix("invalid paginated history lineage for ") == Some(thread)
+            {
+                return Error::refused(Word::Gone, error.to_string());
+            }
+            steery_driver_common::outcome::failed(error.to_string())
+        })?;
+    point_of(&page).map_err(steery_driver_common::outcome::unclassified)
+}
+
+fn point_of(page: &Value) -> Result<Option<Point>, String> {
     let turns = page
         .get("data")
         .and_then(Value::as_array)
@@ -477,34 +502,30 @@ pub async fn find(
     Ok(found)
 }
 
-/// The one turn from `before` on (the newest when it is none) whose person input carries
-/// the delivery marker whole. The turn marked before is read too: words told while it ran
-/// went into it (`turn/steer`), and the marker names one delivery, so one found there is
-/// that delivery's words. Two carrying it is an error: the words went in twice.
+/// Count new inputs, including steers within the turn that was already open.
 pub async fn carrying(
     server: &mut AppServer,
     thread: &str,
-    before: Option<&str>,
+    before: Option<&Point>,
     marker: &str,
 ) -> Result<Option<String>, String> {
-    let mut matches = Vec::new();
+    let mut found = None;
     let reached = pages(server, thread, "full", |value| {
         let id = turn(value)?.id;
-        let at_mark = Some(id.as_str()) == before;
-        if carries(value, &[], |text| marked(text, marker))? {
-            matches.push(id);
+        let point = before.filter(|point| point.turn == id);
+        let held = point.map_or(&[][..], |point| point.seen.as_slice());
+        let count = matching_inputs(value, held, |text| marked(text, marker))?;
+        if count > 0 {
+            receipt::once(count + usize::from(found.is_some()))?;
+            found = Some(id);
         }
-        Ok(at_mark)
+        Ok(point.is_some())
     })
     .await?;
     if before.is_some() && !reached {
         return Err("the turn marked before is gone from Codex's history".into());
     }
-    match matches.as_slice() {
-        [] => Ok(None),
-        [one] => Ok(Some(one.clone())),
-        _ => Err("more than one Codex turn carries the delivery marker".into()),
-    }
+    Ok(found)
 }
 
 /// How many of a thread's newest turns are looked through for a say's words.
@@ -591,22 +612,35 @@ pub async fn taking(
 /// Whether a person input of `turn`, other than those `held` names, has a text `holds`
 /// takes.
 fn carries(turn: &Value, held: &[String], holds: impl Fn(&str) -> bool) -> Result<bool, String> {
-    Ok(inputs(turn)?
-        .filter(|item| {
-            !item
-                .get("id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| held.iter().any(|held| held == id))
-        })
-        .any(|item| {
-            item.get("content")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
-                .filter_map(|part| part.get("text").and_then(Value::as_str))
-                .any(&holds)
-        }))
+    Ok(matching_inputs(turn, held, holds)? > 0)
+}
+
+fn matching_inputs(
+    turn: &Value,
+    held: &[String],
+    holds: impl Fn(&str) -> bool,
+) -> Result<usize, String> {
+    let mut matches = 0;
+    for item in inputs(turn)? {
+        if !held.is_empty() {
+            let id = item.get("id").and_then(Value::as_str).ok_or("a Codex person input has no id")?;
+            if held.iter().any(|seen| seen == id) {
+                continue;
+            }
+        }
+        let content = item
+            .get("content")
+            .and_then(Value::as_array)
+            .ok_or("a Codex person input has no content")?;
+        if content.iter()
+            .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .any(&holds)
+        {
+            matches += 1;
+        }
+    }
+    Ok(matches)
 }
 
 /// The person inputs of a turn whose items Codex loaded.
@@ -677,7 +711,6 @@ mod tests {
             &binary,
             r#"#!/usr/bin/env python3
 import json, os, sys
-pages = json.load(open(os.path.join(os.path.dirname(__file__), 'pages.json')))
 for line in sys.stdin:
     request = json.loads(line)
     if 'id' not in request:
@@ -686,6 +719,11 @@ for line in sys.stdin:
     if method == 'initialize':
         result = {'codexHome': os.environ['CODEX_HOME']}
     elif method == 'thread/turns/list':
+        with open(os.path.join(os.path.dirname(__file__), 'pages.json')) as f:
+            pages = json.load(f)
+        if 'error' in pages:
+            print(json.dumps({'id': request['id'], 'error': pages['error']}), flush=True)
+            continue
         result = pages[request['params'].get('cursor') or 'start']
     else:
         result = {}
@@ -701,7 +739,7 @@ for line in sys.stdin:
     fn listed(id: &str, marked: bool) -> Value {
         let items = match marked {
             true => {
-                json!([{"type": "userMessage", "content": [{"type": "text", "text": "steery-delivery:d1"}]}])
+                json!([{"type": "userMessage", "id": "new", "content": [{"type": "text", "text": "steery-delivery:d1"}]}])
             }
             false => json!([{"type": "agentMessage", "text": "steery-delivery:d1"}]),
         };
@@ -716,9 +754,21 @@ for line in sys.stdin:
     async fn only_one_turn_after_the_mark_carries_the_words() {
         let dir =
             std::env::temp_dir().join(format!("steery-codex-carrying-{}", uuid::Uuid::now_v7()));
+        let mut old = listed("t1", true);
+        old["items"][0]["id"] = json!("old");
+        let mut twice = listed("t1", true);
+        let mut second = twice["items"][0].clone();
+        second["id"] = json!("another");
+        twice["items"].as_array_mut().unwrap().push(second);
         let before = listed("t1", false);
         let page = |data: Vec<Value>, next: Value| json!({"data": data, "nextCursor": next});
+        let binary = app_server(&dir, &json!({"start": page(vec![old.clone()], Value::Null)}));
+        let mut server = reader(&binary, &dir).await.unwrap();
+        let boundary = point(&mut server, "thread").await.unwrap();
+        server.close().await;
         let scenarios = [
+            (json!({"start": page(vec![old], Value::Null)}), Ok(None)),
+            (json!({"start": page(vec![twice], Value::Null)}), Err(())),
             (
                 json!({"start": page(vec![listed("t2", false), before.clone()], Value::Null)}),
                 Ok(None),
@@ -757,10 +807,25 @@ for line in sys.stdin:
         for (pages, expected) in scenarios {
             let binary = app_server(&dir, &pages);
             let mut server = reader(&binary, &dir).await.unwrap();
-            let found = carrying(&mut server, "thread", Some("t1"), "steery-delivery:d1").await;
+            let found = carrying(&mut server, "thread", boundary.as_ref(), "steery-delivery:d1").await;
             server.close().await;
             assert_eq!(found.map_err(|_| ()), expected, "{pages}");
         }
+        let error = json!({"error": {
+            "code": -32600, "message": "invalid paginated history lineage for thread"
+        }});
+        let binary = app_server(&dir, &error);
+        let mut server = reader(&binary, &dir).await.unwrap();
+        assert!(matches!(
+            point(&mut server, "thread").await,
+            Err(Error::Refused(outcome)) if outcome.word == Word::Gone
+        ));
+        assert!(!matches!(
+            point(&mut server, "other").await,
+            Err(Error::Refused(outcome)) if outcome.word == Word::Gone
+        ));
+        assert!(carrying(&mut server, "thread", boundary.as_ref(), "steery-delivery:d1").await.is_err());
+        server.close().await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 

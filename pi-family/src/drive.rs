@@ -21,9 +21,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use steery_driver_common::receipt::{self, End, marked};
+use steery_driver_common::receipt::{self, marked};
 use steery_sdk::wire::harness::{
     Act, BareTools, Execution, Held, HeldBy, Holder, Launch, Look, Looked, Marked, ReadAs, Reader,
     ReaderFile, ReaderPlan, ReaderTools, Receipt, ReceiptFind, ReceiptMark, Sample, Sampled, Start,
@@ -498,52 +497,12 @@ fn says(message: &Value, marker: &str) -> bool {
     }
 }
 
-/// A point in a conversation's one transcript: the file, its identity and the end of its
-/// last whole record.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Mark {
-    path: PathBuf,
-    dev: u64,
-    ino: u64,
-    bytes: u64,
-}
-
-/// `receipt/mark`: where the conversation's one transcript ends now, at its last whole
-/// record. Words the plugin door hands over while a turn runs go in at the harness's next
-/// tool boundary, often after the door stopped waiting; the transcript says whether they
-/// did. No owner apart from the conversation takes them.
 pub fn mark(store: &Store, mark: ReceiptMark) -> Result<Marked, Error> {
-    let unsupported = |line: String| Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, line);
-    let path = store.find(&mark.external_id).map_err(|e| match e {
-        Error::Refused(outcome) => unsupported(outcome.evidence.line),
-        other => other,
-    })?;
-    let end = receipt::end(&path).map_err(|e| unsupported(format!("{}: {e}", path.display())))?;
-    let mark = Mark {
-        dev: end.dev,
-        ino: end.ino,
-        bytes: end.bytes,
-        path,
-    };
-    Ok(Marked {
-        mark: serde_json::to_string(&mark).map_err(|e| Error::invalid(e.to_string()))?,
-    })
+    receipt::mark_file(store.find(&mark.external_id)?, None)
 }
 
-/// `receipt/find`: the person's message carrying the delivery marker, among the whole
-/// records the transcript gained past the mark. Two carrying it is refused.
-pub fn find(find: ReceiptFind) -> Result<Receipt, Error> {
-    let mark: Mark = serde_json::from_str(&find.mark)
-        .map_err(|_| Error::invalid("this driver did not make the mark"))?;
-    let end = End {
-        dev: mark.dev,
-        ino: mark.ino,
-        bytes: mark.bytes,
-    };
-    let found = receipt::found(&mark.path, &end, &find.delivery, input_carries)
-        .map_err(steery_driver_common::outcome::unclassified)?;
-    Ok(Receipt { found, owner: None })
+pub fn find(store: &Store, find: ReceiptFind) -> Result<Receipt, Error> {
+    receipt::find_file(&store.find(&find.external_id)?, &find, input_carries)
 }
 
 /// Whether a transcript record is the person's message whose words carry `marker` whole:

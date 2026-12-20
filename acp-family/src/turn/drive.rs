@@ -234,13 +234,9 @@ pub fn stop(label: &str, stop: &Stop) -> Result<Stopped, Error> {
 pub fn find(said: &[String], delivery: &str) -> Result<Receipt, Error> {
     let marker = format!("{DELIVERED}{delivery}");
     let found = said.iter().filter(|words| marked(words, &marker)).count();
-    if found > 1 {
-        return Err(steery_driver_common::outcome::unclassified(
-            "two inputs carry the delivery marker",
-        ));
-    }
     Ok(Receipt {
-        found: found == 1,
+        found: steery_driver_common::receipt::once(found)
+            .map_err(steery_driver_common::outcome::unclassified)?,
         owner: None,
     })
 }
