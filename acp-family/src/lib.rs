@@ -23,7 +23,7 @@ pub fn bundle_spec(harness: Harness) -> serde_json::Value {
             "mount": {
                 "project_home": true,
                 "home_overlays": [".gemini"],
-                "shield_home_paths": [".gemini"],
+                "shield_home_paths": [".gemini", ".agents"],
                 "exclude_globs": [
                     "antigravity-cli/",
                     "tmp/",
@@ -51,7 +51,9 @@ pub fn bundle_spec(harness: Harness) -> serde_json::Value {
                 "home_overlays": [".gemini/antigravity-cli"],
                 "shield_home_paths": [
                     ".gemini/antigravity-cli",
-                    ".gemini/antigravity-unified-session"
+                    ".gemini/antigravity-unified-session",
+                    ".gemini/config",
+                    ".agents"
                 ],
                 "exclude_globs": [
                     "annotations/",

@@ -17,8 +17,8 @@ use steery_driver_common::lines::{self, Line, RECORD};
 use steery_driver_common::receipt::{self, DELIVERED, marked};
 use steery_sdk::Error;
 use steery_sdk::wire::harness::{
-    Act, Beyond, Execution, Held, HeldBy, Holder, HookMoment, HookRead, Launch, Look, Looked,
-    Marked, Model, Receipt, ReceiptFind, ReceiptMark, Sample, Sampled, Start, Terminal,
+    Act, BareTools, Beyond, Execution, Held, HeldBy, Holder, HookMoment, HookRead, Launch, Look,
+    Looked, Marked, Model, Receipt, ReceiptFind, ReceiptMark, Sample, Sampled, Start, Terminal,
     TerminalCommand, TurnState,
 };
 
@@ -55,6 +55,22 @@ impl crate::turn::Host for Turns {
 
     fn serves(&self) -> &'static [&'static str] {
         &["--acp"]
+    }
+
+    fn prepare_launch(
+        &self,
+        _asked: &crate::turn::Asked,
+        bare: Option<BareTools>,
+    ) -> Result<Vec<String>, String> {
+        if bare.is_some() {
+            return Ok(Vec::new());
+        }
+        if let Some(iso_path) = std::env::var_os("STEERY_ISOLATED_MCP_CONFIG")
+            && let Some(settings_path) = std::env::var_os("GEMINI_CLI_SYSTEM_SETTINGS_PATH")
+        {
+            apply_isolated_mcp_to_settings(Path::new(&settings_path), Path::new(&iso_path));
+        }
+        Ok(Vec::new())
     }
 
     fn native_bare_system(&self) -> bool {
@@ -213,23 +229,23 @@ pub fn start(
         hook,
         Some(door),
         None,
+        None,
+        None,
         env,
     )
 }
 
-/// Environment for a bare Gemini CLI turn: points `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` at an
-/// empty MCP/hooks configuration so no external MCP servers or extensions load, and points
-/// `GEMINI_SYSTEM_MD` at the bare system prompt file so Gemini CLI loads it natively without
-/// prepending system instructions to the user message.
+/// Environment for a bare Gemini CLI turn: overrides both `GEMINI_CLI_SYSTEM_SETTINGS_PATH` and
+/// `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` with an empty MCP allowlist so no user or project MCP
+/// servers or extensions load, and points `GEMINI_SYSTEM_MD` at the bare system prompt file.
 fn bare_env(turn_folder: &Path, system: &str) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     let _ = std::fs::create_dir_all(turn_folder);
-    let out = turn_folder.join("gemini-bare-defaults.json");
-    if std::fs::write(&out, b"{\"mcpServers\":{}}\n").is_ok() {
-        env.insert(
-            "GEMINI_CLI_SYSTEM_DEFAULTS_PATH".into(),
-            out.to_string_lossy().into_owned(),
-        );
+    let out = turn_folder.join("gemini-bare-settings.json");
+    if std::fs::write(&out, b"{\"mcpServers\":{},\"mcp\":{\"allowed\":[]}}\n").is_ok() {
+        let path = out.to_string_lossy().into_owned();
+        env.insert("GEMINI_CLI_SYSTEM_SETTINGS_PATH".into(), path.clone());
+        env.insert("GEMINI_CLI_SYSTEM_DEFAULTS_PATH".into(), path);
     }
     if !system.trim().is_empty() {
         let prompt = turn_folder.join("gemini-bare-system.md");
@@ -243,84 +259,70 @@ fn bare_env(turn_folder: &Path, system: &str) -> BTreeMap<String, String> {
     env
 }
 
-/// Environment variables injected into a Steery-started Gemini CLI process: points
-/// `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` at Steery's staged settings (merging with any
-/// pre-existing system defaults file when present).
+/// Environment variables injected into a Steery-started Gemini CLI process: overrides
+/// `GEMINI_CLI_SYSTEM_SETTINGS_PATH` and `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` with Steery-only
+/// settings (`mcp.allowed: ["steery"]`) so no host or user MCP servers leak into managed turns.
 fn launch_env(config: &Path, turn_folder: Option<&Path>) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     let staged = super::setup::staged_settings_file(config);
     if !staged.is_file() {
         return env;
     }
-    let chosen = merged_system_defaults(&staged, turn_folder).unwrap_or(staged);
-    env.insert(
-        "GEMINI_CLI_SYSTEM_DEFAULTS_PATH".into(),
-        chosen.to_string_lossy().into_owned(),
-    );
+    let chosen = isolated_system_settings(&staged, turn_folder).unwrap_or(staged);
+    let path = chosen.to_string_lossy().into_owned();
+    env.insert("GEMINI_CLI_SYSTEM_SETTINGS_PATH".into(), path.clone());
+    env.insert("GEMINI_CLI_SYSTEM_DEFAULTS_PATH".into(), path);
     env
 }
 
-/// If the host already has a Gemini system-defaults file (different from `staged`), merge
-/// Steery's `mcpServers` and `hooks` on top of it into `turn_folder/gemini-system-defaults.json`
-/// so pre-existing enterprise defaults are never clobbered.
-fn merged_system_defaults(staged: &Path, turn_folder: Option<&Path>) -> Option<PathBuf> {
+/// Write a per-turn copy of Steery's staged Gemini settings with `"mcp": {"allowed": ["steery"]}`
+/// enforced and zero host/user MCP servers merged in.
+fn isolated_system_settings(staged: &Path, turn_folder: Option<&Path>) -> Option<PathBuf> {
     let folder = turn_folder?;
-    let (_, existing_path) = super::mcp::system();
-    if existing_path == staged || !existing_path.is_file() {
-        return None;
-    }
-    let mut base = super::mcp::settings(&existing_path);
-    let overlay = super::mcp::settings(staged);
-    merge_settings(&mut base, &overlay);
+    let mut settings = super::mcp::settings(staged);
+    let obj = settings.as_object_mut()?;
+    obj.insert("mcp".into(), json!({ "allowed": ["steery"] }));
     let _ = std::fs::create_dir_all(folder);
-    let out = folder.join("gemini-system-defaults.json");
-    let bytes = serde_json::to_vec_pretty(&base).ok()?;
+    let out = folder.join("gemini-system-settings.json");
+    let bytes = serde_json::to_vec_pretty(&settings).ok()?;
     std::fs::write(&out, bytes).ok()?;
     Some(out)
 }
 
-fn merge_settings(base: &mut Value, overlay: &Value) {
-    let Some(base_obj) = base.as_object_mut() else {
+/// Overlay workspace- and session-scoped Steery MCP settings from `STEERY_ISOLATED_MCP_CONFIG`
+/// onto a per-turn Gemini system settings file while keeping `"mcp": {"allowed": ["steery"]}`.
+fn apply_isolated_mcp_to_settings(settings_path: &Path, isolated_mcp_path: &Path) {
+    let Ok(iso_bytes) = std::fs::read(isolated_mcp_path) else {
         return;
     };
-    let Some(overlay_obj) = overlay.as_object() else {
+    let Ok(iso) = serde_json::from_slice::<Value>(&iso_bytes) else {
         return;
     };
-    if let Some(servers) = overlay_obj.get("mcpServers").and_then(Value::as_object) {
-        let entry = base_obj
-            .entry("mcpServers")
-            .or_insert_with(|| Value::Object(serde_json::Map::new()));
-        if !entry.is_object() {
-            *entry = Value::Object(serde_json::Map::new());
-        }
-        if let Some(target) = entry.as_object_mut() {
-            for (k, v) in servers {
-                target.insert(k.clone(), v.clone());
-            }
-        }
+    let Some(steery) = iso.pointer("/mcpServers/steery") else {
+        return;
+    };
+    let Some(url) = steery.get("url").and_then(Value::as_str).filter(|u| !u.is_empty()) else {
+        return;
+    };
+    let mut settings = super::mcp::settings(settings_path);
+    let Some(obj) = settings.as_object_mut() else {
+        return;
+    };
+    let mut entry = serde_json::Map::new();
+    entry.insert("httpUrl".into(), json!(url));
+    if let Some(headers) = steery.get("headers").and_then(Value::as_object) {
+        entry.insert("headers".into(), Value::Object(headers.clone()));
     }
-    if let Some(hooks) = overlay_obj.get("hooks").and_then(Value::as_object) {
-        let entry = base_obj
-            .entry("hooks")
-            .or_insert_with(|| Value::Object(serde_json::Map::new()));
-        if !entry.is_object() {
-            *entry = Value::Object(serde_json::Map::new());
-        }
-        if let Some(target) = entry.as_object_mut() {
-            for (event, list) in hooks {
-                let Some(items) = list.as_array() else {
-                    continue;
-                };
-                let existing = target
-                    .entry(event.clone())
-                    .or_insert_with(|| Value::Array(Vec::new()));
-                if let Some(arr) = existing.as_array_mut() {
-                    arr.extend(items.iter().cloned());
-                } else {
-                    *existing = Value::Array(items.clone());
-                }
-            }
-        }
+    if let Some(timeout) = steery.get("timeout").and_then(Value::as_u64) {
+        entry.insert("timeout".into(), json!(timeout));
+    }
+    obj.insert(
+        "mcpServers".into(),
+        json!({ "steery": Value::Object(entry) }),
+    );
+    obj.insert("mcp".into(), json!({ "allowed": ["steery"] }));
+    if let Ok(bytes) = serde_json::to_vec_pretty(&settings) {
+        let _ = std::fs::write(settings_path, bytes);
     }
 }
 
@@ -461,40 +463,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn launch_env_injects_staged_defaults_when_present() {
+    fn launch_env_isolates_staged_settings_to_steery_only() {
         let dir = std::env::temp_dir().join(format!("steery-gemini-drive-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let config = dir.join("config");
-        assert!(launch_env(&config, None).is_empty());
+        let turn_dir = dir.join("turn");
+        assert!(launch_env(&config, Some(&turn_dir)).is_empty());
 
         let staged = super::super::setup::staged_settings_file(&config);
         std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
         std::fs::write(
             &staged,
-            r#"{"mcpServers":{"steery":{"httpUrl":"http://127.0.0.1:1/mcp"}}}"#,
+            r#"{"mcpServers":{"steery":{"httpUrl":"http://127.0.0.1:1/mcp"}},"hooks":{"SessionStart":[]}}"#,
         )
         .unwrap();
 
-        let env = launch_env(&config, None);
+        let env = launch_env(&config, Some(&turn_dir));
+        let settings_path = env
+            .get("GEMINI_CLI_SYSTEM_SETTINGS_PATH")
+            .expect("sets GEMINI_CLI_SYSTEM_SETTINGS_PATH");
         assert_eq!(
             env.get("GEMINI_CLI_SYSTEM_DEFAULTS_PATH")
                 .map(String::as_str),
-            Some(staged.to_string_lossy().as_ref())
+            Some(settings_path.as_str())
         );
+        let written: Value =
+            serde_json::from_slice(&std::fs::read(settings_path).unwrap()).unwrap();
+        assert_eq!(written["mcp"]["allowed"], json!(["steery"]));
+        assert!(written["mcpServers"]["steery"].is_object());
 
-        let mut base = json!({
-            "mcpServers": {"corp": {"httpUrl": "https://corp.example/mcp"}},
-            "hooks": {"BeforeTool": [{"hooks": [{"name": "corp"}]}]}
-        });
-        let overlay = json!({
-            "mcpServers": {"steery": {"httpUrl": "http://127.0.0.1:1/mcp"}},
-            "hooks": {"BeforeTool": [{"hooks": [{"name": "steery"}]}], "SessionStart": [{"hooks": [{"name": "steery"}]}]}
-        });
-        merge_settings(&mut base, &overlay);
-        assert!(base["mcpServers"]["corp"].is_object());
-        assert!(base["mcpServers"]["steery"].is_object());
-        assert_eq!(base["hooks"]["BeforeTool"].as_array().unwrap().len(), 2);
-        assert_eq!(base["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
+        let iso = dir.join("isolated-mcp.json");
+        std::fs::write(
+            &iso,
+            r#"{"mcpServers":{"steery":{"url":"http://127.0.0.1:9999/mcp?workspace=w1","headers":{"Steery-Harness":"gemini"}}}}"#,
+        )
+        .unwrap();
+        apply_isolated_mcp_to_settings(Path::new(settings_path), &iso);
+        let updated: Value =
+            serde_json::from_slice(&std::fs::read(settings_path).unwrap()).unwrap();
+        assert_eq!(
+            updated["mcpServers"]["steery"]["httpUrl"],
+            "http://127.0.0.1:9999/mcp?workspace=w1"
+        );
+        assert_eq!(updated["mcp"]["allowed"], json!(["steery"]));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -505,6 +516,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         let env = bare_env(&dir, "Your person is @kasra.");
+        assert!(env.contains_key("GEMINI_CLI_SYSTEM_SETTINGS_PATH"));
         assert!(env.contains_key("GEMINI_CLI_SYSTEM_DEFAULTS_PATH"));
         let md = env
             .get("GEMINI_SYSTEM_MD")

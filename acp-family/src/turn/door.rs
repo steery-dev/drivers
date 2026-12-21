@@ -84,7 +84,7 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
                 .filter(|s| !s.trim().is_empty())
         })
         .flatten();
-    let mut acp = Acp::open(host, &asked.binary, &asked.reads, bare_mode)
+    let mut acp = Acp::open(host, &asked, bare_mode)
         .await
         .map_err(failed)?;
     let outcome = async {

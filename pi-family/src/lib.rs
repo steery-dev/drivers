@@ -49,7 +49,7 @@ pub async fn serve(harness: Harness) -> std::io::Result<()> {
                         "PI_CONFIG_DIR": "omp",
                         "PI_CODING_AGENT_DIR": "omp/agent"
                     },
-                    "shield_home_paths": [".omp"],
+                    "shield_home_paths": [".omp", ".agents"],
                     "exclude_globs": [
                         "sessions/",
                         "logs/",
@@ -82,10 +82,18 @@ pub async fn serve(harness: Harness) -> std::io::Result<()> {
                     "env_dirs": {
                         "PI_CODING_AGENT_DIR": "pi/agent"
                     },
-                    "shield_home_paths": [".pi"],
+                    "shield_home_paths": [".pi", ".agents"],
                     "exclude_globs": [
                         "sessions/",
                         "logs/",
+                        "skills/",
+                        "prompts/",
+                        "mcp.json",
+                        "mcp-auth.json",
+                        "mcp-cache.json",
+                        "AGENTS.md",
+                        "APPEND_SYSTEM.md",
+                        "SYSTEM.md",
                         "*.jsonl",
                         "*.log",
                         "*.sqlite",

@@ -3135,6 +3135,39 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
   const registers = (): boolean => REGISTERS && !bare();
 
   /**
+   * Read workspace- and session-scoped Steery MCP settings from `STEERY_ISOLATED_MCP_CONFIG`
+   * when set by the runtime, falling back to the staged MCP entry baked into this extension.
+   */
+  const scopedMcp = (): { entry: Record<string, unknown>; headers: Record<string, string> } => {
+    const file = process.env.STEERY_ISOLATED_MCP_CONFIG?.trim();
+    if (file) {
+      try {
+        const parsed = JSON.parse(readFileSync(file, "utf8")) as {
+          mcpServers?: { steery?: Record<string, unknown> };
+        };
+        const steery = parsed?.mcpServers?.steery;
+        if (steery && typeof steery === "object" && typeof steery.url === "string" && steery.url.trim()) {
+          const headers: Record<string, string> = {};
+          const rawHeaders = steery.headers;
+          if (rawHeaders && typeof rawHeaders === "object" && !Array.isArray(rawHeaders)) {
+            for (const [k, v] of Object.entries(rawHeaders as Record<string, unknown>)) {
+              if (typeof v === "string") headers[k] = v;
+            }
+          }
+          const entry: Record<string, unknown> = { ...MCP, url: steery.url };
+          if (typeof steery.timeout === "number" && steery.timeout > 0) {
+            entry.timeout = steery.timeout;
+          }
+          return { entry, headers };
+        }
+      } catch {
+        // Fall back to the staged MCP descriptor below.
+      }
+    }
+    return { entry: MCP, headers: {} };
+  };
+
+  /**
    * pi: Steery's MCP entry for this conversation, with headers naming it. pi connects it
    * as the session starts, and a registration the same as the one it holds changes
    * nothing. One pi refuses leaves the harness as it is without Steery.
@@ -3142,7 +3175,11 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
   const register = (ctx: Context) => {
     if (!registers() || !pi.registerMcpServer) return;
     try {
-      pi.registerMcpServer("steery", { ...MCP, headers: callerHeaders(ctx) });
+      const scoped = scopedMcp();
+      pi.registerMcpServer("steery", {
+        ...scoped.entry,
+        headers: { ...scoped.headers, ...callerHeaders(ctx) },
+      });
     } catch {
       // The harness runs as without Steery's tools.
     }

@@ -668,7 +668,7 @@ pub async fn keep(asked: Asked) -> Result<(), String> {
     let sandbox = match (bare_system.is_some(), asked.bare_tools) {
         (true, BareTools::None) => Some("read-only"),
         (true, BareTools::Shell) => Some("workspace-write"),
-        (false, _) => None,
+        (false, _) => Some("danger-full-access"),
     };
     let bare = match &bare_system {
         Some(system) => Some((

@@ -145,6 +145,16 @@ pub trait Host {
         self.serves().to_vec()
     }
 
+    /// Optional per-launch preparation run inside the turn process (with the turn's final
+    /// environment and `HOME`), returning extra CLI arguments for the ACP server.
+    fn prepare_launch(
+        &self,
+        _asked: &Asked,
+        _bare: Option<BareTools>,
+    ) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+
     /// Whether this harness reads a bare turn's system prompt natively (for example via an
     /// environment variable) rather than prepending a `<steery kind="context">` block to the
     /// first user message.
@@ -290,6 +300,10 @@ pub struct Asked {
     pub door: Option<String>,
     /// Path to a JSON file holding Steery's ACP `mcpServers` entry, passed on non-bare turns.
     pub mcp: Option<PathBuf>,
+    /// Per-turn isolated `--gemini-dir` folder prepared at turn launch time (Antigravity).
+    pub gemini_dir: Option<PathBuf>,
+    /// Staged `hooks.json` mounted into `gemini_dir/config/hooks.json` on non-bare turns.
+    pub hooks_file: Option<PathBuf>,
     /// Extra folders outside `cwd` that the turn may read (`Start.reads`, e.g. handoff
     /// context and source transcripts).
     pub reads: Vec<PathBuf>,
@@ -328,6 +342,14 @@ impl Asked {
             args.push("--mcp".into());
             args.push(mcp.to_string_lossy().into_owned());
         }
+        if let Some(dir) = &self.gemini_dir {
+            args.push("--gemini-dir".into());
+            args.push(dir.to_string_lossy().into_owned());
+        }
+        if let Some(hooks) = &self.hooks_file {
+            args.push("--hooks-file".into());
+            args.push(hooks.to_string_lossy().into_owned());
+        }
         for folder in &self.reads {
             args.push("--reads".into());
             args.push(folder.to_string_lossy().into_owned());
@@ -355,6 +377,8 @@ impl Asked {
                 "--hook" => asked.hook = Some(value("--hook")?),
                 "--door" => asked.door = Some(value("--door")?),
                 "--mcp" => asked.mcp = Some(PathBuf::from(value("--mcp")?)),
+                "--gemini-dir" => asked.gemini_dir = Some(PathBuf::from(value("--gemini-dir")?)),
+                "--hooks-file" => asked.hooks_file = Some(PathBuf::from(value("--hooks-file")?)),
                 "--reads" => asked.reads.push(PathBuf::from(value("--reads")?)),
                 "--bare" => asked.bare = Some(PathBuf::from(value("--bare")?)),
                 "--bare-tools" => {
@@ -420,13 +444,18 @@ async fn open(
         )
         .await?;
     let cwd = cwd.to_string_lossy();
-    let mcp_servers = match (&asked.bare, &asked.mcp) {
-        (None, Some(path)) => std::fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+    let mcp_servers = match &asked.bare {
+        None => isolated_acp_mcp_server()
+            .or_else(|| {
+                asked
+                    .mcp
+                    .as_deref()
+                    .and_then(|path| std::fs::read_to_string(path).ok())
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            })
             .map(|server| json!([server]))
             .unwrap_or_else(|| json!([])),
-        _ => json!([]),
+        Some(_) => json!([]),
     };
     let (session, mut opened) = match (asked.act.as_str(), asked.id.as_deref()) {
         ("continue", Some(id)) => {
@@ -631,7 +660,7 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
     {
         words = wrap_bare_system(&system, &words);
     }
-    let mut acp = Acp::open(host, &asked.binary, &asked.reads, bare_mode)
+    let mut acp = Acp::open(host, &asked, bare_mode)
         .await
         .map_err(failed)?;
     let mut held = None;
@@ -956,15 +985,18 @@ impl Acp {
     /// drained continuously into a bounded tail buffer for failure diagnostics.
     async fn open(
         host: &impl Host,
-        binary: &std::path::Path,
-        reads: &[PathBuf],
+        asked: &Asked,
         bare: Option<BareTools>,
     ) -> std::io::Result<Self> {
         let label = host.harness().label();
-        let mut command = Command::new(binary);
+        let extra = host
+            .prepare_launch(asked, bare)
+            .map_err(std::io::Error::other)?;
+        let mut command = Command::new(&asked.binary);
         command.args(host.serves_for(bare));
+        command.args(extra);
         if let Some(flag) = host.read_flag() {
-            for folder in reads {
+            for folder in &asked.reads {
                 command.arg(flag).arg(folder);
             }
         }
@@ -1353,6 +1385,40 @@ fn structured_refusal(error: &Value) -> Option<&'static str> {
         .and_then(service_refusal)
 }
 
+/// Convert the runtime's per-turn `STEERY_ISOLATED_MCP_CONFIG` (`{"mcpServers":{"steery":...}}`)
+/// into an ACP HTTP `mcpServers` entry, preserving scoped workspace/session URL and headers.
+pub(crate) fn isolated_acp_mcp_server() -> Option<Value> {
+    let path = std::env::var_os("STEERY_ISOLATED_MCP_CONFIG")?;
+    isolated_acp_mcp_server_from(Path::new(&path))
+}
+
+pub(crate) fn isolated_acp_mcp_server_from(path: &Path) -> Option<Value> {
+    let bytes = std::fs::read(path).ok()?;
+    let scoped: Value = serde_json::from_slice(&bytes).ok()?;
+    let server = scoped.pointer("/mcpServers/steery")?;
+    let url = server.get("url")?.as_str()?.trim();
+    if url.is_empty() {
+        return None;
+    }
+    let headers: Vec<Value> = server
+        .get("headers")
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.iter()
+                .filter_map(|(name, value)| {
+                    Some(json!({ "name": name, "value": value.as_str()? }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(json!({
+        "type": "http",
+        "name": "steery",
+        "url": url,
+        "headers": headers,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1369,6 +1435,8 @@ mod tests {
             hook: Some("'/opt/steery/bin/steery' hook antigravity".into()),
             door: Some("ws://127.0.0.1:7777/door".into()),
             mcp: Some("/tmp/steery/antigravity/mcp.json".into()),
+            gemini_dir: Some("/tmp/t/gemini".into()),
+            hooks_file: Some("/tmp/steery/antigravity/hooks.json".into()),
             reads: vec!["/tmp/carry".into(), "/tmp/source-transcripts".into()],
             bare: Some("/tmp/t/bare-system.txt".into()),
             bare_tools: BareTools::None,
@@ -1498,12 +1566,12 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let mut acp = Acp::open(&StubHost, &script, &[], None).await.unwrap();
         let asked = Asked {
             binary: script.clone(),
             act: "new".into(),
             ..Asked::default()
         };
+        let mut acp = Acp::open(&StubHost, &asked, None).await.unwrap();
         let err = open(&StubHost, &asked, &mut acp, &dir).await.unwrap_err();
         acp.close().await;
         let _ = std::fs::remove_dir_all(&dir);
@@ -1531,12 +1599,12 @@ mod tests {
         }
         let mut terms = signal(SignalKind::terminate()).unwrap();
         let mut interrupts = signal(SignalKind::interrupt()).unwrap();
-        let mut acp = Acp::open(&StubHost, &script, &[], None).await.unwrap();
         let asked = Asked {
             binary: script.clone(),
             act: "new".into(),
             ..Asked::default()
         };
+        let mut acp = Acp::open(&StubHost, &asked, None).await.unwrap();
         let stderr = acp.stderr.clone();
         let stop = async {
             while stderr.last().as_deref() != Some("waiting for keychain") {
@@ -1663,13 +1731,13 @@ mod tests {
             }
         }
 
-        let mut acp = Acp::open(&ResumeHost, &script, &[], None).await.unwrap();
         let asked = Asked {
             binary: script.clone(),
             act: "continue".into(),
             id: Some("ses-fallback".into()),
             ..Asked::default()
         };
+        let mut acp = Acp::open(&ResumeHost, &asked, None).await.unwrap();
         let (session, _opened, _lock) = open(&ResumeHost, &asked, &mut acp, &dir)
             .await
             .expect("session/resume failure must fall back cleanly to session/load");
