@@ -50,7 +50,7 @@ type FakeApi = {
   sendUserMessage(content: unknown, options?: { deliverAs: string }): void;
   getThinkingLevel(): string;
   getFlag(): undefined;
-  registerMcpServer(): void;
+  registerMcpServer(name?: string, config?: Record<string, unknown>): void;
   unregisterMcpServer(): void;
   appendEntry(): void;
 };
@@ -571,6 +571,58 @@ test("pi Steery-started RPC relays ctx.ui dialogs over the door with cancel, rec
       if (prevStarted === undefined) delete process.env.STEERY_STARTED;
       else process.env.STEERY_STARTED = prevStarted;
       cleanup();
+    }
+  });
+});
+
+test("pi extension prefers STEERY_ISOLATED_MCP_CONFIG loopback url and headers", async () => {
+  await withFakeWebSocket(async () => {
+    const dir = mkdtempSync(join(tmpdir(), "steery-ext-iso-"));
+    const file = join(dir, "pi.ts");
+    const mcpFile = join(dir, "mcp.json");
+    writeFileSync(
+      mcpFile,
+      JSON.stringify({
+        mcpServers: {
+          steery: {
+            url: "http://127.0.0.1:45678/mcp?workspace=ws-iso",
+            timeout: 90,
+            headers: { "Steery-Workspace": "ws-iso" },
+          },
+        },
+      }),
+      "utf8",
+    );
+    const rendered = SOURCE.replaceAll("__STEERY_HARNESS__", "pi")
+      .replaceAll("__STEERY_SKILL__", "")
+      .replaceAll("__STEERY_WORDS__", "yes")
+      .replaceAll("__STEERY_DOOR__", "ws://127.0.0.1:1/door")
+      .replaceAll("__STEERY_MCP__", '{\\"url\\":\\"http://127.0.0.1:1/mcp\\",\\"type\\":\\"http\\"}');
+    writeFileSync(file, rendered, "utf8");
+    const prevIso = process.env.STEERY_ISOLATED_MCP_CONFIG;
+    process.env.STEERY_ISOLATED_MCP_CONFIG = mcpFile;
+    try {
+      const mod = (await import(pathToFileURL(file).href)) as ExtensionModule;
+      const registered: Array<{ name: string; config: Record<string, unknown> }> = [];
+      const pi = makeApi();
+      pi.registerMcpServer = (name?: string, config?: Record<string, unknown>) => {
+        if (name && config) registered.push({ name, config });
+      };
+      const ctx = makeCtx("pi-iso-session", { idle: false });
+      const running = mod.default(pi);
+      await pi.emit("session_start", { reason: "startup" }, ctx);
+      assert.equal(registered.length, 1);
+      assert.equal(registered[0].name, "steery");
+      assert.equal(registered[0].config.url, "http://127.0.0.1:45678/mcp?workspace=ws-iso");
+      assert.equal(registered[0].config.timeout, 90);
+      const headers = registered[0].config.headers as Record<string, string>;
+      assert.equal(headers["Steery-Workspace"], "ws-iso");
+      assert.equal(headers["Steery-External-Id"], "pi-iso-session");
+      await running.stop();
+    } finally {
+      if (prevIso === undefined) delete process.env.STEERY_ISOLATED_MCP_CONFIG;
+      else process.env.STEERY_ISOLATED_MCP_CONFIG = prevIso;
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

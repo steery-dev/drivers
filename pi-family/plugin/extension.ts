@@ -3134,6 +3134,31 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
   /** pi: whether this conversation gets Steery's MCP entry: not in a bare run. */
   const registers = (): boolean => REGISTERS && !bare();
 
+  const isolatedMcp = (): { url?: string; headers?: Record<string, string>; timeout?: number } | null => {
+    const file = process.env.STEERY_ISOLATED_MCP_CONFIG;
+    if (!file) return null;
+    try {
+      const parsed = JSON.parse(readFileSync(file, "utf8")) as {
+        mcpServers?: { steery?: { url?: unknown; headers?: unknown; timeout?: unknown } };
+      };
+      const server = parsed?.mcpServers?.steery;
+      const url = typeof server?.url === "string" ? server.url : "";
+      if (!/^http:\/\/127\.0\.0\.1:[1-9]\d*\/mcp(\?|$)/.test(url)) return null;
+      const headers: Record<string, string> = {};
+      if (server?.headers && typeof server.headers === "object") {
+        for (const [k, v] of Object.entries(server.headers as Record<string, unknown>)) {
+          if (/^[A-Za-z0-9-]+$/.test(k) && typeof v === "string") headers[k] = v;
+        }
+      }
+      const out: { url: string; headers?: Record<string, string>; timeout?: number } = { url };
+      if (Object.keys(headers).length > 0) out.headers = headers;
+      if (typeof server?.timeout === "number" && server.timeout > 0) out.timeout = server.timeout;
+      return out;
+    } catch {
+      return null;
+    }
+  };
+
   /**
    * pi: Steery's MCP entry for this conversation, with headers naming it. pi connects it
    * as the session starts, and a registration the same as the one it holds changes
@@ -3142,7 +3167,9 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
   const register = (ctx: Context) => {
     if (!registers() || !pi.registerMcpServer) return;
     try {
-      pi.registerMcpServer("steery", { ...MCP, headers: callerHeaders(ctx) });
+      const iso = isolatedMcp();
+      const headers = { ...(iso?.headers ?? {}), ...callerHeaders(ctx) };
+      pi.registerMcpServer("steery", { ...MCP, ...(iso ?? {}), headers });
     } catch {
       // The harness runs as without Steery's tools.
     }

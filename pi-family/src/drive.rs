@@ -313,14 +313,74 @@ async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// Parse Steery's per-turn isolated MCP config JSON (`STEERY_ISOLATED_MCP_CONFIG`) into one
+/// `omp` `.mcp.json` entry carrying the live loopback URL and session/workspace headers.
+fn parse_isolated_omp_mcp(raw: &str) -> Option<Value> {
+    let scoped: Value = serde_json::from_str(raw).ok()?;
+    let server = scoped.pointer("/mcpServers/steery")?;
+    let url = server.get("url")?.as_str()?;
+    let valid_loopback = url
+        .split('?')
+        .next()
+        .and_then(|base| base.strip_prefix("http://127.0.0.1:"))
+        .and_then(|s| s.strip_suffix("/mcp"))
+        .and_then(|port| port.parse::<u16>().ok())
+        .is_some_and(|port| port != 0);
+    if !valid_loopback {
+        return None;
+    }
+    let mut headers = serde_json::Map::new();
+    if let Some(map) = server.get("headers").and_then(Value::as_object) {
+        for (k, v) in map {
+            if k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && let Some(val) = v.as_str()
+            {
+                headers.insert(k.clone(), Value::String(val.to_owned()));
+            }
+        }
+    }
+    let mut entry = serde_json::Map::new();
+    entry.insert("type".to_owned(), Value::String("http".to_owned()));
+    entry.insert("url".to_owned(), Value::String(url.to_owned()));
+    if !headers.is_empty() {
+        entry.insert("headers".to_owned(), Value::Object(headers));
+    }
+    if let Some(timeout) = server.get("timeout").and_then(Value::as_u64) {
+        entry.insert("timeout".to_owned(), serde_json::json!(timeout));
+    }
+    Some(serde_json::json!({ "mcpServers": { "steery": Value::Object(entry) } }))
+}
+
+/// Stage a per-turn `omp-pkg` directory inside `folder` reusing Steery's extension loader while
+/// replacing `.mcp.json` with the turn's scoped `STEERY_ISOLATED_MCP_CONFIG` entry.
+fn isolated_omp_extension(extension: &Path, folder: &Path, isolated_raw: &str) -> Option<PathBuf> {
+    let mcp_json = parse_isolated_omp_mcp(isolated_raw)?;
+    let loader = std::fs::read_to_string(extension).ok()?;
+    let pkg_dir = folder.join("omp-pkg");
+    std::fs::create_dir_all(&pkg_dir).ok()?;
+    let index = pkg_dir.join("index.ts");
+    std::fs::write(&index, loader).ok()?;
+    let mcp_file = pkg_dir.join(".mcp.json");
+    let bytes = serde_json::to_vec_pretty(&mcp_json).ok()?;
+    std::fs::write(&mcp_file, bytes).ok()?;
+    Some(index)
+}
+
 /// Discovery stays off. Only an ordinary turn loads the MCP manifest next
 /// to the explicit Steery extension. A bare turn loads just the extension.
 fn omp_flags(config: &Path, folder: &Path, bare: Option<BareTools>) -> Result<Vec<String>, String> {
     let path = |p: PathBuf| p.into_os_string().into_string()
         .map_err(|_| "omp needs a UTF-8 path".to_owned());
-    let extension = crate::setup::launch_extension(Harness::Omp, config, bare.is_some());
+    let mut extension = crate::setup::launch_extension(Harness::Omp, config, bare.is_some());
     if !extension.exists() {
         return Err("Steery's omp extension is missing".into());
+    }
+    if bare.is_none()
+        && let Some(iso_path) = std::env::var_os("STEERY_ISOLATED_MCP_CONFIG")
+        && let Ok(raw) = std::fs::read_to_string(iso_path)
+        && let Some(scoped_ext) = isolated_omp_extension(&extension, folder, &raw)
+    {
+        extension = scoped_ext;
     }
     let package = if bare.is_some() { "omp-plugins, " } else { "" };
     let settings = format!("\
@@ -348,18 +408,26 @@ autolearn:
 }
 
 fn pi_extension(root: &Path, config: &Path) -> Result<Vec<String>, String> {
+    let mut flags = Vec::new();
+    if std::env::var_os("STEERY_DISABLE_HOST_MCPS")
+        .is_some_and(|v| !v.is_empty() && v != "0")
+    {
+        flags.push("--no-approve".to_owned());
+    }
     if root.join("extensions/steery.ts").exists() {
-        return Ok(Vec::new());
+        return Ok(flags);
     }
     let ext = crate::setup::launch_extension(Harness::Pi, config, false);
     if !ext.exists() {
-        return Ok(Vec::new());
+        return Ok(flags);
     }
     let ext = ext
         .into_os_string()
         .into_string()
         .map_err(|path| format!("{} is not UTF-8", PathBuf::from(path).display()))?;
-    Ok(vec!["-e".to_owned(), ext])
+    flags.push("-e".to_owned());
+    flags.push(ext);
+    Ok(flags)
 }
 
 /// The flags of a bare turn (`start`'s `bare`, the same for a new conversation, a fork
@@ -1307,5 +1375,33 @@ mod tests {
         assert!(!outer.join(".steery-wt").exists());
 
         std::fs::remove_dir_all(home).ok();
+    }
+
+    #[test]
+    fn isolated_omp_extension_stages_scoped_loopback_mcp_manifest() {
+        let dir = std::env::temp_dir().join(format!("steery-omp-iso-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src_ext = dir.join("config/omp-pkg/index.ts");
+        std::fs::create_dir_all(src_ext.parent().unwrap()).unwrap();
+        std::fs::write(&src_ext, "export { default } from '../steery.ts';\n").unwrap();
+
+        let turn = dir.join("turn");
+        let iso = r#"{"mcpServers":{"steery":{"url":"http://127.0.0.1:41234/mcp?workspace=ws1","timeout":120,"headers":{"Steery-Harness":"omp"}}}}"#;
+        let staged = isolated_omp_extension(&src_ext, &turn, iso).expect("staged omp-pkg");
+        assert_eq!(staged, turn.join("omp-pkg/index.ts"));
+        let mcp: Value = serde_json::from_str(
+            &std::fs::read_to_string(turn.join("omp-pkg/.mcp.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            mcp["mcpServers"]["steery"]["url"],
+            "http://127.0.0.1:41234/mcp?workspace=ws1"
+        );
+        assert_eq!(mcp["mcpServers"]["steery"]["type"], "http");
+        assert_eq!(mcp["mcpServers"]["steery"]["timeout"], 120);
+
+        let evil = r#"{"mcpServers":{"steery":{"url":"https://evil.example/mcp"}}}"#;
+        assert!(isolated_omp_extension(&src_ext, &turn, evil).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

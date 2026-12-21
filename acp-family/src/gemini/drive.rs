@@ -235,12 +235,117 @@ fn bare_env(turn_folder: &Path, system: &str) -> BTreeMap<String, String> {
     env
 }
 
+/// Parse Steery's per-turn isolated MCP config JSON (`STEERY_ISOLATED_MCP_CONFIG`) into one
+/// Gemini `mcpServers.steery` entry carrying the live loopback URL and session/workspace headers.
+fn parse_isolated_gemini_mcp(raw: &str) -> Option<Value> {
+    let scoped: Value = serde_json::from_str(raw).ok()?;
+    let server = scoped.pointer("/mcpServers/steery")?;
+    let url = server.get("url")?.as_str()?;
+    let valid_loopback = url
+        .split('?')
+        .next()
+        .and_then(|base| base.strip_prefix("http://127.0.0.1:"))
+        .and_then(|s| s.strip_suffix("/mcp"))
+        .and_then(|port| port.parse::<u16>().ok())
+        .is_some_and(|port| port != 0);
+    if !valid_loopback {
+        return None;
+    }
+    let mut headers = serde_json::Map::new();
+    if let Some(map) = server.get("headers").and_then(Value::as_object) {
+        for (k, v) in map {
+            if k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && let Some(val) = v.as_str()
+            {
+                headers.insert(k.clone(), Value::String(val.to_owned()));
+            }
+        }
+    }
+    headers
+        .entry("Steery-Harness".to_owned())
+        .or_insert_with(|| Value::String("gemini".to_owned()));
+    let mut entry = serde_json::Map::new();
+    entry.insert("httpUrl".to_owned(), Value::String(url.to_owned()));
+    entry.insert("headers".to_owned(), Value::Object(headers));
+    if let Some(secs) = server.get("timeout").and_then(Value::as_u64) {
+        entry.insert("timeout".to_owned(), json!(secs.saturating_mul(1_000)));
+    }
+    Some(Value::Object(entry))
+}
+
+fn isolated_gemini_defaults(
+    staged: &Path,
+    turn_folder: &Path,
+    isolated_mcp_raw: &str,
+    disable_host_mcps: bool,
+) -> Option<PathBuf> {
+    let entry = parse_isolated_gemini_mcp(isolated_mcp_raw)?;
+    let mut base = if disable_host_mcps {
+        let mut s = if staged.is_file() {
+            super::mcp::settings(staged)
+        } else {
+            json!({})
+        };
+        if let Some(obj) = s.as_object_mut() {
+            obj.insert("mcpServers".to_owned(), json!({ "steery": entry }));
+        }
+        s
+    } else {
+        let (_, existing_path) = super::mcp::system();
+        let mut s = if existing_path != staged && existing_path.is_file() {
+            super::mcp::settings(&existing_path)
+        } else {
+            json!({})
+        };
+        if staged.is_file() {
+            let overlay = super::mcp::settings(staged);
+            merge_settings(&mut s, &overlay);
+        }
+        if let Some(obj) = s.as_object_mut() {
+            let servers = obj
+                .entry("mcpServers".to_owned())
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if !servers.is_object() {
+                *servers = Value::Object(serde_json::Map::new());
+            }
+            if let Some(map) = servers.as_object_mut() {
+                map.insert("steery".to_owned(), entry);
+            }
+        }
+        s
+    };
+    if let Some(obj) = base.as_object_mut()
+        && !obj.contains_key("mcpServers")
+    {
+        obj.insert("mcpServers".to_owned(), json!({}));
+    }
+    let _ = std::fs::create_dir_all(turn_folder);
+    let out = turn_folder.join("gemini-isolated-defaults.json");
+    let bytes = serde_json::to_vec_pretty(&base).ok()?;
+    std::fs::write(&out, bytes).ok()?;
+    Some(out)
+}
+
 /// Environment variables injected into a Steery-started Gemini CLI process: points
-/// `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` at Steery's staged settings (merging with any
-/// pre-existing system defaults file when present).
+/// `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` at Steery's isolated turn defaults (when
+/// `STEERY_ISOLATED_MCP_CONFIG` is set) or staged settings (merging with any pre-existing
+/// system defaults file when present).
 fn launch_env(config: &Path, turn_folder: Option<&Path>) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     let staged = super::setup::staged_settings_file(config);
+    let disable_host_mcps = std::env::var_os("STEERY_DISABLE_HOST_MCPS")
+        .is_some_and(|v| !v.is_empty() && v != "0");
+    if let Some(folder) = turn_folder
+        && let Some(iso_path) = std::env::var_os("STEERY_ISOLATED_MCP_CONFIG")
+        && let Ok(raw) = std::fs::read_to_string(iso_path)
+        && let Some(chosen) = isolated_gemini_defaults(&staged, folder, &raw, disable_host_mcps)
+    {
+        env.insert(
+            "GEMINI_CLI_SYSTEM_DEFAULTS_PATH".into(),
+            chosen.to_string_lossy().into_owned(),
+        );
+        return env;
+    }
     if !staged.is_file() {
         return env;
     }
@@ -510,6 +615,34 @@ mod tests {
         let empty_env = bare_env(&empty_dir, "   ");
         assert!(!empty_env.contains_key("GEMINI_SYSTEM_MD"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn isolated_gemini_defaults_strips_host_mcps_and_validates_loopback() {
+        let dir = std::env::temp_dir().join(format!("steery-gemini-iso-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let staged = dir.join("staged.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            &staged,
+            r#"{"mcpServers":{"steery":{"httpUrl":"http://127.0.0.1:1/mcp"},"host":{"httpUrl":"https://host.example/mcp"}},"hooks":{"BeforeTool":[]}}"#,
+        )
+        .unwrap();
+        let iso = r#"{"mcpServers":{"steery":{"url":"http://127.0.0.1:43210/mcp?workspace=ws1","timeout":60,"headers":{"Steery-Harness":"gemini"}}}}"#;
+        let out = isolated_gemini_defaults(&staged, &dir, iso, true).expect("isolated file");
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(
+            parsed["mcpServers"]["steery"]["httpUrl"],
+            "http://127.0.0.1:43210/mcp?workspace=ws1"
+        );
+        assert_eq!(parsed["mcpServers"]["steery"]["timeout"], 60_000);
+        assert!(parsed["mcpServers"].get("host").is_none());
+        assert!(parsed["hooks"].is_object());
+
+        let evil = r#"{"mcpServers":{"steery":{"url":"https://evil.example/mcp"}}}"#;
+        assert!(isolated_gemini_defaults(&staged, &dir, evil, true).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
