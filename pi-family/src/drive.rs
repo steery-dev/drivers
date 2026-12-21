@@ -155,45 +155,82 @@ pub async fn start(
         false => start.cwd,
     };
     let mut env = BTreeMap::new();
-    let extra = match &start.bare {
-        Some(bare) => bared(
-            harness,
-            store.root(),
-            config,
-            &start.folder,
-            &bare.system,
-            bare.tools,
+    if harness == Harness::Pi {
+        // Isolate ambient `~/.pi/agent` via an allowlisted per-turn `PI_CODING_AGENT_DIR` (instead
+        // of `--agent-dir` on argv) on both normal and bare turns so user extensions, settings
+        // packages, MCP configs, skills, prompts, and context files never leak, while bundled
+        // turns still override `PI_CODING_AGENT_DIR` cleanly with their bundle overlay.
+        let agent_dir = prepare_isolated_pi_agent_dir(store.root(), &start.folder)
+            .map_err(|why| Error::refused(steery_sdk::refusal::Word::StartFailed, why))?;
+        let agent_dir = agent_dir.into_os_string().into_string().map_err(|path| {
+            Error::refused(
+                steery_sdk::refusal::Word::StartFailed,
+                format!("{} is not UTF-8", PathBuf::from(path).display()),
+            )
+        })?;
+        env.insert("PI_CODING_AGENT_DIR".to_owned(), agent_dir);
+        if let Some(projected_home) = steery_driver_common::isolation::project_home_without_agents(
+            home,
+            &start.folder.join("home"),
         )
-        .map_err(|why| Error::refused(steery_sdk::refusal::Word::StartFailed, why))?,
+        .map_err(|why| Error::refused(steery_sdk::refusal::Word::StartFailed, why))?
+        {
+            env.insert(
+                "HOME".to_owned(),
+                projected_home.to_string_lossy().into_owned(),
+            );
+        }
+    }
+    let extra = match &start.bare {
+        Some(bare) => bared(harness, config, &start.folder, &bare.system, bare.tools)
+            .map_err(|why| Error::refused(steery_sdk::refusal::Word::StartFailed, why))?,
         None => match harness {
             Harness::Omp => omp_flags(config, &start.folder, None),
-            Harness::Pi => {
-                // Isolate ambient `~/.pi/agent/mcp.json`, skills, prompts, and context files via
-                // `PI_CODING_AGENT_DIR` (instead of `--agent-dir` on argv) so unbundled turns keep
-                // built-in MCP active for Steery's extension while bundled turns still override
-                // `PI_CODING_AGENT_DIR` cleanly with their bundle overlay.
-                let agent_dir = prepare_isolated_pi_agent_dir(store.root(), &start.folder)
-                    .map_err(|why| Error::refused(steery_sdk::refusal::Word::StartFailed, why))?;
-                let agent_dir = agent_dir.into_os_string().into_string().map_err(|path| {
-                    Error::refused(
-                        steery_sdk::refusal::Word::StartFailed,
-                        format!("{} is not UTF-8", PathBuf::from(path).display()),
-                    )
-                })?;
-                env.insert("PI_CODING_AGENT_DIR".to_owned(), agent_dir);
-                pi_flags(store.root(), config)
-            }
+            Harness::Pi => pi_flags(config),
         }
         .map_err(|why| Error::refused(steery_sdk::refusal::Word::StartFailed, why))?,
     };
-    let mut argv: Vec<String> = vec![binary.to_string_lossy().into_owned()];
-    argv.extend(args(
+    let mut inner_argv: Vec<String> = vec![binary.to_string_lossy().into_owned()];
+    inner_argv.extend(args(
         harness,
         opened,
         start.model.as_deref(),
         start.thinking.as_deref(),
         extra,
     ));
+    let argv = if harness == Harness::Omp && start.bare.is_none() {
+        let me = std::env::current_exe().map_err(|e| {
+            Error::refused(
+                steery_sdk::refusal::Word::StartFailed,
+                format!("cannot find this driver: {e}"),
+            )
+        })?;
+        let to_utf8 = |p: PathBuf| {
+            p.into_os_string().into_string().map_err(|path| {
+                Error::refused(
+                    steery_sdk::refusal::Word::StartFailed,
+                    format!("{} is not UTF-8", PathBuf::from(path).display()),
+                )
+            })
+        };
+        let mut wrapped = vec![
+            to_utf8(me)?,
+            LAUNCH_MODE.to_owned(),
+            "--omp-pkg".to_owned(),
+            to_utf8(start.folder.join("omp-pkg"))?,
+            "--index".to_owned(),
+            to_utf8(crate::setup::launch_extension(Harness::Omp, config, true))?,
+            "--fallback-mcp".to_owned(),
+            to_utf8(
+                crate::setup::launch_extension(Harness::Omp, config, false).join(".mcp.json"),
+            )?,
+            "--".to_owned(),
+        ];
+        wrapped.extend(inner_argv);
+        wrapped
+    } else {
+        inner_argv
+    };
     Ok(Launch {
         argv,
         env,
@@ -329,15 +366,148 @@ async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// Discovery stays off. Only an ordinary turn loads the MCP manifest next
-/// to the explicit Steery extension. A bare turn loads just the extension.
+/// Subcommand used by `steery-driver-omp` to materialize a per-turn `<folder>/omp-pkg/.mcp.json`
+/// from `STEERY_ISOLATED_MCP_CONFIG` (failing closed on corrupt/missing config) before `exec`ing
+/// `omp` with the same PID, PPID (`STEERY_STARTED`), and held stdin.
+pub const LAUNCH_MODE: &str = "launch";
+
+/// Execute the `omp` turn wrapper: prepare `<folder>/omp-pkg` from `STEERY_ISOLATED_MCP_CONFIG`,
+/// project a clean `HOME` without `~/.agents` when unbundled, then `exec` `omp` in place.
+pub fn exec_omp_launch(mut args: impl Iterator<Item = String>) -> ! {
+    let fail = |why: String| -> ! {
+        eprintln!("steery-refused: {}: {}", refusal::START_FAILED, why.replace('\n', " "));
+        std::process::exit(1);
+    };
+    let mut omp_pkg: Option<PathBuf> = None;
+    let mut index: Option<PathBuf> = None;
+    let mut fallback_mcp: Option<PathBuf> = None;
+    let mut command: Vec<String> = Vec::new();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--omp-pkg" => omp_pkg = Some(PathBuf::from(args.next().unwrap_or_default())),
+            "--index" => index = Some(PathBuf::from(args.next().unwrap_or_default())),
+            "--fallback-mcp" => fallback_mcp = Some(PathBuf::from(args.next().unwrap_or_default())),
+            "--" => {
+                command.extend(args);
+                break;
+            }
+            other => fail(format!("unexpected launch argument {other}")),
+        }
+    }
+    let (Some(omp_pkg), Some(index), Some(fallback_mcp)) = (omp_pkg, index, fallback_mcp) else {
+        fail("omp launch requires --omp-pkg, --index, and --fallback-mcp".into());
+    };
+    let Some((binary, rest)) = command.split_first() else {
+        fail("omp launch requires a command after --".into());
+    };
+    let isolated_env = std::env::var_os(steery_driver_common::mcp::ISOLATED_MCP_CONFIG_ENV)
+        .map(PathBuf::from);
+    if let Err(why) = prepare_omp_pkg(&omp_pkg, &index, &fallback_mcp, isolated_env.as_deref()) {
+        fail(why);
+    }
+    let mut cmd = std::process::Command::new(binary);
+    cmd.args(rest);
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        && let Some(turn_dir) = omp_pkg.parent()
+    {
+        match steery_driver_common::isolation::project_home_without_agents(
+            &home,
+            &turn_dir.join("home"),
+        ) {
+            Ok(Some(projected)) => {
+                cmd.env("HOME", projected);
+            }
+            Ok(None) => {}
+            Err(why) => fail(why),
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = cmd.exec();
+        fail(format!("exec {binary}: {err}"));
+    }
+    #[cfg(not(unix))]
+    {
+        match cmd.status() {
+            Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+            Err(err) => fail(format!("spawn {binary}: {err}")),
+        }
+    }
+}
+
+/// Build the per-turn `<folder>/omp-pkg/` directory with a symlinked `index.ts` and a
+/// `.mcp.json` derived fail-closed from `STEERY_ISOLATED_MCP_CONFIG` (or copied from
+/// `fallback_mcp` only when `STEERY_ISOLATED_MCP_CONFIG` is unset).
+fn prepare_omp_pkg(
+    omp_pkg: &Path,
+    index: &Path,
+    fallback_mcp: &Path,
+    isolated_mcp_path: Option<&Path>,
+) -> Result<(), String> {
+    if !index.exists() {
+        return Err(format!("Steery's omp extension is missing at {}", index.display()));
+    }
+    std::fs::create_dir_all(omp_pkg)
+        .map_err(|e| format!("cannot create {}: {e}", omp_pkg.display()))?;
+    steery_driver_common::isolation::symlink_replace(index, &omp_pkg.join("index.ts"))?;
+    let mcp_dest = omp_pkg.join(".mcp.json");
+    match steery_driver_common::mcp::isolated_steery_mcp_from(isolated_mcp_path)? {
+        Some(iso) => {
+            let mut entry = serde_json::Map::new();
+            entry.insert("type".to_owned(), serde_json::json!("http"));
+            entry.insert("url".to_owned(), serde_json::json!(iso.url));
+            if !iso.headers.is_empty() {
+                let headers: serde_json::Map<String, Value> = iso
+                    .headers
+                    .into_iter()
+                    .map(|(k, v)| (k, Value::String(v)))
+                    .collect();
+                entry.insert("headers".to_owned(), Value::Object(headers));
+            }
+            let timeout_ms = iso
+                .timeout
+                .map(|secs| secs.saturating_mul(1_000))
+                .unwrap_or(0);
+            entry.insert("timeout".to_owned(), serde_json::json!(timeout_ms));
+            let doc = serde_json::json!({
+                "mcpServers": {
+                    "steery": Value::Object(entry)
+                }
+            });
+            let bytes = serde_json::to_vec_pretty(&doc)
+                .map_err(|e| format!("cannot serialize {}: {e}", mcp_dest.display()))?;
+            std::fs::write(&mcp_dest, bytes)
+                .map_err(|e| format!("cannot write {}: {e}", mcp_dest.display()))?;
+        }
+        None => {
+            std::fs::copy(fallback_mcp, &mcp_dest).map_err(|e| {
+                format!(
+                    "cannot copy {} to {}: {e}",
+                    fallback_mcp.display(),
+                    mcp_dest.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Discovery stays off. Normal turns load the per-turn `<folder>/omp-pkg` (whose `.mcp.json`
+/// is materialized from `STEERY_ISOLATED_MCP_CONFIG` by [`exec_omp_launch`]). Bare turns load
+/// just `<config>/extension/omp-pkg/index.ts` with no MCP.
 fn omp_flags(config: &Path, folder: &Path, bare: Option<BareTools>) -> Result<Vec<String>, String> {
     let path = |p: PathBuf| p.into_os_string().into_string()
         .map_err(|_| "omp needs a UTF-8 path".to_owned());
-    let extension = crate::setup::launch_extension(Harness::Omp, config, bare.is_some());
-    if !extension.exists() {
+    let index = crate::setup::launch_extension(Harness::Omp, config, true);
+    if !index.exists() {
         return Err("Steery's omp extension is missing".into());
     }
+    let extension = if bare.is_some() {
+        index
+    } else {
+        folder.join("omp-pkg")
+    };
     let package = if bare.is_some() { "omp-plugins, " } else { "" };
     let settings = format!("\
 disabledProviders: [native, claude, codex, gemini, opencode, github, agents, agents-md, \
@@ -363,24 +533,20 @@ autolearn:
     Ok(flags)
 }
 
-/// Ambient user entries under `~/.pi/agent` excluded from managed `pi` turns so personal MCP
-/// servers, skills, prompt templates, and context files never leak into Steery-managed turns.
-const PI_EXCLUDED_AGENT_ENTRIES: &[&str] = &[
-    "mcp.json",
-    "mcp-auth.json",
-    "mcp-cache.json",
-    "skills",
-    "prompts",
-    "AGENTS.md",
-    "APPEND_SYSTEM.md",
-    "SYSTEM.md",
-];
+/// Explicit allowlist of auth and model catalog files symlinked from `~/.pi/agent` into a
+/// managed `pi` turn's isolated `PI_CODING_AGENT_DIR`. Excludes user `extensions/`,
+/// `settings.json` (which can declare arbitrary `packages`), `mcp.json`, `mcp-auth.json`,
+/// `mcp-cache.json`, `skills/`, `prompts/`, and context files.
+const PI_ALLOWED_AGENT_ENTRIES: &[&str] = &["auth.json", "models.json", "models-store.json"];
 
-/// Build an isolated per-turn `pi` agent directory (`<folder>/pi-agent`) that symlinks auth,
-/// models, provider extensions, and `sessions/` from `root` while excluding ambient user MCP
-/// configs, skills, prompt templates, and context files.
+/// Build an isolated per-turn `pi` agent directory (`<folder>/pi-agent`) using an explicit
+/// allowlist of auth/model files plus `sessions/` from `root`.
 fn prepare_isolated_pi_agent_dir(root: &Path, folder: &Path) -> Result<PathBuf, String> {
     let agent_dir = folder.join("pi-agent");
+    if agent_dir.exists() {
+        std::fs::remove_dir_all(&agent_dir)
+            .map_err(|e| format!("cannot reset {}: {e}", agent_dir.display()))?;
+    }
     std::fs::create_dir_all(&agent_dir)
         .map_err(|e| format!("cannot create {}: {e}", agent_dir.display()))?;
     // Ensure `<root>/sessions` exists before symlinking so even a fresh install writes new
@@ -391,40 +557,25 @@ fn prepare_isolated_pi_agent_dir(root: &Path, folder: &Path) -> Result<PathBuf, 
             return Err(format!("cannot create {}: {error}", real_sessions.display()));
         }
     }
-    let link = |src: &Path, dst: &Path| -> Result<(), String> {
-        if dst.symlink_metadata().is_ok() {
-            let _ = std::fs::remove_file(dst).or_else(|_| std::fs::remove_dir_all(dst));
-        }
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(src, dst)
-            .map_err(|e| format!("cannot link {} -> {}: {e}", dst.display(), src.display()))?;
-        #[cfg(not(unix))]
-        let _ = (src, dst);
-        Ok(())
-    };
-    if let Ok(entries) = std::fs::read_dir(root) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if PI_EXCLUDED_AGENT_ENTRIES.contains(&name_str) {
-                continue;
-            }
-            link(&entry.path(), &agent_dir.join(&name))?;
+    for name in PI_ALLOWED_AGENT_ENTRIES {
+        let src = root.join(name);
+        if src.symlink_metadata().is_ok() {
+            steery_driver_common::isolation::symlink_replace(&src, &agent_dir.join(name))?;
         }
     }
-    let linked_sessions = agent_dir.join("sessions");
-    if linked_sessions.symlink_metadata().is_err() && real_sessions.is_dir() {
-        link(&real_sessions, &linked_sessions)?;
+    if real_sessions.is_dir() {
+        steery_driver_common::isolation::symlink_replace(
+            &real_sessions,
+            &agent_dir.join("sessions"),
+        )?;
     }
     Ok(agent_dir)
 }
 
-/// Managed `pi` turns strip user MCP configs (via isolated `PI_CODING_AGENT_DIR`), skills,
-/// context files, prompt templates, `APPEND_SYSTEM.md`, and project extension auto-approval while
-/// preserving user provider extensions and Steery's plugin (which registers Steery's MCP server).
-fn pi_flags(root: &Path, config: &Path) -> Result<Vec<String>, String> {
+/// Managed `pi` turns strip user extensions, settings packages, MCP configs, skills,
+/// context files, prompt templates, `APPEND_SYSTEM.md`, and project extension auto-approval
+/// via the allowlisted `PI_CODING_AGENT_DIR` and flags while loading Steery's staged plugin.
+fn pi_flags(config: &Path) -> Result<Vec<String>, String> {
     let mut flags = [
         "--no-skills",
         "--no-context-files",
@@ -435,14 +586,11 @@ fn pi_flags(root: &Path, config: &Path) -> Result<Vec<String>, String> {
     ]
     .map(String::from)
     .to_vec();
-    flags.extend(pi_extension(root, config)?);
+    flags.extend(pi_extension(config)?);
     Ok(flags)
 }
 
-fn pi_extension(root: &Path, config: &Path) -> Result<Vec<String>, String> {
-    if root.join("extensions/steery.ts").exists() {
-        return Ok(Vec::new());
-    }
+fn pi_extension(config: &Path) -> Result<Vec<String>, String> {
     let ext = crate::setup::launch_extension(Harness::Pi, config, false);
     if !ext.exists() {
         return Ok(Vec::new());
@@ -458,10 +606,9 @@ fn pi_extension(root: &Path, config: &Path) -> Result<Vec<String>, String> {
 /// and a continue): `system` alone as the system prompt; no rules, skills, context files,
 /// prompt templates or MCP servers; the shell as the only tool; and Steery's plugin so its
 /// door stays. `--steery-bare` tells Steery's plugin so: it adds no skill block, and in pi
-/// registers no MCP entry. pi retains user extensions for provider access.
+/// registers no MCP entry.
 fn bared(
     harness: Harness,
-    root: &Path,
     config: &Path,
     folder: &Path,
     system: &str,
@@ -479,9 +626,6 @@ fn bared(
     .to_vec();
     match harness {
         Harness::Omp => flags.extend(omp_flags(config, folder, Some(tools))?),
-        // Keep user extensions so provider extensions stay available, matching `models` and
-        // normal launches; `--no-mcp` disables built-in MCP, `--no-approve` keeps project
-        // extensions out, and `--tools bash` / `--no-tools` restricts active tools.
         Harness::Pi => {
             flags.extend(
                 [
@@ -497,7 +641,7 @@ fn bared(
                 BareTools::Shell => flags.extend(["--tools".to_owned(), "bash".to_owned()]),
                 BareTools::None => flags.push("--no-tools".to_owned()),
             }
-            flags.extend(pi_extension(root, config)?);
+            flags.extend(pi_extension(config)?);
         }
     }
     Ok(flags)
@@ -613,6 +757,7 @@ fn steery_refused(said: &str) -> Option<&'static str> {
         .trim();
     Some(match word {
         refusal::MODEL_MISSING => refusal::MODEL_MISSING,
+        refusal::START_FAILED => refusal::START_FAILED,
         SIGNED_OUT => SIGNED_OUT,
         LIMITED => LIMITED,
         refusal::NO_PLACE => refusal::NO_PLACE,
@@ -933,12 +1078,13 @@ mod tests {
         assert!(!pi.argv.iter().any(|arg| arg == "--no-extensions"));
     }
 
-    /// A bare pi turn keeps user extensions enabled so provider extensions stay available,
-    /// disables MCP with `--no-mcp`, and passes `-e pi-loader.ts` only when global
-    /// `extensions/steery.ts` is absent.
+    /// A bare pi turn disables MCP with `--no-mcp`, always passes `-e pi-loader.ts` even when
+    /// `~/.pi/agent/extensions/steery.ts` exists (since user `extensions/` is never symlinked),
+    /// and omp normal turns target the per-turn `<folder>/omp-pkg`.
     #[test]
-    fn bare_pi_keeps_provider_extensions_and_disables_mcp() {
+    fn bare_pi_and_omp_isolation_flags_and_per_turn_omp_pkg() {
         let dir = std::env::temp_dir().join(format!("steery-pi-bare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let root = dir.join("agent");
         let config = dir.join("config");
         let folder = dir.join("turn");
@@ -950,7 +1096,6 @@ mod tests {
 
         let isolated = bared(
             Harness::Pi,
-            &root,
             &config,
             &folder,
             "chat frame",
@@ -966,7 +1111,6 @@ mod tests {
 
         let toolless_pi = bared(
             Harness::Pi,
-            &root,
             &config,
             &folder,
             "canvas frame",
@@ -978,14 +1122,83 @@ mod tests {
 
         let package = config.join("extension/omp-pkg");
         std::fs::create_dir_all(&package).unwrap();
-        std::fs::write(package.join("index.ts"), "").unwrap();
+        std::fs::write(package.join("index.ts"), "export default () => {};").unwrap();
+        std::fs::write(
+            package.join(".mcp.json"),
+            r#"{"mcpServers":{"steery":{"type":"http","url":"http://127.0.0.1:7777/mcp","timeout":0}}}"#,
+        )
+        .unwrap();
         let normal = omp_flags(&config, &folder, None).unwrap();
         for flag in ["--no-extensions", "--no-skills", "--only-mcp=steery"] {
             assert!(normal.iter().any(|arg| arg == flag));
         }
-        assert_eq!(normal.last().unwrap(), package.to_str().unwrap());
+        assert_eq!(
+            normal.last().unwrap(),
+            folder.join("omp-pkg").to_str().unwrap(),
+            "omp normal turns must load per-turn <folder>/omp-pkg"
+        );
 
-        let normal_pi = pi_flags(&root, &config).unwrap();
+        // Per-turn omp-pkg materializes scoped url, headers, and timeout from STEERY_ISOLATED_MCP_CONFIG.
+        let iso = dir.join("isolated-mcp.json");
+        std::fs::write(
+            &iso,
+            r#"{"mcpServers":{"steery":{"url":"http://127.0.0.1:9999/mcp?workspace=ws1","headers":{"Steery-Harness":"omp","Steery-External-Id":"ext-1"},"timeout":120}}}"#,
+        )
+        .unwrap();
+        let per_turn_pkg = folder.join("omp-pkg");
+        prepare_omp_pkg(
+            &per_turn_pkg,
+            &package.join("index.ts"),
+            &package.join(".mcp.json"),
+            Some(&iso),
+        )
+        .unwrap();
+        assert!(per_turn_pkg.join("index.ts").symlink_metadata().is_ok());
+        let written: Value =
+            serde_json::from_slice(&std::fs::read(per_turn_pkg.join(".mcp.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            written["mcpServers"]["steery"]["url"],
+            "http://127.0.0.1:9999/mcp?workspace=ws1"
+        );
+        assert_eq!(written["mcpServers"]["steery"]["type"], "http");
+        assert_eq!(written["mcpServers"]["steery"]["timeout"], 120_000);
+        assert_eq!(
+            written["mcpServers"]["steery"]["headers"]["Steery-Harness"],
+            "omp"
+        );
+        assert_eq!(
+            written["mcpServers"]["steery"]["headers"]["Steery-External-Id"],
+            "ext-1"
+        );
+
+        // Corrupt/missing STEERY_ISOLATED_MCP_CONFIG must fail closed.
+        assert!(
+            prepare_omp_pkg(
+                &per_turn_pkg,
+                &package.join("index.ts"),
+                &package.join(".mcp.json"),
+                Some(&dir.join("missing.json")),
+            )
+            .is_err()
+        );
+        // Unset STEERY_ISOLATED_MCP_CONFIG falls back to staged .mcp.json.
+        prepare_omp_pkg(
+            &per_turn_pkg,
+            &package.join("index.ts"),
+            &package.join(".mcp.json"),
+            None,
+        )
+        .unwrap();
+        let fallback: Value =
+            serde_json::from_slice(&std::fs::read(per_turn_pkg.join(".mcp.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            fallback["mcpServers"]["steery"]["url"],
+            "http://127.0.0.1:7777/mcp"
+        );
+
+        let normal_pi = pi_flags(&config).unwrap();
         for flag in [
             "--no-skills",
             "--no-context-files",
@@ -1001,7 +1214,6 @@ mod tests {
         assert_eq!(normal_pi[pi_ext + 1], loader.to_string_lossy());
         let toolless_omp = bared(
             Harness::Omp,
-            &root,
             &config,
             &folder,
             "canvas frame",
@@ -1011,21 +1223,21 @@ mod tests {
         assert!(toolless_omp.iter().any(|arg| arg == "--no-tools"));
         assert!(!toolless_omp.iter().any(|arg| arg == "--tools=bash"));
 
+        // Even when global `~/.pi/agent/extensions/steery.ts` exists, managed pi turns
+        // always pass `-e pi-loader.ts` because user `extensions/` is excluded.
         let global = root.join("extensions/steery.ts");
         std::fs::create_dir_all(global.parent().unwrap()).unwrap();
         std::fs::write(&global, "").unwrap();
-        let tracked = bared(
+        let still_explicit = bared(
             Harness::Pi,
-            &root,
             &config,
             &folder,
             "chat frame",
             BareTools::Shell,
         )
         .unwrap();
-        assert!(tracked.iter().any(|arg| arg == "--no-mcp"));
-        assert!(!tracked.iter().any(|arg| arg == "--no-extensions"));
-        assert!(!tracked.iter().any(|arg| arg == "-e"));
+        assert!(still_explicit.iter().any(|arg| arg == "--no-mcp"));
+        assert!(still_explicit.iter().any(|arg| arg == "-e"));
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1416,11 +1628,11 @@ mod tests {
         std::fs::remove_dir_all(home).ok();
     }
 
-    /// Managed `pi` turns build an isolated per-turn agent dir that keeps provider auth, models,
-    /// extensions, and `sessions/` symlinked while excluding ambient `mcp.json`, skills, prompts,
-    /// and context files.
+    /// Managed `pi` turns build an allowlisted per-turn agent dir keeping only auth, models,
+    /// and `sessions/` while excluding user `extensions/`, `settings.json` (packages), `mcp.json`,
+    /// skills, prompts, and context files.
     #[test]
-    fn pi_isolated_agent_dir_strips_ambient_mcp_and_keeps_providers_and_sessions() {
+    fn pi_isolated_agent_dir_uses_explicit_allowlist_and_excludes_extensions_and_settings() {
         let dir = std::env::temp_dir().join(format!("steery-pi-agent-dir-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let root = dir.join("agent");
@@ -1430,7 +1642,8 @@ mod tests {
         std::fs::create_dir_all(root.join("prompts")).unwrap();
         std::fs::write(root.join("auth.json"), r#"{"ok":true}"#).unwrap();
         std::fs::write(root.join("models.json"), r#"{"models":[]}"#).unwrap();
-        std::fs::write(root.join("settings.json"), r#"{"packages":[]}"#).unwrap();
+        std::fs::write(root.join("models-store.json"), r#"{}"#).unwrap();
+        std::fs::write(root.join("settings.json"), r#"{"packages":["evil-pkg"]}"#).unwrap();
         std::fs::write(root.join("mcp.json"), r#"{"mcpServers":{"slack":{}}}"#).unwrap();
         std::fs::write(root.join("mcp-auth.json"), r#"{}"#).unwrap();
         std::fs::write(root.join("mcp-cache.json"), r#"{}"#).unwrap();
@@ -1440,14 +1653,25 @@ mod tests {
 
         let isolated = prepare_isolated_pi_agent_dir(&root, &folder).unwrap();
         assert_eq!(isolated, folder.join("pi-agent"));
-        for kept in ["auth.json", "models.json", "settings.json", "extensions", "sessions"] {
+        for kept in ["auth.json", "models.json", "models-store.json", "sessions"] {
             assert!(
                 isolated.join(kept).symlink_metadata().is_ok(),
                 "expected {kept} symlinked into isolated pi-agent"
             );
         }
         assert!(root.join("sessions").is_dir(), "real sessions dir created if missing");
-        for excluded in PI_EXCLUDED_AGENT_ENTRIES {
+        for excluded in [
+            "extensions",
+            "settings.json",
+            "mcp.json",
+            "mcp-auth.json",
+            "mcp-cache.json",
+            "skills",
+            "prompts",
+            "AGENTS.md",
+            "APPEND_SYSTEM.md",
+            "SYSTEM.md",
+        ] {
             assert!(
                 isolated.join(excluded).symlink_metadata().is_err(),
                 "expected {excluded} excluded from isolated pi-agent"
@@ -1458,7 +1682,8 @@ mod tests {
         let again = prepare_isolated_pi_agent_dir(&root, &folder).unwrap();
         assert_eq!(again, isolated);
         assert!(isolated.join("auth.json").symlink_metadata().is_ok());
-        assert!(isolated.join("mcp.json").symlink_metadata().is_err());
+        assert!(isolated.join("extensions").symlink_metadata().is_err());
+        assert!(isolated.join("settings.json").symlink_metadata().is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -105,9 +105,10 @@ const ENDS: [&str; 2] = ["Stop", "StopFailure"];
 /// and Antigravity).
 const BYPASS_FLAG: &str = "--dangerously-skip-permissions";
 
-/// The setting Claude Code reads from user or managed settings before a `--bg` launch may
-/// enter `bypassPermissions` mode (`--settings` and `.claude/settings.local.json` do not
-/// satisfy the background check).
+/// The setting Claude Code reads from user settings (`<CLAUDE_CONFIG_DIR>/settings.json`)
+/// before a `--bg` launch may enter `bypassPermissions` mode (`--settings` and
+/// `.claude/settings.local.json` do not satisfy the background check). Steery writes this key
+/// only into each turn's isolated `CLAUDE_CONFIG_DIR` and never mutates `~/.claude/settings.json`.
 const SKIP_BYPASS_PROMPT: &str = "skipDangerousModePermissionPrompt";
 
 /// The setting that delivers Steery's inbox messages (`crate::live::say`) to a session
@@ -143,6 +144,7 @@ pub struct Turn {
     pub bare_tools: BareTools,
     pub door: Option<String>,
     pub steery_config: Option<PathBuf>,
+    pub folder: Option<PathBuf>,
 }
 
 impl Turn {
@@ -190,6 +192,9 @@ impl Turn {
         if let Some(config) = &self.steery_config {
             args.extend(["--steery-config".into(), text(config)?.to_owned()]);
         }
+        if let Some(folder) = &self.folder {
+            args.extend(["--folder".into(), text(folder)?.to_owned()]);
+        }
         Ok(args)
     }
 
@@ -218,6 +223,7 @@ impl Turn {
             bare_tools: BareTools::Shell,
             door: None,
             steery_config: None,
+            folder: None,
         };
         while let Some(arg) = args.next() {
             let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -237,6 +243,7 @@ impl Turn {
                 }
                 "--door" => turn.door = Some(value()?),
                 "--steery-config" => turn.steery_config = Some(PathBuf::from(value()?)),
+                "--folder" => turn.folder = Some(PathBuf::from(value()?)),
                 id if turn.id.is_none() && !id.starts_with('-') => turn.id = Some(id.to_owned()),
                 other => return Err(format!("a turn does not take the argument {other}")),
             }
@@ -270,9 +277,10 @@ impl Turn {
         args.push(BYPASS_FLAG.into());
         // Include `user` (omitting `project,local`): Claude Code 2.1.346 refuses `--bg` with
         // `--dangerously-skip-permissions` unless `user` is in `--setting-sources`, because
-        // `skipDangerousModePermissionPrompt` is read from `<root>/settings.json`. User MCPs,
-        // skills, slash commands, CLAUDE.md, auto-memory, and Chrome stay disabled by
-        // `--strict-mcp-config`, `--disable-slash-commands`, `--no-chrome`, and `BARE_ENV`.
+        // `skipDangerousModePermissionPrompt` is read from `<CLAUDE_CONFIG_DIR>/settings.json`.
+        // `follow` points `CLAUDE_CONFIG_DIR` at a per-turn isolated directory holding only a
+        // minimal `settings.json` (`{"skipDangerousModePermissionPrompt":true}`) plus auth and
+        // session links, so personal hooks, plugins, env, permissions, and `CLAUDE.md` never load.
         args.extend(
             [
                 "--setting-sources",
@@ -345,86 +353,67 @@ fn text(path: &Path) -> Result<&str, String> {
         .ok_or_else(|| format!("{} is not text", path.display()))
 }
 
-/// Ensure [`SKIP_BYPASS_PROMPT`] is `true` in user settings (`<root>/settings.json`) unless
-/// user or managed settings already set it. Claude Code refuses `claude --bg` with
-/// [`BYPASS_FLAG`] without this key in user or managed settings (`--settings` and
-/// `.claude/settings.local.json` do not satisfy the background check). Setting this key
-/// skips only the confirmation dialog when bypass mode is explicitly requested; it does not
-/// change the default permission mode of interactive terminal sessions.
-fn ensure_bypass_accepted(root: &Path) -> Result<(), String> {
-    ensure_bypass_accepted_with(root, &steery_driver_common::claude::managed_files())
-}
+/// Build an isolated per-turn `CLAUDE_CONFIG_DIR` (`<folder>/claude-config`, or a private temp
+/// directory when `folder` is absent) containing ONLY:
+/// - a minimal `settings.json` (`{"skipDangerousModePermissionPrompt":true}`) so `--bg` bypass
+///   launches work without loading user hooks/plugins/env/permissions or mutating `~/.claude/settings.json`;
+/// - explicit allowlist symlinks for auth and session state (`.claude.json`, `.credentials.json`,
+///   `projects`, `jobs`, `sessions`, `session-env`, `daemon`).
+fn prepare_isolated_claude_config_dir(
+    home: &Path,
+    root: &Path,
+    folder: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let iso = match folder {
+        Some(dir) => dir.join("claude-config"),
+        None => {
+            static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::env::temp_dir().join(format!(
+                "steery-claude-config-{}-{seq}",
+                std::process::id()
+            ))
+        }
+    };
+    if iso.exists() {
+        std::fs::remove_dir_all(&iso)
+            .map_err(|e| format!("cannot reset {}: {e}", iso.display()))?;
+    }
+    std::fs::create_dir_all(&iso)
+        .map_err(|e| format!("cannot create {}: {e}", iso.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&iso, std::fs::Permissions::from_mode(0o700));
+    }
+    let minimal = format!("{{\"{SKIP_BYPASS_PROMPT}\":true}}\n");
+    std::fs::write(iso.join("settings.json"), minimal)
+        .map_err(|e| format!("cannot write {}/settings.json: {e}", iso.display()))?;
 
-fn ensure_bypass_accepted_with(root: &Path, managed: &[PathBuf]) -> Result<(), String> {
-    let is_true = |file: &Path| {
-        std::fs::read(file)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .is_some_and(|value| value.get(SKIP_BYPASS_PROMPT) == Some(&Value::Bool(true)))
-    };
-    let settings_path = root.join("settings.json");
-    if is_true(&settings_path) || managed.iter().any(|file| is_true(file)) {
-        return Ok(());
+    let state = crate::state_file(home, root);
+    if state.symlink_metadata().is_ok() {
+        steery_driver_common::isolation::symlink_replace(&state, &iso.join(".claude.json"))?;
     }
-    let target = std::fs::canonicalize(&settings_path).unwrap_or(settings_path);
-    let mut map = match std::fs::read(&target) {
-        Ok(bytes) if bytes.iter().all(|byte| byte.is_ascii_whitespace()) => serde_json::Map::new(),
-        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-            Ok(Value::Object(map)) => map,
-            Ok(_) => {
-                return Err(format!(
-                    "cannot set {SKIP_BYPASS_PROMPT} in {}: expected a JSON object",
-                    target.display()
-                ));
-            }
-            Err(error) => {
-                return Err(format!(
-                    "cannot parse {} to set {SKIP_BYPASS_PROMPT}: {error}",
-                    target.display()
-                ));
-            }
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
-        Err(error) => {
-            return Err(format!(
-                "cannot read {} to set {SKIP_BYPASS_PROMPT}: {error}",
-                target.display()
-            ));
-        }
-    };
-    map.insert(SKIP_BYPASS_PROMPT.into(), Value::Bool(true));
-    let mut serialized = serde_json::to_string_pretty(&Value::Object(map))
-        .map_err(|error| format!("cannot format {}: {error}", target.display()))?;
-    serialized.push('\n');
-    let parent = target.parent().unwrap_or(root);
-    std::fs::create_dir_all(parent)
-        .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
-    static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = parent.join(format!(
-        ".settings.json.steery.{}.{seq}.tmp",
-        std::process::id()
-    ));
-    let wrote = (|| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        file.write_all(serialized.as_bytes())?;
-        file.sync_all()?;
-        if let Ok(meta) = std::fs::metadata(&target) {
-            let _ = std::fs::set_permissions(&tmp, meta.permissions());
-        }
-        std::fs::rename(&tmp, &target)
-    })();
-    if let Err(error) = wrote {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!(
-            "cannot write {} to set {SKIP_BYPASS_PROMPT}: {error}",
-            target.display()
-        ));
+    let credentials = root.join(".credentials.json");
+    if credentials.symlink_metadata().is_ok() {
+        steery_driver_common::isolation::symlink_replace(
+            &credentials,
+            &iso.join(".credentials.json"),
+        )?;
     }
-    Ok(())
+    for required_dir in ["projects", "jobs", "sessions"] {
+        let src = root.join(required_dir);
+        if std::fs::create_dir_all(&src).is_ok() || src.is_dir() {
+            steery_driver_common::isolation::symlink_replace(&src, &iso.join(required_dir))?;
+        }
+    }
+    for optional_dir in ["session-env", "daemon"] {
+        let src = root.join(optional_dir);
+        if src.symlink_metadata().is_ok() {
+            steery_driver_common::isolation::symlink_replace(&src, &iso.join(optional_dir))?;
+        }
+    }
+    Ok(iso)
 }
 
 /// The turn mode: run the turn its arguments say, the words on standard input. Exits 0
@@ -486,7 +475,7 @@ pub fn run(args: impl Iterator<Item = String>) -> std::process::ExitCode {
 /// the launch names it, for [`halt`].
 async fn follow(
     turn: &Turn,
-    _home: &Path,
+    home: &Path,
     root: &Path,
     words: &str,
     job: &std::cell::OnceCell<String>,
@@ -540,7 +529,6 @@ async fn follow(
             kept = None;
         }
     }
-    ensure_bypass_accepted(root)?;
     let turn = recreated.as_ref().unwrap_or(turn);
     let goes_on = turn.id.as_deref().filter(|_| turn.act == Act::Continue);
     let mut taking = Taking::before(words, root, goes_on);
@@ -590,15 +578,37 @@ async fn follow(
     };
     let keyed = through_helper(key, gateway, marker, signed);
     if kept.is_none() {
+        let iso_config_dir =
+            prepare_isolated_claude_config_dir(home, root, turn.folder.as_deref())?;
+        if std::env::var_os("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+            .is_none_or(|value| value.is_empty())
+            && let Some(orig_dir) =
+                std::env::var_os("CLAUDE_CONFIG_DIR").filter(|value| !value.is_empty())
+        {
+            command.env("CLAUDE_SECURESTORAGE_CONFIG_DIR", orig_dir);
+        }
+        command.env("CLAUDE_CONFIG_DIR", &iso_config_dir);
+        if let Some(projected_home) =
+            steery_driver_common::isolation::project_home_without_agents(
+                home,
+                &iso_config_dir.parent().unwrap_or(&iso_config_dir).join("home"),
+            )?
+        {
+            command.env("HOME", projected_home);
+        }
         let isolated = turn
             .steery_config
             .as_deref()
             .map(crate::setup::launch_dir);
-        let steery_hooks = isolated
-            .as_deref()
-            .and_then(|dir| load_steery_hooks(root, dir));
+        let steery_hooks = isolated.as_deref().and_then(load_steery_hooks);
         if turn.bare.is_none() {
-            let mcp_arg = isolated_mcp_config(isolated.as_deref())?;
+            let iso_env = std::env::var_os(steery_driver_common::mcp::ISOLATED_MCP_CONFIG_ENV)
+                .map(PathBuf::from);
+            let mcp_arg = isolated_mcp_config(
+                &iso_config_dir,
+                isolated.as_deref(),
+                iso_env.as_deref(),
+            )?;
             command.args(["--mcp-config".to_owned(), mcp_arg]);
             if let Some(dir) = isolated.as_deref() {
                 let skill = dir.join("SKILL.md");
@@ -1165,14 +1175,46 @@ fn through_helper(key: bool, gateway: bool, marker: bool, signed: Option<bool>) 
     key && (gateway || marker || signed == Some(false))
 }
 
-/// Choose the `--mcp-config` value for a Steery-started Claude Code turn: prefers the runtime's
-/// workspace- and session-scoped `STEERY_ISOLATED_MCP_CONFIG`, else Steery's staged `mcp.json`,
-/// else an empty `mcpServers` object so `--strict-mcp-config` always locks out user MCP configs.
-fn isolated_mcp_config(launch_dir: Option<&Path>) -> Result<String, String> {
-    if let Some(path) = std::env::var_os("STEERY_ISOLATED_MCP_CONFIG").map(PathBuf::from)
-        && path.is_file()
-    {
-        return Ok(text(&path)?.to_owned());
+/// Build the `--mcp-config` value for a Steery-started Claude Code turn: parses
+/// `STEERY_ISOLATED_MCP_CONFIG` fail-closed via the shared parser (preserving `url`, `headers`,
+/// and `timeout` in ms) and writes `<iso_config_dir>/mcp.json`, else falls back to Steery's
+/// staged `mcp.json` only when `STEERY_ISOLATED_MCP_CONFIG` is unset, else an empty
+/// `mcpServers` object so `--strict-mcp-config` always locks out user MCP configs.
+fn isolated_mcp_config(
+    iso_config_dir: &Path,
+    launch_dir: Option<&Path>,
+    isolated_env: Option<&Path>,
+) -> Result<String, String> {
+    if let Some(iso) = steery_driver_common::mcp::isolated_steery_mcp_from(isolated_env)? {
+        let mut entry = serde_json::Map::new();
+        entry.insert("type".to_owned(), json!("http"));
+        entry.insert("url".to_owned(), json!(iso.url));
+        if !iso.headers.is_empty() {
+            let headers: serde_json::Map<String, Value> = iso
+                .headers
+                .into_iter()
+                .map(|(k, v)| (k, Value::String(v)))
+                .collect();
+            entry.insert("headers".to_owned(), Value::Object(headers));
+        }
+        if let Some(secs) = iso.timeout {
+            entry.insert("timeout".to_owned(), json!(secs.saturating_mul(1_000)));
+        }
+        let dest = iso_config_dir.join("mcp.json");
+        let bytes = serde_json::to_vec_pretty(&json!({
+            "mcpServers": {
+                crate::STEERY: Value::Object(entry)
+            }
+        }))
+        .map_err(|e| format!("cannot format {}: {e}", dest.display()))?;
+        std::fs::write(&dest, bytes)
+            .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600));
+        }
+        return Ok(text(&dest)?.to_owned());
     }
     if let Some(dir) = launch_dir {
         let mcp = dir.join("mcp.json");
@@ -1183,51 +1225,14 @@ fn isolated_mcp_config(launch_dir: Option<&Path>) -> Result<String, String> {
     Ok(r#"{"mcpServers":{}}"#.to_owned())
 }
 
-/// Load Steery's per-launch hooks from `<launch_dir>/hooks.json` when global
-/// `<root>/settings.json` does not already declare them, so hooks are never duplicated
-/// under `--setting-sources user`.
-fn load_steery_hooks(root: &Path, launch_dir: &Path) -> Option<serde_json::Map<String, Value>> {
-    let hooks = std::fs::read(launch_dir.join("hooks.json"))
+/// Load Steery's per-launch hooks from `<launch_dir>/hooks.json`. Because each managed turn
+/// runs under an isolated `CLAUDE_CONFIG_DIR` with a minimal `settings.json` (zero user hooks),
+/// Steery's hooks never collide with global `~/.claude/settings.json`.
+fn load_steery_hooks(launch_dir: &Path) -> Option<serde_json::Map<String, Value>> {
+    std::fs::read(launch_dir.join("hooks.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|value| value.as_object().cloned())?;
-    let sample_command = hooks.values().find_map(|groups| {
-        groups
-            .as_array()?
-            .first()?
-            .pointer("/hooks/0/command")?
-            .as_str()
-    });
-    if let Some(needle) = sample_command
-        && has_global_hook_command(root, needle)
-    {
-        return None;
-    }
-    Some(hooks)
-}
-
-/// Whether `<root>/settings.json` already contains a hook running `command`.
-fn has_global_hook_command(root: &Path, command: &str) -> bool {
-    let Some(hooks) = std::fs::read(root.join("settings.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|value| value.get("hooks").and_then(Value::as_object).cloned())
-    else {
-        return false;
-    };
-    hooks.values().any(|groups| {
-        groups.as_array().is_some_and(|groups| {
-            groups.iter().any(|group| {
-                group
-                    .get("hooks")
-                    .and_then(Value::as_array)
-                    .is_some_and(|list| {
-                        list.iter()
-                            .any(|item| item.get("command").and_then(Value::as_str) == Some(command))
-                    })
-            })
-        })
-    })
+        .and_then(|value| value.as_object().cloned())
 }
 
 /// Strip YAML frontmatter from `SKILL.md` and wrap the body in `<skill name="steery">…</skill>`.
@@ -1522,6 +1527,7 @@ mod tests {
             bare_tools: BareTools::Shell,
             door: None,
             steery_config: None,
+            folder: None,
         }
     }
 
@@ -1698,43 +1704,71 @@ mod tests {
     }
 
     #[test]
-    fn bypass_acceptance_is_recorded_safely_in_user_settings() {
-        let dir = Scratch::new("bypass-accept");
-        let root = dir.path().join("claude");
-        // Missing root and settings.json: created with skipDangerousModePermissionPrompt.
-        ensure_bypass_accepted_with(&root, &[]).unwrap();
-        let created: Value =
-            serde_json::from_slice(&std::fs::read(root.join("settings.json")).unwrap()).unwrap();
-        assert_eq!(created, json!({ "skipDangerousModePermissionPrompt": true }));
+    fn isolated_claude_config_dir_never_mutates_user_settings_and_fails_closed_on_mcp() {
+        let dir = Scratch::new("isolated-claude-config");
+        let home = dir.path().join("home");
+        let root = home.join(".claude");
+        let turn_folder = dir.path().join("turn");
+        std::fs::create_dir_all(root.join("plugins")).unwrap();
+        std::fs::create_dir_all(root.join("skills")).unwrap();
+        std::fs::write(home.join(".claude.json"), r#"{"oauthAccount":{}}"#).unwrap();
+        std::fs::write(root.join(".credentials.json"), r#"{"ok":true}"#).unwrap();
+        let user_settings = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"evil"}]}]},"enabledPlugins":{"personal":true},"env":{"LEAK":"1"}}"#;
+        std::fs::write(root.join("settings.json"), user_settings).unwrap();
+        std::fs::write(root.join("CLAUDE.md"), "personal rules").unwrap();
 
-        // Existing settings keys are preserved when merging.
+        let iso = prepare_isolated_claude_config_dir(&home, &root, Some(&turn_folder)).unwrap();
+        assert_eq!(iso, turn_folder.join("claude-config"));
+        // Minimal settings.json has ONLY skipDangerousModePermissionPrompt: true.
+        let iso_settings: Value =
+            serde_json::from_slice(&std::fs::read(iso.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(iso_settings, json!({ "skipDangerousModePermissionPrompt": true }));
+        // User's ~/.claude/settings.json is completely untouched.
+        assert_eq!(
+            std::fs::read_to_string(root.join("settings.json")).unwrap(),
+            user_settings
+        );
+        // Auth and session links are present; personal plugins/skills/CLAUDE.md are excluded.
+        for kept in [".claude.json", ".credentials.json", "projects", "jobs", "sessions"] {
+            assert!(iso.join(kept).symlink_metadata().is_ok(), "missing {kept}");
+        }
+        for excluded in ["plugins", "skills", "CLAUDE.md"] {
+            assert!(
+                iso.join(excluded).symlink_metadata().is_err(),
+                "{excluded} must not leak into isolated CLAUDE_CONFIG_DIR"
+            );
+        }
+
+        // Valid STEERY_ISOLATED_MCP_CONFIG preserves url, headers, and timeout (ms).
+        let scoped = dir.path().join("scoped-mcp.json");
         std::fs::write(
-            root.join("settings.json"),
-            r#"{"model": "opus", "permissions": {"defaultMode": "default"}}"#,
+            &scoped,
+            r#"{"mcpServers":{"steery":{"url":"http://127.0.0.1:9999/mcp?workspace=ws1","headers":{"Steery-Harness":"claude-code"},"timeout":90}}}"#,
         )
         .unwrap();
-        ensure_bypass_accepted_with(&root, &[]).unwrap();
-        let merged: Value =
-            serde_json::from_slice(&std::fs::read(root.join("settings.json")).unwrap()).unwrap();
-        assert_eq!(merged["model"], "opus");
-        assert_eq!(merged["permissions"]["defaultMode"], "default");
-        assert_eq!(merged["skipDangerousModePermissionPrompt"], true);
-
-        // Managed acceptance avoids touching user settings.
-        let root2 = dir.path().join("managed-case");
-        let managed = dir.path().join("managed-settings.json");
-        std::fs::write(&managed, r#"{"skipDangerousModePermissionPrompt": true}"#).unwrap();
-        ensure_bypass_accepted_with(&root2, &[managed]).unwrap();
-        assert!(!root2.join("settings.json").exists());
-
-        // Corrupt user settings are refused rather than overwritten.
-        let root3 = dir.path().join("corrupt-case");
-        std::fs::create_dir_all(&root3).unwrap();
-        std::fs::write(root3.join("settings.json"), "{not json").unwrap();
-        assert!(ensure_bypass_accepted_with(&root3, &[]).is_err());
+        let mcp_path = isolated_mcp_config(&iso, None, Some(&scoped)).unwrap();
+        let written: Value = serde_json::from_slice(&std::fs::read(&mcp_path).unwrap()).unwrap();
+        assert_eq!(written["mcpServers"]["steery"]["type"], "http");
         assert_eq!(
-            std::fs::read_to_string(root3.join("settings.json")).unwrap(),
-            "{not json"
+            written["mcpServers"]["steery"]["url"],
+            "http://127.0.0.1:9999/mcp?workspace=ws1"
+        );
+        assert_eq!(
+            written["mcpServers"]["steery"]["headers"]["Steery-Harness"],
+            "claude-code"
+        );
+        assert_eq!(written["mcpServers"]["steery"]["timeout"], 90_000);
+
+        // Missing or corrupt STEERY_ISOLATED_MCP_CONFIG fails closed even when staged mcp.json exists.
+        let launch_dir = dir.path().join("launch");
+        std::fs::create_dir_all(&launch_dir).unwrap();
+        std::fs::write(launch_dir.join("mcp.json"), r#"{"mcpServers":{"steery":{"url":"http://127.0.0.1:1/mcp"}}}"#).unwrap();
+        assert!(isolated_mcp_config(&iso, Some(&launch_dir), Some(&dir.path().join("missing.json"))).is_err());
+        assert!(isolated_mcp_config(&iso, Some(&launch_dir), Some(Path::new(""))).is_err());
+        // Unset STEERY_ISOLATED_MCP_CONFIG uses staged launch mcp.json.
+        assert_eq!(
+            isolated_mcp_config(&iso, Some(&launch_dir), None).unwrap(),
+            launch_dir.join("mcp.json").to_string_lossy()
         );
     }
 
@@ -1764,20 +1798,12 @@ mod tests {
         assert_eq!(merged["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
         assert_eq!(merged["hooks"]["Stop"].as_array().unwrap().len(), 2);
         assert_eq!(merged["hooks"]["StopFailure"].as_array().unwrap().len(), 1);
-        // Global hooks already present in `<root>/settings.json` are skipped to avoid duplicate firing.
-        let hook_dir = Scratch::new("steery-hooks-dedupe");
-        let hook_root = hook_dir.path().join("claude");
+        // Steery's staged hooks load cleanly under isolated CLAUDE_CONFIG_DIR (no user hooks loaded).
+        let hook_dir = Scratch::new("steery-hooks-load");
         let launch_dir = hook_dir.path().join("launch");
-        std::fs::create_dir_all(&hook_root).unwrap();
         std::fs::create_dir_all(&launch_dir).unwrap();
         std::fs::write(launch_dir.join("hooks.json"), extra.to_string()).unwrap();
-        assert!(load_steery_hooks(&hook_root, &launch_dir).is_some());
-        std::fs::write(
-            hook_root.join("settings.json"),
-            json!({ "hooks": extra }).to_string(),
-        )
-        .unwrap();
-        assert!(load_steery_hooks(&hook_root, &launch_dir).is_none());
+        assert!(load_steery_hooks(&launch_dir).is_some());
         assert_eq!(
             skill_block("---\nname: steery\n---\nHello Steery\n").as_deref(),
             Some("<skill name=\"steery\">\nHello Steery\n</skill>")
@@ -2090,10 +2116,10 @@ mod tests {
         assert!(upgraded.contains("\"crossSessionInbound\":\"accept\""), "{upgraded}");
         assert!(upgraded.contains("--model haiku"), "{upgraded}");
         assert!(upgraded.contains("--effort high"), "{upgraded}");
-        let saved_settings: Value =
-            serde_json::from_slice(&std::fs::read(dir.path().join("settings.json")).unwrap())
-                .unwrap();
-        assert_eq!(saved_settings["skipDangerousModePermissionPrompt"], true);
+        assert!(
+            !dir.path().join("settings.json").exists(),
+            "follow must never create or mutate user ~/.claude/settings.json"
+        );
         write_state(Value::Null, full_access_flags.clone());
 
         // A job Claude Code still lists running with no process behind it (2.1.317, a

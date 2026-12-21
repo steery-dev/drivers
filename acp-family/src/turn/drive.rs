@@ -196,6 +196,7 @@ pub fn launch(
         door,
         mcp: bare.is_none().then_some(mcp).flatten(),
         gemini_dir,
+        folder: Some(start.folder),
         hooks_file: bare.is_none().then_some(hooks_file).flatten(),
         reads: start.reads,
         bare,

@@ -95,6 +95,8 @@ impl ClaudeChild {
             "stream-json",
             "--verbose",
             "--include-partial-messages",
+            "--setting-sources",
+            "",
             "--strict-mcp-config",
             "--mcp-config",
             r#"{"mcpServers":{}}"#,
@@ -1406,6 +1408,7 @@ done
             bare_tools: steery_sdk::wire::harness::BareTools::None,
             door: Some(url),
             steery_config: None,
+            folder: None,
         };
         let _ = keep(turn).await;
         server.await.unwrap();

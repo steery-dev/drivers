@@ -58,64 +58,7 @@ async fn main() -> std::io::Result<()> {
             return Ok(());
         }
         Some("bundle-spec") => {
-            let spec = serde_json::json!({
-                "provider_setup_url": "https://developers.openai.com/codex/cli/",
-                "supports_bundle_login": true,
-                "supports_refresh": true,
-                "description": "Isolated OpenAI Codex account overlay via CODEX_HOME.",
-                "recommended_tier": "member",
-                "recommended_lease_mode": "exclusive",
-                "workspace_state": true,
-                "history_dirs": ["codex/sessions", "codex/archived_sessions"],
-                "mount": {
-                    "env_dirs": {
-                        "CODEX_HOME": "codex"
-                    },
-                    "shield_home_paths": [".codex"],
-                    "exclude_globs": [
-                        ".tmp/",
-                        "archived_sessions/",
-                        "attachments/",
-                        "automations/",
-                        "backups/",
-                        "browser/",
-                        "cache/",
-                        "code-review-plugin/",
-                        "computer-use/",
-                        "dictation-history/",
-                        "ipc/",
-                        "log/",
-                        "logs/",
-                        "packages/",
-                        "sessions/",
-                        "shell_snapshots/",
-                        "worktrees/",
-                        "*.bak",
-                        "*.bak.*",
-                        "*.jsonl",
-                        "*.log",
-                        "*.sqlite",
-                        "*.sqlite-wal",
-                        "*.sqlite-shm",
-                        "*.db",
-                        "*.db-wal",
-                        "*.db-shm",
-                        "*.tmp",
-                        "*.tmp-*"
-                    ],
-                    "scrub_env": [
-                        "OPENAI_API_KEY",
-                        "CODEX_API_KEY",
-                        "OPENAI_BASE_URL"
-                    ],
-                    "login_command": ["codex", "login"],
-                    "expiry_hints": [
-                        {"path": "codex/auth.json", "json_path": "tokens.expires_at"},
-                        {"path": "codex/auth.json", "json_path": "tokens.access_token"}
-                    ]
-                }
-            });
-            println!("{spec}");
+            println!("{}", bundle_spec());
             return Ok(());
         }
         Some("bundle-login") => {
@@ -189,6 +132,69 @@ async fn main() -> std::io::Result<()> {
         _ => {}
     }
     steery_sdk::serve(Codex::new).await
+}
+
+/// Declarative AI bundle mount spec emitted by `steery-driver-codex bundle-spec`.
+fn bundle_spec() -> Value {
+    use steery_driver_common::isolation::{exclude_globs, shield_home_paths};
+
+    serde_json::json!({
+        "provider_setup_url": "https://developers.openai.com/codex/cli/",
+        "supports_bundle_login": true,
+        "supports_refresh": true,
+        "description": "Isolated OpenAI Codex account overlay via CODEX_HOME.",
+        "recommended_tier": "member",
+        "recommended_lease_mode": "exclusive",
+        "workspace_state": true,
+        "history_dirs": ["codex/sessions", "codex/archived_sessions"],
+        "mount": {
+            "env_dirs": {
+                "CODEX_HOME": "codex"
+            },
+            "shield_home_paths": shield_home_paths(&[".codex"]),
+            "exclude_globs": exclude_globs(&[
+                ".tmp/",
+                "archived_sessions/",
+                "attachments/",
+                "automations/",
+                "backups/",
+                "browser/",
+                "cache/",
+                "code-review-plugin/",
+                "computer-use/",
+                "dictation-history/",
+                "ipc/",
+                "log/",
+                "logs/",
+                "packages/",
+                "sessions/",
+                "shell_snapshots/",
+                "worktrees/",
+                "*.bak",
+                "*.bak.*",
+                "*.jsonl",
+                "*.log",
+                "*.sqlite",
+                "*.sqlite-wal",
+                "*.sqlite-shm",
+                "*.db",
+                "*.db-wal",
+                "*.db-shm",
+                "*.tmp",
+                "*.tmp-*"
+            ]),
+            "scrub_env": [
+                "OPENAI_API_KEY",
+                "CODEX_API_KEY",
+                "OPENAI_BASE_URL"
+            ],
+            "login_command": ["codex", "login"],
+            "expiry_hints": [
+                {"path": "codex/auth.json", "json_path": "tokens.expires_at"},
+                {"path": "codex/auth.json", "json_path": "tokens.access_token"}
+            ]
+        }
+    })
 }
 
 /// How an agent in Codex learns its conversation's id, as Steery's skill says it.
@@ -544,5 +550,30 @@ fn info(protocol: u32) -> wire::HarnessInfo {
             method::SAY,
             method::PICK,
         ]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bundle_spec_shields_agents_and_excludes_ambient_customizations() {
+        let spec = super::bundle_spec();
+        let shields: Vec<&str> = spec["mount"]["shield_home_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(shields.contains(&".codex"));
+        assert!(shields.contains(&".agents"));
+        let excludes: Vec<&str> = spec["mount"]["exclude_globs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for glob in ["skills/", "prompts/", "AGENTS.md", "mcp.json", ".mcp.json"] {
+            assert!(excludes.contains(&glob), "missing exclude {glob}");
+        }
     }
 }
