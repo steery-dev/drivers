@@ -51,6 +51,8 @@ fn main() -> std::process::ExitCode {
                 "description": "Private Claude Code account in CLAUDE_CONFIG_DIR.",
                 "recommended_tier": "member",
                 "recommended_lease_mode": "exclusive",
+                "workspace_state": true,
+                "history_dirs": ["claude/projects", "claude/sessions"],
                 "mount": {
                     "env_dirs": {
                         "CLAUDE_CONFIG_DIR": "claude"
@@ -292,7 +294,7 @@ impl Program for ClaudeCode {
         protocol: u32,
     ) -> Result<wire::Initialized, Error> {
         let store = steery_driver_common::claude::root(&params.home)
-            .map(|root| Arc::new(transcripts::Store::new(root)));
+            .map(|root| Arc::new(transcripts::Store::new(root).with_workspaces(&params.config)));
         let place = Place {
             protocol,
             home: params.home.clone(),
