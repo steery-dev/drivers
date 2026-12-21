@@ -154,6 +154,7 @@ pub async fn start(
             .unwrap_or(start.cwd),
         false => start.cwd,
     };
+    let mut env = BTreeMap::new();
     let extra = match &start.bare {
         Some(bare) => bared(
             harness,
@@ -166,7 +167,22 @@ pub async fn start(
         .map_err(|why| Error::refused(steery_sdk::refusal::Word::StartFailed, why))?,
         None => match harness {
             Harness::Omp => omp_flags(config, &start.folder, None),
-            Harness::Pi => pi_flags(store.root(), config),
+            Harness::Pi => {
+                // Isolate ambient `~/.pi/agent/mcp.json`, skills, prompts, and context files via
+                // `PI_CODING_AGENT_DIR` (instead of `--agent-dir` on argv) so unbundled turns keep
+                // built-in MCP active for Steery's extension while bundled turns still override
+                // `PI_CODING_AGENT_DIR` cleanly with their bundle overlay.
+                let agent_dir = prepare_isolated_pi_agent_dir(store.root(), &start.folder)
+                    .map_err(|why| Error::refused(steery_sdk::refusal::Word::StartFailed, why))?;
+                let agent_dir = agent_dir.into_os_string().into_string().map_err(|path| {
+                    Error::refused(
+                        steery_sdk::refusal::Word::StartFailed,
+                        format!("{} is not UTF-8", PathBuf::from(path).display()),
+                    )
+                })?;
+                env.insert("PI_CODING_AGENT_DIR".to_owned(), agent_dir);
+                pi_flags(store.root(), config)
+            }
         }
         .map_err(|why| Error::refused(steery_sdk::refusal::Word::StartFailed, why))?,
     };
@@ -180,7 +196,7 @@ pub async fn start(
     ));
     Ok(Launch {
         argv,
-        env: BTreeMap::new(),
+        env,
         cwd,
         stdin: Stdin::Held,
         inbox: false,
@@ -347,9 +363,67 @@ autolearn:
     Ok(flags)
 }
 
-/// Managed `pi` turns strip user skills, context files, prompt templates, `APPEND_SYSTEM.md`,
-/// and project extension auto-approval while preserving user provider extensions and Steery's
-/// plugin (which registers Steery's MCP server).
+/// Ambient user entries under `~/.pi/agent` excluded from managed `pi` turns so personal MCP
+/// servers, skills, prompt templates, and context files never leak into Steery-managed turns.
+const PI_EXCLUDED_AGENT_ENTRIES: &[&str] = &[
+    "mcp.json",
+    "mcp-auth.json",
+    "mcp-cache.json",
+    "skills",
+    "prompts",
+    "AGENTS.md",
+    "APPEND_SYSTEM.md",
+    "SYSTEM.md",
+];
+
+/// Build an isolated per-turn `pi` agent directory (`<folder>/pi-agent`) that symlinks auth,
+/// models, provider extensions, and `sessions/` from `root` while excluding ambient user MCP
+/// configs, skills, prompt templates, and context files.
+fn prepare_isolated_pi_agent_dir(root: &Path, folder: &Path) -> Result<PathBuf, String> {
+    let agent_dir = folder.join("pi-agent");
+    std::fs::create_dir_all(&agent_dir)
+        .map_err(|e| format!("cannot create {}: {e}", agent_dir.display()))?;
+    // Ensure `<root>/sessions` exists before symlinking so even a fresh install writes new
+    // transcripts directly where Steery's observer watches (`store.root()/sessions`).
+    let real_sessions = root.join("sessions");
+    if let Err(error) = std::fs::create_dir_all(&real_sessions) {
+        if !root.is_dir() {
+            return Err(format!("cannot create {}: {error}", real_sessions.display()));
+        }
+    }
+    let link = |src: &Path, dst: &Path| -> Result<(), String> {
+        if dst.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_file(dst).or_else(|_| std::fs::remove_dir_all(dst));
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(src, dst)
+            .map_err(|e| format!("cannot link {} -> {}: {e}", dst.display(), src.display()))?;
+        #[cfg(not(unix))]
+        let _ = (src, dst);
+        Ok(())
+    };
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if PI_EXCLUDED_AGENT_ENTRIES.contains(&name_str) {
+                continue;
+            }
+            link(&entry.path(), &agent_dir.join(&name))?;
+        }
+    }
+    let linked_sessions = agent_dir.join("sessions");
+    if linked_sessions.symlink_metadata().is_err() && real_sessions.is_dir() {
+        link(&real_sessions, &linked_sessions)?;
+    }
+    Ok(agent_dir)
+}
+
+/// Managed `pi` turns strip user MCP configs (via isolated `PI_CODING_AGENT_DIR`), skills,
+/// context files, prompt templates, `APPEND_SYSTEM.md`, and project extension auto-approval while
+/// preserving user provider extensions and Steery's plugin (which registers Steery's MCP server).
 fn pi_flags(root: &Path, config: &Path) -> Result<Vec<String>, String> {
     let mut flags = [
         "--no-skills",
@@ -1340,5 +1414,52 @@ mod tests {
         assert!(!outer.join(".steery-wt").exists());
 
         std::fs::remove_dir_all(home).ok();
+    }
+
+    /// Managed `pi` turns build an isolated per-turn agent dir that keeps provider auth, models,
+    /// extensions, and `sessions/` symlinked while excluding ambient `mcp.json`, skills, prompts,
+    /// and context files.
+    #[test]
+    fn pi_isolated_agent_dir_strips_ambient_mcp_and_keeps_providers_and_sessions() {
+        let dir = std::env::temp_dir().join(format!("steery-pi-agent-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("agent");
+        let folder = dir.join("turn");
+        std::fs::create_dir_all(root.join("extensions")).unwrap();
+        std::fs::create_dir_all(root.join("skills/my-skill")).unwrap();
+        std::fs::create_dir_all(root.join("prompts")).unwrap();
+        std::fs::write(root.join("auth.json"), r#"{"ok":true}"#).unwrap();
+        std::fs::write(root.join("models.json"), r#"{"models":[]}"#).unwrap();
+        std::fs::write(root.join("settings.json"), r#"{"packages":[]}"#).unwrap();
+        std::fs::write(root.join("mcp.json"), r#"{"mcpServers":{"slack":{}}}"#).unwrap();
+        std::fs::write(root.join("mcp-auth.json"), r#"{}"#).unwrap();
+        std::fs::write(root.join("mcp-cache.json"), r#"{}"#).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "user instructions").unwrap();
+        std::fs::write(root.join("APPEND_SYSTEM.md"), "extra prompt").unwrap();
+        std::fs::write(root.join("SYSTEM.md"), "override prompt").unwrap();
+
+        let isolated = prepare_isolated_pi_agent_dir(&root, &folder).unwrap();
+        assert_eq!(isolated, folder.join("pi-agent"));
+        for kept in ["auth.json", "models.json", "settings.json", "extensions", "sessions"] {
+            assert!(
+                isolated.join(kept).symlink_metadata().is_ok(),
+                "expected {kept} symlinked into isolated pi-agent"
+            );
+        }
+        assert!(root.join("sessions").is_dir(), "real sessions dir created if missing");
+        for excluded in PI_EXCLUDED_AGENT_ENTRIES {
+            assert!(
+                isolated.join(excluded).symlink_metadata().is_err(),
+                "expected {excluded} excluded from isolated pi-agent"
+            );
+        }
+
+        // Idempotent across retries into the same turn folder.
+        let again = prepare_isolated_pi_agent_dir(&root, &folder).unwrap();
+        assert_eq!(again, isolated);
+        assert!(isolated.join("auth.json").symlink_metadata().is_ok());
+        assert!(isolated.join("mcp.json").symlink_metadata().is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
