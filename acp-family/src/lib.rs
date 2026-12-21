@@ -15,6 +15,8 @@ pub use harness::Harness;
 
 /// Declarative AI bundle mount preset emitted by `<driver> bundle-spec`.
 pub fn bundle_spec(harness: Harness) -> serde_json::Value {
+    use steery_driver_common::isolation::{exclude_globs, shield_home_paths};
+
     match harness {
         Harness::Gemini => serde_json::json!({
             "description": "Isolated Gemini CLI account overlay via projected HOME shielding ~/.gemini.",
@@ -23,9 +25,11 @@ pub fn bundle_spec(harness: Harness) -> serde_json::Value {
             "mount": {
                 "project_home": true,
                 "home_overlays": [".gemini"],
-                "shield_home_paths": [".gemini", ".agents"],
-                "exclude_globs": [
+                "shield_home_paths": shield_home_paths(&[".gemini"]),
+                "exclude_globs": exclude_globs(&[
                     "antigravity-cli/",
+                    "commands/",
+                    "hooks/",
                     "tmp/",
                     "logs/",
                     "*.jsonl",
@@ -36,7 +40,7 @@ pub fn bundle_spec(harness: Harness) -> serde_json::Value {
                     "*.db",
                     "*.db-wal",
                     "*.db-shm"
-                ],
+                ]),
                 "scrub_env": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
                 "login_command": ["gemini"]
             }
@@ -49,13 +53,12 @@ pub fn bundle_spec(harness: Harness) -> serde_json::Value {
             "mount": {
                 "project_home": true,
                 "home_overlays": [".gemini/antigravity-cli"],
-                "shield_home_paths": [
+                "shield_home_paths": shield_home_paths(&[
                     ".gemini/antigravity-cli",
                     ".gemini/antigravity-unified-session",
-                    ".gemini/config",
-                    ".agents"
-                ],
-                "exclude_globs": [
+                    ".gemini/config"
+                ]),
+                "exclude_globs": exclude_globs(&[
                     "annotations/",
                     "bin/",
                     "brain/",
@@ -72,6 +75,7 @@ pub fn bundle_spec(harness: Harness) -> serde_json::Value {
                     "media_cas/",
                     "persistent_terminals/",
                     "plugin_cli_shims/",
+                    "plugins/",
                     "presence/",
                     "steery/",
                     "updater/",
@@ -87,7 +91,7 @@ pub fn bundle_spec(harness: Harness) -> serde_json::Value {
                     "*.log",
                     "*.tmp",
                     "last_check.timestamp"
-                ],
+                ]),
                 "static_env": {
                     "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1"
                 },
@@ -214,6 +218,8 @@ mod tests {
             .collect();
         assert!(shields.contains(&".gemini/antigravity-cli"));
         assert!(shields.contains(&".gemini/antigravity-unified-session"));
+        assert!(shields.contains(&".gemini/config"));
+        assert!(shields.contains(&".agents"));
 
         let excludes: Vec<&str> = mount["exclude_globs"]
             .as_array()
@@ -224,10 +230,32 @@ mod tests {
         assert!(excludes.contains(&"*.pbtxt"));
         assert!(excludes.contains(&"media_cas/"));
         assert!(excludes.contains(&"installation_id"));
+        assert!(excludes.contains(&"skills/"));
+        assert!(excludes.contains(&"AGENTS.md"));
+        assert!(excludes.contains(&"mcp.json"));
         assert!(
             excludes.iter().all(|g| !g.contains("**")),
             "exclude_globs should stick to dir/ and suffix globs"
         );
+
+        let gemini_spec = bundle_spec(Harness::Gemini);
+        let gemini_shields: Vec<&str> = gemini_spec["mount"]["shield_home_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(gemini_shields.contains(&".gemini"));
+        assert!(gemini_shields.contains(&".agents"));
+        let gemini_excludes: Vec<&str> = gemini_spec["mount"]["exclude_globs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for glob in ["skills/", "extensions/", "GEMINI.md", "AGENTS.md", "mcp.json"] {
+            assert!(gemini_excludes.contains(&glob), "gemini missing exclude {glob}");
+        }
 
         let scrubbed: Vec<&str> = mount["scrub_env"]
             .as_array()

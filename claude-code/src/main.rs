@@ -44,67 +44,7 @@ fn main() -> std::process::ExitCode {
         Some(turn::MODE) => return turn::run(args),
         Some(turn::HEARD) => return turn::heard(args),
         Some("bundle-spec") => {
-            let spec = serde_json::json!({
-                "provider_setup_url": "https://code.claude.com/docs/en/setup",
-                "supports_bundle_login": true,
-                "supports_refresh": true,
-                "description": "Private Claude Code account in CLAUDE_CONFIG_DIR.",
-                "recommended_tier": "member",
-                "recommended_lease_mode": "exclusive",
-                "mount": {
-                    "env_dirs": {
-                        "CLAUDE_CONFIG_DIR": "claude"
-                    },
-                    "shield_home_paths": [".claude", ".claude.json"],
-                    "static_env": {"STEERY_CLAUDE_BUNDLE": "1"},
-                    "exclude_globs": [
-                        "backups/",
-                        "bridge-spawn/",
-                        "cache/",
-                        "chrome/",
-                        "daemon/",
-                        "debug/",
-                        "downloads/",
-                        "file-history/",
-                        "ide/",
-                        "jobs/",
-                        "paste-cache/",
-                        "plugins/",
-                        "projects/",
-                        "scheduled-tasks/",
-                        "session-env/",
-                        "sessions/",
-                        "shell-snapshots/",
-                        "statsig/",
-                        "tasks/",
-                        "telemetry/",
-                        "todos/",
-                        "*.bak",
-                        "*.bak.*",
-                        "*.jsonl",
-                        "*.log",
-                        "*.sqlite",
-                        "*.sqlite-wal",
-                        "*.sqlite-shm",
-                        "*.db",
-                        "*.db-wal",
-                        "*.db-shm",
-                        "*.tmp"
-                    ],
-                    "scrub_env": [
-                        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
-                        "ANTHROPIC_API_KEY",
-                        "CLAUDE_CODE_OAUTH_TOKEN",
-                        "ANTHROPIC_AUTH_TOKEN",
-                        "ANTHROPIC_BASE_URL"
-                    ],
-                    "login_command": ["claude", "auth", "login"],
-                    "expiry_hints": [
-                        {"path": "claude/.credentials.json", "json_path": "claudeAiOauth.expiresAt"}
-                    ]
-                }
-            });
-            println!("{spec}");
+            println!("{}", bundle_spec());
             return std::process::ExitCode::SUCCESS;
         }
         Some("bundle-login") => {
@@ -174,6 +114,77 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+/// Declarative AI bundle mount spec emitted by `steery-driver-claude-code bundle-spec`.
+fn bundle_spec() -> Value {
+    use steery_driver_common::isolation::{exclude_globs, shield_home_paths};
+
+    serde_json::json!({
+        "provider_setup_url": "https://code.claude.com/docs/en/setup",
+        "supports_bundle_login": true,
+        "supports_refresh": true,
+        "description": "Private Claude Code account in CLAUDE_CONFIG_DIR.",
+        "recommended_tier": "member",
+        "recommended_lease_mode": "exclusive",
+        "mount": {
+            "env_dirs": {
+                "CLAUDE_CONFIG_DIR": "claude"
+            },
+            "shield_home_paths": shield_home_paths(&[".claude", ".claude.json"]),
+            "static_env": {"STEERY_CLAUDE_BUNDLE": "1"},
+            "exclude_globs": exclude_globs(&[
+                "agents/",
+                "backups/",
+                "bridge-spawn/",
+                "cache/",
+                "chrome/",
+                "commands/",
+                "daemon/",
+                "debug/",
+                "downloads/",
+                "file-history/",
+                "hooks/",
+                "ide/",
+                "jobs/",
+                "paste-cache/",
+                "plugins/",
+                "projects/",
+                "scheduled-tasks/",
+                "session-env/",
+                "sessions/",
+                "settings.json",
+                "settings.local.json",
+                "shell-snapshots/",
+                "statsig/",
+                "tasks/",
+                "telemetry/",
+                "todos/",
+                "*.bak",
+                "*.bak.*",
+                "*.jsonl",
+                "*.log",
+                "*.sqlite",
+                "*.sqlite-wal",
+                "*.sqlite-shm",
+                "*.db",
+                "*.db-wal",
+                "*.db-shm",
+                "*.tmp"
+            ]),
+            "scrub_env": [
+                "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+                "ANTHROPIC_API_KEY",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+                "ANTHROPIC_AUTH_TOKEN",
+                "ANTHROPIC_BASE_URL"
+            ],
+            "login_command": ["claude", "auth", "login"],
+            "expiry_hints": [
+                {"path": "claude/.credentials.json", "json_path": "claudeAiOauth.expiresAt"}
+            ]
+        }
+    })
 }
 
 /// Steery's MCP server's name in Claude Code's configuration.
@@ -665,6 +676,38 @@ mod tests {
                 true => assert_eq!(setup["skill"], "listed"),
                 false => assert_eq!(setup["reads_skills"], true),
             }
+        }
+    }
+
+    #[test]
+    fn bundle_spec_shields_agents_and_excludes_ambient_customizations() {
+        let spec = super::bundle_spec();
+        let shields: Vec<&str> = spec["mount"]["shield_home_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(shields.contains(&".claude"));
+        assert!(shields.contains(&".claude.json"));
+        assert!(shields.contains(&".agents"));
+        let excludes: Vec<&str> = spec["mount"]["exclude_globs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for glob in [
+            "settings.json",
+            "skills/",
+            "prompts/",
+            "plugins/",
+            "CLAUDE.md",
+            "AGENTS.md",
+            "mcp.json",
+            ".mcp.json",
+        ] {
+            assert!(excludes.contains(&glob), "missing exclude {glob}");
         }
     }
 }

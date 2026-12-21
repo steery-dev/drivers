@@ -44,6 +44,7 @@ pub struct Asked {
     pub bare_tools: BareTools,
     pub door: Option<String>,
     pub steery_config: Option<PathBuf>,
+    pub folder: Option<PathBuf>,
 }
 
 impl Asked {
@@ -89,6 +90,10 @@ impl Asked {
             args.push("--steery-config".into());
             args.push(config.to_string_lossy().into_owned());
         }
+        if let Some(folder) = &self.folder {
+            args.push("--folder".into());
+            args.push(folder.to_string_lossy().into_owned());
+        }
         args
     }
 
@@ -114,6 +119,7 @@ impl Asked {
                 }
                 "--door" => asked.door = Some(value("--door")?),
                 "--steery-config" => asked.steery_config = Some(PathBuf::from(value("--steery-config")?)),
+                "--folder" => asked.folder = Some(PathBuf::from(value("--folder")?)),
                 _ if asked.act.is_empty() => asked.act = arg,
                 _ if asked.id.is_none() => asked.id = Some(arg),
                 other => return Err(format!("unexpected argument {other}")),
@@ -170,13 +176,33 @@ impl Asked {
         Ok(thread.to_owned())
     }
 
-    pub(crate) fn command(&self) -> Command {
+    pub(crate) fn command(&self) -> Result<Command, String> {
         let mut command = Command::new(&self.codex);
         for feature in ["apps", "plugins", "remote_plugin", "skill_mcp_dependency_install"] {
             command.arg("--disable").arg(feature);
         }
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+            && home.is_absolute()
+        {
+            let target = self
+                .folder
+                .as_deref()
+                .or_else(|| self.inbox.as_deref().and_then(Path::parent))
+                .map(|dir| dir.join("home"));
+            if let Some(target) = target
+                && let Some(projected) =
+                    steery_driver_common::isolation::project_home_without_agents(&home, &target)?
+            {
+                if std::env::var_os("CODEX_HOME").is_none_or(|v| v.is_empty())
+                    && let Ok(root) = crate::home::root(&home)
+                {
+                    command.env("CODEX_HOME", root);
+                }
+                command.env("HOME", projected);
+            }
+        }
         command.stderr(Stdio::null());
-        command
+        Ok(command)
     }
 
     pub(crate) fn bare_system(&self) -> Result<Option<String>, String> {
@@ -207,7 +233,7 @@ pub async fn run(asked: Asked) -> Result<(), String> {
     };
     let place = place.as_deref().unwrap_or(&cwd);
     let bare_system = asked.bare_system()?;
-    let command = asked.command();
+    let command = asked.command()?;
     let mut server = AppServer::open(command, true)
         .await
         .map_err(|e| e.to_string())?;
@@ -406,7 +432,8 @@ pub(crate) fn opening(
 /// Bind the runtime's current loopback endpoint to the turn and strip all user-world MCP servers,
 /// skills, and instructions so managed Codex turns run on the bare engine plus Steery alone.
 fn steery_mcp(config: &Path, servers: Vec<String>) -> Result<Value, String> {
-    let isolated = std::env::var_os("STEERY_ISOLATED_MCP_CONFIG").map(PathBuf::from);
+    let isolated = std::env::var_os(steery_driver_common::mcp::ISOLATED_MCP_CONFIG_ENV)
+        .map(PathBuf::from);
     steery_mcp_with(config, servers, isolated.as_deref())
 }
 
@@ -425,21 +452,15 @@ fn steery_mcp_with(
         crate::drive::server_name(&name).map_err(|error| error.to_string())?;
         flat.insert(format!("mcp_servers.{name}.enabled"), Value::Bool(false));
     }
-    let mut entry = if let Some(file) = isolated_file {
-        let bytes = std::fs::read(file).map_err(|e| format!("cannot read session MCP settings: {e}"))?;
-        let scoped: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        let server = scoped.pointer("/mcpServers/steery").ok_or("missing Steery session endpoint")?;
-        let url = server["url"].as_str().ok_or("missing Steery session address")?;
-        if url.split('?').next().and_then(|base| base.strip_prefix("http://127.0.0.1:"))
-            .and_then(|s| s.strip_suffix("/mcp")).and_then(|port| port.parse::<u16>().ok())
-            .is_none_or(|port| port == 0) {
-            return Err("invalid Steery runtime address".into());
-        }
-        let headers = server["headers"].as_object().ok_or("missing session headers")?;
-        if headers.keys().any(|key| !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) {
-            return Err("invalid session header".into());
-        }
-        crate::setup::mcp_entry(url, json!(headers), server["timeout"].as_u64())
+    let mut entry = if let Some(iso) =
+        steery_driver_common::mcp::isolated_steery_mcp_from(isolated_file)?
+    {
+        let headers: serde_json::Map<String, Value> = iso
+            .headers
+            .into_iter()
+            .map(|(k, v)| (k, Value::String(v)))
+            .collect();
+        crate::setup::mcp_entry(&iso.url, Value::Object(headers), iso.timeout)
     } else {
         let descriptor = std::fs::read(crate::setup::mcp_file(config))
             .map_err(|e| format!("cannot read Codex MCP settings: {e}"))?;
@@ -604,6 +625,7 @@ mod tests {
             bare_tools: BareTools::None,
             door: Some("ws://127.0.0.1:7777/door".into()),
             steery_config: Some("/home/a/.config/steery".into()),
+            folder: Some("/f".into()),
             rollout: Some("/history/thread.jsonl".into()),
         };
         assert_eq!(Asked::parse(asked.args().into_iter()).unwrap(), asked);
@@ -675,8 +697,12 @@ mod tests {
             scoped["mcp_servers.steery.url"],
             "http://127.0.0.1:8888/mcp?workspace=w1"
         );
+        assert_eq!(scoped["mcp_servers.steery.tool_timeout_sec"], json!(90));
         assert_eq!(scoped["mcp_servers.linear.enabled"], Value::Bool(false));
         assert_eq!(scoped["skills.bundled.enabled"], Value::Bool(false));
+        // Missing or corrupt STEERY_ISOLATED_MCP_CONFIG fails closed.
+        assert!(steery_mcp_with(&dir, vec![], Some(&dir.join("missing.json"))).is_err());
+        assert!(steery_mcp_with(&dir, vec![], Some(Path::new(""))).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

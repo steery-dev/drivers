@@ -67,23 +67,40 @@ impl crate::turn::Host for Turns {
         &self,
         asked: &crate::turn::Asked,
         bare: Option<BareTools>,
-    ) -> Result<Vec<String>, String> {
-        let Some(gemini_dir) = asked.gemini_dir.as_deref() else {
-            return Ok(Vec::new());
-        };
+    ) -> Result<crate::turn::LaunchPrep, String> {
+        let mut prep = crate::turn::LaunchPrep::default();
         let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
-            return Ok(Vec::new());
+            return Ok(prep);
         };
-        prepare_isolated_gemini_dir(
-            gemini_dir,
-            &home,
-            asked.hooks_file.as_deref(),
-            bare.is_some(),
-        )?;
-        Ok(vec![
-            "--gemini-dir".into(),
-            gemini_dir.to_string_lossy().into_owned(),
-        ])
+        if let Some(gemini_dir) = asked.gemini_dir.as_deref() {
+            prepare_isolated_gemini_dir(
+                gemini_dir,
+                &home,
+                asked.hooks_file.as_deref(),
+                bare.is_some(),
+            )?;
+            prep.args.extend([
+                "--gemini-dir".into(),
+                gemini_dir.to_string_lossy().into_owned(),
+            ]);
+        }
+        let turn_folder = asked
+            .folder
+            .as_deref()
+            .or_else(|| asked.gemini_dir.as_deref().and_then(Path::parent));
+        if let Some(turn_folder) = turn_folder
+            && let Some(projected_home) =
+                steery_driver_common::isolation::project_home_without_agents(
+                    &home,
+                    &turn_folder.join("home"),
+                )?
+        {
+            prep.env.insert(
+                "HOME".into(),
+                projected_home.to_string_lossy().into_owned(),
+            );
+        }
+        Ok(prep)
     }
 
     fn read_flag(&self) -> Option<&'static str> {
@@ -885,10 +902,12 @@ mod tests {
         let iso = root.join("isolated-mcp.json");
         std::fs::write(
             &iso,
-            r#"{"mcpServers":{"steery":{"url":"http://127.0.0.1:8888/mcp?workspace=w1","headers":{"Steery-Harness":"antigravity"}}}}"#,
+            r#"{"mcpServers":{"steery":{"url":"http://127.0.0.1:8888/mcp?workspace=w1","headers":{"Steery-Harness":"antigravity"},"timeout":120}}}"#,
         )
         .unwrap();
-        let acp_mcp = crate::turn::isolated_acp_mcp_server_from(&iso).expect("ACP MCP entry");
+        let acp_mcp = crate::turn::isolated_acp_mcp_server_from(Some(&iso))
+            .expect("valid isolated MCP")
+            .expect("ACP MCP entry");
         assert_eq!(acp_mcp["name"], "steery");
         assert_eq!(acp_mcp["type"], "http");
         assert_eq!(acp_mcp["url"], "http://127.0.0.1:8888/mcp?workspace=w1");
@@ -896,6 +915,22 @@ mod tests {
             acp_mcp["headers"],
             serde_json::json!([{"name": "Steery-Harness", "value": "antigravity"}])
         );
+        // Corrupt/missing STEERY_ISOLATED_MCP_CONFIG fails closed.
+        assert!(crate::turn::isolated_acp_mcp_server_from(Some(&root.join("missing.json"))).is_err());
+        assert!(crate::turn::isolated_acp_mcp_server_from(Some(Path::new(""))).is_err());
+        assert_eq!(crate::turn::isolated_acp_mcp_server_from(None).unwrap(), None);
+
+        // Unbundled `~/.agents/` is stripped when projecting HOME for Antigravity turns.
+        std::fs::create_dir_all(home.join(".agents/skills/personal")).unwrap();
+        std::fs::write(home.join(".agents/AGENTS.md"), "personal rules").unwrap();
+        let projected = steery_driver_common::isolation::project_home_without_agents(
+            &home,
+            &root.join("turn/home"),
+        )
+        .unwrap()
+        .expect("projected home created when ~/.agents exists");
+        assert!(!projected.join(".agents").exists());
+        assert!(projected.join(".gemini").symlink_metadata().is_ok());
 
         let _ = std::fs::remove_dir_all(&root);
     }

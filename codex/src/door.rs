@@ -662,7 +662,7 @@ pub async fn keep(asked: Asked) -> Result<(), String> {
     let mut terms = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
     let mut interrupts = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
     let bare_system = asked.bare_system()?;
-    let mut server = AppServer::open(asked.command(), false)
+    let mut server = AppServer::open(asked.command()?, false)
         .await
         .map_err(|e| e.to_string())?;
     let sandbox = match (bare_system.is_some(), asked.bare_tools) {
@@ -1137,6 +1137,7 @@ for line in sys.stdin:
             inbox: None,
             door: Some(url),
             steery_config: None,
+            folder: None,
             rollout: None,
         };
         let _ = keep(asked).await;

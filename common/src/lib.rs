@@ -29,6 +29,7 @@ pub mod claude;
 pub mod credentials;
 pub mod follow;
 pub mod gateway;
+pub mod isolation;
 pub mod kernel;
 pub mod lines;
 pub mod live;

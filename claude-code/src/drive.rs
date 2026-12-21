@@ -1036,6 +1036,7 @@ pub fn start(store: &Store, config: &Path, start: Start) -> Result<Launch, Error
             bare_tools,
             door,
             steery_config: Some(config.to_owned()),
+            folder: Some(start.folder),
         }
         .args()
         .map_err(|why| Error::refused(steery_sdk::refusal::Word::StartFailed, why))?,

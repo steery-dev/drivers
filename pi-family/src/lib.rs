@@ -33,88 +33,90 @@ use steery_sdk::{Error, Program, method, result};
 
 pub use harness::Harness;
 
+/// Declarative encrypted AI bundle mount spec emitted by `<driver> bundle-spec`.
+pub fn bundle_spec(harness: Harness) -> Value {
+    use steery_driver_common::isolation::{exclude_globs, shield_home_paths};
+
+    match harness {
+        Harness::Omp => serde_json::json!({
+            "workspace_state": true,
+            "history_dirs": ["omp/agent/sessions"],
+            "description": "Isolated omp account & provider auth overlay via PI_CONFIG_DIR and PI_CODING_AGENT_DIR.",
+            "recommended_tier": "member",
+            "recommended_lease_mode": "exclusive",
+            "mount": {
+                "env_dirs": {
+                    "PI_CONFIG_DIR": "omp",
+                    "PI_CODING_AGENT_DIR": "omp/agent"
+                },
+                "shield_home_paths": shield_home_paths(&[".omp"]),
+                "exclude_globs": exclude_globs(&[
+                    "sessions/",
+                    "logs/",
+                    "*.jsonl",
+                    "*.log",
+                    "*.sqlite",
+                    "*.sqlite-wal",
+                    "*.sqlite-shm",
+                    "*.db",
+                    "*.db-wal",
+                    "*.db-shm"
+                ]),
+                "scrub_env": [
+                    "ANTHROPIC_API_KEY",
+                    "OPENAI_API_KEY",
+                    "GEMINI_API_KEY",
+                    "OPENROUTER_API_KEY",
+                    "OMP_PROFILE",
+                    "PI_CODING_AGENT_SESSION_DIR",
+                    "PI_PROFILE"
+                ],
+                "login_command": ["omp", "login"]
+            }
+        }),
+        Harness::Pi => serde_json::json!({
+            "description": "Isolated pi coding agent account & auth overlay via PI_CODING_AGENT_DIR.",
+            "recommended_tier": "member",
+            "recommended_lease_mode": "exclusive",
+            "mount": {
+                "env_dirs": {
+                    "PI_CODING_AGENT_DIR": "pi/agent"
+                },
+                "shield_home_paths": shield_home_paths(&[".pi"]),
+                "exclude_globs": exclude_globs(&[
+                    "sessions/",
+                    "logs/",
+                    "settings.json",
+                    "*.jsonl",
+                    "*.log",
+                    "*.sqlite",
+                    "*.sqlite-wal",
+                    "*.sqlite-shm",
+                    "*.db",
+                    "*.db-wal",
+                    "*.db-shm"
+                ]),
+                "scrub_env": [
+                    "ANTHROPIC_API_KEY",
+                    "OPENAI_API_KEY",
+                    "GEMINI_API_KEY",
+                    "OPENROUTER_API_KEY",
+                    "PI_PROFILE"
+                ],
+                "login_command": ["pi"]
+            }
+        }),
+    }
+}
+
 /// Serve the driver for `harness` on standard input and output, or print its declarative
 /// encrypted AI bundle mount spec when invoked with `bundle-spec`.
 pub async fn serve(harness: Harness) -> std::io::Result<()> {
+    if harness == Harness::Omp && std::env::args().nth(1).as_deref() == Some(drive::LAUNCH_MODE) {
+        drive::exec_omp_launch(std::env::args().skip(2));
+    }
     if std::env::args().nth(1).as_deref() == Some("bundle-spec") {
-        let spec = match harness {
-            Harness::Omp => serde_json::json!({
-                "workspace_state": true,
-                "history_dirs": ["omp/agent/sessions"],
-                "description": "Isolated omp account & provider auth overlay via PI_CONFIG_DIR and PI_CODING_AGENT_DIR.",
-                "recommended_tier": "member",
-                "recommended_lease_mode": "exclusive",
-                "mount": {
-                    "env_dirs": {
-                        "PI_CONFIG_DIR": "omp",
-                        "PI_CODING_AGENT_DIR": "omp/agent"
-                    },
-                    "shield_home_paths": [".omp", ".agents"],
-                    "exclude_globs": [
-                        "sessions/",
-                        "logs/",
-                        "*.jsonl",
-                        "*.log",
-                        "*.sqlite",
-                        "*.sqlite-wal",
-                        "*.sqlite-shm",
-                        "*.db",
-                        "*.db-wal",
-                        "*.db-shm"
-                    ],
-                    "scrub_env": [
-                        "ANTHROPIC_API_KEY",
-                        "OPENAI_API_KEY",
-                        "GEMINI_API_KEY",
-                        "OPENROUTER_API_KEY",
-                        "OMP_PROFILE",
-                        "PI_CODING_AGENT_SESSION_DIR",
-                        "PI_PROFILE"
-                    ],
-                    "login_command": ["omp", "login"]
-                }
-            }),
-            Harness::Pi => serde_json::json!({
-                "description": "Isolated pi coding agent account & auth overlay via PI_CODING_AGENT_DIR.",
-                "recommended_tier": "member",
-                "recommended_lease_mode": "exclusive",
-                "mount": {
-                    "env_dirs": {
-                        "PI_CODING_AGENT_DIR": "pi/agent"
-                    },
-                    "shield_home_paths": [".pi", ".agents"],
-                    "exclude_globs": [
-                        "sessions/",
-                        "logs/",
-                        "skills/",
-                        "prompts/",
-                        "mcp.json",
-                        "mcp-auth.json",
-                        "mcp-cache.json",
-                        "AGENTS.md",
-                        "APPEND_SYSTEM.md",
-                        "SYSTEM.md",
-                        "*.jsonl",
-                        "*.log",
-                        "*.sqlite",
-                        "*.sqlite-wal",
-                        "*.sqlite-shm",
-                        "*.db",
-                        "*.db-wal",
-                        "*.db-shm"
-                    ],
-                    "scrub_env": [
-                        "ANTHROPIC_API_KEY",
-                        "OPENAI_API_KEY",
-                        "GEMINI_API_KEY",
-                        "OPENROUTER_API_KEY",
-                        "PI_PROFILE"
-                    ],
-                    "login_command": ["pi"]
-                }
-            }),
-        };
-        println!("{spec}");
+        println!("{}", bundle_spec(harness));
         return Ok(());
     }
     if std::env::args().nth(1).as_deref() == Some("bundle-probe") {
@@ -478,5 +480,28 @@ mod tests {
         let planned = [Some(true), None, None, Some(false), None].map(|ask| lacks(&known, ask));
         assert_eq!(planned, [true, true, true, false, false]);
         assert!(!lacks(&Known::new(), None));
+    }
+
+    #[test]
+    fn bundle_specs_shield_agents_and_exclude_ambient_customizations() {
+        for harness in [Harness::Omp, Harness::Pi] {
+            let spec = bundle_spec(harness);
+            let shields: Vec<&str> = spec["mount"]["shield_home_paths"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert!(shields.contains(&".agents"), "{harness:?} missing .agents shield");
+            let excludes: Vec<&str> = spec["mount"]["exclude_globs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            for glob in ["skills/", "prompts/", "extensions/", "AGENTS.md", "mcp.json", ".mcp.json"] {
+                assert!(excludes.contains(&glob), "{harness:?} missing exclude {glob}");
+            }
+        }
     }
 }

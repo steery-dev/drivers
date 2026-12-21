@@ -28,7 +28,7 @@ pub mod door;
 pub mod drive;
 pub mod hooks;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -127,6 +127,13 @@ pub enum Opens {
     Load,
 }
 
+/// Extra CLI arguments and child environment overrides prepared by [`Host::prepare_launch`].
+#[derive(Debug, Default)]
+pub struct LaunchPrep {
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+}
+
 /// What one harness of the family adds to the turn.
 pub trait Host {
     /// The harness.
@@ -146,13 +153,14 @@ pub trait Host {
     }
 
     /// Optional per-launch preparation run inside the turn process (with the turn's final
-    /// environment and `HOME`), returning extra CLI arguments for the ACP server.
+    /// environment and `HOME`), returning extra CLI arguments and child environment overrides
+    /// for the ACP server.
     fn prepare_launch(
         &self,
         _asked: &Asked,
         _bare: Option<BareTools>,
-    ) -> Result<Vec<String>, String> {
-        Ok(Vec::new())
+    ) -> Result<LaunchPrep, String> {
+        Ok(LaunchPrep::default())
     }
 
     /// Whether this harness reads a bare turn's system prompt natively (for example via an
@@ -302,6 +310,8 @@ pub struct Asked {
     pub mcp: Option<PathBuf>,
     /// Per-turn isolated `--gemini-dir` folder prepared at turn launch time (Antigravity).
     pub gemini_dir: Option<PathBuf>,
+    /// Per-turn working directory (`Start.folder`) for isolated turn configs and projected home.
+    pub folder: Option<PathBuf>,
     /// Staged `hooks.json` mounted into `gemini_dir/config/hooks.json` on non-bare turns.
     pub hooks_file: Option<PathBuf>,
     /// Extra folders outside `cwd` that the turn may read (`Start.reads`, e.g. handoff
@@ -346,6 +356,10 @@ impl Asked {
             args.push("--gemini-dir".into());
             args.push(dir.to_string_lossy().into_owned());
         }
+        if let Some(dir) = &self.folder {
+            args.push("--folder".into());
+            args.push(dir.to_string_lossy().into_owned());
+        }
         if let Some(hooks) = &self.hooks_file {
             args.push("--hooks-file".into());
             args.push(hooks.to_string_lossy().into_owned());
@@ -378,6 +392,7 @@ impl Asked {
                 "--door" => asked.door = Some(value("--door")?),
                 "--mcp" => asked.mcp = Some(PathBuf::from(value("--mcp")?)),
                 "--gemini-dir" => asked.gemini_dir = Some(PathBuf::from(value("--gemini-dir")?)),
+                "--folder" => asked.folder = Some(PathBuf::from(value("--folder")?)),
                 "--hooks-file" => asked.hooks_file = Some(PathBuf::from(value("--hooks-file")?)),
                 "--reads" => asked.reads.push(PathBuf::from(value("--reads")?)),
                 "--bare" => asked.bare = Some(PathBuf::from(value("--bare")?)),
@@ -445,16 +460,20 @@ async fn open(
         .await?;
     let cwd = cwd.to_string_lossy();
     let mcp_servers = match &asked.bare {
-        None => isolated_acp_mcp_server()
-            .or_else(|| {
-                asked
-                    .mcp
-                    .as_deref()
-                    .and_then(|path| std::fs::read_to_string(path).ok())
-                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            })
-            .map(|server| json!([server]))
-            .unwrap_or_else(|| json!([])),
+        None => {
+            let scoped = isolated_acp_mcp_server()
+                .map_err(|why| format!("{}: {why}", refusal::START_FAILED))?;
+            scoped
+                .or_else(|| {
+                    asked
+                        .mcp
+                        .as_deref()
+                        .and_then(|path| std::fs::read_to_string(path).ok())
+                        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                })
+                .map(|server| json!([server]))
+                .unwrap_or_else(|| json!([]))
+        }
         Some(_) => json!([]),
     };
     let (session, mut opened) = match (asked.act.as_str(), asked.id.as_deref()) {
@@ -989,12 +1008,15 @@ impl Acp {
         bare: Option<BareTools>,
     ) -> std::io::Result<Self> {
         let label = host.harness().label();
-        let extra = host
+        let prep = host
             .prepare_launch(asked, bare)
             .map_err(std::io::Error::other)?;
         let mut command = Command::new(&asked.binary);
         command.args(host.serves_for(bare));
-        command.args(extra);
+        command.args(prep.args);
+        for (key, value) in prep.env {
+            command.env(key, value);
+        }
         if let Some(flag) = host.read_flag() {
             for folder in &asked.reads {
                 command.arg(flag).arg(folder);
@@ -1387,36 +1409,28 @@ fn structured_refusal(error: &Value) -> Option<&'static str> {
 
 /// Convert the runtime's per-turn `STEERY_ISOLATED_MCP_CONFIG` (`{"mcpServers":{"steery":...}}`)
 /// into an ACP HTTP `mcpServers` entry, preserving scoped workspace/session URL and headers.
-pub(crate) fn isolated_acp_mcp_server() -> Option<Value> {
-    let path = std::env::var_os("STEERY_ISOLATED_MCP_CONFIG")?;
-    isolated_acp_mcp_server_from(Path::new(&path))
+/// Fails closed when `STEERY_ISOLATED_MCP_CONFIG` is set and empty, unreadable, or invalid.
+pub(crate) fn isolated_acp_mcp_server() -> Result<Option<Value>, String> {
+    let env_path = std::env::var_os(steery_driver_common::mcp::ISOLATED_MCP_CONFIG_ENV)
+        .map(PathBuf::from);
+    isolated_acp_mcp_server_from(env_path.as_deref())
 }
 
-pub(crate) fn isolated_acp_mcp_server_from(path: &Path) -> Option<Value> {
-    let bytes = std::fs::read(path).ok()?;
-    let scoped: Value = serde_json::from_slice(&bytes).ok()?;
-    let server = scoped.pointer("/mcpServers/steery")?;
-    let url = server.get("url")?.as_str()?.trim();
-    if url.is_empty() {
-        return None;
-    }
-    let headers: Vec<Value> = server
-        .get("headers")
-        .and_then(Value::as_object)
-        .map(|map| {
-            map.iter()
-                .filter_map(|(name, value)| {
-                    Some(json!({ "name": name, "value": value.as_str()? }))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    Some(json!({
+pub(crate) fn isolated_acp_mcp_server_from(path: Option<&Path>) -> Result<Option<Value>, String> {
+    let Some(iso) = steery_driver_common::mcp::isolated_steery_mcp_from(path)? else {
+        return Ok(None);
+    };
+    let headers: Vec<Value> = iso
+        .headers
+        .into_iter()
+        .map(|(name, value)| json!({ "name": name, "value": value }))
+        .collect();
+    Ok(Some(json!({
         "type": "http",
         "name": "steery",
-        "url": url,
+        "url": iso.url,
         "headers": headers,
-    }))
+    })))
 }
 
 #[cfg(test)]
@@ -1436,6 +1450,7 @@ mod tests {
             door: Some("ws://127.0.0.1:7777/door".into()),
             mcp: Some("/tmp/steery/antigravity/mcp.json".into()),
             gemini_dir: Some("/tmp/t/gemini".into()),
+            folder: Some("/tmp/t".into()),
             hooks_file: Some("/tmp/steery/antigravity/hooks.json".into()),
             reads: vec!["/tmp/carry".into(), "/tmp/source-transcripts".into()],
             bare: Some("/tmp/t/bare-system.txt".into()),

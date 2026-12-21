@@ -3136,46 +3136,70 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
 
   /**
    * Read workspace- and session-scoped Steery MCP settings from `STEERY_ISOLATED_MCP_CONFIG`
-   * when set by the runtime, falling back to the staged MCP entry baked into this extension.
+   * when set by the runtime. Fails closed whenever the variable is set: empty, unreadable,
+   * corrupt, or invalid config never falls back to the unscoped staged MCP descriptor.
    */
   const scopedMcp = (): { entry: Record<string, unknown>; headers: Record<string, string> } => {
-    const file = process.env.STEERY_ISOLATED_MCP_CONFIG?.trim();
-    if (file) {
-      try {
-        const parsed = JSON.parse(readFileSync(file, "utf8")) as {
-          mcpServers?: { steery?: Record<string, unknown> };
-        };
-        const steery = parsed?.mcpServers?.steery;
-        if (steery && typeof steery === "object" && typeof steery.url === "string" && steery.url.trim()) {
-          const headers: Record<string, string> = {};
-          const rawHeaders = steery.headers;
-          if (rawHeaders && typeof rawHeaders === "object" && !Array.isArray(rawHeaders)) {
-            for (const [k, v] of Object.entries(rawHeaders as Record<string, unknown>)) {
-              if (typeof v === "string") headers[k] = v;
-            }
-          }
-          const entry: Record<string, unknown> = { ...MCP, url: steery.url };
-          if (typeof steery.timeout === "number" && steery.timeout > 0) {
-            entry.timeout = steery.timeout;
-          }
-          return { entry, headers };
+    const rawEnv = process.env.STEERY_ISOLATED_MCP_CONFIG;
+    if (rawEnv === undefined) {
+      return { entry: MCP, headers: {} };
+    }
+    const file = rawEnv.trim();
+    if (!file) {
+      throw new Error("STEERY_ISOLATED_MCP_CONFIG is set but empty");
+    }
+    const raw = readFileSync(file, "utf8").replace(/^\uFEFF/, "");
+    const parsed = JSON.parse(raw) as {
+      mcpServers?: { steery?: Record<string, unknown> };
+    };
+    const steery = parsed?.mcpServers?.steery;
+    if (!steery || typeof steery !== "object" || Array.isArray(steery)) {
+      throw new Error(`STEERY_ISOLATED_MCP_CONFIG (${file}) is missing object mcpServers.steery`);
+    }
+    const url = typeof steery.url === "string" ? steery.url.trim() : "";
+    if (!url || !/^https?:\/\/\S+$/.test(url) || /^https?:\/\/(127\.0\.0\.1|localhost):0(?:[/?#]|$)/.test(url)) {
+      throw new Error(`STEERY_ISOLATED_MCP_CONFIG (${file}) has invalid mcpServers.steery.url`);
+    }
+    const headers: Record<string, string> = {};
+    if (steery.headers !== undefined) {
+      if (!steery.headers || typeof steery.headers !== "object" || Array.isArray(steery.headers)) {
+        throw new Error(`STEERY_ISOLATED_MCP_CONFIG (${file}) has non-object mcpServers.steery.headers`);
+      }
+      for (const [k, v] of Object.entries(steery.headers as Record<string, unknown>)) {
+        if (!/^[A-Za-z0-9-]+$/.test(k) || typeof v !== "string" || /[\r\n\0]/.test(v)) {
+          throw new Error(`STEERY_ISOLATED_MCP_CONFIG (${file}) has invalid header ${k}`);
         }
-      } catch {
-        // Fall back to the staged MCP descriptor below.
+        headers[k] = v;
       }
     }
-    return { entry: MCP, headers: {} };
+    const entry: Record<string, unknown> = { ...MCP, url };
+    if (steery.timeout !== undefined && steery.timeout !== null) {
+      if (typeof steery.timeout !== "number" || !Number.isInteger(steery.timeout) || steery.timeout < 0) {
+        throw new Error(`STEERY_ISOLATED_MCP_CONFIG (${file}) has invalid mcpServers.steery.timeout`);
+      }
+      if (steery.timeout > 0) {
+        entry.timeout = steery.timeout;
+      }
+    }
+    return { entry, headers };
   };
 
   /**
    * pi: Steery's MCP entry for this conversation, with headers naming it. pi connects it
    * as the session starts, and a registration the same as the one it holds changes
-   * nothing. One pi refuses leaves the harness as it is without Steery.
+   * nothing. Fails closed if `STEERY_ISOLATED_MCP_CONFIG` is set and invalid.
    */
   const register = (ctx: Context) => {
     if (!registers() || !pi.registerMcpServer) return;
+    let scoped: { entry: Record<string, unknown>; headers: Record<string, string> };
     try {
-      const scoped = scopedMcp();
+      scoped = scopedMcp();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`steery-refused: start-failed: ${msg.replace(/\s+/g, " ")}\n`);
+      process.exit(1);
+    }
+    try {
       pi.registerMcpServer("steery", {
         ...scoped.entry,
         headers: { ...scoped.headers, ...callerHeaders(ctx) },

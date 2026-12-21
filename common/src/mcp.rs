@@ -2,11 +2,183 @@
 //! `{"mcpServers": {"<name>": entry}}`, an entry being a URL server (`url`) or one run over
 //! standard input and output (`command`). Only a server's name and its URL leave an entry,
 //! bare ([`McpServer::new`]): never its command, arguments, environment or headers.
+//!
+//! Also owns the single fail-closed parser for the runtime's per-turn
+//! [`ISOLATED_MCP_CONFIG_ENV`] file (`{"mcpServers": {"steery": {"url": ..., "headers": ...,
+//! "timeout": ...}}}`) shared by every harness driver.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde_json::Value;
 use steery_sdk::wire::harness::McpServer;
+
+/// Environment variable set by the Steery runtime pointing at a turn-scoped JSON file
+/// declaring only the Steery gateway MCP server (`mcpServers.steery`).
+pub const ISOLATED_MCP_CONFIG_ENV: &str = "STEERY_ISOLATED_MCP_CONFIG";
+
+/// Validated Steery gateway MCP server descriptor parsed from [`ISOLATED_MCP_CONFIG_ENV`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsolatedSteeryMcp {
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+    pub timeout: Option<u64>,
+}
+
+/// Read and validate [`ISOLATED_MCP_CONFIG_ENV`] from the current process environment.
+///
+/// Fails closed whenever the variable is set: an empty value, unreadable file, invalid JSON,
+/// missing `mcpServers.steery`, invalid URL, invalid headers, or invalid timeout returns `Err`
+/// rather than falling back to global or staged MCP configuration. Returns `Ok(None)` only
+/// when the environment variable is unset.
+pub fn isolated_steery_mcp() -> Result<Option<IsolatedSteeryMcp>, String> {
+    let Some(raw) = std::env::var_os(ISOLATED_MCP_CONFIG_ENV) else {
+        return Ok(None);
+    };
+    isolated_steery_mcp_from(Some(Path::new(&raw)))
+}
+
+/// Fail-closed variant of [`isolated_steery_mcp`] accepting an explicit optional path.
+/// Returns `Ok(None)` only when `path` is `None`.
+pub fn isolated_steery_mcp_from(path: Option<&Path>) -> Result<Option<IsolatedSteeryMcp>, String> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    if path.as_os_str().is_empty()
+        || path
+            .to_str()
+            .is_some_and(|text| text.trim().is_empty())
+    {
+        return Err(format!("{ISOLATED_MCP_CONFIG_ENV} is set but empty"));
+    }
+    parse_isolated_steery_mcp(path).map(Some)
+}
+
+/// Parse and strictly validate a `STEERY_ISOLATED_MCP_CONFIG` JSON file.
+pub fn parse_isolated_steery_mcp(path: &Path) -> Result<IsolatedSteeryMcp, String> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        format!(
+            "cannot read {ISOLATED_MCP_CONFIG_ENV} ({}): {e}",
+            path.display()
+        )
+    })?;
+    let trimmed = bytes.strip_prefix("\u{feff}".as_bytes()).unwrap_or(&bytes);
+    let doc: Value = serde_json::from_slice(trimmed).map_err(|e| {
+        format!(
+            "invalid JSON in {ISOLATED_MCP_CONFIG_ENV} ({}): {e}",
+            path.display()
+        )
+    })?;
+    let server = doc
+        .pointer("/mcpServers/steery")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            format!(
+                "{ISOLATED_MCP_CONFIG_ENV} ({}) is missing object `mcpServers.steery`",
+                path.display()
+            )
+        })?;
+    let url = server
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "{ISOLATED_MCP_CONFIG_ENV} ({}) is missing `mcpServers.steery.url`",
+                path.display()
+            )
+        })?;
+    validate_mcp_url(url)?;
+    let mut headers = BTreeMap::new();
+    if let Some(raw_headers) = server.get("headers") {
+        let map = raw_headers.as_object().ok_or_else(|| {
+            format!(
+                "{ISOLATED_MCP_CONFIG_ENV} ({}): `mcpServers.steery.headers` must be an object",
+                path.display()
+            )
+        })?;
+        for (key, value) in map {
+            if key.is_empty()
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return Err(format!(
+                    "{ISOLATED_MCP_CONFIG_ENV} ({}): invalid header name `{key}`",
+                    path.display()
+                ));
+            }
+            let text = value.as_str().ok_or_else(|| {
+                format!(
+                    "{ISOLATED_MCP_CONFIG_ENV} ({}): header `{key}` must be a string",
+                    path.display()
+                )
+            })?;
+            if text.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+                return Err(format!(
+                    "{ISOLATED_MCP_CONFIG_ENV} ({}): header `{key}` contains control characters",
+                    path.display()
+                ));
+            }
+            headers.insert(key.clone(), text.to_owned());
+        }
+    }
+    let timeout = match server.get("timeout") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let secs = value.as_u64().ok_or_else(|| {
+                format!(
+                    "{ISOLATED_MCP_CONFIG_ENV} ({}): `mcpServers.steery.timeout` must be a non-negative integer",
+                    path.display()
+                )
+            })?;
+            Some(secs)
+        }
+    };
+    Ok(IsolatedSteeryMcp {
+        url: url.to_owned(),
+        headers,
+        timeout,
+    })
+}
+
+fn validate_mcp_url(url: &str) -> Result<(), String> {
+    if url
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(format!(
+            "{ISOLATED_MCP_CONFIG_ENV}: invalid Steery MCP url `{url}`"
+        ));
+    }
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .ok_or_else(|| {
+            format!("{ISOLATED_MCP_CONFIG_ENV}: Steery MCP url must be http:// or https://")
+        })?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() {
+        return Err(format!(
+            "{ISOLATED_MCP_CONFIG_ENV}: Steery MCP url is missing host"
+        ));
+    }
+    if let Some(port_text) = authority
+        .strip_prefix("127.0.0.1:")
+        .or_else(|| authority.strip_prefix("localhost:"))
+    {
+        match port_text.parse::<u16>() {
+            Ok(port) if port > 0 => {}
+            _ => {
+                return Err(format!(
+                    "{ISOLATED_MCP_CONFIG_ENV}: Steery MCP url has invalid port `{port_text}`"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
 
 /// A JSON file, a leading byte-order mark allowed; none where it is missing or no JSON.
 pub fn json(path: &Path) -> Option<Value> {
@@ -68,5 +240,98 @@ impl Servers {
             .into_iter()
             .filter_map(|(server, on)| on.then_some(server))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn isolated_steery_mcp_parses_valid_config_and_fails_closed_on_errors() {
+        let dir = std::env::temp_dir().join(format!("steery-iso-mcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Unset (None) -> Ok(None).
+        assert_eq!(isolated_steery_mcp_from(None).unwrap(), None);
+
+        // Empty or whitespace path -> Err (fail closed).
+        assert!(isolated_steery_mcp_from(Some(Path::new(""))).is_err());
+        assert!(isolated_steery_mcp_from(Some(Path::new("   "))).is_err());
+
+        // Missing file -> Err (fail closed).
+        assert!(isolated_steery_mcp_from(Some(&dir.join("missing.json"))).is_err());
+
+        // Valid full config preserves url, headers, and timeout.
+        let valid = dir.join("valid.json");
+        std::fs::write(
+            &valid,
+            r#"{"mcpServers":{"steery":{"url":"http://127.0.0.1:7777/mcp?workspace=ws1","headers":{"Steery-Harness":"omp","Steery-External-Id":"ext-1"},"timeout":600}}}"#,
+        )
+        .unwrap();
+        let parsed = isolated_steery_mcp_from(Some(&valid))
+            .unwrap()
+            .expect("parsed");
+        assert_eq!(parsed.url, "http://127.0.0.1:7777/mcp?workspace=ws1");
+        assert_eq!(parsed.timeout, Some(600));
+        assert_eq!(
+            parsed.headers.get("Steery-Harness").map(String::as_str),
+            Some("omp")
+        );
+        assert_eq!(
+            parsed.headers.get("Steery-External-Id").map(String::as_str),
+            Some("ext-1")
+        );
+
+        // Valid minimal config (url only, headers & timeout omitted).
+        let minimal = dir.join("minimal.json");
+        std::fs::write(
+            &minimal,
+            r#"{"mcpServers":{"steery":{"url":"http://127.0.0.1:8080/mcp"}}}"#,
+        )
+        .unwrap();
+        let parsed = isolated_steery_mcp_from(Some(&minimal))
+            .unwrap()
+            .expect("minimal");
+        assert_eq!(parsed.url, "http://127.0.0.1:8080/mcp");
+        assert!(parsed.headers.is_empty());
+        assert_eq!(parsed.timeout, None);
+
+        // Corrupt / invalid variants must all fail closed.
+        for (name, body) in [
+            ("corrupt.json", "{not json"),
+            ("empty-servers.json", r#"{"mcpServers":{}}"#),
+            ("no-url.json", r#"{"mcpServers":{"steery":{}}}"#),
+            (
+                "bad-scheme.json",
+                r#"{"mcpServers":{"steery":{"url":"file:///etc/passwd"}}}"#,
+            ),
+            (
+                "port-zero.json",
+                r#"{"mcpServers":{"steery":{"url":"http://127.0.0.1:0/mcp"}}}"#,
+            ),
+            (
+                "bad-header-name.json",
+                r#"{"mcpServers":{"steery":{"url":"http://127.0.0.1:7777/mcp","headers":{"Bad Header":"x"}}}}"#,
+            ),
+            (
+                "bad-header-val.json",
+                r#"{"mcpServers":{"steery":{"url":"http://127.0.0.1:7777/mcp","headers":{"X-A":"a\nb"}}}}"#,
+            ),
+            (
+                "bad-timeout.json",
+                r#"{"mcpServers":{"steery":{"url":"http://127.0.0.1:7777/mcp","timeout":"600"}}}"#,
+            ),
+        ] {
+            let p = dir.join(name);
+            std::fs::write(&p, body).unwrap();
+            assert!(
+                isolated_steery_mcp_from(Some(&p)).is_err(),
+                "{name} must fail closed"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
