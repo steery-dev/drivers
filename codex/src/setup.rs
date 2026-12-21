@@ -46,6 +46,13 @@ pub(crate) fn door_file(config: &Path) -> PathBuf {
     config.join("codex/door")
 }
 
+/// Steery's hook command for mediating direct Codex app-server approval requests, stored
+/// under Steery's config folder so managed turns remain policy-gated even when global
+/// `hooks.json` is untrusted or isolated in a credential-bundle `CODEX_HOME`.
+pub(crate) fn hook_file(config: &Path) -> PathBuf {
+    config.join("codex/hook")
+}
+
 /// The plan for this machine; where `needs` (protocol 5) and `codex login status` says Codex
 /// is not logged in, its sign-in ([`crate::sign_in::need`]).
 pub async fn plan(
@@ -179,6 +186,13 @@ fn static_entries(root: &Path, steery_config: &Path, setup: &Setup) -> Vec<Entry
             at: None,
             value: json!(setup.door),
             carries: vec![Part::Plugin],
+        },
+        Entry {
+            path: hook_file(steery_config),
+            format: Format::Text,
+            at: None,
+            value: json!(setup.hook),
+            carries: vec![Part::Hooks],
         },
     ];
     // Codex reads a `SessionStart` matcher against how the session started, so a group

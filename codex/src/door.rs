@@ -662,7 +662,8 @@ pub async fn keep(asked: Asked) -> Result<(), String> {
     let mut terms = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
     let mut interrupts = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
     let bare_system = asked.bare_system()?;
-    let mut server = AppServer::open(asked.command(), false)
+    let hook = asked.resolved_hook();
+    let mut server = AppServer::open_interactive(asked.command(), false)
         .await
         .map_err(|e| e.to_string())?;
     let sandbox = match (bare_system.is_some(), asked.bare_tools) {
@@ -696,6 +697,7 @@ pub async fn keep(asked: Asked) -> Result<(), String> {
         state,
     );
     copy.publish();
+    let fallback_cwd = Some(cwd.clone());
     let linked = tokio::spawn(link(
         url,
         Hello {
@@ -707,6 +709,7 @@ pub async fn keep(asked: Asked) -> Result<(), String> {
         told,
         Arc::clone(&live_welcomed),
     ));
+    let mut asking = tokio::task::JoinSet::new();
     let mut ending: Option<Instant> = None;
     let outcome = loop {
         if ending.is_some() && copy.turn.is_none() {
@@ -732,8 +735,25 @@ pub async fn keep(asked: Asked) -> Result<(), String> {
         };
         tokio::select! {
             msg = server.recv() => match msg {
-                Ok(msg) => copy.message(&mut server, msg).await?,
+                Ok(msg) => {
+                    if let Some((req_id, method, params)) = appserver::server_request(&msg) {
+                        asking.spawn(appserver::mediate_request(
+                            hook.clone(),
+                            req_id,
+                            method,
+                            params,
+                            fallback_cwd.clone(),
+                        ));
+                    } else {
+                        copy.message(&mut server, msg).await?;
+                    }
+                }
                 Err(e) => break Err(e.to_string()),
+            },
+            Some(done) = asking.join_next(), if !asking.is_empty() => {
+                if let Ok((req_id, reply)) = done {
+                    server.reply_request(&req_id, reply).await.map_err(|e| e.to_string())?;
+                }
             },
             heard = heard.recv() => match heard {
                 Some(Heard::Ask(ask)) => copy.ask(&mut server, ask).await?,
@@ -745,6 +765,7 @@ pub async fn keep(asked: Asked) -> Result<(), String> {
             _ = terms.recv() => match ending {
                 Some(_) => break Ok(()),
                 None => {
+                    asking.abort_all();
                     ending = Some(Instant::now() + Duration::from_secs(15));
                     copy.end(&mut server).await?;
                 }
@@ -752,6 +773,7 @@ pub async fn keep(asked: Asked) -> Result<(), String> {
             _ = interrupts.recv() => match ending {
                 Some(_) => break Ok(()),
                 None => {
+                    asking.abort_all();
                     ending = Some(Instant::now() + Duration::from_secs(15));
                     copy.end(&mut server).await?;
                 }
@@ -759,6 +781,7 @@ pub async fn keep(asked: Asked) -> Result<(), String> {
             () = ended => break Ok(()),
         }
     };
+    asking.abort_all();
     drop(copy);
     let _ = tokio::time::timeout(DIAL_WITHIN, linked).await;
     server.close().await;
@@ -1136,6 +1159,7 @@ for line in sys.stdin:
             bare_tools: BareTools::None,
             inbox: None,
             door: Some(url),
+            hook: None,
             steery_config: None,
             rollout: None,
         };

@@ -192,6 +192,7 @@ impl Harness {
                     method::SESSIONS_FOLD,
                     method::MCP_LIST,
                     method::HOOK_READ,
+                    method::HOOK_ANSWER,
                     method::HELD,
                     method::IDLE,
                     method::CAPACITY,
@@ -219,7 +220,7 @@ impl Harness {
             true => vec![Says::Context],
             false => vec![Says::Context, Says::Notice],
         };
-        [
+        let mut hooks: Vec<harness::Hook> = [
             ("SessionStart", Kind::SessionStart, Vec::new()),
             ("UserPromptSubmit", Kind::Prompt, prompt),
             ("PreToolUse", Kind::BeforeCall, vec![Says::Calls]),
@@ -238,7 +239,19 @@ impl Harness {
             keeps: None,
             room: None,
         })
-        .collect()
+        .collect();
+        // Synchronous policy gate invoked by the extension on `tool_call` in managed turns.
+        hooks.push(harness::Hook {
+            event: "PreToolUseGate".into(),
+            kind: Kind::BeforeCall,
+            via: harness::Via::Command,
+            says: Vec::new(),
+            waits: Some(86_400),
+            env: Vec::new(),
+            keeps: None,
+            room: None,
+        });
+        hooks
     }
 
     /// The harness's active agent folder: `PI_CODING_AGENT_DIR`, else for pi `~/.pi/agent`,

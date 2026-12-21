@@ -371,6 +371,7 @@ impl Program for Driver {
                 steery_sdk::params(params)?,
                 self.place()?.protocol,
             )?),
+            method::HOOK_ANSWER => result(hooks::answer(steery_sdk::params(params)?)?),
             method::MCP_LIST => result(mcp::list(
                 harness,
                 self.store()?.root(),

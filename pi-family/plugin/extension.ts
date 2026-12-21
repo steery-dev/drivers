@@ -29,6 +29,7 @@
 // conversation's last moments as it closes — a failure is swallowed, and a Steery that
 // is gone leaves the harness exactly as it would be without this file.
 
+import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   closeSync,
@@ -64,6 +65,59 @@ const SKILL: string = "__STEERY_SKILL__";
  */
 const PICKED: string = "__STEERY_WORDS__";
 const WORDS = PICKED === "yes";
+
+/** Steery's command hook prefix (`steery hook <harness>`), filled by `setup/plan`. */
+const HOOK: string = "__STEERY_HOOK__";
+
+/**
+ * Evaluate one non-Steery tool call in a Steery-started session through Steery's unified
+ * runtime policy gate (`<hook> PreToolUseGate`). Returns `{ block: true, reason }` when
+ * denied, or `undefined` when allowed or outside a Steery-started turn.
+ */
+async function policyGate(
+  doc: Record<string, unknown>,
+): Promise<{ block: true; reason: string } | undefined> {
+  if (!HOOK || HOOK === "__STEERY_HOOK__") return undefined;
+  if (!process.env.STEERY_STARTED) return undefined;
+  return await new Promise((resolve) => {
+    let stdout = "";
+    let settled = false;
+    const done = (value: { block: true; reason: string } | undefined) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    try {
+      const child = spawn("/bin/sh", ["-c", `${HOOK} PreToolUseGate`], {
+        stdio: ["pipe", "pipe", "ignore"],
+      });
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk: string) => {
+        stdout += chunk;
+      });
+      child.on("error", () => done(undefined));
+      child.on("close", (code) => {
+        if (code !== 0 || !stdout.trim()) return done(undefined);
+        try {
+          const parsed = JSON.parse(stdout) as { block?: unknown; reason?: unknown };
+          if (parsed && parsed.block === true) {
+            const reason =
+              typeof parsed.reason === "string" && parsed.reason.trim()
+                ? parsed.reason.trim()
+                : "Blocked by Steery policy.";
+            return done({ block: true, reason });
+          }
+        } catch {
+          // Ignore malformed output and fall through.
+        }
+        done(undefined);
+      });
+      child.stdin.end(JSON.stringify(doc));
+    } catch {
+      done(undefined);
+    }
+  });
+}
 
 /** Steery's words as the agent reads every moment's: a reminder the harness gives, named Steery's. */
 function enveloped(line: string): string {
@@ -4817,10 +4871,12 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     live = ctx;
     const tool = called(event);
     if (typeof event.parentToolCallId === "string" && event.parentToolCallId) return undefined;
-    const id = moment(
-      "PreToolUse",
-      document(ctx, { tool_name: event.toolName, tool_use_id: event.toolCallId, tool_input: event.input ?? null }),
-    );
+    const toolDoc = document(ctx, {
+      tool_name: event.toolName,
+      tool_use_id: event.toolCallId,
+      tool_input: event.input ?? null,
+    });
+    const id = moment("PreToolUse", toolDoc);
     // A call to Steery's own tools goes once the runtime wrote it down: the runtime
     // answers this moment only then. Where the MCP connection names no conversation, that
     // word says whose the call is. Everywhere, it says the order: pi sends one message's
@@ -4831,6 +4887,8 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       await awaited(id, STAMP_MS);
       return undefined;
     }
+    const gated = await policyGate(toolDoc);
+    if (gated) return gated;
     // A shell command a resource's cue names is told, with the call's result, which
     // resource it acts on and who holds it: omp hands a `tool_call` handler's
     // `additionalContext` to the model beside the result; pi delivers the cue in

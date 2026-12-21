@@ -43,6 +43,7 @@ pub struct Asked {
     pub bare_file: Option<PathBuf>,
     pub bare_tools: BareTools,
     pub door: Option<String>,
+    pub hook: Option<String>,
     pub steery_config: Option<PathBuf>,
 }
 
@@ -67,6 +68,7 @@ impl Asked {
             ("--thinking", &self.thinking),
             ("--bare", &self.bare),
             ("--door", &self.door),
+            ("--hook", &self.hook),
         ] {
             if let Some(value) = value {
                 args.push(flag.into());
@@ -113,6 +115,7 @@ impl Asked {
                     };
                 }
                 "--door" => asked.door = Some(value("--door")?),
+                "--hook" => asked.hook = Some(value("--hook")?),
                 "--steery-config" => asked.steery_config = Some(PathBuf::from(value("--steery-config")?)),
                 _ if asked.act.is_empty() => asked.act = arg,
                 _ if asked.id.is_none() => asked.id = Some(arg),
@@ -185,6 +188,22 @@ impl Asked {
         command
     }
 
+    pub(crate) fn resolved_hook(&self) -> Option<String> {
+        if let Some(hook) = self
+            .hook
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+        {
+            return Some(hook.to_owned());
+        }
+        let config = self.steery_config.as_deref()?;
+        std::fs::read_to_string(crate::setup::hook_file(config))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
     pub(crate) fn bare_system(&self) -> Result<Option<String>, String> {
         if let Some(file) = &self.bare_file {
             return std::fs::read_to_string(file)
@@ -221,11 +240,12 @@ pub async fn run(asked: Asked) -> Result<(), String> {
         Some(config) => Some(ready_cli_socket(config).await),
         None => None,
     };
+    let hook = asked.resolved_hook();
     let mut command = asked.command();
     if matches!(socket, Some(Ok(_))) {
         command.arg("--enable").arg("network_proxy");
     }
-    let mut server = AppServer::open(command, true)
+    let mut server = AppServer::open_interactive(command, true)
         .await
         .map_err(|e| e.to_string())?;
     let config = config_state(&mut server, place).await?;
@@ -308,18 +328,37 @@ pub async fn run(asked: Asked) -> Result<(), String> {
         .inbox
         .as_ref()
         .and_then(|path| UnixListener::bind(path).ok());
+    let mut asking = tokio::task::JoinSet::new();
+    let fallback_cwd = Some(place.to_path_buf());
     loop {
         let message = tokio::select! {
             message = server.recv() => message.map_err(|e| e.to_string())?,
+            Some(done) = asking.join_next(), if !asking.is_empty() => {
+                if let Ok((req_id, reply)) = done {
+                    server.reply_request(&req_id, reply).await.map_err(|e| e.to_string())?;
+                }
+                continue;
+            }
             Ok((stream, _)) = accept(heard.as_ref()) => {
                 hear(&mut server, &thread, &mut current, stream).await;
                 continue;
             }
         };
+        if let Some((req_id, method, params)) = appserver::server_request(&message) {
+            asking.spawn(appserver::mediate_request(
+                hook.clone(),
+                req_id,
+                method,
+                params,
+                fallback_cwd.clone(),
+            ));
+            continue;
+        }
         if ends(&message, &thread, &current) {
             break;
         }
     }
+    asking.abort_all();
     // The inbox closes before the app server does: words told from here on are told to a
     // turn that is ending.
     drop(heard);
@@ -443,8 +482,15 @@ pub(crate) fn opening(
     if let Some((system, config)) = bare {
         params["baseInstructions"] = json!(system);
         params["config"] = config;
-    } else if let Some(config) = extra_config {
-        params["config"] = config;
+    } else {
+        let mut config = match extra_config {
+            Some(Value::Object(map)) => map,
+            _ => serde_json::Map::new(),
+        };
+        // Pin Codex approvals reviewer to `"user"` in managed turns so Codex's internal
+        // guardian auto-reviewer never preempts Steery's unified policy gate.
+        config.insert("approvals_reviewer".to_owned(), json!("user"));
+        params["config"] = Value::Object(config);
     }
     Ok((method, params))
 }
@@ -749,6 +795,7 @@ mod tests {
             bare_file: Some("/f/bare-system.txt".into()),
             bare_tools: BareTools::None,
             door: Some("ws://127.0.0.1:7777/door".into()),
+            hook: Some("steery hook codex".into()),
             steery_config: Some("/home/a/.config/steery".into()),
             rollout: Some("/history/thread.jsonl".into()),
         };

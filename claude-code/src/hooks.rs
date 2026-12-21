@@ -203,8 +203,10 @@ pub fn table(picked: u32) -> Vec<Hook> {
                 .chain((event.kind == HookKind::SessionStart).then_some(ENV_FILE))
                 .map(str::to_owned)
                 .collect(),
-            // Claude Code keeps both scopes (`updatedPermissions`): absent says both.
-            keeps: None,
+            // Standing approvals live in Steery's signed `policy_envelopes`, not raw
+            // harness-local session-wide bypasses (`updatedPermissions`).
+            keeps: (event.kind == HookKind::Permission && picked >= steery_sdk::KEEPS)
+                .then(Vec::new),
             room: (words && says.contains(&Says::Context)).then_some(ROOM),
         })
         .collect()

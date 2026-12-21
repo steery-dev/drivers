@@ -246,12 +246,17 @@ fn extension(harness: Harness, setup: &Setup, skill: &Path, picked: u32) -> Resu
         true => "yes",
         false => "no",
     };
+    let hook = setup
+        .hook
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     Ok(EXTENSION
         .replace("__STEERY_HARNESS__", harness.id())
         .replace("__STEERY_DOOR__", door)
         .replace("__STEERY_MCP__", &mcp)
         .replace("__STEERY_SKILL__", literal(skill)?)
-        .replace("__STEERY_WORDS__", words))
+        .replace("__STEERY_WORDS__", words)
+        .replace("__STEERY_HOOK__", &hook))
 }
 
 /// The `mcp.json` files pi reads that hold a `steery` server of a person's own, which

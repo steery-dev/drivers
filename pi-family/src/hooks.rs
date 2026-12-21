@@ -14,9 +14,11 @@
 
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use steery_sdk::Error;
-use steery_sdk::wire::harness::{HookMoment, HookRead, Moment, TurnState};
+use steery_sdk::wire::harness::{
+    Decision, HookAnswer, HookAnswered, HookMoment, HookRead, Moment, TurnState,
+};
 
 use crate::Harness;
 use crate::events::text;
@@ -30,11 +32,33 @@ pub fn read(store: &Store, read: HookRead, picked: u32) -> Result<HookMoment, Er
     Ok(HookMoment { moment })
 }
 
+/// `hook/answer`: decision printed for `PreToolUseGate` (`{block: true, reason}` on deny).
+pub fn answer(answer: HookAnswer) -> Result<HookAnswered, Error> {
+    let stdout = match (answer.event.as_str(), answer.answer.decision) {
+        ("PreToolUseGate", Some(Decision::Deny { reason })) => {
+            json!({"block": true, "reason": reason}).to_string()
+        }
+        ("PreToolUseGate", Some(Decision::Allow { .. })) => json!({"block": false}).to_string(),
+        _ => String::new(),
+    };
+    Ok(HookAnswered {
+        stdout,
+        exit_code: 0,
+        append: None,
+    })
+}
+
 fn moment(store: &Store, event: &str, document: &Value, picked: u32) -> Option<Moment> {
     let harness = store.harness();
     if !matches!(
         event,
-        "SessionStart" | "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "Stop" | "SessionEnd"
+        "SessionStart"
+            | "UserPromptSubmit"
+            | "PreToolUse"
+            | "PreToolUseGate"
+            | "PostToolUse"
+            | "Stop"
+            | "SessionEnd"
     ) {
         return None;
     }
@@ -45,7 +69,7 @@ fn moment(store: &Store, event: &str, document: &Value, picked: u32) -> Option<M
     };
     let external_id = said("session_id")?.to_owned();
     let call = match event {
-        "PreToolUse" | "PostToolUse" => {
+        "PreToolUse" | "PreToolUseGate" | "PostToolUse" => {
             let (id, tool) = (said("tool_use_id")?, said("tool_name")?);
             let input = document.get("tool_input").cloned().unwrap_or(Value::Null);
             Some(crate::calls::call(
@@ -253,5 +277,60 @@ mod tests {
             Harness::Pi,
             json!({"mode": "tui", "reason": "reload"})
         ));
+    }
+
+    #[test]
+    fn pre_tool_use_gate_reads_and_answers_block_or_allow() {
+        let doc = json!({
+            "session_id": "omp-sess-1",
+            "cwd": "/tmp/work",
+            "tool_name": "bash",
+            "tool_use_id": "call-gui-1",
+            "tool_input": {"command": "osascript -e 'return 1'"}
+        });
+        let m = read_one(Harness::Omp, "PreToolUseGate", doc.clone()).expect("gate moment");
+        assert_eq!(m.external_id, "omp-sess-1");
+        let call = m.call.expect("call");
+        assert_eq!(call.id, "call-gui-1");
+        assert_eq!(call.tool, "bash");
+
+        let denied = answer(HookAnswer {
+            event: "PreToolUseGate".into(),
+            document: doc.to_string(),
+            env: Default::default(),
+            answer: steery_sdk::wire::harness::Answer {
+                say: None,
+                decision: Some(Decision::Deny {
+                    reason: "Blocked by Steery policy: GUI automation requires approval.".into(),
+                }),
+                lead: None,
+            },
+        })
+        .unwrap();
+        assert_eq!(denied.exit_code, 0);
+        assert_eq!(
+            serde_json::from_str::<Value>(&denied.stdout).unwrap(),
+            json!({"block": true, "reason": "Blocked by Steery policy: GUI automation requires approval."})
+        );
+
+        let allowed = answer(HookAnswer {
+            event: "PreToolUseGate".into(),
+            document: doc.to_string(),
+            env: Default::default(),
+            answer: steery_sdk::wire::harness::Answer {
+                say: None,
+                decision: Some(Decision::Allow {
+                    reason: "Approved once in Steery.".into(),
+                    always: None,
+                }),
+                lead: None,
+            },
+        })
+        .unwrap();
+        assert_eq!(allowed.exit_code, 0);
+        assert_eq!(
+            serde_json::from_str::<Value>(&allowed.stdout).unwrap(),
+            json!({"block": false})
+        );
     }
 }

@@ -355,6 +355,7 @@ impl Drive {
             bare_file,
             bare_tools,
             door,
+            hook: None,
             steery_config: Some(self.config.clone()),
         };
         let mut argv = vec![program.to_string_lossy().into_owned(), "turn".to_owned()];

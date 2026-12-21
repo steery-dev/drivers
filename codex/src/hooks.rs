@@ -70,11 +70,22 @@ const EVENTS: [(&str, HookKind, &[Says]); 8] = [
     ("SessionEnd", HookKind::SessionEnd, &[]),
 ];
 
+/// Direct app-server JSON-RPC client-request events mediated by `codex turn` / `codex door`
+/// via `<hook> <method>` (never written to `~/.codex/hooks.json`).
+const DIRECT_EVENTS: [(&str, HookKind); 5] = [
+    ("item/commandExecution/requestApproval", HookKind::Permission),
+    ("item/permissions/requestApproval", HookKind::Permission),
+    ("item/fileChange/requestApproval", HookKind::Permission),
+    ("execCommandApproval", HookKind::Permission),
+    ("applyPatchApproval", HookKind::Permission),
+];
+
 /// The seconds Codex gives a hook on `event`, as `setup/plan` writes it.
 pub fn timeout(event: &str) -> u32 {
     match event {
         "SessionEnd" | "Interrupt" => ENDING,
         "PreToolUse" | "PermissionRequest" => ASKING,
+        other if DIRECT_EVENTS.iter().any(|(name, _)| *name == other) => ASKING,
         _ => QUICK,
     }
 }
@@ -82,7 +93,7 @@ pub fn timeout(event: &str) -> u32 {
 /// The hooks as `initialize` declares them under the `protocol` picked.
 pub fn declared(protocol: u32) -> Vec<Hook> {
     let words = steery_driver_common::program::words(protocol);
-    EVENTS
+    let mut hooks: Vec<Hook> = EVENTS
         .iter()
         .map(|(event, kind, says)| Hook {
             event: (*event).into(),
@@ -100,10 +111,21 @@ pub fn declared(protocol: u32) -> Vec<Hook> {
             // (0.166.0), so a yes covers its one call: Codex keeps neither scope.
             keeps: (*kind == HookKind::Permission && protocol >= steery_sdk::KEEPS).then(Vec::new),
         })
-        .collect()
+        .collect();
+    hooks.extend(DIRECT_EVENTS.iter().map(|(event, kind)| Hook {
+        event: (*event).into(),
+        kind: *kind,
+        via: Via::Command,
+        says: Vec::new(),
+        waits: Some(ASKING),
+        env: Vec::new(),
+        room: None,
+        keeps: (protocol >= steery_sdk::KEEPS).then(Vec::new),
+    }));
+    hooks
 }
 
-/// Every event setup writes a hook on.
+/// Every event setup writes a hook on (`~/.codex/hooks.json`).
 pub fn events() -> impl Iterator<Item = &'static str> {
     EVENTS.iter().map(|(event, _, _)| *event)
 }
@@ -113,6 +135,12 @@ fn kind_of(event: &str) -> Option<HookKind> {
         .iter()
         .find(|(name, _, _)| *name == event)
         .map(|(_, kind, _)| *kind)
+        .or_else(|| {
+            DIRECT_EVENTS
+                .iter()
+                .find(|(name, _)| *name == event)
+                .map(|(_, kind)| *kind)
+        })
 }
 
 fn text<'a>(document: &'a Value, key: &str) -> Option<&'a str> {
@@ -132,6 +160,9 @@ pub fn read(read: HookRead, picked: u32) -> Result<HookMoment, Error> {
     let Ok(document) = serde_json::from_str::<Value>(&read.document) else {
         return Ok(HookMoment { moment: None });
     };
+    if DIRECT_EVENTS.iter().any(|(name, _)| *name == read.event) {
+        return Ok(read_direct(&read.event, &document));
+    }
     let Some(external_id) = text(&document, "session_id") else {
         return Ok(HookMoment { moment: None });
     };
@@ -228,7 +259,8 @@ fn succeeded(response: Option<&Value>) -> bool {
 /// `hook/answer`: what the hook prints for what the runtime decided. Codex reads a
 /// non-zero exit as a hook that failed, so the exit is always 0.
 pub fn answer(answer: HookAnswer) -> Result<HookAnswered, Error> {
-    let printed = printed(&answer.event, &answer.answer);
+    let document = serde_json::from_str::<Value>(&answer.document).ok();
+    let printed = printed(&answer.event, document.as_ref(), &answer.answer);
     Ok(HookAnswered {
         stdout: printed.map(|value| value.to_string()).unwrap_or_default(),
         exit_code: 0,
@@ -236,7 +268,80 @@ pub fn answer(answer: HookAnswer) -> Result<HookAnswered, Error> {
     })
 }
 
-fn printed(event: &str, answer: &Answer) -> Option<Value> {
+fn read_direct(event: &str, document: &Value) -> HookMoment {
+    let Some(external_id) = text(document, "threadId")
+        .or_else(|| text(document, "conversationId"))
+        .or_else(|| text(document, "session_id"))
+    else {
+        return HookMoment { moment: None };
+    };
+    let cwd = text(document, "cwd")
+        .filter(|path| path.starts_with('/') && !path.chars().any(char::is_control))
+        .map(std::path::PathBuf::from);
+    let call_id = text(document, "itemId")
+        .or_else(|| text(document, "callId"))
+        .unwrap_or_default();
+    let call = match event {
+        "item/commandExecution/requestApproval" | "execCommandApproval" => {
+            let mut input = serde_json::Map::new();
+            if let Some(cmd) = document.get("command").filter(|v| !v.is_null()) {
+                input.insert("command".to_owned(), cmd.clone());
+            } else if let Some(cmd) = document.get("parsedCmd").filter(|v| !v.is_null()) {
+                input.insert("command".to_owned(), cmd.clone());
+            }
+            if let Some(reason) = document.get("reason").filter(|v| !v.is_null()) {
+                input.insert("reason".to_owned(), reason.clone());
+            }
+            if let Some(perms) = document
+                .get("additionalPermissions")
+                .or_else(|| document.get("additional_permissions"))
+                .filter(|v| !v.is_null())
+            {
+                input.insert("additional_permissions".to_owned(), perms.clone());
+            }
+            input.insert("sandbox_permissions".to_owned(), json!("require_escalated"));
+            calls::call(call_id, "Bash", Value::Object(input))
+        }
+        "item/permissions/requestApproval" => {
+            let mut input = serde_json::Map::new();
+            if let Some(perms) = document.get("permissions").filter(|v| !v.is_null()) {
+                input.insert("permissions".to_owned(), perms.clone());
+            }
+            if let Some(reason) = document.get("reason").filter(|v| !v.is_null()) {
+                input.insert("reason".to_owned(), reason.clone());
+            }
+            calls::call(call_id, "Permissions", Value::Object(input))
+        }
+        "item/fileChange/requestApproval" | "applyPatchApproval" => {
+            calls::call(call_id, "FileChange", document.clone())
+        }
+        _ => return HookMoment { moment: None },
+    };
+    HookMoment {
+        moment: Some(Moment {
+            event: event.to_owned(),
+            external_id: external_id.to_owned(),
+            sub_agent: None,
+            at: None,
+            cwd,
+            transcript: None,
+            call: Some(call),
+            ok: None,
+            outcome: None,
+            continued: false,
+            person_exited: false,
+            forked_from: None,
+            prompt: None,
+            context_left: None,
+            model: None,
+            thinking: None,
+            failure: None,
+            suggestions: Vec::new(),
+        }),
+    }
+}
+
+fn printed(event: &str, document: Option<&Value>, answer: &Answer) -> Option<Value> {
     let say = answer.say.as_deref().filter(|say| !say.trim().is_empty());
     match (event, &answer.decision) {
         ("Stop", _) => say.map(|say| json!({"decision": "block", "reason": say})),
@@ -267,6 +372,30 @@ fn printed(event: &str, answer: &Answer) -> Option<Value> {
                 "decision": decision,
             }}))
         }
+        (
+            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval",
+            Some(decision),
+        ) => Some(match decision {
+            // Single-use accept only: never `acceptForSession` or execpolicy amendments.
+            Decision::Allow { .. } => json!({"decision": "accept"}),
+            Decision::Deny { .. } => json!({"decision": "decline"}),
+        }),
+        ("item/permissions/requestApproval", Some(decision)) => Some(match decision {
+            // Grant only the exact requested permissions scoped strictly to this turn.
+            Decision::Allow { .. } => {
+                let perms = document
+                    .and_then(|d| d.get("permissions"))
+                    .filter(|v| v.is_object())
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                json!({"permissions": perms, "scope": "turn"})
+            }
+            Decision::Deny { .. } => json!({"permissions": {}, "scope": "turn"}),
+        }),
+        ("execCommandApproval" | "applyPatchApproval", Some(decision)) => Some(match decision {
+            Decision::Allow { .. } => json!({"decision": "approved"}),
+            Decision::Deny { .. } => json!({"decision": "denied"}),
+        }),
         ("SessionStart" | "UserPromptSubmit", _) => say.map(
             |say| json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": say}}),
         ),
@@ -477,8 +606,102 @@ mod tests {
             waits,
             [
                 ("PreToolUse".into(), Some(ASKING)),
-                ("PermissionRequest".into(), Some(ASKING))
+                ("PermissionRequest".into(), Some(ASKING)),
+                ("item/commandExecution/requestApproval".into(), Some(ASKING)),
+                ("item/permissions/requestApproval".into(), Some(ASKING)),
+                ("item/fileChange/requestApproval".into(), Some(ASKING)),
+                ("execCommandApproval".into(), Some(ASKING)),
+                ("applyPatchApproval".into(), Some(ASKING)),
             ]
+        );
+    }
+
+    #[test]
+    fn direct_server_requests_read_and_answer_single_use_only() {
+        let cmd_doc = json!({
+            "threadId": "019d",
+            "itemId": "call_cmd",
+            "cwd": "/tmp/work",
+            "command": "osascript -e 'return \"gui-ok\"'",
+            "reason": "run AppleScript"
+        });
+        let read = moment("item/commandExecution/requestApproval", cmd_doc.clone())
+            .expect("direct command approval moment");
+        assert_eq!(read.external_id, "019d");
+        let call = read.call.expect("call");
+        assert_eq!(call.id, "call_cmd");
+        assert_eq!(call.tool, "Bash");
+        assert_eq!(call.input["sandbox_permissions"], "require_escalated");
+
+        let allow = said(
+            "item/commandExecution/requestApproval",
+            cmd_doc.clone(),
+            Answer {
+                say: None,
+                decision: Some(Decision::Allow {
+                    reason: "ok".into(),
+                    always: Some(Always::Everything),
+                }),
+                lead: None,
+            },
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&allow).unwrap(),
+            json!({"decision": "accept"})
+        );
+        let deny = said(
+            "item/commandExecution/requestApproval",
+            cmd_doc,
+            Answer {
+                say: None,
+                decision: Some(Decision::Deny {
+                    reason: "denied".into(),
+                }),
+                lead: None,
+            },
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&deny).unwrap(),
+            json!({"decision": "decline"})
+        );
+
+        let perm_doc = json!({
+            "threadId": "019d",
+            "itemId": "call_perm",
+            "cwd": "/tmp/work",
+            "permissions": {"network": {"enabled": true}},
+            "reason": "need network"
+        });
+        let perm_allow = said(
+            "item/permissions/requestApproval",
+            perm_doc.clone(),
+            Answer {
+                say: None,
+                decision: Some(Decision::Allow {
+                    reason: "ok".into(),
+                    always: None,
+                }),
+                lead: None,
+            },
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&perm_allow).unwrap(),
+            json!({"permissions": {"network": {"enabled": true}}, "scope": "turn"})
+        );
+        let perm_deny = said(
+            "item/permissions/requestApproval",
+            perm_doc,
+            Answer {
+                say: None,
+                decision: Some(Decision::Deny {
+                    reason: "nope".into(),
+                }),
+                lead: None,
+            },
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&perm_deny).unwrap(),
+            json!({"permissions": {}, "scope": "turn"})
         );
     }
 }
