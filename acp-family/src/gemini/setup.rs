@@ -121,6 +121,7 @@ fn entries(root: &Path, steery_config: &Path, setup: &Setup) -> Vec<Entry> {
     }
     let staged_settings = Value::Object(Map::from_iter([
         ("mcpServers".into(), json!({ "steery": mcp_value })),
+        ("mcp".into(), json!({ "allowed": ["steery"] })),
         ("hooks".into(), Value::Object(hooks_map)),
     ]));
     let mut entries = vec![

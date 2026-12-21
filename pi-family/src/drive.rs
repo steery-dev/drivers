@@ -166,7 +166,7 @@ pub async fn start(
         .map_err(|why| Error::refused(steery_sdk::refusal::Word::StartFailed, why))?,
         None => match harness {
             Harness::Omp => omp_flags(config, &start.folder, None),
-            Harness::Pi => pi_extension(store.root(), config),
+            Harness::Pi => pi_flags(store.root(), config),
         }
         .map_err(|why| Error::refused(steery_sdk::refusal::Word::StartFailed, why))?,
     };
@@ -344,6 +344,24 @@ autolearn:
         None => flags.extend(["--only-mcp=steery", "--append-system-prompt", ""].map(String::from)),
     }
     flags.extend(["--config".into(), path(overlay)?, "-e".into(), path(extension)?]);
+    Ok(flags)
+}
+
+/// Managed `pi` turns strip user skills, context files, prompt templates, `APPEND_SYSTEM.md`,
+/// and project extension auto-approval while preserving user provider extensions and Steery's
+/// plugin (which registers Steery's MCP server).
+fn pi_flags(root: &Path, config: &Path) -> Result<Vec<String>, String> {
+    let mut flags = [
+        "--no-skills",
+        "--no-context-files",
+        "--no-prompt-templates",
+        "--no-approve",
+        "--append-system-prompt",
+        "",
+    ]
+    .map(String::from)
+    .to_vec();
+    flags.extend(pi_extension(root, config)?);
     Ok(flags)
 }
 
@@ -892,6 +910,21 @@ mod tests {
             assert!(normal.iter().any(|arg| arg == flag));
         }
         assert_eq!(normal.last().unwrap(), package.to_str().unwrap());
+
+        let normal_pi = pi_flags(&root, &config).unwrap();
+        for flag in [
+            "--no-skills",
+            "--no-context-files",
+            "--no-prompt-templates",
+            "--no-approve",
+            "--append-system-prompt",
+        ] {
+            assert!(normal_pi.iter().any(|arg| arg == flag));
+        }
+        assert!(!normal_pi.iter().any(|arg| arg == "--no-mcp"));
+        assert!(!normal_pi.iter().any(|arg| arg == "--no-extensions"));
+        let pi_ext = normal_pi.iter().position(|arg| arg == "-e").unwrap();
+        assert_eq!(normal_pi[pi_ext + 1], loader.to_string_lossy());
         let toolless_omp = bared(
             Harness::Omp,
             &root,

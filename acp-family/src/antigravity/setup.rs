@@ -29,6 +29,13 @@ pub(crate) fn door_file(steery_config: &Path) -> PathBuf {
     steery_config.join("antigravity").join("door")
 }
 
+/// Steery's staged `hooks.json` under Steery's config folder, mounted into each turn's
+/// isolated `--gemini-dir` so Steery-started turns run Steery's hooks without inheriting
+/// user `~/.gemini/config/` MCPs, skills, rules, plugins, or writing global hooks.
+pub(crate) fn hooks_file(steery_config: &Path) -> PathBuf {
+    steery_config.join("antigravity").join("hooks.json")
+}
+
 /// Steery's staged skill copy under Steery's config folder.
 pub(crate) fn skill_file(steery_config: &Path) -> PathBuf {
     steery_config.join("antigravity").join("SKILL.md")
@@ -105,7 +112,7 @@ async fn found(
     }
 }
 
-fn entries(config: &Path, root: &Path, steery_config: &Path, setup: &Setup) -> Vec<Entry> {
+fn entries(_config: &Path, root: &Path, steery_config: &Path, setup: &Setup) -> Vec<Entry> {
     // Stage Steery's ACP HTTP MCP server entry and skill under Steery's own config directory so
     // Steery-started turns pass Steery's MCP server via ACP `mcpServers` without writing global
     // `mcp_config.json` or `skills/steery/SKILL.md`.
@@ -152,10 +159,10 @@ fn entries(config: &Path, root: &Path, steery_config: &Path, setup: &Setup) -> V
         })
         .collect();
     entries.push(Entry {
-        path: config.join("hooks.json"),
+        path: hooks_file(steery_config),
         format: Format::Json,
-        at: Some("/steery".into()),
-        value: Value::Object(group),
+        at: None,
+        value: json!({ "steery": Value::Object(group) }),
         carries: vec![Part::Hooks],
     });
     entries.push(Entry {
@@ -220,7 +227,6 @@ mod tests {
         };
         let home = std::env::temp_dir().join("steery-antigravity-plan");
         let root = super::super::root(&home);
-        let config = super::super::config(&home);
         let steery_cfg = home.join(".config/steery");
         let setup = Setup {
             mcp_url: "http://127.0.0.1:7777/mcp".into(),
@@ -254,17 +260,19 @@ mod tests {
         );
         let skill = entries.next().unwrap();
         assert_eq!(skill.path, skill_file(&steery_cfg));
-        // What setup writes is what the hooks read: one hook per declared event.
+        // What setup writes is what the hooks read: one staged `hooks.json` with one entry per
+        // declared event under `/steery`, leaving global `~/.gemini/config/hooks.json` untouched.
         let hooks = entries.next().unwrap();
         assert_eq!(
             (hooks.path, hooks.at.as_deref()),
-            (config.join("hooks.json"), Some("/steery"))
+            (hooks_file(&steery_cfg), None)
         );
+        let steery_hooks = hooks.value.get("steery").expect("steery hook group");
         for hook in super::super::hooks::table(steery_sdk::PROTOCOLS[0]) {
             let command = json!({"type": "command",
                 "command": format!("/opt/steery/hook {} || true", hook.event),
                 "timeout": hook.waits.unwrap()});
-            let handlers = &hooks.value[&hook.event];
+            let handlers = &steery_hooks[&hook.event];
             assert!(
                 handlers == &json!([command])
                     || handlers == &json!([{"matcher": "*", "hooks": [command]}]),
@@ -272,7 +280,7 @@ mod tests {
             );
         }
         assert_eq!(
-            hooks.value.as_object().unwrap().len(),
+            steery_hooks.as_object().unwrap().len(),
             super::super::hooks::EVENTS.len()
         );
         let hook = entries.next().unwrap();

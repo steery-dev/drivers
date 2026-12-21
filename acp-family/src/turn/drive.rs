@@ -113,6 +113,8 @@ pub fn launch(
     hook: Option<String>,
     door: Option<String>,
     mcp: Option<PathBuf>,
+    gemini_dir: Option<PathBuf>,
+    hooks_file: Option<PathBuf>,
     env: BTreeMap<String, String>,
 ) -> Result<Launch, Error> {
     let binary = binary.ok_or_else(|| {
@@ -193,6 +195,8 @@ pub fn launch(
         hook: (bare_tools != BareTools::None).then_some(hook).flatten(),
         door,
         mcp: bare.is_none().then_some(mcp).flatten(),
+        gemini_dir,
+        hooks_file: bare.is_none().then_some(hooks_file).flatten(),
         reads: start.reads,
         bare,
         bare_tools,

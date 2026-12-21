@@ -449,10 +449,29 @@ pub(crate) fn opening(
     Ok((method, params))
 }
 
-/// Bind the runtime's current loopback endpoint to the turn, independent of global Codex settings.
+/// Bind the runtime's current loopback endpoint to the turn and strip all user-world MCP servers,
+/// skills, and instructions so managed Codex turns run on the bare engine plus Steery alone.
 fn steery_mcp(config: &Path, servers: Vec<String>) -> Result<Value, String> {
-    let mut flat = serde_json::Map::new();
-    let mut entry = if let Some(file) = std::env::var_os("STEERY_ISOLATED_MCP_CONFIG") {
+    let isolated = std::env::var_os("STEERY_ISOLATED_MCP_CONFIG").map(PathBuf::from);
+    steery_mcp_with(config, servers, isolated.as_deref())
+}
+
+fn steery_mcp_with(
+    config: &Path,
+    servers: Vec<String>,
+    isolated_file: Option<&Path>,
+) -> Result<Value, String> {
+    let mut flat = serde_json::Map::from_iter([
+        ("project_doc_max_bytes".to_owned(), Value::from(0)),
+        ("developer_instructions".to_owned(), Value::from("")),
+        ("skills.bundled.enabled".to_owned(), Value::from(false)),
+        ("skills.include_instructions".to_owned(), Value::from(false)),
+    ]);
+    for name in servers.into_iter().filter(|name| name != "steery") {
+        crate::drive::server_name(&name).map_err(|error| error.to_string())?;
+        flat.insert(format!("mcp_servers.{name}.enabled"), Value::Bool(false));
+    }
+    let mut entry = if let Some(file) = isolated_file {
         let bytes = std::fs::read(file).map_err(|e| format!("cannot read session MCP settings: {e}"))?;
         let scoped: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         let server = scoped.pointer("/mcpServers/steery").ok_or("missing Steery session endpoint")?;
@@ -465,10 +484,6 @@ fn steery_mcp(config: &Path, servers: Vec<String>) -> Result<Value, String> {
         let headers = server["headers"].as_object().ok_or("missing session headers")?;
         if headers.keys().any(|key| !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) {
             return Err("invalid session header".into());
-        }
-        for name in servers.into_iter().filter(|name| name != "steery") {
-            crate::drive::server_name(&name).map_err(|error| error.to_string())?;
-            flat.insert(format!("mcp_servers.{name}.enabled"), Value::Bool(false));
         }
         crate::setup::mcp_entry(url, json!(headers), server["timeout"].as_u64())
     } else {
@@ -772,5 +787,57 @@ mod tests {
             (&started["threadId"], &started["model"], &started["effort"]),
             (&json!("th"), &json!("gpt-6-sol"), &json!("xhigh"))
         );
+    }
+
+    #[test]
+    fn managed_turn_strips_user_mcps_skills_and_instructions_without_isolated_env() {
+        let dir = std::env::temp_dir().join(format!("steery-codex-bare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mcp = crate::setup::mcp_file(&dir);
+        std::fs::create_dir_all(mcp.parent().unwrap()).unwrap();
+        std::fs::write(
+            &mcp,
+            serde_json::to_vec(&crate::setup::mcp_entry(
+                "http://127.0.0.1:7777/mcp",
+                json!({"Steery-Harness": "codex"}),
+                Some(120),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let cfg = steery_mcp_with(
+            &dir,
+            vec!["steery".into(), "linear".into(), "slack-personal".into()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(cfg["mcp_servers.steery.enabled"], Value::Bool(true));
+        assert_eq!(cfg["mcp_servers.linear.enabled"], Value::Bool(false));
+        assert_eq!(cfg["mcp_servers.slack-personal.enabled"], Value::Bool(false));
+        assert_eq!(cfg["skills.bundled.enabled"], Value::Bool(false));
+        assert_eq!(cfg["skills.include_instructions"], Value::Bool(false));
+        assert_eq!(cfg["developer_instructions"], Value::from(""));
+        assert_eq!(cfg["project_doc_max_bytes"], Value::from(0));
+
+        let iso = dir.join("isolated-mcp.json");
+        std::fs::write(
+            &iso,
+            r#"{"mcpServers":{"steery":{"url":"http://127.0.0.1:8888/mcp?workspace=w1","headers":{"Steery-Harness":"codex"},"timeout":90}}}"#,
+        )
+        .unwrap();
+        let scoped = steery_mcp_with(
+            &dir,
+            vec!["steery".into(), "linear".into()],
+            Some(&iso),
+        )
+        .unwrap();
+        assert_eq!(
+            scoped["mcp_servers.steery.url"],
+            "http://127.0.0.1:8888/mcp?workspace=w1"
+        );
+        assert_eq!(scoped["mcp_servers.linear.enabled"], Value::Bool(false));
+        assert_eq!(scoped["skills.bundled.enabled"], Value::Bool(false));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
