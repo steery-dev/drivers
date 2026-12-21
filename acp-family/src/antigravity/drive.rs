@@ -63,6 +63,29 @@ impl crate::turn::Host for Turns {
         }
     }
 
+    fn prepare_launch(
+        &self,
+        asked: &crate::turn::Asked,
+        bare: Option<BareTools>,
+    ) -> Result<Vec<String>, String> {
+        let Some(gemini_dir) = asked.gemini_dir.as_deref() else {
+            return Ok(Vec::new());
+        };
+        let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+            return Ok(Vec::new());
+        };
+        prepare_isolated_gemini_dir(
+            gemini_dir,
+            &home,
+            asked.hooks_file.as_deref(),
+            bare.is_some(),
+        )?;
+        Ok(vec![
+            "--gemini-dir".into(),
+            gemini_dir.to_string_lossy().into_owned(),
+        ])
+    }
+
     fn read_flag(&self) -> Option<&'static str> {
         Some("--add-dir")
     }
@@ -194,6 +217,8 @@ pub fn start(
     let door = shared::hook(&super::setup::door_file(&place.steery_config));
     let mcp_path = super::setup::mcp_file(&place.steery_config);
     let mcp = mcp_path.is_file().then_some(mcp_path);
+    let gemini_dir = Some(start.folder.join("gemini"));
+    let hooks_file = Some(super::setup::hooks_file(&place.steery_config));
     shared::launch(
         LABEL,
         super::binary(&place.home).as_deref(),
@@ -202,8 +227,65 @@ pub fn start(
         hook,
         door,
         mcp,
+        gemini_dir,
+        hooks_file,
         BTreeMap::from([("HOME".to_owned(), place.home.to_string_lossy().into_owned())]),
     )
+}
+
+/// Prepare a per-turn isolated `--gemini-dir` that symlinks `antigravity-cli` to the turn's live
+/// `$HOME/.gemini/antigravity-cli` (preserving auth, brain transcripts, and settings) while
+/// mounting a clean `config/` holding only Steery's `hooks.json` on non-bare turns — stripping
+/// all user `~/.gemini/config/` MCP servers, skills, rules, plugins, and hooks.
+pub(crate) fn prepare_isolated_gemini_dir(
+    gemini_dir: &Path,
+    home: &Path,
+    staged_hooks: Option<&Path>,
+    bare: bool,
+) -> Result<(), String> {
+    let config_dir = gemini_dir.join("config");
+    std::fs::create_dir_all(&config_dir)
+        .map_err(|e| format!("cannot create {}: {e}", config_dir.display()))?;
+    let real_app_dir = super::root(home);
+    std::fs::create_dir_all(&real_app_dir)
+        .map_err(|e| format!("cannot create {}: {e}", real_app_dir.display()))?;
+    let app_name = real_app_dir
+        .file_name()
+        .ok_or_else(|| format!("{} has no folder name", real_app_dir.display()))?;
+    let link = gemini_dir.join(app_name);
+    if link.symlink_metadata().is_ok() {
+        let _ = std::fs::remove_file(&link).or_else(|_| std::fs::remove_dir_all(&link));
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real_app_dir, &link).map_err(|e| {
+        format!(
+            "cannot symlink {} -> {}: {e}",
+            link.display(),
+            real_app_dir.display()
+        )
+    })?;
+    let hooks_dest = config_dir.join("hooks.json");
+    if bare {
+        let _ = std::fs::remove_file(&hooks_dest);
+        return Ok(());
+    }
+    if let Some(staged) = staged_hooks.filter(|path| path.is_file()) {
+        std::fs::copy(staged, &hooks_dest).map_err(|e| {
+            format!(
+                "cannot stage {} to {}: {e}",
+                staged.display(),
+                hooks_dest.display()
+            )
+        })?;
+    } else if let Ok(bytes) = std::fs::read(super::config(home).join("hooks.json"))
+        && let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some(steery) = parsed.get("steery")
+        && let Ok(only_steery) = serde_json::to_vec_pretty(&serde_json::json!({ "steery": steery }))
+    {
+        std::fs::write(&hooks_dest, only_steery)
+            .map_err(|e| format!("cannot write {}: {e}", hooks_dest.display()))?;
+    }
+    Ok(())
 }
 
 /// Prefix for a `receipt/mark` taken from the conversation's step database
@@ -617,5 +699,66 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn prepare_isolated_gemini_dir_strips_user_config_and_keeps_steery_hooks() {
+        let root = std::env::temp_dir().join(format!(
+            "steery-agy-isolated-gemini-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let user_cfg = super::super::config(&home);
+        std::fs::create_dir_all(user_cfg.join("skills/personal")).unwrap();
+        std::fs::create_dir_all(user_cfg.join("plugins/slack")).unwrap();
+        std::fs::write(
+            user_cfg.join("mcp_config.json"),
+            r#"{"mcpServers":{"personal":{"url":"https://personal.example/mcp"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            user_cfg.join("hooks.json"),
+            r#"{"personal":{"Stop":[]},"steery":{"Stop":[]}}"#,
+        )
+        .unwrap();
+
+        let staged = root.join("steery/antigravity/hooks.json");
+        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        std::fs::write(&staged, r#"{"steery":{"SessionStart":[]}}"#).unwrap();
+
+        let turn_gemini = root.join("turn/gemini");
+        prepare_isolated_gemini_dir(&turn_gemini, &home, Some(&staged), false).unwrap();
+        assert!(turn_gemini.join("antigravity-cli").exists());
+        assert!(!turn_gemini.join("config/mcp_config.json").exists());
+        assert!(!turn_gemini.join("config/skills").exists());
+        assert!(!turn_gemini.join("config/plugins").exists());
+        let hooks: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(turn_gemini.join("config/hooks.json")).unwrap())
+                .unwrap();
+        assert!(hooks.get("steery").is_some());
+        assert!(hooks.get("personal").is_none());
+
+        // Bare turns mount no hooks.json at all.
+        prepare_isolated_gemini_dir(&turn_gemini, &home, Some(&staged), true).unwrap();
+        assert!(!turn_gemini.join("config/hooks.json").exists());
+
+        // Scoped STEERY_ISOLATED_MCP_CONFIG converts cleanly to ACP HTTP server format.
+        let iso = root.join("isolated-mcp.json");
+        std::fs::write(
+            &iso,
+            r#"{"mcpServers":{"steery":{"url":"http://127.0.0.1:8888/mcp?workspace=w1","headers":{"Steery-Harness":"antigravity"}}}}"#,
+        )
+        .unwrap();
+        let acp_mcp = crate::turn::isolated_acp_mcp_server_from(&iso).expect("ACP MCP entry");
+        assert_eq!(acp_mcp["name"], "steery");
+        assert_eq!(acp_mcp["type"], "http");
+        assert_eq!(acp_mcp["url"], "http://127.0.0.1:8888/mcp?workspace=w1");
+        assert_eq!(
+            acp_mcp["headers"],
+            serde_json::json!([{"name": "Steery-Harness", "value": "antigravity"}])
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

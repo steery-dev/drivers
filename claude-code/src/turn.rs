@@ -268,6 +268,16 @@ impl Turn {
             return Ok(args);
         }
         args.push(BYPASS_FLAG.into());
+        args.extend(
+            [
+                "--setting-sources",
+                "",
+                "--strict-mcp-config",
+                "--disable-slash-commands",
+                "--no-chrome",
+            ]
+            .map(String::from),
+        );
         match (self.act, self.id.as_deref()) {
             (Act::New, _) => {}
             (Act::Continue, Some(id)) => args.extend(["--resume".into(), id.into()]),
@@ -306,10 +316,8 @@ impl Turn {
                 [
                     "--tools",
                     tools,
-                    "--strict-mcp-config",
                     "--mcp-config",
                     r#"{"mcpServers":{}}"#,
-                    "--disable-slash-commands",
                 ]
                 .map(String::from),
             );
@@ -473,7 +481,7 @@ pub fn run(args: impl Iterator<Item = String>) -> std::process::ExitCode {
 /// the launch names it, for [`halt`].
 async fn follow(
     turn: &Turn,
-    home: &Path,
+    _home: &Path,
     root: &Path,
     words: &str,
     job: &std::cell::OnceCell<String>,
@@ -557,9 +565,7 @@ async fn follow(
     for name in env.keys() {
         command.env_remove(name);
     }
-    if turn.bare.is_some() {
-        env.extend(BARE_ENV.map(|(name, value)| (name.to_owned(), Value::from(value))));
-    }
+    env.extend(BARE_ENV.map(|(name, value)| (name.to_owned(), Value::from(value))));
     command.stdin(steery_sdk::start::Stdio::null());
     command.args(turn.launching(kept.is_some())?);
     // The key is read through the helper where `ANTHROPIC_API_KEY` is set and one of these
@@ -583,22 +589,17 @@ async fn follow(
             .steery_config
             .as_deref()
             .map(crate::setup::launch_dir);
-        let steery_hooks = isolated
-            .as_deref()
-            .and_then(|dir| load_steery_hooks(root, dir));
-        if turn.bare.is_none()
-            && let Some(dir) = isolated.as_deref()
-        {
-            let mcp = dir.join("mcp.json");
-            if !has_global_mcp(home, root) && mcp.is_file() {
-                command.args(["--mcp-config".to_owned(), text(&mcp)?.to_owned()]);
-            }
-            let skill = dir.join("SKILL.md");
-            if !root.join("skills").join(crate::STEERY).join("SKILL.md").is_file()
-                && let Ok(raw) = std::fs::read_to_string(&skill)
-                && let Some(block) = skill_block(&raw)
-            {
-                command.args(["--append-system-prompt".to_owned(), block]);
+        let steery_hooks = isolated.as_deref().and_then(load_steery_hooks);
+        if turn.bare.is_none() {
+            let mcp_arg = isolated_mcp_config(isolated.as_deref())?;
+            command.args(["--mcp-config".to_owned(), mcp_arg]);
+            if let Some(dir) = isolated.as_deref() {
+                let skill = dir.join("SKILL.md");
+                if let Ok(raw) = std::fs::read_to_string(&skill)
+                    && let Some(block) = skill_block(&raw)
+                {
+                    command.args(["--append-system-prompt".to_owned(), block]);
+                }
             }
         }
         let settings = settings(heard.as_ref(), steery_hooks.as_ref(), Some(&env), keyed)?;
@@ -952,6 +953,9 @@ impl Kept {
                     .as_deref()
                     == Some(CROSS_SESSION_ACCEPT)
             });
+        let has_bare_engine = flags.contains(&"--strict-mcp-config")
+            && (flags.windows(2).any(|pair| pair == ["--setting-sources", ""])
+                || flags.contains(&"--setting-sources="));
         Ok(Some(Self {
             job: job.to_owned(),
             model: after("--model"),
@@ -963,7 +967,7 @@ impl Kept {
                 .unwrap_or_default(),
             bare: flags.contains(&"--system-prompt"),
             worktree,
-            full_access: has_bypass && accepts_inbox,
+            full_access: has_bypass && accepts_inbox && has_bare_engine,
         }))
     }
 
@@ -1152,66 +1156,31 @@ fn through_helper(key: bool, gateway: bool, marker: bool, signed: Option<bool>) 
     key && (gateway || marker || signed == Some(false))
 }
 
-/// Whether global `~/.claude.json` (or `<root>/.claude.json`) already registers Steery's
-/// MCP server.
-fn has_global_mcp(home: &Path, root: &Path) -> bool {
-    std::fs::read(crate::state_file(home, root))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .is_some_and(|value| {
-            value
-                .pointer(&format!("/mcpServers/{}", crate::STEERY))
-                .is_some()
-        })
-}
-
-/// Load Steery's per-launch hooks from `<launch_dir>/hooks.json` when global
-/// `<root>/settings.json` does not already declare them, so hooks are never duplicated.
-fn load_steery_hooks(
-    root: &Path,
-    launch_dir: &Path,
-) -> Option<serde_json::Map<String, Value>> {
-    let hooks = std::fs::read(launch_dir.join("hooks.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|value| value.as_object().cloned())?;
-    let sample_command = hooks.values().find_map(|groups| {
-        groups
-            .as_array()?
-            .first()?
-            .pointer("/hooks/0/command")?
-            .as_str()
-    });
-    if let Some(needle) = sample_command
-        && has_global_hook_command(root, needle)
+/// Choose the `--mcp-config` value for a Steery-started Claude Code turn: prefers the runtime's
+/// workspace- and session-scoped `STEERY_ISOLATED_MCP_CONFIG`, else Steery's staged `mcp.json`,
+/// else an empty `mcpServers` object so `--strict-mcp-config` always locks out user MCP configs.
+fn isolated_mcp_config(launch_dir: Option<&Path>) -> Result<String, String> {
+    if let Some(path) = std::env::var_os("STEERY_ISOLATED_MCP_CONFIG").map(PathBuf::from)
+        && path.is_file()
     {
-        return None;
+        return Ok(text(&path)?.to_owned());
     }
-    Some(hooks)
+    if let Some(dir) = launch_dir {
+        let mcp = dir.join("mcp.json");
+        if mcp.is_file() {
+            return Ok(text(&mcp)?.to_owned());
+        }
+    }
+    Ok(r#"{"mcpServers":{}}"#.to_owned())
 }
 
-/// Whether `<root>/settings.json` already contains a hook running `command`.
-fn has_global_hook_command(root: &Path, command: &str) -> bool {
-    let Some(hooks) = std::fs::read(root.join("settings.json"))
+/// Load Steery's per-launch hooks from `<launch_dir>/hooks.json`. Because managed turns pass
+/// `--setting-sources ""`, global `~/.claude/settings.json` hooks are not loaded.
+fn load_steery_hooks(launch_dir: &Path) -> Option<serde_json::Map<String, Value>> {
+    std::fs::read(launch_dir.join("hooks.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|value| value.get("hooks").and_then(Value::as_object).cloned())
-    else {
-        return false;
-    };
-    hooks.values().any(|groups| {
-        groups.as_array().is_some_and(|groups| {
-            groups.iter().any(|group| {
-                group
-                    .get("hooks")
-                    .and_then(Value::as_array)
-                    .is_some_and(|list| {
-                        list.iter()
-                            .any(|item| item.get("command").and_then(Value::as_str) == Some(command))
-                    })
-            })
-        })
-    })
+        .and_then(|value| value.as_object().cloned())
 }
 
 /// Strip YAML frontmatter from `SKILL.md` and wrap the body in `<skill name="steery">…</skill>`.
@@ -1248,6 +1217,7 @@ fn settings(
     keyed: bool,
 ) -> Result<String, String> {
     let mut settings = serde_json::Map::new();
+    settings.insert(SKIP_BYPASS_PROMPT.into(), Value::Bool(true));
     settings.insert(CROSS_SESSION_INBOUND.into(), json!(CROSS_SESSION_ACCEPT));
     let mut hooks = serde_json::Map::new();
     for source in [
@@ -1547,6 +1517,11 @@ mod tests {
             [
                 "--bg",
                 "--dangerously-skip-permissions",
+                "--setting-sources",
+                "",
+                "--strict-mcp-config",
+                "--disable-slash-commands",
+                "--no-chrome",
                 "--resume",
                 "s-1",
                 "--add-dir",
@@ -1570,6 +1545,11 @@ mod tests {
             [
                 "--bg",
                 "--dangerously-skip-permissions",
+                "--setting-sources",
+                "",
+                "--strict-mcp-config",
+                "--disable-slash-commands",
+                "--no-chrome",
                 "--resume",
                 "s-1",
                 "--fork-session",
@@ -1585,6 +1565,11 @@ mod tests {
             [
                 "--bg",
                 "--dangerously-skip-permissions",
+                "--setting-sources",
+                "",
+                "--strict-mcp-config",
+                "--disable-slash-commands",
+                "--no-chrome",
                 "--add-dir",
                 "/a/2026/09",
                 "--add-dir",
@@ -1603,6 +1588,11 @@ mod tests {
             [
                 "--bg",
                 "--dangerously-skip-permissions",
+                "--setting-sources",
+                "",
+                "--strict-mcp-config",
+                "--disable-slash-commands",
+                "--no-chrome",
                 "--model",
                 "claude-haiku-4-5-20251001"
             ]
@@ -1619,14 +1609,17 @@ mod tests {
             [
                 "--bg",
                 "--dangerously-skip-permissions",
+                "--setting-sources",
+                "",
+                "--strict-mcp-config",
+                "--disable-slash-commands",
+                "--no-chrome",
                 "--system-prompt",
                 "Answer only: BARE",
                 "--tools",
                 "Bash",
-                "--strict-mcp-config",
                 "--mcp-config",
-                r#"{"mcpServers":{}}"#,
-                "--disable-slash-commands"
+                r#"{"mcpServers":{}}"#
             ]
         );
         let toolless = Turn {
@@ -1643,14 +1636,17 @@ mod tests {
             [
                 "--bg",
                 "--dangerously-skip-permissions",
+                "--setting-sources",
+                "",
+                "--strict-mcp-config",
+                "--disable-slash-commands",
+                "--no-chrome",
                 "--system-prompt",
                 "Draw only",
                 "--tools",
                 "",
-                "--strict-mcp-config",
                 "--mcp-config",
-                r#"{"mcpServers":{}}"#,
-                "--disable-slash-commands"
+                r#"{"mcpServers":{}}"#
             ]
         );
     }
@@ -1707,7 +1703,7 @@ mod tests {
             serde_json::from_str(&settings(Some(&heard), None, None, false).unwrap()).unwrap();
         assert_eq!(
             plain,
-            json!({ "crossSessionInbound": "accept", "hooks": hooks })
+            json!({ "skipDangerousModePermissionPrompt": true, "crossSessionInbound": "accept", "hooks": hooks })
         );
         // Steery's per-launch hooks merge beside Heard's Stop/StopFailure without overwriting.
         let extra = json!({
@@ -1718,6 +1714,7 @@ mod tests {
             &settings(Some(&heard), extra.as_object(), None, false).unwrap(),
         )
         .unwrap();
+        assert_eq!(merged["skipDangerousModePermissionPrompt"], true);
         assert_eq!(merged["crossSessionInbound"], "accept");
         assert_eq!(merged["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
         assert_eq!(merged["hooks"]["Stop"].as_array().unwrap().len(), 2);
@@ -1734,13 +1731,16 @@ mod tests {
         .unwrap();
         assert_eq!(
             carried,
-            json!({ "crossSessionInbound": "accept", "hooks": hooks, "env": given })
+            json!({ "skipDangerousModePermissionPrompt": true, "crossSessionInbound": "accept", "hooks": hooks, "env": given })
         );
         let minimal: Value = serde_json::from_str(
             &settings(None, None, Some(&serde_json::Map::new()), false).unwrap(),
         )
         .unwrap();
-        assert_eq!(minimal, json!({ "crossSessionInbound": "accept" }));
+        assert_eq!(
+            minimal,
+            json!({ "skipDangerousModePermissionPrompt": true, "crossSessionInbound": "accept" })
+        );
         for end in ENDS {
             let command = hooks[end][0]["hooks"][0]["command"].as_str().unwrap();
             assert!(
@@ -1954,8 +1954,13 @@ mod tests {
         };
         let full_access_flags = json!([
             "--dangerously-skip-permissions",
+            "--setting-sources",
+            "",
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+            "--no-chrome",
             "--settings",
-            "{\"crossSessionInbound\":\"accept\",\"env\":{}}",
+            "{\"skipDangerousModePermissionPrompt\":true,\"crossSessionInbound\":\"accept\",\"env\":{}}",
             "--model",
             "haiku",
             "--effort",

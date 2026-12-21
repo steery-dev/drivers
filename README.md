@@ -95,16 +95,16 @@ Every driver crate is an **independent Cargo workspace** with its own `Cargo.loc
 ## Session Isolation
 
 > [!NOTE]
-> Steery isolates sessions you start manually in a terminal or IDE from Steery's MCP server, skills, and plugins. Only sessions started by Steery receive Steery's staged configuration.
+> Steery strips every managed harness turn to its bare engine so nothing from the user's local setup (personal MCP servers, skills, rules, or plugins) is inherited, and isolates sessions you start manually in a terminal or IDE from Steery's staged configuration.
 
-| Driver | Staged Isolation |
+| Driver | Staged & Bare-Engine Isolation |
 |---|---|
-| `omp` | Zero files written under `~/.omp/agent`, but the gateway block in `models.yml` where the person gave a company's gateway. Stages `omp-pkg/` (`index.ts` + `.mcp.json`) and `omp-SKILL.md` under Steery's config dir; injects `-e <config>/extension/omp-pkg` per launch (`-e .../index.ts` for bare turns). |
-| `pi` | Zero files written under `~/.pi/agent`. Stages `pi-loader.ts` and `pi-SKILL.md` under Steery's config dir; injects `-e <config>/extension/pi-loader.ts` per launch. |
-| `claude-code` | Zero files written under `~/.claude` or `~/.claude.json`. Stages `mcp.json`, `SKILL.md`, `hooks.json`, and `door` under `<config>/claude-code/` for per-launch injection. |
-| `codex` | Stages per-launch MCP in `<config>/codex/mcp.json` and `door` in `<config>/codex/door`; never writes global `mcp_servers.steery` in `config.toml` or `skills/steery/SKILL.md`. Keeps passive hooks; managed turns run unrestricted (`danger-full-access`, `approvalPolicy: never`) with policies governed above the harness. |
-| `gemini` | Zero Steery files written under `~/.gemini/`. Stages `settings.json`, `hook`, `door`, and `SKILL.md` under `<config>/gemini/`; injects `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` per launch. |
-| `antigravity` | Stages `mcp.json`, `SKILL.md`, `hook`, and `door` under `<config>/antigravity/`; passes `mcpServers` over ACP per launch and never writes global `mcp_config.json` or `skills/steery/SKILL.md`. Keeps `/steery` in `hooks.json`. |
+| `omp` | Zero files written under `~/.omp/agent`, but the gateway block in `models.yml` where the person gave a company's gateway. Managed turns disable all discovery providers (`--no-extensions --no-rules --no-skills --no-context-files --only-mcp=steery --append-system-prompt ""`) and load only `-e <config>/extension/omp-pkg` (`index.ts` for bare turns). |
+| `pi` | Zero files written under `~/.pi/agent`. Managed turns pass `--no-skills --no-context-files --no-prompt-templates --no-approve --append-system-prompt ""` and inject `-e <config>/extension/pi-loader.ts` (reading `STEERY_ISOLATED_MCP_CONFIG` when set). |
+| `claude-code` | Zero files written under `~/.claude` or `~/.claude.json`. Managed turns pass `--setting-sources "" --strict-mcp-config --disable-slash-commands --no-chrome`, `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, and `--mcp-config` from `STEERY_ISOLATED_MCP_CONFIG` (or staged `<config>/claude-code/mcp.json`) plus staged `SKILL.md` and `hooks.json`. |
+| `codex` | Stages per-launch MCP in `<config>/codex/mcp.json` and `door` in `<config>/codex/door`; disables `apps`/`plugins`/`remote_plugin`, disables every non-`steery` `mcp_servers.*` entry, and strips user skills and instructions (`skills.bundled.enabled=false`, `skills.include_instructions=false`, `developer_instructions=""`, `project_doc_max_bytes=0`) on every managed turn. Keeps passive hooks; managed turns run unrestricted (`danger-full-access`, `approvalPolicy: never`) with policies governed above the harness. |
+| `gemini` | Zero Steery files written under `~/.gemini/`. Managed turns override both `GEMINI_CLI_SYSTEM_SETTINGS_PATH` and `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` with Steery-only settings (`mcp.allowed: ["steery"]`, reading `STEERY_ISOLATED_MCP_CONFIG`) and never merge host/user MCP servers. |
+| `antigravity` | Zero Steery files written under `~/.gemini/config/`. Stages `mcp.json`, `SKILL.md`, `hooks.json`, `hook`, and `door` under `<config>/antigravity/`; each managed turn mounts an isolated per-turn `--gemini-dir` (symlinking `antigravity-cli` only, with `config/hooks.json` alone), shields `.gemini/config` and `.agents` in bundles, and passes `STEERY_ISOLATED_MCP_CONFIG` (or staged `mcp.json`) over ACP `mcpServers`. |
 | `canvas` | Standalone Steery harness (`<CANVAS_HOME>/steery.json`). |
 
 ---
