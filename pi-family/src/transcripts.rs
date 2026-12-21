@@ -111,9 +111,7 @@ impl Store {
     }
 
     pub fn with_workspaces(mut self, config: &Path) -> Self {
-        if self.harness == Harness::Omp {
-            self.workspaces = Some(config.join("session-state"));
-        }
+        self.workspaces = Some(config.join("session-state"));
         self
     }
 

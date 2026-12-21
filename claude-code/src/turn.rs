@@ -586,19 +586,29 @@ async fn follow(
         let steery_hooks = isolated
             .as_deref()
             .and_then(|dir| load_steery_hooks(root, dir));
-        if turn.bare.is_none()
-            && let Some(dir) = isolated.as_deref()
-        {
-            let mcp = dir.join("mcp.json");
-            if !has_global_mcp(home, root) && mcp.is_file() {
-                command.args(["--mcp-config".to_owned(), text(&mcp)?.to_owned()]);
-            }
-            let skill = dir.join("SKILL.md");
-            if !root.join("skills").join(crate::STEERY).join("SKILL.md").is_file()
-                && let Ok(raw) = std::fs::read_to_string(&skill)
-                && let Some(block) = skill_block(&raw)
-            {
-                command.args(["--append-system-prompt".to_owned(), block]);
+        if turn.bare.is_none() {
+            let isolated_mcp = std::env::var_os("STEERY_ISOLATED_MCP_CONFIG")
+                .map(PathBuf::from)
+                .filter(|path| path.is_file());
+            let disable_host_mcps = std::env::var_os("STEERY_DISABLE_HOST_MCPS")
+                .is_some_and(|val| !val.is_empty());
+            let fallback_mcp = isolated
+                .as_deref()
+                .map(|dir| dir.join("mcp.json"))
+                .filter(|mcp| !has_global_mcp(home, root) && mcp.is_file());
+            command.args(mcp_config_args(
+                isolated_mcp.as_deref(),
+                disable_host_mcps,
+                fallback_mcp.as_deref(),
+            )?);
+            if let Some(dir) = isolated.as_deref() {
+                let skill = dir.join("SKILL.md");
+                if !root.join("skills").join(crate::STEERY).join("SKILL.md").is_file()
+                    && let Ok(raw) = std::fs::read_to_string(&skill)
+                    && let Some(block) = skill_block(&raw)
+                {
+                    command.args(["--append-system-prompt".to_owned(), block]);
+                }
             }
         }
         let settings = settings(heard.as_ref(), steery_hooks.as_ref(), Some(&env), keyed)?;
@@ -1152,6 +1162,27 @@ fn through_helper(key: bool, gateway: bool, marker: bool, signed: Option<bool>) 
     key && (gateway || marker || signed == Some(false))
 }
 
+/// Build `--mcp-config` (and `--strict-mcp-config` when host personal MCPs are disabled) from
+/// Steery's per-turn `STEERY_ISOLATED_MCP_CONFIG`, falling back to the staged setup file.
+fn mcp_config_args(
+    isolated_mcp: Option<&Path>,
+    disable_host_mcps: bool,
+    fallback_mcp: Option<&Path>,
+) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    if let Some(mcp) = isolated_mcp {
+        if disable_host_mcps {
+            args.push("--strict-mcp-config".to_owned());
+        }
+        args.push("--mcp-config".to_owned());
+        args.push(text(mcp)?.to_owned());
+    } else if let Some(mcp) = fallback_mcp {
+        args.push("--mcp-config".to_owned());
+        args.push(text(mcp)?.to_owned());
+    }
+    Ok(args)
+}
+
 /// Whether global `~/.claude.json` (or `<root>/.claude.json`) already registers Steery's
 /// MCP server.
 fn has_global_mcp(home: &Path, root: &Path) -> bool {
@@ -1653,6 +1684,25 @@ mod tests {
                 "--disable-slash-commands"
             ]
         );
+    }
+
+    #[test]
+    fn mcp_config_args_enforces_strict_mode_when_host_mcps_disabled() {
+        let isolated = Path::new("/tmp/turn/mcp.json");
+        let fallback = Path::new("/tmp/config/mcp.json");
+        assert_eq!(
+            mcp_config_args(Some(isolated), true, Some(fallback)).unwrap(),
+            ["--strict-mcp-config", "--mcp-config", "/tmp/turn/mcp.json"]
+        );
+        assert_eq!(
+            mcp_config_args(Some(isolated), false, Some(fallback)).unwrap(),
+            ["--mcp-config", "/tmp/turn/mcp.json"]
+        );
+        assert_eq!(
+            mcp_config_args(None, true, Some(fallback)).unwrap(),
+            ["--mcp-config", "/tmp/config/mcp.json"]
+        );
+        assert!(mcp_config_args(None, false, None).unwrap().is_empty());
     }
 
     #[test]

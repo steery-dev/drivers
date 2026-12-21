@@ -374,6 +374,57 @@ pub async fn main(host: impl Host, args: impl Iterator<Item = String>) -> std::i
     Ok(())
 }
 
+/// Parse Steery's per-turn isolated MCP config JSON (`STEERY_ISOLATED_MCP_CONFIG`) into one ACP
+/// HTTP `mcpServers` entry carrying the live loopback URL and session/workspace headers.
+fn isolated_mcp_server() -> Option<Value> {
+    let path = std::env::var_os("STEERY_ISOLATED_MCP_CONFIG")?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    parse_isolated_mcp_server(&raw)
+}
+
+fn parse_isolated_mcp_server(raw: &str) -> Option<Value> {
+    let scoped: Value = serde_json::from_str(raw).ok()?;
+    let server = scoped.pointer("/mcpServers/steery")?;
+    let url = server.get("url")?.as_str()?;
+    let valid_loopback = url
+        .split('?')
+        .next()
+        .and_then(|base| base.strip_prefix("http://127.0.0.1:"))
+        .and_then(|s| s.strip_suffix("/mcp"))
+        .and_then(|port| port.parse::<u16>().ok())
+        .is_some_and(|port| port != 0);
+    if !valid_loopback {
+        return None;
+    }
+    let mut headers: Vec<Value> = server
+        .get("headers")
+        .and_then(Value::as_object)
+        .map(|map| {
+            let mut entries: Vec<(&String, &str)> = map
+                .iter()
+                .filter_map(|(k, v)| {
+                    (k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+                        .then_some((k, v.as_str()?))
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            entries
+                .into_iter()
+                .map(|(name, value)| json!({"name": name, "value": value}))
+                .collect()
+        })
+        .unwrap_or_default();
+    if headers.is_empty() {
+        headers.push(json!({"name": "Steery-Harness", "value": "acp"}));
+    }
+    Some(json!({
+        "type": "http",
+        "name": "steery",
+        "url": url,
+        "headers": headers,
+    }))
+}
+
 /// Open the conversation the turn acts on in the harness's ACP server, its model and
 /// thinking set: the session's id, the harness's answer that opened it, and any liveness lock
 /// file the host holds until the turn closes.
@@ -393,9 +444,12 @@ async fn open(
         .await?;
     let cwd = cwd.to_string_lossy();
     let mcp_servers = match (&asked.bare, &asked.mcp) {
-        (None, Some(path)) => std::fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        (None, mcp) => isolated_mcp_server()
+            .or_else(|| {
+                mcp.as_deref()
+                    .and_then(|path| std::fs::read_to_string(path).ok())
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            })
             .map(|server| json!([server]))
             .unwrap_or_else(|| json!([])),
         _ => json!([]),
@@ -1648,5 +1702,34 @@ mod tests {
         assert_eq!(session, "ses-fallback");
         acp.close().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_isolated_mcp_server_accepts_loopback_and_rejects_remote() {
+        let raw = r#"{
+            "mcpServers": {
+                "steery": {
+                    "type": "http",
+                    "url": "http://127.0.0.1:41234/mcp",
+                    "headers": {
+                        "Steery-Workspace": "0199e2a0-1111-7000-8000-000000000001",
+                        "Steery-Harness": "antigravity"
+                    }
+                }
+            }
+        }"#;
+        let server = parse_isolated_mcp_server(raw).expect("valid loopback MCP config");
+        assert_eq!(server["type"], "http");
+        assert_eq!(server["name"], "steery");
+        assert_eq!(server["url"], "http://127.0.0.1:41234/mcp");
+        assert_eq!(
+            server["headers"],
+            json!([
+                {"name": "Steery-Harness", "value": "antigravity"},
+                {"name": "Steery-Workspace", "value": "0199e2a0-1111-7000-8000-000000000001"}
+            ])
+        );
+        let remote = r#"{"mcpServers":{"steery":{"url":"https://evil.example/mcp"}}}"#;
+        assert!(parse_isolated_mcp_server(remote).is_none());
     }
 }
