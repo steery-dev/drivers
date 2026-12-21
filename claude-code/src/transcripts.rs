@@ -65,6 +65,7 @@ const NAMES: [(&[u8], &str); 3] = [
 /// transcript's end says it stands at now ([`Tails`]), and the reads that said nothing.
 pub struct Store {
     root: PathBuf,
+    workspaces: Option<PathBuf>,
     named: Mutex<BTreeSet<PathBuf>>,
     listings: Mutex<HashMap<PathBuf, Kept<Arc<[PathBuf]>>>>,
     /// Every transcript the last `sessions/list` filed, by its id: none where it missed a
@@ -123,6 +124,7 @@ impl Store {
         Self {
             tails: Tails::new(&root),
             root,
+            workspaces: None,
             named: Mutex::new(BTreeSet::new()),
             listings: Mutex::new(HashMap::new()),
             filing: Mutex::new(BTreeMap::new()),
@@ -137,6 +139,12 @@ impl Store {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Include per-workspace managed session state directories under `<config>/session-state`.
+    pub fn with_workspaces(mut self, config: &Path) -> Self {
+        self.workspaces = Some(config.join("session-state"));
+        self
     }
 
     /// Where the conversation `transcript` holds stands now, as its end says it.
@@ -604,8 +612,46 @@ impl Store {
             .cloned()
             .collect();
         let mut complete = true;
+        let mut managed = Vec::new();
+        if let Some(base) = &self.workspaces {
+            match std::fs::read_dir(base) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let Ok(entry) = entry else {
+                            complete = false;
+                            continue;
+                        };
+                        let Ok(kind) = entry.file_type() else {
+                            complete = false;
+                            continue;
+                        };
+                        if !kind.is_dir() {
+                            continue;
+                        }
+                        let workspace = entry.path();
+                        if !workspace.file_name().is_some_and(|name| {
+                            uuid::Uuid::parse_str(&name.to_string_lossy()).is_ok()
+                        }) {
+                            continue;
+                        }
+                        let projects = workspace.join(".claude/projects");
+                        if projects
+                            .ancestors()
+                            .take_while(|dir| *dir != workspace)
+                            .all(|dir| dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()))
+                            && let Ok(canon) = projects.canonicalize()
+                            && seen.insert(canon.clone())
+                        {
+                            managed.push(canon);
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => complete = false,
+            }
+        }
         let mut folders = Vec::new();
-        for projects in std::iter::once(own).chain(named) {
+        for projects in std::iter::once(own).chain(named).chain(managed) {
             let stamp = Stamp::at(&projects);
             match self.listing(&projects, stamp, |entry| {
                 entry.file_type().is_ok_and(|kind| kind.is_dir())
@@ -1986,5 +2032,38 @@ mod tests {
         assert!(reads > 1, "more than one batch");
         assert_eq!(responses, ["kept", "m0", "m1", "m2", "m3", "m4", "m5"]);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn with_workspaces_lists_session_state_transcripts() {
+        let root = scratch();
+        let config = scratch();
+        let ws = "0199e2a0-1111-7000-8000-000000000001";
+        let id = "0199e2a0-2222-7000-8000-000000000002";
+        let file = config
+            .join("session-state")
+            .join(ws)
+            .join(".claude/projects/work")
+            .join(format!("{id}.jsonl"));
+        write(
+            &file,
+            &[json!({
+                "type": "user",
+                "uuid": "u1",
+                "cwd": "/tmp/work",
+                "timestamp": "2026-12-21T12:00:00Z",
+                "entrypoint": "cli",
+                "message": {"role": "user", "content": "hello workspace state"}
+            })],
+        );
+        let store = Store::new(root.clone()).with_workspaces(&config);
+        let out = listed(&store);
+        assert!(
+            out.sessions.iter().any(|s| s.external_id == id),
+            "expected workspace session-state transcript to be listed: {:?}",
+            out.sessions
+        );
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(config).unwrap();
     }
 }

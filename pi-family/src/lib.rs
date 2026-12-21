@@ -75,6 +75,8 @@ pub async fn serve(harness: Harness) -> std::io::Result<()> {
                 }
             }),
             Harness::Pi => serde_json::json!({
+                "workspace_state": true,
+                "history_dirs": ["pi/agent/sessions"],
                 "description": "Isolated pi coding agent account & auth overlay via PI_CODING_AGENT_DIR.",
                 "recommended_tier": "member",
                 "recommended_lease_mode": "exclusive",
