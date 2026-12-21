@@ -907,12 +907,35 @@ function hasProviderCompaction(message: object): boolean {
   return false;
 }
 
+const PINNED_START = "<!-- steery-pinned:start -->";
+const PINNED_END = "<!-- steery-pinned:end -->";
+
+/**
+ * Strip prior Steery pinned blocks from an earlier compaction summary so chaining a fresh
+ * Steery summary (`previous + own.summary`) never duplicates stale pinned sections.
+ */
+function stripPinned(summary: string): string {
+  let out = summary;
+  for (;;) {
+    const start = out.indexOf(PINNED_START);
+    if (start === -1) break;
+    const end = out.indexOf(PINNED_END, start + PINNED_START.length);
+    if (end === -1) break;
+    const before = out.slice(0, start).trimEnd();
+    const after = out.slice(end + PINNED_END.length).trimStart();
+    out = before && after ? `${before}\n\n${after}` : before || after;
+  }
+  return out.trim();
+}
+
 /**
  * The messages a call hands `model`, opened with [`OPENING`] and its answer where they start
  * with a plain compaction's summary; else nothing, and the call goes as it was. A summary
- * carrying a provider's own compaction payload or block stays first unchanged.
+ * carrying a provider's own compaction payload or block stays first unchanged. When a
+ * mid-turn harness compaction ran, `pinned` is appended deterministically to the plain
+ * summary so constraints survive until the next prompt without busting prefix caching.
  */
-function opened(messages: unknown, model: Model | undefined): unknown[] | undefined {
+function opened(messages: unknown, model: Model | undefined, pinned?: string): unknown[] | undefined {
   if (!Array.isArray(messages) || !model?.api) return undefined;
   const first: unknown = messages[0];
   if (!first || typeof first !== "object" || !("role" in first) || first.role !== "compactionSummary") return undefined;
@@ -920,6 +943,15 @@ function opened(messages: unknown, model: Model | undefined): unknown[] | undefi
   const timestamp = "timestamp" in first && typeof first.timestamp === "number" ? first.timestamp : Date.now();
   const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
   const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost };
+  const note = pinned ? enveloped(pinned) : undefined;
+  const summaryFirst =
+    note &&
+    "summary" in first &&
+    typeof first.summary === "string" &&
+    !first.summary.includes(PINNED_START) &&
+    !first.summary.includes(note)
+      ? { ...first, summary: `${first.summary}\n\n${note}` }
+      : first;
   return [
     { role: "user", content: [{ type: "text", text: OPENING }], timestamp },
     {
@@ -932,7 +964,8 @@ function opened(messages: unknown, model: Model | undefined): unknown[] | undefi
       stopReason: "stop",
       timestamp,
     },
-    ...messages,
+    summaryFirst,
+    ...messages.slice(1),
   ];
 }
 
@@ -2257,6 +2290,10 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
    * (v18.10.4), and the entry already stands before the compaction to come.
    */
   let causeWritten: string | undefined;
+  /** Latest keep-brief returned by the runtime at `PreCompact`, kept for mid-turn compactions. */
+  let pinnedBrief: string | undefined;
+  /** Pinned brief attached to the current plain `compactionSummary` after a mid-turn compaction. */
+  let compactedPinned: string | undefined;
 
   /**
    * The harness wrote these words into the conversation as the person's message: the say
@@ -4414,6 +4451,8 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       turnSays = new Set();
       settled.splice(0, settled.length);
       continued = undefined;
+      pinnedBrief = undefined;
+      compactedPinned = undefined;
       // The conversation moved to is told what its own answers say.
       untold = false;
       const { promise, resolve } = Promise.withResolvers<void>();
@@ -4685,6 +4724,16 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       autoCompaction = undefined;
       noteState();
     });
+    // omp asks extensions for extra compaction context right before summarizing. Ask the
+    // runtime for its structured keep-brief (`PreCompact`) within the short call bound; a
+    // missing door or timeout fails open.
+    pi.on("session.compacting", async (_event, ctx) => {
+      live = ctx;
+      const line = sayOf(await awaited(moment("PreCompact", document(ctx)), CALL_MS));
+      if (!line) return undefined;
+      pinnedBrief = line;
+      return { context: [enveloped(line)] };
+    });
   }
   // pi compacts after a run as well as when its person asks, and takes no words until it is
   // done ([`compacting`]). Steery's own compaction is answered here with its summary and
@@ -4716,7 +4765,8 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     const preparation = event.preparation && typeof event.preparation === "object" ? event.preparation : {};
     const said = "previousSummary" in preparation ? preparation.previousSummary : undefined;
     const latest = entriesOf(event.branchEntries).findLast((entry) => entry.type === "compaction")?.summary;
-    const previous = typeof said === "string" ? said : typeof latest === "string" ? latest : "";
+    const rawPrevious = typeof said === "string" ? said : typeof latest === "string" ? latest : "";
+    const previous = own.summary.includes(PINNED_START) ? stripPinned(rawPrevious) : rawPrevious;
     const tokensBefore = "tokensBefore" in preparation ? preparation.tokensBefore : undefined;
     return {
       compaction: {
@@ -4733,9 +4783,12 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     askedCompaction = false;
     const details = entriesOf([event.compactionEntry])[0]?.details;
     const own = ownCompaction;
-    if (own && details && typeof details === "object" && "steery" in details && details.steery === own.id) {
+    const ownMatched =
+      !!own && details && typeof details === "object" && "steery" in details && details.steery === own.id;
+    if (ownMatched && own) {
       own.seen = true;
     }
+    compactedPinned = !ownMatched && turning && pinnedBrief ? pinnedBrief : undefined;
     if (HARNESS === "pi") piCompacted(ctx, event.reason);
     noteState();
     // A compacted context lost what Steery said at its start: the runtime owes it again.
@@ -4744,7 +4797,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
   // Every call of a compacted context, whoever compacted it, opens before its summary
   // ([`opened`]), and no call spends a cache breakpoint on its tools ([`unanchored`]).
   pi.on("context", (event, ctx) => {
-    const messages = opened(event.messages, ctx.model);
+    const messages = opened(event.messages, ctx.model, compactedPinned);
     return messages && { messages };
   });
   pi.on("before_provider_request", (event) => unanchored(event.payload));

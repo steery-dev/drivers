@@ -34,7 +34,13 @@ fn moment(store: &Store, event: &str, document: &Value, picked: u32) -> Option<M
     let harness = store.harness();
     if !matches!(
         event,
-        "SessionStart" | "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "Stop" | "SessionEnd"
+        "SessionStart"
+            | "UserPromptSubmit"
+            | "PreCompact"
+            | "PreToolUse"
+            | "PostToolUse"
+            | "Stop"
+            | "SessionEnd"
     ) {
         return None;
     }
@@ -168,6 +174,22 @@ mod tests {
         assert_eq!(left(json!(0.4)), Some(0.4));
         assert_eq!(left(json!(1.5)), None, "not a fraction");
         assert_eq!(left(json!("most")), None);
+        let pre_compact = read_one(
+            Harness::Omp,
+            "PreCompact",
+            json!({"session_id": "s1", "cwd": "/tmp"}),
+        );
+        assert!(
+            pre_compact.is_some(),
+            "PreCompact must be accepted as a valid moment"
+        );
+        let table = Harness::Omp.info(steery_sdk::WORDS).hooks;
+        let entry = table
+            .iter()
+            .find(|h| h.event == "PreCompact")
+            .expect("PreCompact hook declared");
+        assert_eq!(entry.kind, steery_sdk::wire::harness::HookKind::Compacting);
+        assert_eq!(entry.says, vec![steery_sdk::wire::harness::Says::Context]);
     }
 
     /// The transcript a moment names is a harness's word: only an absolute `.jsonl` filed

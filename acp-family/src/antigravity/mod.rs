@@ -172,23 +172,13 @@ impl Driver {
         })
     }
 
-    /// What a turn on `model`, Antigravity's id, spends: the vendor its id names, that id as
-    /// the vendor's, and the one bucket of the last `capacity` that the model spends.
+    /// What a turn on `model`, Antigravity's id, spends: the bucket of the last `capacity`
+    /// that the model spends, and that bucket's owning vendor (falling back to the model's
+    /// vendor when unprobed) so Antigravity's shared Google buckets never pollute unrelated
+    /// vendor allowances on the same machine.
     fn spent(&self, model: Option<String>) -> steery_driver_common::outcome::Spent {
-        let Some(vendor) = model.as_deref().and_then(vendor) else {
-            return steery_driver_common::outcome::Spent::default();
-        };
-        let bucket = model.as_deref().and_then(|model| {
-            steery_driver_common::capacity::bucket_of(
-                &self.buckets.lock().unwrap_or_else(|e| e.into_inner()),
-                model,
-            )
-        });
-        steery_driver_common::outcome::Spent {
-            vendor: Some(vendor.to_owned()),
-            vendor_model: model,
-            bucket,
-        }
+        let buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        spent_for(&buckets, model)
     }
 
     fn info(protocol: u32) -> wire::HarnessInfo {
@@ -285,6 +275,27 @@ fn vendor(model: &str) -> Option<&'static str> {
         .into_iter()
         .find(|(prefix, _)| model.starts_with(prefix))
         .map(|(_, vendor)| vendor)
+}
+
+fn spent_for(
+    buckets: &[steery_sdk::wire::capacity::Bucket],
+    model: Option<String>,
+) -> steery_driver_common::outcome::Spent {
+    let bucket = model
+        .as_deref()
+        .and_then(|model| steery_driver_common::capacity::bucket_of(buckets, model));
+    let owning_vendor = bucket
+        .as_deref()
+        .and_then(|bucket| bucket.split_once(':').map(|(v, _)| v))
+        .or_else(|| model.as_deref().and_then(vendor));
+    let Some(owning_vendor) = owning_vendor else {
+        return steery_driver_common::outcome::Spent::default();
+    };
+    steery_driver_common::outcome::Spent {
+        vendor: Some(owning_vendor.to_owned()),
+        vendor_model: model,
+        bucket,
+    }
 }
 
 impl Program for Driver {
@@ -476,5 +487,34 @@ impl Program for Driver {
             )?),
             _ => Err(Error::Unknown),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spent_uses_bucket_owning_vendor_before_model_prefix() {
+        let models = steery_driver_common::capacity::spent_by(vec![
+            "claude-opus-4-6-thinking".into(),
+        ])
+        .unwrap();
+        let buckets = vec![steery_driver_common::capacity::bucket(
+            "google:3p".into(),
+            models,
+            Vec::new(),
+        )];
+        let spent = spent_for(&buckets, Some("claude-opus-4-6-thinking".into()));
+        assert_eq!(spent.vendor.as_deref(), Some("google"));
+        assert_eq!(spent.bucket.as_deref(), Some("google:3p"));
+        assert_eq!(
+            spent.vendor_model.as_deref(),
+            Some("claude-opus-4-6-thinking")
+        );
+
+        let fallback = spent_for(&buckets, Some("claude-sonnet-4-6".into()));
+        assert_eq!(fallback.vendor.as_deref(), Some("anthropic"));
+        assert_eq!(fallback.bucket, None);
     }
 }

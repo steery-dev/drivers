@@ -222,6 +222,7 @@ impl Harness {
         [
             ("SessionStart", Kind::SessionStart, Vec::new()),
             ("UserPromptSubmit", Kind::Prompt, prompt),
+            ("PreCompact", Kind::Compacting, vec![Says::Context]),
             ("PreToolUse", Kind::BeforeCall, vec![Says::Calls]),
             ("PostToolUse", Kind::AfterCall, vec![Says::Working]),
             ("Stop", Kind::TurnEnd, Vec::new()),

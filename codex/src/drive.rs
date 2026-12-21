@@ -1440,11 +1440,16 @@ fn ended(line: &Value) -> Option<Ended> {
 }
 
 /// The refusal word a turn's line of standard error means: the app server refusing a
-/// resume beside a live writer, a thread it cannot find, or anything else.
+/// resume beside a live writer, a thread it cannot find or whose history lineage broke,
+/// or anything else.
 fn refused(said: &str) -> &'static str {
-    if said.contains("active writer") {
+    let lower = said.to_ascii_lowercase();
+    if lower.contains("active writer") {
         refusal::HARNESS_BUSY
-    } else if said.contains("not found") || said.contains("no rollout") {
+    } else if lower.contains("not found")
+        || lower.contains("no rollout")
+        || lower.contains("invalid paginated history lineage")
+    {
         refusal::GONE
     } else {
         refusal::REFUSED
@@ -1834,6 +1839,16 @@ mod tests {
             line(Stream::Stderr, "thread/resume: no rollout found", None)
                 .refused
                 .as_deref(),
+            Some(refusal::GONE)
+        );
+        assert_eq!(
+            line(
+                Stream::Stderr,
+                "thread/resume: Invalid paginated history lineage for thread 01a2",
+                None
+            )
+            .refused
+            .as_deref(),
             Some(refusal::GONE)
         );
         assert_eq!(line(Stream::Stdout, "not json", None), TurnLine::default());

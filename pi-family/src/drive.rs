@@ -332,6 +332,10 @@ mcp:
   enableProjectConfig: false
 autolearn:
   enabled: false
+compaction:
+  methodOrder: [remote, soft, handoff, spotlight, shake, smolscan, snapcompact]
+  keepRecentTokens: 8000
+  v2RetainedMessageBudget: 12000
 ");
     let overlay = folder.join("omp.yml");
     std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
@@ -892,6 +896,13 @@ mod tests {
             assert!(normal.iter().any(|arg| arg == flag));
         }
         assert_eq!(normal.last().unwrap(), package.to_str().unwrap());
+        let overlay = std::fs::read_to_string(folder.join("omp.yml")).unwrap();
+        assert!(
+            overlay.contains("methodOrder: [remote, soft, handoff, spotlight, shake, smolscan, snapcompact]"),
+            "omp.yml must prefer concise compaction ahead of snapcompact: {overlay}"
+        );
+        assert!(overlay.contains("keepRecentTokens: 8000"));
+        assert!(overlay.contains("v2RetainedMessageBudget: 12000"));
         let toolless_omp = bared(
             Harness::Omp,
             &root,

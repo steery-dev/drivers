@@ -1221,6 +1221,19 @@ fn should_fallback_to_load(err: &str) -> bool {
     lower.contains("session/load") || lower.contains("failed to read session")
 }
 
+/// Whether `text` indicates a missing or unreadable harness session.
+fn is_missing_session(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("failed to read session")
+        || lower.contains("failed to load session")
+        || lower.contains("session not found")
+        || lower.contains("no such session")
+        || lower.contains("no conversation")
+        || lower.contains("conversation not found")
+        || lower.contains("does not exist")
+        || (lower.contains("session ") && lower.contains("not found"))
+}
+
 /// Reclassify a generic `refused:` error from `session/resume` or `session/load` as `gone:`
 /// when the harness reports that the target session does not exist or cannot be read.
 fn classify_missing_session(err: String) -> String {
@@ -1228,13 +1241,7 @@ fn classify_missing_session(err: String) -> String {
     let Some(rest) = err.strip_prefix(&prefix) else {
         return err;
     };
-    let lower = rest.to_ascii_lowercase();
-    let missing = lower.contains("failed to read session")
-        || lower.contains("session not found")
-        || lower.contains("no such session")
-        || lower.contains("no conversation")
-        || lower.contains("does not exist");
-    if missing {
+    if is_missing_session(rest) {
         format!("{}: {rest}", refusal::GONE)
     } else {
         err
@@ -1287,6 +1294,18 @@ pub(super) fn word(error: &Value) -> &'static str {
         refusal::SELECTION_UNSUPPORTED
     } else if let Some(classified) = structured_refusal(error) {
         classified
+    } else if error
+        .get("message")
+        .and_then(Value::as_str)
+        .is_some_and(is_missing_session)
+        || data.and_then(Value::as_str).is_some_and(is_missing_session)
+        || ["details", "detail", "message", "error"].into_iter().any(|k| {
+            data.and_then(|d| d.get(k))
+                .and_then(Value::as_str)
+                .is_some_and(is_missing_session)
+        })
+    {
+        refusal::GONE
     } else {
         refusal::REFUSED
     }
@@ -1400,6 +1419,21 @@ mod tests {
                 "message": "API error (attempt 1): Error 429, Message: quota, Status: RESOURCE_EXHAUSTED"
             })),
             LIMITED
+        );
+        assert_eq!(
+            word(&json!({
+                "code": -32603,
+                "message": "Internal error",
+                "data": {"details": "failed to read session ses_missing: ENOENT"}
+            })),
+            refusal::GONE
+        );
+        assert_eq!(
+            word(&json!({
+                "code": -32000,
+                "message": "Session 01a2 not found"
+            })),
+            refusal::GONE
         );
         assert_eq!(
             service_refusal("API error: Error 401, Status: UNAUTHENTICATED"),
