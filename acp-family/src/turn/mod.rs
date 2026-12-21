@@ -177,9 +177,21 @@ pub trait Host {
         )
     }
 
-    /// The tool of a running call, from its ACP `toolCallId` and `title`: by default its title.
-    fn tool(&self, _id: &str, title: &str) -> String {
-        title.to_owned()
+    /// The tool of a running call, from its ACP `toolCallId` and `tool_call` / `tool_call_update`
+    /// notification: by default a clean identifier from its structured fields, title, or `kind`,
+    /// never a raw shell command string.
+    fn tool(&self, _id: &str, update: &Value) -> String {
+        update
+            .pointer("/_meta/toolName")
+            .or_else(|| update.pointer("/_meta/tool_name"))
+            .or_else(|| update.get("toolName"))
+            .or_else(|| update.get("name"))
+            .or_else(|| update.get("title"))
+            .or_else(|| update.get("kind"))
+            .and_then(Value::as_str)
+            .and_then(clean_tool_name)
+            .unwrap_or("other")
+            .to_owned()
     }
 
     /// The harness opened `session` for the turn, before any words go in: a harness whose
@@ -207,6 +219,22 @@ pub trait Host {
 /// The key of the line the turn writes after an answer that ended the turn on a failure
 /// ([`Host::failed`]).
 pub const FAILED: &str = "failed";
+
+/// A clean tool identifier from an ACP field, rejecting raw shell commands or prose titles.
+pub(crate) fn clean_tool_name(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let named = trimmed
+        .rsplit_once(':')
+        .map_or(trimmed, |(_, rest)| rest)
+        .trim();
+    if named.is_empty() || named.len() > 64 {
+        return None;
+    }
+    named
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .then_some(named)
+}
 
 /// What the session said since the turn's newest prompt: the line of a failure said in
 /// words ([`Host::failed`]), and whether it said anything else, which makes it no failure.
