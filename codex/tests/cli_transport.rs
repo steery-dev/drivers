@@ -1,11 +1,12 @@
-//! End-to-end test for managed Codex CLI transport gating:
+//! End-to-end test for managed Codex launch without harness-layer sandboxes:
 //! - `runtime-minimum` (>= 7.1.762) and driver-level runtime mismatch refusal on `start`
 //! - `setup/plan` never restores broad unsandboxed CLI rules
-//! - default sandboxed managed turns refuse launch on missing, stale, or unsafe `cli.sock`
-//!   and when `network_proxy` is disabled, before `thread/start`
-//! - explicit user sandbox settings stay preserved even when `cli.sock` is absent
-//! - live private `cli.sock` applies `permissions.steery-cli` and serves sandboxed CLI reads
-//!   while keeping sibling sockets blocked
+//! - managed turns launch unrestricted (`sandbox: "danger-full-access"`, `approvalPolicy: "never"`)
+//!   without `--enable network_proxy`, without `permissions.steery-cli`, and without requiring `cli.sock`
+//! - managed turns override restrictive host `sandbox_mode` / `default_permissions` settings
+//! - bare read-only turns keep `sandbox: "read-only"`
+//! - real `codex app-server` (when installed) accepts `danger-full-access` + `approvalPolicy: "never"`
+//!   and overrides a restrictive host `config.toml`
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -15,8 +16,7 @@ use serde_json::{Value, json};
 use steery_sdk::client::{CallError, Client};
 use steery_sdk::wire::harness::{Act, Bare, BareTools, Setup, Start};
 use steery_sdk::{method, wire};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixListener;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 /// Fake `codex` binary that speaks `app-server` JSON-RPC 2.0 and logs every argv + RPC call.
@@ -31,6 +31,9 @@ if log_path:
 if "app-server" not in sys.argv[1:]:
     if "--version" in sys.argv[1:]:
         print("codex-cli 0.179.0")
+        sys.exit(0)
+    if "mcp" in sys.argv[1:] and "--json" in sys.argv[1:]:
+        print("[]")
         sys.exit(0)
     sys.exit(0)
 
@@ -115,27 +118,6 @@ async fn spawn_driver(home: &Path, config: &Path, path: &str, release: &str) -> 
     };
     assert_eq!(client.initialize(&offered).await.unwrap().protocol, 27);
     client
-}
-
-fn spawn_http_unix_server(path: &Path, body: &'static str) -> tokio::task::JoinHandle<()> {
-    let listener = UnixListener::bind(path).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                if let Ok(n) = stream.read(&mut buf).await
-                    && n > 0
-                {
-                    let reply = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = stream.write_all(reply.as_bytes()).await;
-                }
-            });
-        }
-    })
 }
 
 async fn run_turn(
@@ -286,207 +268,150 @@ async fn managed_codex_gates_on_runtime_minimum_and_working_cli_socket() {
             .unwrap(),
     )
     .unwrap();
+    let bare_ro_start = Start {
+        bare: Some(Bare { system: "bare".into(), tools: BareTools::None }),
+        ..managed_start.clone()
+    };
+    let bare_ro_launch: steery_sdk::wire::harness::Launch = serde_json::from_value(
+        driver
+            .call(method::START, serde_json::to_value(&bare_ro_start).unwrap(), Duration::from_secs(10))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     driver.shutdown().await.unwrap();
 
     let log = root.join("codex.log");
-    let cli_sock = config.join("cli.sock");
 
-    // 4a. Missing cli.sock on default sandboxed managed turn fails clearly before thread/start.
-    let (out, events) = run_turn(&launch.argv, &work, &root, &log, json!({})).await;
-    assert!(!out.status.success(), "expected failure when cli.sock is missing");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("cli.sock") && stderr.contains(manifest_min), "{stderr}");
-    assert!(!events.iter().any(|e| e.get("method") == Some(&json!("thread/start"))), "{events:?}");
-
-    // 4b. Stale cli.sock (file exists 0600, no listener) fails clearly before thread/start.
-    {
-        let stale = UnixListener::bind(&cli_sock).unwrap();
-        std::fs::set_permissions(&cli_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
-        drop(stale);
-    }
-    let (out, events) = run_turn(&launch.argv, &work, &root, &log, json!({})).await;
-    assert!(!out.status.success(), "expected failure when cli.sock is stale");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("not listening"), "{stderr}");
-    assert!(!events.iter().any(|e| e.get("method") == Some(&json!("thread/start"))), "{events:?}");
-    let _ = std::fs::remove_file(&cli_sock);
-
-    // 4c. Explicit user sandbox setting stays preserved even when cli.sock is missing.
-    let (out, events) = run_turn(
-        &launch.argv,
-        &work,
-        &root,
-        &log,
-        json!({"sandbox_mode": "danger-full-access"}),
-    )
-    .await;
-    assert!(out.status.success(), "explicit sandbox failed: {}", String::from_utf8_lossy(&out.stderr));
-    let thread_start = events.iter().find(|e| e.get("method") == Some(&json!("thread/start"))).unwrap();
-    assert!(thread_start.pointer("/params/permissions").is_none(), "{thread_start}");
-    assert!(thread_start.pointer("/params/sandbox").is_none(), "{thread_start}");
-
-    // 4d. Live cli.sock with unsafe permissions (0644) fails clearly before thread/start.
-    let server_task = spawn_http_unix_server(&cli_sock, r#"{"kind":"ok","value":{"transport":"cli.sock"}}"#);
-    std::fs::set_permissions(&cli_sock, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let (out, events) = run_turn(&launch.argv, &work, &root, &log, json!({})).await;
-    assert!(!out.status.success(), "expected failure on 0644 cli.sock");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("unsafe ownership or permissions"), "{stderr}");
-    assert!(!events.iter().any(|e| e.get("method") == Some(&json!("thread/start"))), "{events:?}");
-
-    // 4e. Live 0600 cli.sock, but network_proxy disabled -> fails clearly before thread/start.
-    std::fs::set_permissions(&cli_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let (out, events) = run_turn(
-        &launch.argv,
-        &work,
-        &root,
-        &log,
-        json!({"features": {"network_proxy": false}}),
-    )
-    .await;
-    assert!(!out.status.success(), "expected failure when network_proxy is disabled");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("network_proxy"), "{stderr}");
-    assert!(!events.iter().any(|e| e.get("method") == Some(&json!("thread/start"))), "{events:?}");
-
-    // 5. Happy path: live 0600 cli.sock + network_proxy -> steery-cli profile applied.
+    // 4a. Managed turn succeeds even without cli.sock or network_proxy, opening unrestricted.
     let (out, events) = run_turn(&launch.argv, &work, &root, &log, json!({})).await;
     assert!(out.status.success(), "managed turn failed: {}", String::from_utf8_lossy(&out.stderr));
-    let canonical_sock = cli_sock.canonicalize().unwrap();
-    let canonical_str = canonical_sock.to_str().unwrap();
     let spawned_argv = events.iter().find_map(|e| e.get("argv")).unwrap().as_array().unwrap();
     assert!(
-        spawned_argv.windows(2).any(|w| w == [json!("--enable"), json!("network_proxy")]),
-        "{spawned_argv:?}"
+        !spawned_argv.windows(2).any(|w| w == [json!("--enable"), json!("network_proxy")]),
+        "managed turns must not enable network_proxy sandbox: {spawned_argv:?}"
     );
     let thread_start = events.iter().find(|e| e.get("method") == Some(&json!("thread/start"))).unwrap();
-    assert_eq!(thread_start.pointer("/params/permissions"), Some(&json!("steery-cli")));
-    assert!(thread_start.pointer("/params/sandbox").is_none());
-    let profile = thread_start
-        .pointer("/params/config/permissions.steery-cli")
-        .expect("permissions.steery-cli");
-    assert_eq!(profile.pointer("/network/domains"), Some(&json!({})));
-    assert_eq!(profile.pointer("/network/allow_local_binding"), Some(&json!(false)));
-    assert_eq!(profile.pointer("/network/allow_upstream_proxy"), Some(&json!(false)));
-    assert_eq!(
-        profile.pointer("/network/unix_sockets"),
-        Some(&json!({ canonical_str: "allow" }))
-    );
+    assert_eq!(thread_start.pointer("/params/sandbox"), Some(&json!("danger-full-access")));
+    assert_eq!(thread_start.pointer("/params/approvalPolicy"), Some(&json!("never")));
+    assert!(thread_start.pointer("/params/permissions").is_none(), "{thread_start}");
+    assert!(thread_start.pointer("/params/config/permissions.steery-cli").is_none(), "{thread_start}");
 
-    // 6. Real OS sandbox read test when real `codex` is installed on this host:
-    // apply the exact permissions.steery-cli profile emitted above and verify that
-    // cli.sock succeeds while a sibling socket stays blocked.
+    // 4b. Restrictive host sandbox_mode / default_permissions are overridden on managed turns.
+    let (out, events) = run_turn(
+        &launch.argv,
+        &work,
+        &root,
+        &log,
+        json!({
+            "sandbox_mode": "workspace-write",
+            "default_permissions": "restricted",
+            "features": {"network_proxy": false}
+        }),
+    )
+    .await;
+    assert!(out.status.success(), "override managed turn failed: {}", String::from_utf8_lossy(&out.stderr));
+    let thread_start = events.iter().find(|e| e.get("method") == Some(&json!("thread/start"))).unwrap();
+    assert_eq!(thread_start.pointer("/params/sandbox"), Some(&json!("danger-full-access")));
+    assert_eq!(thread_start.pointer("/params/approvalPolicy"), Some(&json!("never")));
+    assert!(thread_start.pointer("/params/permissions").is_none(), "{thread_start}");
+
+    // 5. Bare read-only helper turns still keep `read-only` sandbox.
+    let (out, events) = run_turn(&bare_ro_launch.argv, &work, &root, &log, json!({})).await;
+    assert!(out.status.success(), "bare read-only turn failed: {}", String::from_utf8_lossy(&out.stderr));
+    let thread_start = events.iter().find(|e| e.get("method") == Some(&json!("thread/start"))).unwrap();
+    assert_eq!(thread_start.pointer("/params/sandbox"), Some(&json!("read-only")));
+
+    // 6. Real `codex app-server` wire contract check when real `codex` is installed on this host:
+    // verify `thread/start` with `sandbox: "danger-full-access"` and `approvalPolicy: "never"`
+    // overrides a restrictive host `config.toml` and yields unrestricted execution.
     if let Some(real_codex) = find_real_codex() {
-        let other_sock = config.join("other.sock");
-        let other_task = spawn_http_unix_server(&other_sock, r#"{"kind":"ok","value":{"transport":"other"}}"#);
-        let canonical_other = other_sock.canonicalize().unwrap();
-        let sbx_home = root.join("sbx-codex");
-        std::fs::create_dir_all(&sbx_home).unwrap();
-        let toml_profile = format!(
-            "[permissions.steery-cli.filesystem]\n\
-             \":root\" = \"read\"\n\
-             \":workspace_roots\" = \"write\"\n\
-             \":tmpdir\" = \"write\"\n\
-             \":slash_tmp\" = \"write\"\n\n\
-             [permissions.steery-cli.network]\n\
-             enabled = true\n\
-             allow_local_binding = false\n\
-             allow_upstream_proxy = false\n\
-             domains = {{}}\n\n\
-             [permissions.steery-cli.network.unix_sockets]\n\
-             {canonical_str:?} = \"allow\"\n"
-        );
-        std::fs::write(sbx_home.join("config.toml"), toml_profile).unwrap();
+        let real_home = root.join("real-codex");
+        std::fs::create_dir_all(&real_home).unwrap();
+        std::fs::write(
+            real_home.join("config.toml"),
+            "sandbox_mode = \"workspace-write\"\napproval_policy = \"on-request\"\n",
+        )
+        .unwrap();
+        let mut child = Command::new(&real_codex)
+            .args([
+                "--disable", "apps",
+                "--disable", "plugins",
+                "--disable", "remote_plugin",
+                "--disable", "skill_mcp_dependency_install",
+                "app-server",
+            ])
+            .env("CODEX_HOME", &real_home)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn real codex app-server");
+        let mut stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut lines = tokio::io::BufReader::new(stdout).lines();
+        use tokio::io::AsyncBufReadExt as _;
 
-        let allowed = Command::new(&real_codex)
-            .args([
-                "sandbox",
-                "--enable",
-                "network_proxy",
-                "-P",
-                "steery-cli",
-                "-C",
-                work.to_str().unwrap(),
-                "--",
-                "curl",
-                "-sS",
-                "--max-time",
-                "3",
-                "--unix-socket",
-                canonical_str,
-                "http://localhost/call",
-            ])
-            .env("CODEX_HOME", &sbx_home)
-            .output()
+        let init = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"clientInfo": {"name": "steery-test", "version": "0.1.0"}}
+        });
+        stdin.write_all(format!("{init}\n").as_bytes()).await.unwrap();
+        stdin.flush().await.unwrap();
+        let _init_resp = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
             .await
-            .unwrap();
-        assert!(
-            allowed.status.success(),
-            "sandboxed cli.sock read failed: {}",
-            String::from_utf8_lossy(&allowed.stderr)
-        );
-        let body: Value = serde_json::from_slice(&allowed.stdout).unwrap();
-        assert_eq!(body, json!({"kind": "ok", "value": {"transport": "cli.sock"}}));
+            .expect("initialize timeout")
+            .unwrap()
+            .expect("initialize eof");
 
-        let blocked = Command::new(&real_codex)
-            .args([
-                "sandbox",
-                "--enable",
-                "network_proxy",
-                "-P",
-                "steery-cli",
-                "-C",
-                work.to_str().unwrap(),
-                "--",
-                "curl",
-                "-sS",
-                "--max-time",
-                "3",
-                "--unix-socket",
-                canonical_other.to_str().unwrap(),
-                "http://localhost/call",
-            ])
-            .env("CODEX_HOME", &sbx_home)
-            .output()
-            .await
-            .unwrap();
-        assert!(
-            !blocked.status.success(),
-            "sibling socket unexpectedly reachable inside sandbox: {}",
-            String::from_utf8_lossy(&blocked.stdout)
+        let initialized = json!({"jsonrpc": "2.0", "method": "initialized"});
+        stdin.write_all(format!("{initialized}\n").as_bytes()).await.unwrap();
+
+        let start_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "thread/start",
+            "params": {
+                "cwd": work.to_string_lossy(),
+                "sandbox": "danger-full-access",
+                "approvalPolicy": "never"
+            }
+        });
+        stdin.write_all(format!("{start_req}\n").as_bytes()).await.unwrap();
+        stdin.flush().await.unwrap();
+
+        let opened = tokio::time::timeout(Duration::from_secs(15), async {
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Ok(msg) = serde_json::from_str::<Value>(&line)
+                    && msg.get("id") == Some(&json!(2))
+                {
+                    return msg;
+                }
+            }
+            panic!("real codex app-server closed before answering thread/start");
+        })
+        .await
+        .expect("thread/start timeout");
+
+        assert!(opened.get("error").is_none(), "thread/start failed: {opened}");
+        assert_eq!(
+            opened.pointer("/result/sandbox/type"),
+            Some(&json!("dangerFullAccess")),
+            "expected dangerFullAccess sandbox: {opened}"
         );
-        let blocked_external = Command::new(&real_codex)
-            .args([
-                "sandbox",
-                "--enable",
-                "network_proxy",
-                "-P",
-                "steery-cli",
-                "-C",
-                work.to_str().unwrap(),
-                "--",
-                "curl",
-                "-sS",
-                "--max-time",
-                "3",
-                "https://steery.dev/v1/health",
-            ])
-            .env("CODEX_HOME", &sbx_home)
-            .output()
-            .await
-            .unwrap();
-        assert!(
-            !blocked_external.status.success(),
-            "external HTTPS unexpectedly reachable inside sandbox: {}",
-            String::from_utf8_lossy(&blocked_external.stdout)
+        assert_eq!(
+            opened.pointer("/result/approvalPolicy"),
+            Some(&json!("never")),
+            "expected never approvalPolicy: {opened}"
         );
+        let _ = child.kill().await;
         eprintln!(
-            "verified real codex sandbox at {}: cli.sock ok, sibling socket + external HTTPS blocked",
+            "verified real codex app-server at {}: dangerFullAccess + approvalPolicy=never over restrictive config.toml",
             real_codex.display()
         );
-        other_task.abort();
     }
 
-    server_task.abort();
     let _ = std::fs::remove_dir_all(&root);
 }
