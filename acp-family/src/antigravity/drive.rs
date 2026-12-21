@@ -99,6 +99,74 @@ impl crate::turn::Host for Turns {
         THINKING
     }
 
+    /// Antigravity's ACP `tool_call` / `tool_call_update` sets `title` to the raw shell command
+    /// or prose summary for many tools. Extract the structured tool name from `_meta`, `name`,
+    /// `rawInput`, a clean identifier `title`, or ACP `kind`, and unwrap `call_mcp_tool`.
+    fn tool(&self, id: &str, update: &serde_json::Value) -> String {
+        let raw_input = update
+            .get("rawInput")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let named = update
+            .pointer("/_meta/toolName")
+            .or_else(|| update.pointer("/_meta/tool_name"))
+            .or_else(|| update.get("toolName"))
+            .or_else(|| update.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(crate::turn::clean_tool_name);
+        if let Some(name) = named {
+            return super::events::call(id, name, raw_input).tool;
+        }
+        if let Some(obj) = raw_input.as_object() {
+            if obj.contains_key("ServerName") && obj.contains_key("ToolName") {
+                return super::events::call(id, "call_mcp_tool", raw_input).tool;
+            }
+            if obj.contains_key("CommandLine") {
+                return "run_command".to_owned();
+            }
+            if obj.contains_key("Path") {
+                if obj.contains_key("Target") || obj.contains_key("Edits") {
+                    return "edit_file".to_owned();
+                }
+                if obj.contains_key("Content") {
+                    return "write_file".to_owned();
+                }
+                return "read_file".to_owned();
+            }
+            if obj.contains_key("TypeName") && obj.contains_key("Prompt") {
+                return "invoke_subagent".to_owned();
+            }
+            if obj.contains_key("TaskId") || obj.contains_key("Action") {
+                return "manage_task".to_owned();
+            }
+            if obj.contains_key("steps") {
+                return "update_steps".to_owned();
+            }
+            if obj.contains_key("query") {
+                return "search_web".to_owned();
+            }
+        }
+        if let Some(title) = update
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .and_then(crate::turn::clean_tool_name)
+        {
+            return super::events::call(id, title, raw_input).tool;
+        }
+        match update.get("kind").and_then(serde_json::Value::as_str) {
+            Some("execute") => "run_command".to_owned(),
+            Some("read") => "read_file".to_owned(),
+            Some("edit" | "delete" | "move") => "edit_file".to_owned(),
+            Some("search") => "grep_search".to_owned(),
+            Some("fetch") => "search_web".to_owned(),
+            Some("think") => "update_steps".to_owned(),
+            Some(kind) => crate::turn::clean_tool_name(kind)
+                .unwrap_or("other")
+                .to_owned(),
+            None => "other".to_owned(),
+        }
+    }
+
     /// An ACP session writes no history and takes no presence lock, so the turn marks its
     /// conversation as driven ([`store::drove`]) and holds a kernel liveness lock
     /// ([`store::hold`]) until the turn closes, in the root of the home `start` gave it.
@@ -699,6 +767,76 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn live_tool_name_never_returns_raw_shell_command_title() {
+        use crate::turn::Host as _;
+        let host = Turns;
+
+        // ACP tool_call with a raw shell command as `title`, `kind: "execute"`, and `rawInput`.
+        let cmd_update = serde_json::json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_16635438553813626937",
+            "title": "cd /Users/aram/Projects && git status && cargo check",
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": {
+                "CommandLine": "cd /Users/aram/Projects && git status && cargo check"
+            }
+        });
+        assert_eq!(host.tool("call_16635438553813626937", &cmd_update), "run_command");
+
+        // ACP tool_call without rawInput still classifies from `kind`, never raw `title`.
+        let kind_only = serde_json::json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_2",
+            "title": "cd /tmp && ls -la",
+            "kind": "execute",
+            "status": "in_progress"
+        });
+        assert_eq!(host.tool("call_2", &kind_only), "run_command");
+
+        // MCP calls via `call_mcp_tool` unwrap to `mcp__<server>__<tool>`.
+        let mcp_update = serde_json::json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_3",
+            "title": "Calling Steery cards_put",
+            "rawInput": {
+                "ServerName": "steery",
+                "ToolName": "cards_put",
+                "Arguments": {}
+            }
+        });
+        assert_eq!(host.tool("call_3", &mcp_update), "mcp__steery__cards_put");
+
+        // Clean identifier titles (with or without namespace prefix) pass through.
+        let clean_title = serde_json::json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_4",
+            "title": "default_api:edit_file",
+            "status": "in_progress"
+        });
+        assert_eq!(host.tool("call_4", &clean_title), "edit_file");
+
+        // Antigravity 1.5 tools classify into their exact groups rather than Group::Custom.
+        use steery_sdk::wire::harness::Group;
+        assert_eq!(
+            super::super::events::call("1", "write_file", serde_json::Value::Null).group,
+            Group::FilesEdit
+        );
+        assert_eq!(
+            super::super::events::call("2", "edit_file", serde_json::Value::Null).group,
+            Group::FilesEdit
+        );
+        assert_eq!(
+            super::super::events::call("3", "update_steps", serde_json::Value::Null).group,
+            Group::Plan
+        );
+        assert_eq!(
+            super::super::events::call("4", "swarm", serde_json::Value::Null).group,
+            Group::Agents
+        );
     }
 
     #[test]

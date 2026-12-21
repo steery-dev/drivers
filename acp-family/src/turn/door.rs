@@ -892,11 +892,19 @@ impl<'h, H: Host> Copy<'h, H> {
                     (Some("pending" | "in_progress"), None) => {
                         self.calls.push(LiveCall {
                             id: id.to_owned(),
-                            tool: self.host.tool(id, text("title").unwrap_or_default()),
+                            tool: self.host.tool(id, update),
                             since: super::drive::now(),
                             children: Vec::new(),
                             jobs: Vec::new(),
                         });
+                    }
+                    (Some("pending" | "in_progress") | None, Some(at)) => {
+                        let refined = self.host.tool(id, update);
+                        if refined != "other" && self.calls[at].tool != refined {
+                            self.calls[at].tool = refined;
+                        } else {
+                            return;
+                        }
                     }
                     _ => return,
                 }

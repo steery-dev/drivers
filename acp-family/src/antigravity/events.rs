@@ -673,26 +673,30 @@ pub(super) fn call(id: &str, name: &str, input: Value) -> Call {
     }
 }
 
-/// The group of one of Antigravity's own tools, as 1.5.5's stream-json `init` lists them.
+/// The group of one of Antigravity's own tools, as 1.5.5's stream-json `init` and current
+/// tool declarations list them.
 fn group(name: &str) -> Group {
+    let name = name.rsplit_once(':').map_or(name, |(_, rest)| rest);
     match name {
         "run_command" | "command_status" | "send_command_input" => Group::Shell,
         "view_file" | "read_file" | "list_dir" | "find_by_name" => Group::FilesRead,
-        "write_to_file"
+        "write_file"
+        | "edit_file"
+        | "write_to_file"
         | "replace_file_content"
         | "multi_replace_file_content"
         | "sed_file"
         | "notebook_edit" => Group::FilesEdit,
         "grep_search" => Group::Search,
         "search_web" | "read_url_content" => Group::Web,
-        "invoke_subagent" | "define_subagent" | "manage_subagents" | "send_message" => {
+        "invoke_subagent" | "define_subagent" | "manage_subagents" | "send_message" | "swarm" => {
             Group::Agents
         }
         "ask_question" | "ask_permission" | "ask_custom_permission" => Group::Ask,
         "delete_knowledge" => Group::Memory,
         "generate_image" => Group::Media,
         "notebook_execution" => Group::Code,
-        "manage_task" | "schedule" | "run_workflow" => Group::Plan,
+        "manage_task" | "schedule" | "run_workflow" | "update_steps" => Group::Plan,
         "list_resources"
         | "read_resource"
         | "list_permissions"

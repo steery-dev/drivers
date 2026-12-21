@@ -92,12 +92,20 @@ impl crate::turn::Host for Turns {
 
     /// Gemini's core names every call `<tool>__<its own id>`, the tool as its transcript
     /// names it.
-    fn tool(&self, id: &str, title: &str) -> String {
+    fn tool(&self, id: &str, update: &Value) -> String {
         match id.split_once("__") {
             Some((name, _)) if !name.is_empty() => {
                 super::events::call(id, name, Value::Null, None).tool
             }
-            _ => title.to_owned(),
+            _ => update
+                .pointer("/_meta/toolName")
+                .or_else(|| update.get("name"))
+                .or_else(|| update.get("title"))
+                .or_else(|| update.get("kind"))
+                .and_then(Value::as_str)
+                .and_then(crate::turn::clean_tool_name)
+                .unwrap_or("other")
+                .to_owned(),
         }
     }
 
