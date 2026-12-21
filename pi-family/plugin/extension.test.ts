@@ -574,3 +574,160 @@ test("pi Steery-started RPC relays ctx.ui dialogs over the door with cancel, rec
     }
   });
 });
+
+test("omp session.compacting fetches PreCompact keep-brief and preserves it across mid-turn compaction without shifting provider blocks", async () => {
+  await withFakeWebSocket(async () => {
+    const { mod, cleanup } = await loadExtension("omp");
+    try {
+      const pi = makeApi();
+      const ctx = makeCtx("omp-precompact-1", { idle: false, pending: false });
+      const running = mod.default(pi);
+      await pi.emit("session_start", { reason: "startup" }, ctx);
+      const ws = FakeWebSocket.instances.at(-1);
+      assert.ok(ws);
+      ws.open();
+      ws.receive({ t: "welcome", door: 1 });
+
+      // Start a turn so turning === true.
+      await pi.emit("agent_start", {}, ctx);
+
+      // Emit session.compacting; respond to the PreCompact moment over the door.
+      const compactingP = pi.emit("session.compacting", {}, ctx);
+      await delay(5);
+      const momentFrame = ws.sent.find((f) => f.t === "moment" && f.event === "PreCompact");
+      assert.ok(momentFrame, "omp session.compacting must send PreCompact moment");
+      ws.receive({
+        t: "answer",
+        id: momentFrame.id,
+        ok: { say: "Keep rule: never push to main; rejected card: skip prod restart" },
+      });
+      const compactingResults = await compactingP;
+      const hookOut = compactingResults.find((r) => r && typeof r === "object") as
+        | { context?: string[] }
+        | undefined;
+      assert.ok(hookOut?.context?.length === 1);
+      assert.match(hookOut.context[0], /Keep rule: never push to main/);
+
+      // Mid-turn compaction finishes; context hook attaches pinned brief to plain compactionSummary.
+      await pi.emit("session_compact", { compactionEntry: { type: "compaction", details: {} } }, ctx);
+      const [ctxOut] = (await pi.emit(
+        "context",
+        {
+          messages: [
+            { role: "compactionSummary", summary: "Earlier work summary", timestamp: 1234 },
+            { role: "user", content: [{ type: "text", text: "continue" }], timestamp: 1235 },
+          ],
+        },
+        ctx,
+      )) as [{ messages?: Array<{ role: string; summary?: string }> } | undefined];
+      assert.ok(ctxOut?.messages);
+      const summaryMsg = ctxOut.messages.find((m) => m.role === "compactionSummary");
+      assert.ok(summaryMsg?.summary?.includes("Earlier work summary"));
+      assert.ok(summaryMsg?.summary?.includes("Keep rule: never push to main"));
+
+      // Provider-owned compaction block stays untouched (returns undefined).
+      const [providerOut] = await pi.emit(
+        "context",
+        {
+          messages: [
+            {
+              role: "compactionSummary",
+              summary: "Provider summary",
+              providerPayload: { opaque: true },
+              timestamp: 1234,
+            },
+          ],
+        },
+        ctx,
+      );
+      assert.equal(providerOut, undefined);
+
+      await running.stop();
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+test("omp session.compacting fails open when door is disconnected", async () => {
+  await withFakeWebSocket(async () => {
+    const { mod, cleanup } = await loadExtension("omp");
+    try {
+      const pi = makeApi();
+      const ctx = makeCtx("omp-precompact-down", { idle: false, pending: false });
+      const running = mod.default(pi);
+      await pi.emit("session_start", { reason: "startup" }, ctx);
+      // Do not open or welcome WebSocket; session.compacting must time out cleanly and return undefined.
+      const results = await pi.emit("session.compacting", {}, ctx);
+      assert.deepEqual(results, [undefined]);
+      await running.stop();
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+test("session_before_compact strips stale steery-pinned block from previousSummary before chaining", async () => {
+  await withFakeWebSocket(async () => {
+    const { mod, cleanup } = await loadExtension("omp");
+    try {
+      const pi = makeApi();
+      const ctx = makeCtx("omp-strip-pinned", { idle: true, pending: false });
+      (ctx as unknown as { compact?: (opts: { customInstructions?: string }) => void }).compact = (opts) => {
+        void opts;
+      };
+      const running = mod.default(pi);
+      await pi.emit("session_start", { reason: "startup" }, ctx);
+      const ws = FakeWebSocket.instances.at(-1);
+      assert.ok(ws);
+      ws.open();
+      ws.receive({ t: "welcome", door: 1 });
+
+      // Trigger Steery's own compaction via door `ask` (`op: "compact"`) with pinned block.
+      ctx.sessionManager.getBranch = () => [
+        { type: "message", id: "e1", timestamp: "2026-12-20T00:00:01.000Z", message: { role: "user", content: "old ".repeat(200) } },
+        { type: "message", id: "e2", timestamp: "2026-12-20T00:00:02.000Z", message: { role: "assistant", content: "old reply ".repeat(200) } },
+        { type: "message", id: "e3", timestamp: "2026-12-20T00:00:06.000Z", message: { role: "user", content: "recent" } },
+      ];
+      let capturedInstructions: string | undefined;
+      let compactionResult: { compaction?: { summary: string } } | undefined;
+      (ctx as unknown as { compact?: (marker?: string) => Promise<void> }).compact = async (marker) => {
+        capturedInstructions = marker;
+        const [res] = (await pi.emit(
+          "session_before_compact",
+          {
+            customInstructions: marker,
+            preparation: {
+              previousSummary:
+                "Older recap\n\n<!-- steery-pinned:start -->\nStale pin\n<!-- steery-pinned:end -->\n\nTrailing note",
+              tokensBefore: 50_000,
+            },
+            branchEntries: [],
+          },
+          ctx,
+        )) as [{ compaction?: { summary: string } } | undefined];
+        compactionResult = res;
+      };
+      ws.receive({
+        t: "ask",
+        id: "cmp-1",
+        op: "compact",
+        before: Date.parse("2026-12-20T00:00:05.000Z"),
+        summary: "<!-- steery-pinned:start -->\nFresh pin\n<!-- steery-pinned:end -->\n\nNew summary body",
+        least: 0,
+      });
+      await delay(20);
+      assert.ok(capturedInstructions, "own compaction must request ctx.compact");
+      assert.ok(compactionResult?.compaction);
+      assert.ok(compactionResult.compaction.summary.includes("Older recap"));
+      assert.ok(compactionResult.compaction.summary.includes("Trailing note"));
+      assert.ok(compactionResult.compaction.summary.includes("Fresh pin"));
+      assert.equal(compactionResult.compaction.summary.includes("Stale pin"), false);
+      assert.equal(compactionResult.compaction.summary.split("<!-- steery-pinned:start -->").length - 1, 1);
+
+      await running.stop();
+    } finally {
+      cleanup();
+    }
+  });
+});
