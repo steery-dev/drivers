@@ -750,6 +750,7 @@ fn canvas_takes_words_said_while_it_draws() {
             live: false,
             program_status: true,
             dialog: false,
+            call_details: false,
         });
         send(say("s1", "Add a logout", false));
         send(say("s0", "A chase", true));

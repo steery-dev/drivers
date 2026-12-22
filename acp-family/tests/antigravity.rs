@@ -386,6 +386,7 @@ for raw in sys.stdin:
         live: false,
         dialog: false,
         program_status: false,
+        call_details: true,
     };
     sink.send(Message::text(serde_json::to_string(&welcome).unwrap()))
         .await

@@ -6,6 +6,7 @@
 //! model asks for it and its `function_call_output` once it returns, so a call begun in the
 //! turn and not answered runs.
 
+use steery_driver_common::live_call;
 use steery_sdk::wire::harness::{
     Event, Execution, LiveCall, LiveChild, LiveEnded, Sample, TurnState,
 };
@@ -76,23 +77,40 @@ impl Tail {
                     }
                     tail.calls.clear();
                 }
-                Event::CallBegan { at, call } => match &call.parent {
-                    None => tail.calls.push(LiveCall {
-                        id: call.id.clone(),
-                        tool: call.tool.clone(),
-                        since: *at,
-                        children: Vec::new(),
-                        jobs: Vec::new(),
-                    }),
-                    Some(parent) => {
-                        if let Some(running) = tail.calls.iter_mut().find(|c| c.id == *parent) {
-                            running.children.push(LiveChild {
-                                id: call.id.clone(),
-                                tool: call.tool.clone(),
-                            });
+                Event::CallBegan { at, call } => {
+                    let detail = live_call::extract_detail(&call.tool, &call.input);
+                    let about = live_call::extract_about(
+                        &call.tool,
+                        &call.input,
+                        None,
+                        detail.as_deref(),
+                    );
+                    match &call.parent {
+                        None => tail.calls.push(LiveCall {
+                            id: call.id.clone(),
+                            tool: call.tool.clone(),
+                            since: *at,
+                            group: Some(call.group),
+                            server: call.server.clone(),
+                            detail,
+                            about,
+                            output: None,
+                            output_at: None,
+                            children: Vec::new(),
+                            jobs: Vec::new(),
+                        }),
+                        Some(parent) => {
+                            if let Some(running) = tail.calls.iter_mut().find(|c| c.id == *parent) {
+                                running.children.push(LiveChild {
+                                    id: call.id.clone(),
+                                    tool: call.tool.clone(),
+                                    detail,
+                                    about,
+                                });
+                            }
                         }
                     }
-                },
+                }
                 Event::CallEnded { at, id, .. } => {
                     if let Some(at_call) = tail.calls.iter().position(|call| call.id == *id) {
                         tail.calls.remove(at_call);

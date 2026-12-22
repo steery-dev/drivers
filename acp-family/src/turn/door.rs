@@ -24,13 +24,14 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use steery_driver_common::live::LiveStream;
+use steery_driver_common::live_call;
 use steery_sdk::refusal;
 use steery_sdk::wire::door::{
     self, Ask, DoorCompacted, DoorMode, DoorSaid, DoorSayMode, DoorStopped, LiveStop, PluginFrame,
     RuntimeFrame,
 };
 use steery_sdk::wire::harness::{
-    BareTools, LiveCall, LiveEnded, LiveSettled, LiveState, LiveTurn, Picked, Voice,
+    BareTools, Group, LiveCall, LiveEnded, LiveSettled, LiveState, LiveTurn, Picked, Voice,
 };
 use tokio::net::TcpStream;
 use tokio::signal::unix::{SignalKind, signal};
@@ -116,7 +117,6 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
             session,
             if no_tools { None } else { asked.hook.clone() },
             bare_system,
-            asked.bare_tools,
             Arc::clone(&live_welcomed),
             lifecycle_sock.is_some(),
             &opened,
@@ -322,6 +322,7 @@ struct Turn {
     /// The copy asked the harness to cancel it.
     cancelled: bool,
     answering: Answering,
+    live_seq: u32,
     live: LiveStream,
 }
 
@@ -335,6 +336,7 @@ struct Autonomous {
     hook_driven: bool,
     last_activity: Instant,
     cancelled: bool,
+    live_seq: u32,
     live: LiveStream,
 }
 
@@ -372,7 +374,6 @@ struct Copy<'h, H: Host> {
     hook: Option<String>,
     /// Bare system prompt prepended once to the first prompt of a new bare session.
     pending_system: Option<String>,
-    bare_tools: BareTools,
     live_welcomed: Arc<AtomicBool>,
     /// The models the harness offered when it opened the session; empty where it named none.
     models: Vec<String>,
@@ -428,7 +429,6 @@ impl<'h, H: Host> Copy<'h, H> {
         session: String,
         hook: Option<String>,
         pending_system: Option<String>,
-        bare_tools: BareTools,
         live_welcomed: Arc<AtomicBool>,
         lifecycle_attached: bool,
         opened: &Value,
@@ -441,7 +441,6 @@ impl<'h, H: Host> Copy<'h, H> {
             session,
             hook,
             pending_system,
-            bare_tools,
             live_welcomed,
             models: Vec::new(),
             model: None,
@@ -637,13 +636,51 @@ impl<'h, H: Host> Copy<'h, H> {
     }
 
     fn streams_live(&self) -> bool {
-        self.live_welcomed.load(Ordering::Relaxed) && self.bare_tools == BareTools::None
+        self.live_welcomed.load(Ordering::Relaxed)
     }
 
     fn send_frame(&self, frame: PluginFrame) {
         if let Ok(text) = serde_json::to_string(&frame) {
             let _ = self.out.send(text);
         }
+    }
+
+    fn send_frames(&self, frames: Vec<PluginFrame>) {
+        for frame in frames {
+            self.send_frame(frame);
+        }
+    }
+
+    /// Close the active live stream segment at a tool-call boundary (`LiveStop::ToolUse`) and
+    /// open the next segment so thinking/text before and after tool calls stay separated.
+    fn rotate_live_for_tool(&mut self, at: u64) {
+        if !self.streams_live() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let frames = if let Some(turn) = self.turn.as_mut() {
+            if turn.live.has_activity() {
+                let ended = turn.live.finish_all(LiveStop::ToolUse, at, now);
+                turn.live_seq = turn.live_seq.saturating_add(1);
+                turn.live = LiveStream::new(format!("acp-{}-{}", turn.prompt, turn.live_seq));
+                ended
+            } else {
+                Vec::new()
+            }
+        } else if let Some(wake) = self.autonomous.as_mut() {
+            if wake.live.has_activity() {
+                let ended = wake.live.finish_all(LiveStop::ToolUse, at, now);
+                wake.live_seq = wake.live_seq.saturating_add(1);
+                wake.live =
+                    LiveStream::new(format!("acp-wake-{}-{}", wake.began_at, wake.live_seq));
+                ended
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        self.send_frames(frames);
     }
 
     fn live_flush_at(&self) -> Option<Instant> {
@@ -694,11 +731,12 @@ impl<'h, H: Host> Copy<'h, H> {
     async fn finish_autonomous(&mut self, acp: &mut Acp, stop: LiveStop) -> Result<(), String> {
         if let Some(mut wake) = self.autonomous.take()
             && self.streams_live()
-            && let Some(frame) = wake
-                .live
-                .finish(stop, super::drive::now(), std::time::Instant::now())
         {
-            self.send_frame(frame);
+            self.send_frames(wake.live.finish_all(
+                stop,
+                super::drive::now(),
+                std::time::Instant::now(),
+            ));
         }
         self.calls.clear();
         let stopped = json!(DoorStopped {
@@ -748,6 +786,7 @@ impl<'h, H: Host> Copy<'h, H> {
                                 hook_driven: true,
                                 last_activity: now,
                                 cancelled: false,
+                                live_seq: 0,
                                 live: LiveStream::new(format!("acp-wake-{at}")),
                             });
                         }
@@ -767,13 +806,12 @@ impl<'h, H: Host> Copy<'h, H> {
                     if self.turn.is_none()
                         && let Some(mut wake) = self.autonomous.take()
                         && self.streams_live()
-                        && let Some(frame) = wake.live.finish(
+                    {
+                        self.send_frames(wake.live.finish_all(
                             LiveStop::Stop,
                             super::drive::now(),
                             std::time::Instant::now(),
-                        )
-                    {
-                        self.send_frame(frame);
+                        ));
                     }
                     self.publish();
                 } else {
@@ -827,11 +865,12 @@ impl<'h, H: Host> Copy<'h, H> {
         }
         if let Some(mut wake) = self.autonomous.take()
             && self.streams_live()
-            && let Some(frame) = wake
-                .live
-                .finish(LiveStop::Aborted, at, std::time::Instant::now())
         {
-            self.send_frame(frame);
+            self.send_frames(wake.live.finish_all(
+                LiveStop::Aborted,
+                at,
+                std::time::Instant::now(),
+            ));
         }
         self.ever_prompted = true;
         self.background_waiting = false;
@@ -842,6 +881,7 @@ impl<'h, H: Host> Copy<'h, H> {
             says: ids,
             cancelled: false,
             answering: Answering::default(),
+            live_seq: 0,
             live: LiveStream::new(format!("acp-{prompt}")),
         });
         self.parked = false;
@@ -858,21 +898,22 @@ impl<'h, H: Host> Copy<'h, H> {
         let streams = self.streams_live();
         self.said.insert(id.clone(), Said::Taken(at, at));
         let ended = if let Some(turn) = self.turn.as_mut() {
-            let ended = streams
-                .then(|| turn.live.finish(LiveStop::Aborted, at, now))
-                .flatten();
+            let ended = if streams {
+                turn.live.finish_all(LiveStop::Aborted, at, now)
+            } else {
+                Vec::new()
+            };
             turn.superseded.push(turn.prompt);
             turn.prompt = prompt;
             turn.says.push(id.clone());
             turn.answering = Answering::default();
+            turn.live_seq = 0;
             turn.live = LiveStream::new(format!("acp-{prompt}"));
             ended
         } else {
-            None
+            Vec::new()
         };
-        if let Some(frame) = ended {
-            self.send_frame(frame);
-        }
+        self.send_frames(ended);
         self.reply(&id, Ok(Self::taken(at, at)));
         self.publish();
         Ok(())
@@ -1031,10 +1072,12 @@ impl<'h, H: Host> Copy<'h, H> {
                 ),
             };
         let now_ms = super::drive::now();
-        if self.streams_live()
-            && let Some(frame) = turn.live.finish(stop, now_ms, std::time::Instant::now())
-        {
-            self.send_frame(frame);
+        if self.streams_live() {
+            self.send_frames(turn.live.finish_all(
+                stop,
+                now_ms,
+                std::time::Instant::now(),
+            ));
         }
         self.settled.push_back(LiveSettled {
             began_at: turn.began_at,
@@ -1124,6 +1167,7 @@ impl<'h, H: Host> Copy<'h, H> {
                             hook_driven: false,
                             last_activity: now,
                             cancelled: false,
+                            live_seq: 0,
                             live: LiveStream::new(format!("acp-wake-{at}")),
                         });
                         publish = true;
@@ -1175,12 +1219,16 @@ impl<'h, H: Host> Copy<'h, H> {
                     return;
                 };
                 let running = self.calls.iter().position(|call| call.id == id);
+                let now_ms = super::drive::now();
+                let raw_input = update.get("rawInput").unwrap_or(&Value::Null);
+                let title = text("title");
+                let acp_kind = text("kind");
                 match (text("status"), running) {
                     (Some("completed" | "failed"), Some(at)) => {
                         self.calls.remove(at);
                         self.ended.push_back(LiveEnded {
                             id: id.to_owned(),
-                            at: super::drive::now(),
+                            at: now_ms,
                         });
                         if self.ended.len() > ENDED_KEPT {
                             self.ended.pop_front();
@@ -1188,10 +1236,24 @@ impl<'h, H: Host> Copy<'h, H> {
                         publish = true;
                     }
                     (Some("pending" | "in_progress"), None) => {
+                        self.rotate_live_for_tool(now_ms);
+                        let tool = self.host.tool(id, update);
+                        let (group, server) = acp_call_group(acp_kind, &tool, raw_input);
+                        let detail = acp_call_detail(&tool, update);
+                        let about =
+                            live_call::extract_about(&tool, raw_input, title, detail.as_deref());
+                        let output = acp_call_output(update);
+                        let output_at = output.as_ref().map(|_| now_ms);
                         self.calls.push(LiveCall {
                             id: id.to_owned(),
-                            tool: self.host.tool(id, update),
-                            since: super::drive::now(),
+                            tool,
+                            since: now_ms,
+                            group,
+                            server,
+                            detail,
+                            about,
+                            output,
+                            output_at,
                             children: Vec::new(),
                             jobs: Vec::new(),
                         });
@@ -1199,8 +1261,41 @@ impl<'h, H: Host> Copy<'h, H> {
                     }
                     (Some("pending" | "in_progress") | None, Some(at)) => {
                         let refined = self.host.tool(id, update);
-                        if refined != "other" && self.calls[at].tool != refined {
-                            self.calls[at].tool = refined;
+                        let call = &mut self.calls[at];
+                        if refined != "other" && call.tool != refined {
+                            call.tool = refined;
+                            publish = true;
+                        }
+                        let (group, server) = acp_call_group(acp_kind, &call.tool, raw_input);
+                        if group.is_some() && call.group != group {
+                            call.group = group;
+                            publish = true;
+                        }
+                        if server.is_some() && call.server != server {
+                            call.server = server;
+                            publish = true;
+                        }
+                        if let Some(detail) = acp_call_detail(&call.tool, update)
+                            && call.detail.as_deref() != Some(detail.as_str())
+                        {
+                            call.detail = Some(detail);
+                            publish = true;
+                        }
+                        if let Some(about) = live_call::extract_about(
+                            &call.tool,
+                            raw_input,
+                            title,
+                            call.detail.as_deref(),
+                        ) && call.about.as_deref() != Some(about.as_str())
+                        {
+                            call.about = Some(about);
+                            publish = true;
+                        }
+                        if let Some(output) = acp_call_output(update)
+                            && call.output.as_deref() != Some(output.as_str())
+                        {
+                            call.output = Some(output);
+                            call.output_at = Some(now_ms);
                             publish = true;
                         }
                     }
@@ -1613,6 +1708,8 @@ async fn talk(
     live_welcomed: &AtomicBool,
 ) -> Closed {
     let (mut sink, mut source) = socket.split();
+    let mut hello_state = state.borrow_and_update().clone();
+    hello_state.strip_call_details();
     let frame = PluginFrame::Hello {
         door: door::DOOR,
         harness: hello.harness.clone(),
@@ -1620,7 +1717,7 @@ async fn talk(
         session_id: hello.session.clone(),
         mode: DoorMode::Rpc,
         lead: None,
-        state: Some(state.borrow_and_update().clone()),
+        state: Some(hello_state),
         cwd: Some(hello.cwd.clone()),
     };
     if send(&mut sink, &frame).await.is_err() {
@@ -1636,10 +1733,11 @@ async fn talk(
                         door,
                         entries,
                         live,
+                        call_details,
                         ..
                     }) = serde_json::from_str::<RuntimeFrame>(text.as_str())
                     {
-                        return Ok((door == door::DOOR, entries.is_some(), live));
+                        return Ok((door == door::DOOR, entries.is_some(), live, call_details));
                     }
                 }
                 Some(Ok(Message::Close(frame))) => return Err(closed(frame, false)),
@@ -1649,7 +1747,7 @@ async fn talk(
         }
     })
     .await;
-    let (speaks, entries, live) = match welcome {
+    let (speaks, entries, live, call_details) = match welcome {
         Ok(Ok(welcomed)) => welcomed,
         Ok(Err(closed)) => return closed,
         Err(_) => return Closed::Dropped { welcomed: false },
@@ -1664,11 +1762,19 @@ async fn talk(
         }
     }
     let mut sent_at: Option<Instant> = None;
+    let mut state_dirty = speaks;
     let mut watching = speaks;
     if speaks {
         state.mark_changed();
     }
     loop {
+        let state_due = async {
+            match (state_dirty, sent_at) {
+                (true, Some(at)) => tokio::time::sleep_until(at + STATE_EVERY).await,
+                (true, None) => {}
+                (false, _) => std::future::pending().await,
+            }
+        };
         tokio::select! {
             biased;
             frame = outgoing.recv() => match frame {
@@ -1698,22 +1804,25 @@ async fn talk(
                 Some(Ok(_)) => {}
                 _ => return Closed::Dropped { welcomed: true },
             },
-            changed = state.changed(), if watching => {
+            changed = state.changed(), if watching && !state_dirty => {
                 if changed.is_err() {
                     watching = false;
                     continue;
                 }
-                if let Some(at) = sent_at {
-                    tokio::time::sleep_until(at + STATE_EVERY).await;
-                }
+                state_dirty = true;
+            }
+            () = state_due => {
+                state_dirty = false;
                 while let Ok(text) = outgoing.try_recv() {
                     if speaks && sink.send(Message::text(text)).await.is_err() {
                         return Closed::Dropped { welcomed: true };
                     }
                 }
-                let frame = PluginFrame::State {
-                    state: state.borrow_and_update().clone(),
-                };
+                let mut next_state = state.borrow_and_update().clone();
+                if !call_details {
+                    next_state.strip_call_details();
+                }
+                let frame = PluginFrame::State { state: next_state };
                 if send(&mut sink, &frame).await.is_err() {
                     return Closed::Dropped { welcomed: true };
                 }
@@ -1721,6 +1830,85 @@ async fn talk(
             }
         }
     }
+}
+
+fn acp_call_group(
+    acp_kind: Option<&str>,
+    tool: &str,
+    raw_input: &Value,
+) -> (Option<Group>, Option<String>) {
+    if let Some(server) = raw_input
+        .get("ServerName")
+        .or_else(|| raw_input.get("server"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if server == "steery" {
+            return (Some(Group::Steery), None);
+        }
+        return (Some(Group::Mcp), Some(server.to_owned()));
+    }
+    let classified = live_call::classify_tool(tool);
+    if classified.0.is_some() {
+        return classified;
+    }
+    let group = match acp_kind {
+        Some("execute") => Some(Group::Shell),
+        Some("read") => Some(Group::FilesRead),
+        Some("edit" | "delete" | "move") => Some(Group::FilesEdit),
+        Some("search") => Some(Group::Search),
+        Some("fetch") => Some(Group::Web),
+        Some("think") => Some(Group::Plan),
+        _ => None,
+    };
+    (group, None)
+}
+
+fn acp_call_detail(tool: &str, update: &Value) -> Option<String> {
+    if let Some(raw_input) = update.get("rawInput")
+        && let Some(detail) = live_call::extract_detail(tool, raw_input)
+    {
+        return Some(detail);
+    }
+    if let Some(locations) = update.get("locations").and_then(Value::as_array) {
+        for loc in locations {
+            if let Some(path) = loc.get("path").and_then(Value::as_str)
+                && !path.trim().is_empty()
+            {
+                let line = loc.get("line").and_then(Value::as_u64);
+                let text = match line {
+                    Some(n) => format!("{path}:{n}"),
+                    None => path.to_owned(),
+                };
+                return Some(live_call::cap_chars(&text, live_call::DETAIL_MAX));
+            }
+        }
+    }
+    None
+}
+
+fn acp_call_output(update: &Value) -> Option<String> {
+    let blocks = update.get("content").and_then(Value::as_array)?;
+    let mut parts = Vec::new();
+    for block in blocks {
+        if let Some(text) = block
+            .pointer("/content/text")
+            .or_else(|| block.get("text"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            parts.push(text.to_owned());
+        } else if block.get("type").and_then(Value::as_str) == Some("diff")
+            && let Some(path) = block.get("path").and_then(Value::as_str)
+        {
+            parts.push(format!("edited {path}"));
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    live_call::bound_output_tail(&parts.join("\n"))
 }
 
 /// Send one frame.

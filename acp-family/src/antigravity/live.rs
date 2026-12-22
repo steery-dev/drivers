@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use steery_driver_common::live_call;
 use steery_sdk::wire::harness::{
     self, Holder, HolderStop, LiveCall, LiveEnded, LiveSettled, LiveState, LiveTurn, Model, Said,
     Say, SayMode, SessionChanged, Stop, Stopped,
@@ -410,10 +411,24 @@ impl Fold {
                     .and_then(Value::as_str)
                     .and_then(events::millis)
                     .unwrap_or(at);
+                let parsed = events::call(id, text(call, "name").unwrap_or_default(), input);
+                let detail = live_call::extract_detail(&parsed.tool, &parsed.input);
+                let about = live_call::extract_about(
+                    &parsed.tool,
+                    &parsed.input,
+                    None,
+                    detail.as_deref(),
+                );
                 self.calls.push(LiveCall {
                     id: id.to_owned(),
-                    tool: events::call(id, text(call, "name").unwrap_or_default(), input).tool,
+                    tool: parsed.tool,
                     since,
+                    group: Some(parsed.group),
+                    server: parsed.server,
+                    detail,
+                    about,
+                    output: None,
+                    output_at: None,
                     children: Vec::new(),
                     jobs: Vec::new(),
                 });

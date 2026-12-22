@@ -138,6 +138,10 @@ function scalars(text: string): number {
 
 /** How many leading UTF-16 units `a` and `b` share, never ending inside a character. */
 function shared(a: string, b: string): number {
+  if (b.startsWith(a)) {
+    const len = a.length;
+    return len > 0 && highSurrogate(b.charCodeAt(len - 1)) ? len - 1 : len;
+  }
   const most = Math.min(a.length, b.length);
   let at = 0;
   while (at < most && a.charCodeAt(at) === b.charCodeAt(at)) at++;
@@ -1718,12 +1722,172 @@ type Call = {
   id: string;
   tool: string;
   since: number;
-  children: { id: string; tool: string }[];
+  group?: string;
+  server?: string;
+  detail?: string;
+  about?: string;
+  output?: string;
+  output_at?: number;
+  /** When live call output last reached the `state`. */
+  output_told?: number;
+  children: { id: string; tool: string; detail?: string; about?: string }[];
   /** The background jobs it waits on that still run, oldest first; absent: none. */
   jobs?: Job[];
   /** When a change of its jobs' output last reached the `state`. */
   told?: number;
 };
+
+const CALL_DETAIL_MAX = 4_000;
+const CALL_ABOUT_MAX = 120;
+const CALL_OUTPUT_MAX = 2_000;
+const CALL_OUTPUT_EVERY_MS = 50;
+
+function capChars(raw: string, maxChars: number): string {
+  const trimmed = raw.trim();
+  const units = Array.from(trimmed);
+  if (units.length <= maxChars) return trimmed;
+  return `${units.slice(0, maxChars).join("").trimEnd()}…`;
+}
+
+function oneLineCapped(raw: string, maxChars: number): string | undefined {
+  const flat = raw.replace(/\s+/g, " ").trim();
+  return flat ? capChars(flat, maxChars) : undefined;
+}
+
+function fieldStr(obj: Record<string, unknown>, keys: readonly string[]): string | undefined {
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === "string" && val.trim()) return val.trim();
+  }
+  return undefined;
+}
+
+function extractCallDetail(tool: string, args: unknown): string | undefined {
+  if (typeof args === "string") {
+    const trimmed = args.trim();
+    return trimmed ? capChars(trimmed, CALL_DETAIL_MAX) : undefined;
+  }
+  if (!args || typeof args !== "object") return undefined;
+  const obj = args as Record<string, unknown>;
+  for (const nestedKey of ["arguments", "Arguments", "args", "input"]) {
+    if (obj[nestedKey] && typeof obj[nestedKey] === "object") {
+      const nested = extractCallDetail(tool, obj[nestedKey]);
+      if (nested) return nested;
+    }
+  }
+  const cmdArr = obj.command ?? obj.cmd;
+  if (Array.isArray(cmdArr)) {
+    const joined = cmdArr.filter((x): x is string => typeof x === "string").join(" ").trim();
+    if (joined) return capChars(joined, CALL_DETAIL_MAX);
+  }
+  const cmd = fieldStr(obj, ["command", "CommandLine", "cmd", "script", "code"]);
+  if (cmd) return capChars(cmd, CALL_DETAIL_MAX);
+  const path = fieldStr(obj, ["file_path", "path", "Path", "TargetFile", "notebook_path", "directory", "dir", "file"]);
+  if (path) {
+    const pattern = fieldStr(obj, ["pattern", "query", "regex"]);
+    return capChars(pattern ? `${pattern} in ${path}` : path, CALL_DETAIL_MAX);
+  }
+  const target = fieldStr(obj, ["query", "pattern", "regex", "url", "uri", "address", "subject", "prompt", "task", "message", "target", "title"]);
+  if (target) return capChars(target, CALL_DETAIL_MAX);
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === "intent" || k === "description" || k === "toolSummary" || k === "id") continue;
+    if (typeof v === "string" && v.trim() && v.trim().toLowerCase() !== tool.toLowerCase()) {
+      return capChars(v, CALL_DETAIL_MAX);
+    }
+  }
+  return undefined;
+}
+
+function extractCallAbout(tool: string, args: unknown, detail: string | undefined): string | undefined {
+  if (!args || typeof args !== "object") return undefined;
+  const obj = args as Record<string, unknown>;
+  const raw = fieldStr(obj, ["intent", "description", "toolSummary", "summary", "purpose", "label"]);
+  if (!raw || raw.toLowerCase() === tool.toLowerCase()) return undefined;
+  const flat = oneLineCapped(raw, CALL_ABOUT_MAX);
+  return flat && flat !== detail?.trim() ? flat : undefined;
+}
+
+function classifyCallTool(tool: string): { group?: string; server?: string } {
+  if (tool.startsWith("mcp__")) {
+    const rest = tool.slice(5);
+    const server = rest.split("__")[0];
+    if (server === "steery") return { group: "steery" };
+    return server ? { group: "mcp", server } : { group: "mcp" };
+  }
+  const lower = tool.toLowerCase();
+  if (["bash", "shell", "sh", "zsh", "powershell", "run_command", "exec_command", "terminal"].includes(lower)) {
+    return { group: "shell" };
+  }
+  if (["read", "read_file", "ls", "list_dir", "view_file"].includes(lower)) return { group: "files-read" };
+  if (["edit", "write", "write_file", "edit_file", "multiedit", "apply_patch", "notebookedit"].includes(lower)) {
+    return { group: "files-edit" };
+  }
+  if (["grep", "glob", "find", "search", "ast_grep"].includes(lower)) return { group: "search" };
+  if (["web_search", "web_fetch", "fetch", "webfetch", "websearch"].includes(lower)) return { group: "web" };
+  if (["browser", "playwright"].includes(lower)) return { group: "browser" };
+  if (["task", "agent", "subagent", "spawn_agent"].includes(lower)) return { group: "agents" };
+  if (["todo_write", "todowrite", "plan", "update_plan"].includes(lower)) return { group: "plan" };
+  if (["ask", "ask_user", "askuserquestion"].includes(lower)) return { group: "ask" };
+  if (lower.includes("bash") || lower.includes("shell") || lower.includes("command")) return { group: "shell" };
+  if (lower.includes("grep") || lower.includes("glob") || lower.includes("search") || lower.includes("find")) return { group: "search" };
+  if (lower.includes("edit") || lower.includes("write") || lower.includes("patch")) return { group: "files-edit" };
+  if (lower.includes("read") || lower.includes("list")) return { group: "files-read" };
+  return {};
+}
+
+function boundOutputTail(raw: string): string | undefined {
+  const trimmed = raw.replace(/[\r\n]+$/, "");
+  if (!trimmed.trim()) return undefined;
+  if (Buffer.byteLength(trimmed, "utf8") <= CALL_OUTPUT_MAX) return trimmed;
+  // Walk backwards to keep newest CALL_OUTPUT_MAX bytes without splitting UTF-16 surrogates.
+  let bytes = 0;
+  let cut = trimmed.length;
+  for (let i = trimmed.length - 1; i >= 0; i--) {
+    const code = trimmed.charCodeAt(i);
+    let step = 1;
+    let charBytes = 1;
+    if (code >= 0xdc00 && code <= 0xdfff && i > 0 && highSurrogate(trimmed.charCodeAt(i - 1))) {
+      step = 2;
+      charBytes = 4;
+    } else if (code >= 0x800) {
+      charBytes = 3;
+    } else if (code >= 0x80) {
+      charBytes = 2;
+    }
+    if (bytes + charBytes > CALL_OUTPUT_MAX) break;
+    bytes += charBytes;
+    cut = i - (step - 1);
+    if (step === 2) i--;
+  }
+  let slice = trimmed.slice(cut);
+  const nl = slice.indexOf("\n");
+  if (nl >= 0 && nl < 160 && nl + 1 < slice.length) slice = slice.slice(nl + 1);
+  const clean = slice.replace(/^\r+/, "");
+  return clean.trim() ? clean : undefined;
+}
+
+function extractPartialOutput(partial: unknown): string | undefined {
+  if (typeof partial === "string") return boundOutputTail(partial);
+  if (!partial || typeof partial !== "object") return undefined;
+  const obj = partial as Record<string, unknown>;
+  if (Array.isArray(obj.content)) {
+    const chunks: string[] = [];
+    for (const block of obj.content) {
+      if (block && typeof block === "object" && "text" in block && typeof (block as Record<string, unknown>).text === "string") {
+        chunks.push((block as Record<string, unknown>).text as string);
+      }
+    }
+    if (chunks.length > 0) return boundOutputTail(chunks.join("\n"));
+  }
+  const direct = fieldStr(obj, ["output", "stdout", "stderr", "text", "status"]);
+  if (direct) return boundOutputTail(direct);
+  if (obj.details && typeof obj.details === "object") {
+    const det = obj.details as Record<string, unknown>;
+    const detText = fieldStr(det, ["output", "stdout", "stderr", "status", "message"]);
+    if (detText) return boundOutputTail(detText);
+  }
+  return undefined;
+}
 
 /**
  * A background job a call waits on, by the harness's id for it: what it says now as last
@@ -2531,11 +2695,19 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       ...(running > 0 ? { jobs: running } : {}),
       ...current(ctx),
       ...known("context_left", left(ctx)),
-      calls: [...calls.values()].map(({ id, tool, since, children, jobs }) => ({
+      calls: [...calls.values()].map(({ id, tool, since, group, server, detail, about, output, output_at, children, jobs }) => ({
         id,
         tool,
         since,
-        children,
+        ...(!forHello && takesCallDetails && group ? { group } : {}),
+        ...(!forHello && takesCallDetails && server ? { server } : {}),
+        ...(!forHello && takesCallDetails && detail ? { detail } : {}),
+        ...(!forHello && takesCallDetails && about ? { about } : {}),
+        ...(!forHello && takesCallDetails && output ? { output } : {}),
+        ...(!forHello && takesCallDetails && output_at !== undefined ? { output_at } : {}),
+        children: !forHello && takesCallDetails
+          ? children
+          : children.map(({ id: cid, tool: ctool }) => ({ id: cid, tool: ctool })),
         ...(jobs ? { jobs: jobs.map(({ label, since, output, output_at }) => ({ label, since, output, output_at })) } : {}),
       })),
       ended,
@@ -2554,6 +2726,28 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
   let takesProgramStatus = false;
   /** The runtime welcomed this door with `dialog: true`: it relays extension UI dialogs as cards. */
   let takesDialog = false;
+  /** The runtime welcomed this door with `call_details: true`: it reads rich `LiveCall` fields. */
+  let takesCallDetails = false;
+  /** Event waiters woken immediately on state/turn changes so stop/force avoid 50 ms polling. */
+  const turnWaiters = new Set<() => void>();
+  const notifyTurnWaiters = () => {
+    if (turnWaiters.size === 0) return;
+    for (const wake of [...turnWaiters]) {
+      turnWaiters.delete(wake);
+      wake();
+    }
+  };
+  const waitTurnChange = (maxMs: number): Promise<void> =>
+    new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        turnWaiters.delete(done);
+        resolve();
+      };
+      const timer = setTimeout(done, maxMs);
+      timer.unref?.();
+      turnWaiters.add(done);
+    });
   /** How long a dialog waits for a connecting door's welcome before falling back. */
   const DIALOG_WELCOME_WAIT_MS = 2_000;
   /** Waiters notified when the door welcomes or becomes unheard. */
@@ -2816,6 +3010,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
 
   /** Something the state says may have changed: sent within [`STATE_EVERY_MS`]. */
   const noteState = () => {
+    notifyTurnWaiters();
     if (ending) return;
     hold(live);
     noteEntries();
@@ -2828,6 +3023,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
    * in once `calls` reads empty, so a call's end is read as it happens.
    */
   const sendStateNow = () => {
+    notifyTurnWaiters();
     if (ending) return;
     hold(live);
     noteEntries();
@@ -3446,11 +3642,18 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
    * last one it holds; and, where it takes them (`live`), the agent's messages as they are
    * written from now on.
    */
-  const welcome = (entries: unknown, relays: unknown, programStatus: unknown, acceptsDialog: unknown) => {
+  const welcome = (
+    entries: unknown,
+    relays: unknown,
+    programStatus: unknown,
+    acceptsDialog: unknown,
+    acceptsCallDetails: unknown,
+  ) => {
     welcomed = true;
     takesLive = relays === true;
     takesProgramStatus = programStatus === true;
     takesDialog = acceptsDialog === true;
+    takesCallDetails = acceptsCallDetails === true;
     notifyWelcomeWaiters();
     backoff = REDIAL_MIN_MS;
     for (const one of moments().queue.splice(0)) post(one);
@@ -3497,6 +3700,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     takesLive = false;
     takesProgramStatus = false;
     takesDialog = false;
+    takesCallDetails = false;
     speaking = undefined;
     clearTimeout(liveTimer);
     liveTimer = undefined;
@@ -3516,7 +3720,9 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     const said = frame as Frame;
     switch (said.t) {
       case "welcome":
-        if (said.door === DOOR_VERSION && !welcomed) welcome(said.entries, said.live, said.program_status, said.dialog);
+        if (said.door === DOOR_VERSION && !welcomed) {
+          welcome(said.entries, said.live, said.program_status, said.dialog, said.call_details);
+        }
         return;
       case "dialog": {
         if (typeof said.id !== "string" || !said.reply || typeof said.reply !== "object") return;
@@ -4015,10 +4221,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       return running();
     };
     while (inSession(session) && stopping() && Date.now() < deadline) {
-      const { promise, resolve } = Promise.withResolvers<void>();
-      const wait = setTimeout(resolve, 50);
-      wait.unref?.();
-      await promise;
+      await waitTurnChange(Math.min(50, Math.max(1, deadline - Date.now())));
     }
     if (!inSession(session)) return { refused: "no-answer", error: "the session moved before its turn stopped" };
     noteState();
@@ -4062,10 +4265,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     const deadline = Date.now() + STOPPED_WITHIN_MS;
     const settled = () => one.taken_at !== undefined || (!running() && idle(ctx) === true);
     while (inSession(session) && !settled() && Date.now() < deadline) {
-      const { promise, resolve } = Promise.withResolvers<void>();
-      const wait = setTimeout(resolve, 50);
-      wait.unref?.();
-      await promise;
+      await waitTurnChange(Math.min(50, Math.max(1, deadline - Date.now())));
     }
     if (!inSession(session)) return { refused: "no-answer", error: "the session moved before its turn stopped" };
     if (one.taken_at === undefined && idle(ctx) === true && !one.again && says.includes(one)) {
@@ -4664,22 +4864,54 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     // Named as a Call names it (PROTOCOL.md §4.1): Steery's own as `mcp__steery__<tool>`.
     const own = steerys(event.toolName);
     const tool = own === undefined ? str(event.toolName) : `mcp__steery__${own}`;
+    const args = event.args ?? event.input;
+    const detail = extractCallDetail(tool, args);
+    const about = extractCallAbout(tool, args, detail);
+    const { group, server } = classifyCallTool(tool);
     const parent = str(event.parentToolCallId);
-    if (!parent) calls.set(id, { id, tool, since: Date.now(), children: [] });
-    else outer(parent)?.children.push({ id, tool });
+    if (!parent) {
+      calls.set(id, {
+        id,
+        tool,
+        since: Date.now(),
+        ...(group ? { group } : {}),
+        ...(server ? { server } : {}),
+        ...(detail ? { detail } : {}),
+        ...(about ? { about } : {}),
+        children: [],
+      });
+    } else {
+      outer(parent)?.children.push({
+        id,
+        tool,
+        ...(detail ? { detail } : {}),
+        ...(about ? { about } : {}),
+      });
+    }
     sendStateNow();
   });
-  // omp's `wait` reports the background jobs it waits on every 500 ms: those still running
-  // stand on its call, and leave with it at its end. pi has no `wait`.
+  // omp's `wait` reports background jobs every 500 ms; every other tool streams bounded live
+  // output tails from `partialResult` throttled to CALL_OUTPUT_EVERY_MS.
   pi.on("tool_execution_update", (event, ctx) => {
-    if (event.toolName !== "wait") return;
     const call = calls.get(str(event.toolCallId));
     if (!call) return;
     live = ctx;
-    const partial = event.partialResult;
-    const details = partial && typeof partial === "object" && "details" in partial ? partial.details : undefined;
-    const reported = details && typeof details === "object" && "jobs" in details ? details.jobs : undefined;
-    if (waitedOn(call, Array.isArray(reported) ? reported : [], Date.now())) noteState();
+    const now = Date.now();
+    if (event.toolName === "wait") {
+      const partial = event.partialResult;
+      const details = partial && typeof partial === "object" && "details" in partial ? partial.details : undefined;
+      const reported = details && typeof details === "object" && "jobs" in details ? details.jobs : undefined;
+      if (waitedOn(call, Array.isArray(reported) ? reported : [], now)) noteState();
+      return;
+    }
+    const text = extractPartialOutput(event.partialResult);
+    if (!text || text === call.output) return;
+    call.output = text;
+    call.output_at = now;
+    if (call.output_told === undefined || now - call.output_told >= CALL_OUTPUT_EVERY_MS) {
+      call.output_told = now;
+      noteState();
+    }
   });
   pi.on("tool_execution_end", (event, ctx) => {
     live = ctx;
