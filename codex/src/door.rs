@@ -13,12 +13,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use steery_driver_common::live::LiveStream;
+use steery_driver_common::live_call;
 use steery_sdk::refusal;
 use steery_sdk::wire::door::{
     self, Ask, DoorCompacted, DoorMode, DoorSaid, DoorSayMode, DoorStopped, LiveStop, PluginFrame,
     RuntimeFrame,
 };
-use steery_sdk::wire::harness::{BareTools, LiveSettled, LiveState, LiveTurn, Picked, Voice};
+use steery_sdk::wire::harness::{
+    BareTools, Group, LiveCall, LiveEnded, LiveSettled, LiveState, LiveTurn, Picked, Voice,
+};
 use tokio::net::TcpStream;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
@@ -39,6 +42,7 @@ const REDIAL_FIRST: Duration = Duration::from_millis(250);
 const REDIAL_MOST: Duration = Duration::from_secs(2);
 const REDIAL_OLD: Duration = Duration::from_secs(5);
 const ANSWERS_KEPT: usize = 256;
+const ENDED_KEPT: usize = 64;
 const SETTLED_KEPT: usize = 16;
 
 fn now_ms() -> u64 {
@@ -52,6 +56,7 @@ struct ActiveTurn {
     began_at: u64,
     says: Vec<String>,
     cancelled: bool,
+    live_seq: u32,
     live: LiveStream,
 }
 
@@ -92,6 +97,8 @@ struct Copy {
     owed: Vec<(String, String)>,
     stops: Vec<(String, Instant)>,
     answers: VecDeque<(String, PluginFrame)>,
+    calls: Vec<LiveCall>,
+    ended: VecDeque<LiveEnded>,
     settled: VecDeque<LiveSettled>,
     parked: bool,
     ending: bool,
@@ -123,6 +130,8 @@ impl Copy {
             owed: Vec::new(),
             stops: Vec::new(),
             answers: VecDeque::new(),
+            calls: Vec::new(),
+            ended: VecDeque::new(),
             settled: VecDeque::new(),
             parked: false,
             ending: false,
@@ -148,6 +157,33 @@ impl Copy {
         if let Ok(text) = serde_json::to_string(&frame) {
             let _ = self.out.send(text);
         }
+    }
+
+    fn send_frames(&self, frames: Vec<PluginFrame>) {
+        for frame in frames {
+            self.send_frame(frame);
+        }
+    }
+
+    fn rotate_live_for_tool(&mut self, at: u64) {
+        if !self.streams_live() {
+            return;
+        }
+        let frames = if let Some(turn) = self.turn.as_mut() {
+            if turn.live.has_activity() {
+                let ended = turn
+                    .live
+                    .finish_all(LiveStop::ToolUse, at, std::time::Instant::now());
+                turn.live_seq = turn.live_seq.saturating_add(1);
+                turn.live = LiveStream::new(format!("codex-{}-{}", turn.id, turn.live_seq));
+                ended
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        self.send_frames(frames);
     }
 
     fn live_flush_at(&self) -> Option<Instant> {
@@ -185,6 +221,8 @@ impl Copy {
             typing: Some(false),
             model: self.model.clone(),
             thinking: self.thinking.clone(),
+            calls: self.calls.clone(),
+            ended: self.ended.iter().cloned().collect(),
             settled: self.settled.iter().cloned().collect(),
             ..LiveState::default()
         };
@@ -278,6 +316,7 @@ impl Copy {
             }
         }
         self.turn = Some(ActiveTurn {
+            live_seq: 0,
             live: LiveStream::new(format!("codex-{turn_id}")),
             id: turn_id,
             began_at: at,
@@ -335,13 +374,81 @@ impl Copy {
         }
         match method {
             Some("item/started") => {
-                if let Some(turn) = self.turn.as_mut()
-                    && params.and_then(|p| p.pointer("/item/type")).and_then(Value::as_str)
-                        == Some("agentMessage")
-                    && let Some(item_id) =
-                        params.and_then(|p| p.pointer("/item/id")).and_then(Value::as_str)
+                let Some(item) = params.and_then(|p| p.get("item")) else {
+                    return Ok(());
+                };
+                match item.get("type").and_then(Value::as_str) {
+                    Some("agentMessage") => {
+                        if let Some(turn) = self.turn.as_mut()
+                            && let Some(item_id) = item.get("id").and_then(Value::as_str)
+                        {
+                            turn.live.set_message(item_id);
+                        }
+                    }
+                    Some("reasoning") => {
+                        if let Some(turn) = self.turn.as_mut()
+                            && let Some(item_id) = item.get("id").and_then(Value::as_str)
+                        {
+                            turn.live.set_message(item_id);
+                        }
+                    }
+                    _ => {
+                        let now = now_ms();
+                        if let Some(live_call) = codex_live_call(item, now) {
+                            self.rotate_live_for_tool(now);
+                            if !self.calls.iter().any(|c| c.id == live_call.id) {
+                                self.calls.push(live_call);
+                                self.publish();
+                            }
+                        }
+                    }
+                }
+            }
+            Some("item/completed") => {
+                if let Some(item_id) = params
+                    .and_then(|p| p.pointer("/item/id"))
+                    .and_then(Value::as_str)
+                    && let Some(pos) = self.calls.iter().position(|c| c.id == item_id)
                 {
-                    turn.live.set_message(item_id);
+                    self.calls.remove(pos);
+                    self.ended.push_back(LiveEnded {
+                        id: item_id.to_owned(),
+                        at: now_ms(),
+                    });
+                    if self.ended.len() > ENDED_KEPT {
+                        self.ended.pop_front();
+                    }
+                    self.publish();
+                }
+            }
+            Some("item/commandExecution/outputDelta" | "item/fileChange/outputDelta") => {
+                let item_id = params
+                    .and_then(|p| p.get("itemId").or_else(|| p.get("callId")))
+                    .and_then(Value::as_str);
+                let delta = params.and_then(|p| p.get("delta")).and_then(Value::as_str);
+                if let (Some(id), Some(delta)) = (item_id, delta)
+                    && let Some(call) = self.calls.iter_mut().find(|c| c.id == id)
+                    && let Some(next) = live_call::append_output_tail(call.output.as_deref(), delta)
+                {
+                    call.output = Some(next);
+                    call.output_at = Some(now_ms());
+                    self.publish();
+                }
+            }
+            Some("item/mcpToolCall/progress") => {
+                let item_id = params
+                    .and_then(|p| p.get("itemId").or_else(|| p.get("callId")))
+                    .and_then(Value::as_str);
+                let msg = params
+                    .and_then(|p| p.get("message").or_else(|| p.get("progress")))
+                    .and_then(Value::as_str);
+                if let (Some(id), Some(msg)) = (item_id, msg)
+                    && let Some(call) = self.calls.iter_mut().find(|c| c.id == id)
+                    && let Some(next) = live_call::bound_output_tail(msg)
+                {
+                    call.output = Some(next);
+                    call.output_at = Some(now_ms());
+                    self.publish();
                 }
             }
             Some("item/agentMessage/delta") => {
@@ -359,6 +466,11 @@ impl Copy {
                     if let Some(frame) = frame {
                         self.send_frame(frame);
                     }
+                }
+            }
+            Some("item/reasoning/summaryPartAdded") => {
+                if let Some(turn) = self.turn.as_mut() {
+                    turn.live.separate(Voice::Thought, "\n\n");
                 }
             }
             Some("item/reasoning/summaryTextDelta" | "item/reasoning/textDelta") => {
@@ -398,12 +510,14 @@ impl Copy {
                         _ => (true, LiveStop::Error),
                     };
                     let at = now_ms();
-                    if self.streams_live()
-                        && let Some(frame) =
-                            turn.live.finish(stop, at, std::time::Instant::now())
-                    {
-                        self.send_frame(frame);
+                    if self.streams_live() {
+                        self.send_frames(turn.live.finish_all(
+                            stop,
+                            at,
+                            std::time::Instant::now(),
+                        ));
                     }
+                    self.calls.clear();
                     self.settled.push_back(LiveSettled {
                         began_at: turn.began_at,
                         at,
@@ -659,6 +773,11 @@ pub async fn keep(asked: Asked) -> Result<(), String> {
     let url = asked.door.clone().unwrap_or_default();
     let cwd =
         std::env::current_dir().map_err(|e| format!("cannot read where the turn runs: {e}"))?;
+    let worktree = match asked.worktree && asked.act != "continue" {
+        true => crate::turn::made(&cwd).await?,
+        false => None,
+    };
+    let place = worktree.as_deref().unwrap_or(&cwd);
     let mut terms = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
     let mut interrupts = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
     let bare_system = asked.bare_system()?;
@@ -673,13 +792,32 @@ pub async fn keep(asked: Asked) -> Result<(), String> {
     let bare = match &bare_system {
         Some(system) => Some((
             system.as_str(),
-            crate::drive::bare_config(&asked.codex, &cwd, asked.bare_tools)
+            crate::drive::bare_config(&asked.codex, place, asked.bare_tools)
                 .await
                 .map_err(|e| e.to_string())?,
         )),
         None => None,
     };
-    let (method, params) = opening(&asked.act, asked.id.as_deref(), &cwd, sandbox, bare, None)?;
+    let extra_config = match (bare.is_none(), asked.steery_config.as_deref()) {
+        (true, Some(config)) => {
+            let state = crate::turn::config_state(&mut server, place).await?;
+            let servers = state
+                .get("mcp_servers")
+                .and_then(Value::as_object)
+                .map(|servers| servers.keys().cloned().collect())
+                .unwrap_or_default();
+            Some(crate::turn::steery_mcp(config, servers)?)
+        }
+        _ => None,
+    };
+    let (method, params) = opening(
+        &asked.act,
+        asked.id.as_deref(),
+        place,
+        sandbox,
+        bare,
+        extra_config,
+    )?;
     let thread = asked.open_thread(&mut server, method, params).await?;
     let began = now_ms();
     let (out, outgoing) = mpsc::unbounded_channel();
@@ -700,7 +838,7 @@ pub async fn keep(asked: Asked) -> Result<(), String> {
         url,
         Hello {
             session: thread,
-            cwd,
+            cwd: place.to_path_buf(),
         },
         watched,
         outgoing,
@@ -848,6 +986,8 @@ async fn talk(
     live_welcomed: &AtomicBool,
 ) -> Closed {
     let (mut sink, mut source) = socket.split();
+    let mut hello_state = state.borrow_and_update().clone();
+    hello_state.strip_call_details();
     let frame = PluginFrame::Hello {
         door: door::DOOR,
         harness: "codex".into(),
@@ -855,7 +995,7 @@ async fn talk(
         session_id: hello.session.clone(),
         mode: DoorMode::Rpc,
         lead: None,
-        state: Some(state.borrow_and_update().clone()),
+        state: Some(hello_state),
         cwd: Some(hello.cwd.clone()),
     };
     if send(&mut sink, &frame).await.is_err() {
@@ -869,10 +1009,11 @@ async fn talk(
                         door,
                         entries,
                         live,
+                        call_details,
                         ..
                     }) = serde_json::from_str::<RuntimeFrame>(text.as_str())
                     {
-                        return Ok((door == door::DOOR, entries.is_some(), live));
+                        return Ok((door == door::DOOR, entries.is_some(), live, call_details));
                     }
                 }
                 Some(Ok(Message::Close(frame))) => return Err(closed(frame, false)),
@@ -882,7 +1023,7 @@ async fn talk(
         }
     })
     .await;
-    let (speaks, entries, live) = match welcome {
+    let (speaks, entries, live, call_details) = match welcome {
         Ok(Ok(w)) => w,
         Ok(Err(c)) => return c,
         Err(_) => return Closed::Dropped { welcomed: false },
@@ -897,11 +1038,19 @@ async fn talk(
         }
     }
     let mut sent_at: Option<Instant> = None;
+    let mut state_dirty = speaks;
     let mut watching = speaks;
     if speaks {
         state.mark_changed();
     }
     loop {
+        let state_due = async {
+            match (state_dirty, sent_at) {
+                (true, Some(at)) => tokio::time::sleep_until(at + STATE_EVERY).await,
+                (true, None) => {}
+                (false, _) => std::future::pending().await,
+            }
+        };
         tokio::select! {
             biased;
             frame = outgoing.recv() => match frame {
@@ -928,26 +1077,153 @@ async fn talk(
                 Some(Ok(_)) => {}
                 _ => return Closed::Dropped { welcomed: true },
             },
-            changed = state.changed(), if watching => {
+            changed = state.changed(), if watching && !state_dirty => {
                 if changed.is_err() {
                     watching = false;
                     continue;
                 }
-                if let Some(at) = sent_at {
-                    tokio::time::sleep_until(at + STATE_EVERY).await;
-                }
+                state_dirty = true;
+            }
+            () = state_due => {
+                state_dirty = false;
                 while let Ok(text) = outgoing.try_recv() {
                     if speaks && sink.send(Message::text(text)).await.is_err() {
                         return Closed::Dropped { welcomed: true };
                     }
                 }
-                let frame = PluginFrame::State { state: state.borrow_and_update().clone() };
+                let mut next_state = state.borrow_and_update().clone();
+                if !call_details {
+                    next_state.strip_call_details();
+                }
+                let frame = PluginFrame::State { state: next_state };
                 if send(&mut sink, &frame).await.is_err() {
                     return Closed::Dropped { welcomed: true };
                 }
                 sent_at = Some(Instant::now());
             }
         }
+    }
+}
+
+fn codex_live_call(item: &Value, since: u64) -> Option<LiveCall> {
+    let id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let kind = item.get("type").and_then(Value::as_str)?;
+    match kind {
+        "commandExecution" => {
+            let cmd = item.get("command").and_then(Value::as_str).unwrap_or("");
+            let detail = live_call::extract_detail("exec_command", &json!({"cmd": cmd}));
+            Some(LiveCall {
+                id: id.to_owned(),
+                tool: "exec_command".to_owned(),
+                since,
+                group: Some(Group::Shell),
+                server: None,
+                detail,
+                about: None,
+                output: None,
+                output_at: None,
+                children: Vec::new(),
+                jobs: Vec::new(),
+            })
+        }
+        "mcpToolCall" => {
+            let server = item.get("server").and_then(Value::as_str)?;
+            let name = item.get("tool").and_then(Value::as_str)?;
+            let tool = crate::calls::spelled(name, Some(&format!("mcp__{server}")));
+            let input = item.get("arguments").cloned().unwrap_or(Value::Null);
+            let parsed = crate::calls::call(id, &tool, input);
+            let detail = live_call::extract_detail(&parsed.tool, &parsed.input);
+            let about = live_call::extract_about(
+                &parsed.tool,
+                &parsed.input,
+                None,
+                detail.as_deref(),
+            );
+            Some(LiveCall {
+                id: id.to_owned(),
+                tool: parsed.tool,
+                since,
+                group: Some(parsed.group),
+                server: parsed.server,
+                detail,
+                about,
+                output: None,
+                output_at: None,
+                children: Vec::new(),
+                jobs: Vec::new(),
+            })
+        }
+        "fileChange" => {
+            let paths: Vec<&str> = item
+                .get("changes")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c.get("path").and_then(Value::as_str))
+                .collect();
+            let detail = (!paths.is_empty())
+                .then(|| live_call::cap_chars(&paths.join(", "), live_call::DETAIL_MAX));
+            Some(LiveCall {
+                id: id.to_owned(),
+                tool: "apply_patch".to_owned(),
+                since,
+                group: Some(Group::FilesEdit),
+                server: None,
+                detail,
+                about: None,
+                output: None,
+                output_at: None,
+                children: Vec::new(),
+                jobs: Vec::new(),
+            })
+        }
+        "webSearch" => {
+            let detail = item
+                .get("query")
+                .and_then(Value::as_str)
+                .map(|q| live_call::cap_chars(q, live_call::DETAIL_MAX));
+            Some(LiveCall {
+                id: id.to_owned(),
+                tool: "web_search".to_owned(),
+                since,
+                group: Some(Group::Web),
+                server: None,
+                detail,
+                about: None,
+                output: None,
+                output_at: None,
+                children: Vec::new(),
+                jobs: Vec::new(),
+            })
+        }
+        "collabToolCall" => {
+            let tool = item
+                .get("tool")
+                .and_then(Value::as_str)
+                .unwrap_or("spawn_agent")
+                .to_owned();
+            let detail = item
+                .get("prompt")
+                .and_then(Value::as_str)
+                .map(|p| live_call::cap_chars(p, live_call::DETAIL_MAX));
+            Some(LiveCall {
+                id: id.to_owned(),
+                tool,
+                since,
+                group: Some(Group::Agents),
+                server: None,
+                detail,
+                about: None,
+                output: None,
+                output_at: None,
+                children: Vec::new(),
+                jobs: Vec::new(),
+            })
+        }
+        _ => None,
     }
 }
 
@@ -1054,6 +1330,7 @@ for line in sys.stdin:
                 live: true,
                 program_status: false,
                 dialog: false,
+                call_details: true,
             };
             ws.send(Message::text(serde_json::to_string(&welcome).unwrap()))
                 .await
@@ -1159,6 +1436,162 @@ for line in sys.stdin:
         assert_eq!(turn["model"], "gpt-5.4-mini");
         assert_eq!(turn["effort"], "low");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A kept full coding Codex turn streams reasoning summaries (joining summary parts with
+    /// `\n\n`), populates Protocol 28 `LiveCall` for `commandExecution`, streams bounded live
+    /// `outputDelta` into `LiveCall.output`, and moves completed calls into `LiveState.ended`.
+    #[tokio::test]
+    async fn kept_door_streams_reasoning_and_rich_command_output() {
+        use std::os::unix::fs::PermissionsExt;
+        use steery_sdk::wire::door::DoorSayMode;
+
+        let dir = std::env::temp_dir().join(format!("codex-door-coding-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let codex = dir.join("codex");
+        std::fs::write(
+            &codex,
+            r#"#!/usr/bin/env python3
+import json, sys, time
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send({"id": mid, "result": {"userAgent": "codex-fake/1.0"}})
+    elif method == "thread/start":
+        send({"id": mid, "result": {"thread": {"id": "thr-code-1"}}})
+    elif method == "turn/start":
+        tid = "turn-code-1"
+        send({"id": mid, "result": {"turn": {"id": tid}}})
+        send({"method": "item/started", "params": {"threadId": "thr-code-1", "item": {"id": "rsn_1", "type": "reasoning"}}})
+        send({"method": "item/reasoning/summaryTextDelta", "params": {"threadId": "thr-code-1", "itemId": "rsn_1", "delta": "Checking door."}})
+        send({"method": "item/reasoning/summaryPartAdded", "params": {"threadId": "thr-code-1", "itemId": "rsn_1"}})
+        send({"method": "item/reasoning/summaryTextDelta", "params": {"threadId": "thr-code-1", "itemId": "rsn_1", "delta": "Running tests."}})
+        send({"method": "item/started", "params": {"threadId": "thr-code-1", "item": {"id": "cmd_1", "type": "commandExecution", "command": "cargo test -p codex"}}})
+        send({"method": "item/commandExecution/outputDelta", "params": {"threadId": "thr-code-1", "itemId": "cmd_1", "delta": "test door::wake ... ok\n"}})
+        time.sleep(0.08)
+        send({"method": "item/completed", "params": {"threadId": "thr-code-1", "item": {"id": "cmd_1", "type": "commandExecution", "status": "completed"}}})
+        send({"method": "item/started", "params": {"threadId": "thr-code-1", "item": {"id": "msg_1", "type": "agentMessage"}}})
+        send({"method": "item/agentMessage/delta", "params": {"threadId": "thr-code-1", "itemId": "msg_1", "delta": "Done."}})
+        send({"method": "turn/completed", "params": {"threadId": "thr-code-1", "turn": {"id": tid, "status": "completed"}}})
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://{addr}/door");
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+            let welcome = RuntimeFrame::Welcome {
+                door: door::DOOR,
+                entries: None,
+                live: true,
+                program_status: false,
+                dialog: false,
+                call_details: true,
+            };
+            ws.send(Message::text(serde_json::to_string(&welcome).unwrap()))
+                .await
+                .unwrap();
+            let say = RuntimeFrame::Ask(Ask::Say {
+                id: "s1".into(),
+                words: "run tests".into(),
+                mode: DoorSayMode::Steer,
+                idle: false,
+                throw: Some("t1".into()),
+            });
+            ws.send(Message::text(serde_json::to_string(&say).unwrap()))
+                .await
+                .unwrap();
+
+            let mut thought = String::new();
+            let mut agent = String::new();
+            let mut saw_call_with_output = None;
+            let mut saw_ended = false;
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                match serde_json::from_str::<PluginFrame>(text.as_str()).unwrap() {
+                    PluginFrame::Live(live) => {
+                        for p in live.parts {
+                            match p.voice {
+                                Voice::Thought => thought.push_str(&p.text),
+                                Voice::Agent => agent.push_str(&p.text),
+                                _ => {}
+                            }
+                        }
+                    }
+                    PluginFrame::State { state } => {
+                        if let Some(c) = state
+                            .calls
+                            .iter()
+                            .find(|c| c.id == "cmd_1" && c.output.is_some())
+                        {
+                            saw_call_with_output = Some(c.clone());
+                        }
+                        if state.ended.iter().any(|e| e.id == "cmd_1") {
+                            saw_ended = true;
+                        }
+                        if !state.settled.is_empty() {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(thought, "Checking door.\n\nRunning tests.");
+            assert_eq!(agent, "Done.");
+            let call = saw_call_with_output.expect("expected LiveCall with outputDelta");
+            assert_eq!(call.group, Some(steery_sdk::wire::harness::Group::Shell));
+            assert_eq!(call.detail.as_deref(), Some("cargo test -p codex"));
+            assert!(
+                call.output
+                    .as_deref()
+                    .is_some_and(|o| o.contains("test door::wake ... ok")),
+                "unexpected call output: {:?}",
+                call.output
+            );
+            assert!(call.output_at.is_some());
+            assert!(saw_ended, "expected cmd_1 in LiveState.ended");
+            let close = CloseFrame {
+                code: CloseCode::from(4410),
+                reason: "done".into(),
+            };
+            let _ = ws.send(Message::Close(Some(close))).await;
+        });
+
+        let asked = Asked {
+            codex,
+            act: "new".into(),
+            id: None,
+            worktree: false,
+            model: Some("gpt-5.4".into()),
+            thinking: None,
+            bare: None,
+            bare_file: None,
+            bare_tools: BareTools::Shell,
+            inbox: None,
+            door: Some(url),
+            steery_config: None,
+            folder: Some(dir.clone()),
+            rollout: None,
+        };
+        let _ = keep(asked).await;
+        server.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

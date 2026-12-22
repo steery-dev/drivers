@@ -989,18 +989,14 @@ pub fn start(store: &Store, config: &Path, start: Start) -> Result<Launch, Error
         .bare
         .as_ref()
         .map_or(BareTools::Shell, |bare| bare.tools);
-    let door_url = (bare_tools == BareTools::None)
-        .then(|| {
-            std::env::var("STEERY_DOOR")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .or_else(|| std::fs::read_to_string(crate::setup::door_file(config)).ok())
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        })
-        .flatten();
+    let door_url = std::env::var("STEERY_DOOR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::fs::read_to_string(crate::setup::door_file(config)).ok())
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
     let (bare, bare_file, door, stdin) = match (start.bare, door_url) {
-        (Some(bare), Some(url)) if bare.tools == BareTools::None => {
+        (Some(bare), Some(url)) => {
             let file = start.folder.join("bare-system.txt");
             if let Some(parent) = file.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -1013,8 +1009,9 @@ pub fn start(store: &Store, config: &Path, start: Start) -> Result<Launch, Error
             })?;
             (None, Some(file), Some(url), Stdin::Held)
         }
-        (Some(bare), _) => (Some(bare.system), None, None, Stdin::Words),
-        (None, _) => (None, None, None, Stdin::Words),
+        (None, Some(url)) => (None, None, Some(url), Stdin::Held),
+        (Some(bare), None) => (Some(bare.system), None, None, Stdin::Words),
+        (None, None) => (None, None, None, Stdin::Words),
     };
     let mut argv = vec![
         me.to_str()

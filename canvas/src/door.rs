@@ -34,8 +34,10 @@ use tungstenite::{Message, WebSocket};
 /// The harness a hello names.
 const HARNESS: &str = "canvas";
 const LIVE_EVERY: Duration = Duration::from_millis(LIVE_EVERY_MS);
-/// How long a read waits before the thread looks at what it has to send.
-const POLL: Duration = Duration::from_millis(10);
+/// How long a read waits before the thread looks at what it has to send while drawing.
+const POLL: Duration = Duration::from_millis(2);
+/// Longer poll interval while idle with no pending notes or live texts.
+const POLL_IDLE: Duration = Duration::from_millis(10);
 /// How long the runtime has to welcome a hello.
 const WELCOMED_WITHIN: Duration = Duration::from_secs(5);
 /// Redials after a drop: from 250 ms, doubling to 2 s; 5 s after 4409.
@@ -61,11 +63,12 @@ pub fn url(root: &Path) -> Option<String> {
 enum Note {
     /// The record at this index was appended.
     Record(usize),
-    /// A drawer's lines so far, and its end with the last of them.
+    /// A drawer's lines and any thinking text so far, and its end with the last of them.
     Live {
         message: String,
         at: u64,
         text: String,
+        thought: String,
         end: Option<LiveStop>,
     },
     /// The state changed.
@@ -208,12 +211,13 @@ impl Door {
         inner.notes.push_back(Note::Record(at));
     }
 
-    /// The lines of the model call `message` so far, joined with `"\n"`; `end` with the last.
-    pub fn live(&self, message: &str, text: &str, end: Option<LiveStop>) {
+    /// The lines and any thinking text of the model call `message` so far; `end` with the last.
+    pub fn live(&self, message: &str, text: &str, thought: &str, end: Option<LiveStop>) {
         locked(&self.shared).notes.push_back(Note::Live {
             message: message.to_owned(),
             at: crate::transcript::now(),
             text: text.to_owned(),
+            thought: thought.to_owned(),
             end,
         });
     }
@@ -274,14 +278,48 @@ impl Door {
     }
 }
 
-/// One message's lines on the door: what of them went out on this connection.
+/// One voice of a message on the door: what of it went out on this connection.
+#[derive(Default)]
+struct VoicedText {
+    text: String,
+    /// Unicode scalars sent.
+    sent: usize,
+    /// UTF-8 byte offset matching `sent` so flushes stay O(delta) instead of O(N).
+    sent_bytes: usize,
+}
+
+impl VoicedText {
+    fn reset(&mut self) {
+        self.sent = 0;
+        self.sent_bytes = 0;
+    }
+
+    fn take_part(&mut self, voice: Voice) -> Option<LivePart> {
+        if self.sent_bytes > self.text.len() || !self.text.is_char_boundary(self.sent_bytes) {
+            self.reset();
+        }
+        if self.sent_bytes == self.text.len() {
+            return None;
+        }
+        let new = self.text[self.sent_bytes..].to_owned();
+        let from = u32::try_from(self.sent).unwrap_or(u32::MAX);
+        self.sent += new.chars().count();
+        self.sent_bytes = self.text.len();
+        Some(LivePart {
+            voice,
+            from,
+            text: new,
+        })
+    }
+}
+
+/// One message's lines and thinking text on the door: what went out on this connection.
 struct Text {
     message: String,
     first_at: u64,
     at: u64,
-    text: String,
-    /// Unicode scalars sent.
-    sent: usize,
+    agent: VoicedText,
+    thought: VoicedText,
     end: Option<LiveStop>,
     dirty: bool,
 }
@@ -306,13 +344,15 @@ impl Io {
             message,
             at,
             text,
+            thought,
             end,
         } = note
         {
             match self.texts.iter_mut().find(|t| t.message == message) {
                 Some(held) => {
                     held.at = at;
-                    held.text = text;
+                    held.agent.text = text;
+                    held.thought.text = thought;
                     held.end = end;
                     held.dirty = true;
                 }
@@ -320,8 +360,16 @@ impl Io {
                     message,
                     first_at: at,
                     at,
-                    text,
-                    sent: 0,
+                    agent: VoicedText {
+                        text,
+                        sent: 0,
+                        sent_bytes: 0,
+                    },
+                    thought: VoicedText {
+                        text: thought,
+                        sent: 0,
+                        sent_bytes: 0,
+                    },
                     end,
                     dirty: true,
                 }),
@@ -501,7 +549,8 @@ fn dial(shared: &Shared, io: &mut Io) -> Result<Conn, String> {
     }
     conn.send(&PluginFrame::State { state })?;
     for text in &mut io.texts {
-        text.sent = 0;
+        text.agent.reset();
+        text.thought.reset();
         text.dirty = true;
     }
     conn.lives(io, false)?;
@@ -561,33 +610,34 @@ impl Conn {
     }
 
     /// Each message's lines that changed, from where its last frame ended. `now` sends them
-    /// even within [`LIVE_EVERY`] of the last, after waiting out the rest of it.
+    /// immediately (for ordering ahead of a record, state, or settle) without sleeping on the
+    /// door thread.
     fn lives(&mut self, io: &mut Io, now: bool) -> Result<(), String> {
         if !self.live || !io.texts.iter().any(|t| t.dirty) {
             return Ok(());
         }
         let since = self.lived_at.elapsed();
-        if since < LIVE_EVERY {
-            if !now {
-                return Ok(());
-            }
-            std::thread::sleep(LIVE_EVERY - since);
+        if since < LIVE_EVERY && !now {
+            return Ok(());
         }
         self.lived_at = Instant::now();
         for text in io.texts.iter_mut().filter(|t| t.dirty) {
             text.dirty = false;
-            let new: String = text.text.chars().skip(text.sent).collect();
-            let from = u32::try_from(text.sent).unwrap_or(u32::MAX);
-            text.sent += new.chars().count();
+            let mut parts = Vec::new();
+            if let Some(part) = text.thought.take_part(Voice::Thought) {
+                parts.push(part);
+            }
+            if let Some(part) = text.agent.take_part(Voice::Agent) {
+                parts.push(part);
+            }
+            if parts.is_empty() && text.end.is_none() {
+                continue;
+            }
             let said = PluginFrame::Live(Live {
                 message: text.message.clone(),
                 at: text.at,
                 first_at: text.first_at,
-                parts: vec![LivePart {
-                    voice: Voice::Agent,
-                    from,
-                    text: new,
-                }],
+                parts,
                 forming: None,
                 end: text.end.map(|stop| LiveEnd { stop }),
             });
@@ -601,11 +651,13 @@ impl Conn {
 
     /// The turn's notes in their order, the runtime's asks, and at the turn's end its settle.
     fn serve(&mut self, shared: &Shared, io: &mut Io) -> Served {
+        let mut active_poll = true;
         loop {
             let (notes, settle) = {
                 let mut inner = locked(shared);
                 (std::mem::take(&mut inner.notes), inner.settle)
             };
+            let had_notes = !notes.is_empty();
             if self
                 .notes(shared, io, notes)
                 .and_then(|()| self.owed(shared, io))
@@ -615,6 +667,14 @@ impl Conn {
             }
             if let Some(outcome) = settle {
                 return self.settle(shared, io, outcome);
+            }
+            let want_active = had_notes || io.texts.iter().any(|t| t.dirty || t.end.is_none());
+            if want_active != active_poll {
+                active_poll = want_active;
+                let _ = self
+                    .socket
+                    .get_ref()
+                    .set_read_timeout(Some(if active_poll { POLL } else { POLL_IDLE }));
             }
             if let Some(served) = self.read(shared, io, None) {
                 return served;

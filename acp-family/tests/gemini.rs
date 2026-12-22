@@ -400,6 +400,7 @@ async fn a_held_turn_takes_every_word_through_the_door() {
         live: false,
         program_status: true,
         dialog: false,
+        call_details: true,
     })
     .await;
 

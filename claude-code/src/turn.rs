@@ -103,7 +103,7 @@ const ENDS: [&str; 2] = ["Stop", "StopFailure"];
 /// The flag that starts Claude Code in `bypassPermissions` mode: Claude Code skips its own
 /// tool permission prompts, and Steery's hooks and policies are the sole gate (as in omp
 /// and Antigravity).
-const BYPASS_FLAG: &str = "--dangerously-skip-permissions";
+pub(crate) const BYPASS_FLAG: &str = "--dangerously-skip-permissions";
 
 /// The setting Claude Code reads from user settings (`<CLAUDE_CONFIG_DIR>/settings.json`)
 /// before a `--bg` launch may enter `bypassPermissions` mode (`--settings` and
@@ -118,7 +118,7 @@ const CROSS_SESSION_ACCEPT: &str = "accept";
 
 /// What the name of each of Steery's own variables begins with: the ones the runtime gives a
 /// turn's process, which only the session it starts carries on ([`follow`]).
-const STEERY: &str = "STEERY_";
+pub(crate) const STEERY: &str = "STEERY_";
 
 /// The settings' variables of a bare turn's session: Claude Code loads no `CLAUDE.md`
 /// (`CLAUDE_CODE_DISABLE_CLAUDE_MDS`, 2.1.317) and no auto-memory. Through the settings, as
@@ -359,7 +359,7 @@ fn text(path: &Path) -> Result<&str, String> {
 ///   launches work without loading user hooks/plugins/env/permissions or mutating `~/.claude/settings.json`;
 /// - explicit allowlist symlinks for auth and session state (`.claude.json`, `.credentials.json`,
 ///   `projects`, `jobs`, `sessions`, `session-env`, `daemon`).
-fn prepare_isolated_claude_config_dir(
+pub(crate) fn prepare_isolated_claude_config_dir(
     home: &Path,
     root: &Path,
     folder: Option<&Path>,
@@ -1171,7 +1171,7 @@ const KEY_HELPER: &str = r#"printf %s "$ANTHROPIC_API_KEY""#;
 /// Whether a turn takes the key through [`KEY_HELPER`]: the key is set, and the gateway is
 /// used, or the marker is set (the person gave the key through Steery), or Claude Code has
 /// no sign-in of its own (`signed` is `Some(false)`: a probe with no answer claims nothing).
-fn through_helper(key: bool, gateway: bool, marker: bool, signed: Option<bool>) -> bool {
+pub(crate) fn through_helper(key: bool, gateway: bool, marker: bool, signed: Option<bool>) -> bool {
     key && (gateway || marker || signed == Some(false))
 }
 
@@ -1180,7 +1180,7 @@ fn through_helper(key: bool, gateway: bool, marker: bool, signed: Option<bool>) 
 /// and `timeout` in ms) and writes `<iso_config_dir>/mcp.json`, else falls back to Steery's
 /// staged `mcp.json` only when `STEERY_ISOLATED_MCP_CONFIG` is unset, else an empty
 /// `mcpServers` object so `--strict-mcp-config` always locks out user MCP configs.
-fn isolated_mcp_config(
+pub(crate) fn isolated_mcp_config(
     iso_config_dir: &Path,
     launch_dir: Option<&Path>,
     isolated_env: Option<&Path>,
@@ -1228,7 +1228,7 @@ fn isolated_mcp_config(
 /// Load Steery's per-launch hooks from `<launch_dir>/hooks.json`. Because each managed turn
 /// runs under an isolated `CLAUDE_CONFIG_DIR` with a minimal `settings.json` (zero user hooks),
 /// Steery's hooks never collide with global `~/.claude/settings.json`.
-fn load_steery_hooks(launch_dir: &Path) -> Option<serde_json::Map<String, Value>> {
+pub(crate) fn load_steery_hooks(launch_dir: &Path) -> Option<serde_json::Map<String, Value>> {
     std::fs::read(launch_dir.join("hooks.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -1236,7 +1236,7 @@ fn load_steery_hooks(launch_dir: &Path) -> Option<serde_json::Map<String, Value>
 }
 
 /// Strip YAML frontmatter from `SKILL.md` and wrap the body in `<skill name="steery">…</skill>`.
-fn skill_block(text: &str) -> Option<String> {
+pub(crate) fn skill_block(text: &str) -> Option<String> {
     let body = if let Some(rest) = text
         .strip_prefix("---\n")
         .or_else(|| text.strip_prefix("---\r\n"))
@@ -1262,7 +1262,7 @@ fn skill_block(text: &str) -> Option<String> {
 /// end back ([`Heard`]), merged with Steery's per-launch hooks (`steery_hooks`, when global
 /// hooks are absent), Steery's variables the session's processes carry (`env`, [`STEERY`],
 /// and [`BARE_ENV`] in a bare turn), and [`KEY_HELPER`] where the turn is `keyed`.
-fn settings(
+pub(crate) fn settings(
     heard: Option<&Heard>,
     steery_hooks: Option<&serde_json::Map<String, Value>>,
     env: Option<&serde_json::Map<String, Value>>,
@@ -1314,7 +1314,7 @@ fn settings(
 /// empty before the launch, so every document in it is of a turn this launch began, and
 /// removed once the follower is done; the hooks stay on the session for its later turns,
 /// and find no file to write to.
-struct Heard(PathBuf);
+pub(crate) struct Heard(PathBuf);
 
 impl Heard {
     fn new(launched: u64) -> Result<Self, String> {

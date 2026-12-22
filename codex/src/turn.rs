@@ -431,7 +431,7 @@ pub(crate) fn opening(
 
 /// Bind the runtime's current loopback endpoint to the turn and strip all user-world MCP servers,
 /// skills, and instructions so managed Codex turns run on the bare engine plus Steery alone.
-fn steery_mcp(config: &Path, servers: Vec<String>) -> Result<Value, String> {
+pub(crate) fn steery_mcp(config: &Path, servers: Vec<String>) -> Result<Value, String> {
     let isolated = std::env::var_os(steery_driver_common::mcp::ISOLATED_MCP_CONFIG_ENV)
         .map(PathBuf::from);
     steery_mcp_with(config, servers, isolated.as_deref())
@@ -488,7 +488,7 @@ fn flatten_dotted(
     }
 }
 
-async fn config_state(server: &mut AppServer, place: &Path) -> Result<Value, String> {
+pub(crate) async fn config_state(server: &mut AppServer, place: &Path) -> Result<Value, String> {
     let read = server.call("config/read", json!({
         "cwd": place.to_string_lossy(), "includeLayers": false
     })).await.map_err(|e| e.to_string())?;
@@ -499,7 +499,7 @@ async fn config_state(server: &mut AppServer, place: &Path) -> Result<Value, Str
 /// A new worktree of the repository `cwd` is in, where Codex makes its own, and the folder
 /// in it that `cwd` is (the worktree itself where that folder holds nothing the repository
 /// tracks); none where `cwd` is in no repository.
-async fn made(cwd: &Path) -> Result<Option<PathBuf>, String> {
+pub(crate) async fn made(cwd: &Path) -> Result<Option<PathBuf>, String> {
     let Some(top) = git(cwd, &["rev-parse", "--show-toplevel"]).await.map(PathBuf::from) else {
         return Ok(None);
     };

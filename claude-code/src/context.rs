@@ -22,8 +22,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use serde_json::Value;
+use steery_driver_common::live_call;
 use steery_driver_common::quiet::Stamp;
-use steery_sdk::wire::harness::LiveRetry;
+use steery_sdk::wire::harness::{LiveCall, LiveRetry};
 
 use crate::events::{self, ENDS, SYNTHETIC, millis, text};
 
@@ -117,6 +118,8 @@ pub struct Now {
     /// answer's calls in its order, one not safe beside others once those before it are
     /// done, and asks its person about a call as it comes to run it.
     pub open: Option<String>,
+    /// All currently open tool calls from the newest assistant message, oldest first.
+    pub open_calls: Vec<LiveCall>,
 }
 
 /// A request Claude Code tries again, as its `api_error` record says it, or a second
@@ -159,8 +162,8 @@ struct Seen {
     stops: Vec<(String, String)>,
     /// The newest answer, by its `message.id`, whose calls `open` holds.
     answer: Option<String>,
-    /// The newest answer's calls with no result yet, in its order: id, tool, subject.
-    open: Vec<(String, String, Option<String>)>,
+    /// The newest answer's calls with no result yet, in its order: `(live_call, subject)`.
+    open: Vec<(LiveCall, Option<String>)>,
 }
 
 impl Seen {
@@ -201,7 +204,7 @@ impl Seen {
             if text(message, "stop_reason").is_some_and(|reason| ENDS.contains(&reason)) {
                 self.ended = at().or(self.ended);
             }
-            self.calls(message);
+            self.calls(message, at());
         } else if text(record, "type") == Some("system") {
             match text(record, "subtype") {
                 Some("compact_boundary") => {
@@ -244,7 +247,7 @@ impl Seen {
     /// writes one record per block of an answer, each with the answer's `message.id`, and
     /// asks for the next answer only once every call of this one has its result, so a call
     /// of an earlier answer still open is one a process that stopped left without one.
-    fn calls(&mut self, message: &Value) {
+    fn calls(&mut self, message: &Value, at: Option<u64>) {
         if let Some(answer) = text(message, "id")
             && self.answer.as_deref() != Some(answer)
         {
@@ -254,6 +257,9 @@ impl Seen {
         let Some(blocks) = message.get("content").and_then(Value::as_array) else {
             return;
         };
+        let since = at.unwrap_or_else(|| {
+            u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default()
+        });
         for block in blocks {
             if text(block, "type") != Some("tool_use") {
                 continue;
@@ -267,10 +273,28 @@ impl Seen {
             {
                 keep(&mut self.stops, (id.to_owned(), work.to_owned()));
             }
-            keep(
-                &mut self.open,
-                (id.to_owned(), tool.to_owned(), subject(tool, input)),
+            let parsed = crate::calls::call(id, tool, input.clone());
+            let detail = live_call::extract_detail(&parsed.tool, &parsed.input);
+            let about = live_call::extract_about(
+                &parsed.tool,
+                &parsed.input,
+                None,
+                detail.as_deref(),
             );
+            let call = LiveCall {
+                id: id.to_owned(),
+                tool: parsed.tool,
+                since,
+                group: Some(parsed.group),
+                server: parsed.server,
+                detail,
+                about,
+                output: None,
+                output_at: None,
+                children: Vec::new(),
+                jobs: Vec::new(),
+            };
+            keep(&mut self.open, (call, subject(tool, input)));
         }
     }
 
@@ -287,7 +311,7 @@ impl Seen {
             let Some(call) = text(block, "tool_use_id") else {
                 continue;
             };
-            self.open.retain(|(id, _, _)| id != call);
+            self.open.retain(|(live, _)| live.id != call);
             if let Some(work) = events::job_started(record, block)
                 && !self.jobs.iter().any(|(job, _)| *job == work)
             {
@@ -314,10 +338,11 @@ impl Seen {
             ended: self.ended,
             retry: self.retry.clone(),
             jobs: self.jobs.iter().map(|(_, began)| *began).collect(),
-            open: self.open.first().map(|(_, tool, subject)| match subject {
-                Some(subject) => format!("{tool}: {subject}"),
-                None => tool.clone(),
+            open: self.open.first().map(|(call, subject)| match subject {
+                Some(subject) => format!("{}: {subject}", call.tool),
+                None => call.tool.clone(),
             }),
+            open_calls: self.open.iter().map(|(call, _)| call.clone()).collect(),
         }
     }
 }

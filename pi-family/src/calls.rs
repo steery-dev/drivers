@@ -7,18 +7,37 @@
 //! `xd://` device, which is how omp mounts its MCP tools as files, is the call it makes
 //! (PROTOCOL.md §4.1): the device's tool, with the arguments the device reads.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 use serde_json::Value;
+use steery_driver_common::quiet::Stamp;
 use steery_sdk::wire::harness::{Asks, Call, Choice, Group, Question};
 
 /// Steery's MCP server, as setup names it in omp's `mcp.json`.
 const STEERY: &str = "steery";
 
+static SERVERS_CACHE: LazyLock<Mutex<HashMap<PathBuf, (Option<Stamp>, Vec<String>)>>> =
+    LazyLock::new(Default::default);
+
 /// The MCP servers omp's own `mcp.json` names: where omp's `mcp__<server>_<tool>` ends its
-/// server's name, which nothing in the tool's name marks.
+/// server's name, which nothing in the tool's name marks. Cached per `mcp.json` file stamp
+/// so `PreToolUse`/`PostToolUse` hooks never re-read and re-parse disk on unchanged configs.
 pub fn servers(root: &Path) -> Vec<String> {
-    let mut servers: Vec<String> = std::fs::read(root.join("mcp.json"))
+    let path = root.join("mcp.json");
+    let stamp = Stamp::at(&path);
+    {
+        let cache = SERVERS_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((kept, servers)) = cache.get(&path)
+            && *kept == stamp
+        {
+            return servers.clone();
+        }
+    }
+    let mut servers: Vec<String> = std::fs::read(&path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .and_then(|config| match config.get("mcpServers") {
@@ -29,6 +48,10 @@ pub fn servers(root: &Path) -> Vec<String> {
     if !servers.iter().any(|server| server == STEERY) {
         servers.push(STEERY.to_owned());
     }
+    let mut cache = SERVERS_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.insert(path, (stamp, servers.clone()));
     servers
 }
 

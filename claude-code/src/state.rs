@@ -186,6 +186,7 @@ impl Followed {
             model: now.model,
             thinking: now.thinking,
             context_left: now.context_left,
+            calls: if running { now.open_calls } else { Vec::new() },
             dialog: (entry.status.as_deref() == Some("waiting"))
                 .then_some(entry.waiting_for.as_deref())
                 .flatten()

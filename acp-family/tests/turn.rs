@@ -542,6 +542,7 @@ async fn antigravity_kept_door_handles_config_options_mid_turn_steer_and_quota_f
         live: false,
         program_status: true,
         dialog: false,
+        call_details: true,
     })
     .unwrap();
     ws.send(Message::text(welcome)).await.unwrap();
@@ -862,6 +863,7 @@ for line in sys.stdin:
         live: true,
         program_status: false,
         dialog: false,
+        call_details: true,
     })
     .unwrap();
     ws.send(Message::text(welcome)).await.unwrap();
@@ -930,5 +932,195 @@ for line in sys.stdin:
     );
     let status = child.wait().unwrap();
     assert!(status.success(), "kept bare turn exited cleanly: {status}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn kept_coding_turn_streams_thoughts_and_rich_tool_calls() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::os::unix::fs::PermissionsExt;
+    use steery_sdk::wire::door::{Ask, DoorSayMode, LiveStop, PluginFrame, RuntimeFrame};
+    use steery_sdk::wire::harness::{Group, Voice};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let root = std::env::temp_dir().join(format!("acp-coding-live-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let work = root.join("work");
+    let home = root.join("home");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let agent = root.join("fake-agy-coding");
+    std::fs::write(
+        &agent,
+        r#"#!/usr/bin/env python3
+import json, sys, time
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-code-live"}})
+    elif method == "session/prompt":
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "sess-code-live",
+            "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Checking ACP door."}}
+        }})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "sess-code-live",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc_1",
+                "title": "Run tests",
+                "kind": "execute",
+                "status": "in_progress",
+                "rawInput": {"command": "cargo test -p acp-family"}
+            }
+        }})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "sess-code-live",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc_1",
+                "status": "in_progress",
+                "content": [{"type": "content", "content": {"type": "text", "text": "test door::wake ... ok\n"}}]
+            }
+        }})
+        time.sleep(0.08)
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "sess-code-live",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc_1",
+                "status": "completed"
+            }
+        }})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "sess-code-live",
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Verified."}}
+        }})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let door_url = format!("ws://{addr}/door");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_steery-driver-antigravity"))
+        .args([
+            "turn",
+            "--binary",
+            agent.to_str().unwrap(),
+            "new",
+            "--door",
+            &door_url,
+        ])
+        .current_dir(&work)
+        .env("HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let (stream, _) = tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+    let _ = ws.next().await.unwrap().unwrap();
+    let welcome = serde_json::to_string(&RuntimeFrame::Welcome {
+        door: steery_sdk::wire::door::DOOR,
+        entries: None,
+        live: true,
+        program_status: false,
+        dialog: false,
+        call_details: true,
+    })
+    .unwrap();
+    ws.send(Message::text(welcome)).await.unwrap();
+
+    let say = serde_json::to_string(&RuntimeFrame::Ask(Ask::Say {
+        id: "s1".into(),
+        words: "run tests".into(),
+        mode: DoorSayMode::Steer,
+        idle: false,
+        throw: None,
+    }))
+    .unwrap();
+    ws.send(Message::text(say)).await.unwrap();
+
+    let mut thought = String::new();
+    let mut agent_text = String::new();
+    let mut saw_tool_stop = false;
+    let mut saw_rich_call = None;
+    let mut saw_ended = false;
+    while let Some(Ok(Message::Text(text))) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+            .await
+            .unwrap()
+    {
+        match serde_json::from_str::<PluginFrame>(text.as_str()).unwrap() {
+            PluginFrame::Live(live) => {
+                for p in live.parts {
+                    match p.voice {
+                        Voice::Thought => thought.push_str(&p.text),
+                        Voice::Agent => agent_text.push_str(&p.text),
+                        _ => {}
+                    }
+                }
+                if live.end.as_ref().is_some_and(|e| e.stop == LiveStop::ToolUse) {
+                    saw_tool_stop = true;
+                }
+            }
+            PluginFrame::State { state } => {
+                if let Some(c) = state
+                    .calls
+                    .iter()
+                    .find(|c| c.id == "tc_1" && c.output.is_some())
+                {
+                    saw_rich_call = Some(c.clone());
+                }
+                if state.ended.iter().any(|e| e.id == "tc_1") {
+                    saw_ended = true;
+                }
+                if !state.settled.is_empty() {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(thought, "Checking ACP door.");
+    assert_eq!(agent_text, "Verified.");
+    assert!(saw_tool_stop, "expected LiveStop::ToolUse rotation on tool_call");
+    let call = saw_rich_call.expect("expected rich ACP LiveCall with output");
+    assert_eq!(call.group, Some(Group::Shell));
+    assert_eq!(call.detail.as_deref(), Some("cargo test -p acp-family"));
+    assert!(
+        call.output
+            .as_deref()
+            .is_some_and(|o| o.contains("test door::wake ... ok")),
+        "unexpected ACP call output: {:?}",
+        call.output
+    );
+    assert!(saw_ended, "expected tc_1 in LiveState.ended");
+
+    let pid = child.id().to_string();
+    let _ = Command::new("kill").args(["-TERM", &pid]).status();
+    let _ = child.wait();
     let _ = std::fs::remove_dir_all(&root);
 }

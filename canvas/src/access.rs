@@ -471,11 +471,16 @@ impl Reading {
         Ok(())
     }
 
-    /// One chunk of Gemini's stream: its text to `text` (its thoughts, which a call does not
-    /// ask for, are none of the drawing); the usage its `usageMetadata` says so far, which
-    /// counts what the call has used up to this chunk. A stream's `error`, or a prompt Gemini
-    /// blocked, is the call's failure.
-    pub fn chunk(&mut self, chunk: &Value, text: &mut dyn FnMut(&str)) -> Result<(), Failure> {
+    /// One chunk of Gemini's stream: its text to `text` and any Gemini thinking summaries
+    /// (`thought: true`) to `thought`; the usage its `usageMetadata` says so far, which counts
+    /// what the call has used up to this chunk. A stream's `error`, or a prompt Gemini blocked,
+    /// is the call's failure.
+    pub fn chunk(
+        &mut self,
+        chunk: &Value,
+        text: &mut dyn FnMut(&str),
+        thought: &mut dyn FnMut(&str),
+    ) -> Result<(), Failure> {
         if chunk["error"].is_object() {
             let error = &chunk["error"];
             let words = error["message"].as_str().unwrap_or("the stream failed");
@@ -499,11 +504,14 @@ impl Reading {
             .into_iter()
             .flatten()
         {
-            if part["thought"] != true
-                && let Some(delta) = part["text"].as_str()
+            if let Some(delta) = part["text"].as_str()
                 && !delta.is_empty()
             {
-                text(delta);
+                if part["thought"] == true {
+                    thought(delta);
+                } else {
+                    text(delta);
+                }
             }
         }
         if let Some(usage) = chunk["usageMetadata"].as_object() {
@@ -576,11 +584,13 @@ impl Line {
         }
     }
 
-    /// One message: its text to `text` as it streams; the call's tokens, where it said them.
+    /// One message: its text to `text` and any Gemini thinking text to `thought` as it
+    /// streams; the call's tokens, where it said them. Claude lines keep thinking disabled.
     pub async fn ask(
         &mut self,
         message: &str,
         text: &mut dyn FnMut(&str),
+        thought: &mut dyn FnMut(&str),
     ) -> Result<Option<Usage>, Failure> {
         match self {
             Self::Direct {
@@ -593,7 +603,7 @@ impl Line {
                 google,
                 model,
                 system,
-            } => gemini::stream(google, model, system, message, text).await,
+            } => gemini::stream(google, model, system, message, text, thought).await,
         }
     }
 }

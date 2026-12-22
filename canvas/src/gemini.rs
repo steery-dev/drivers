@@ -93,13 +93,15 @@ fn status_of(body: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// One message to `model` under `system`: its text to `text` as it streams, and its tokens.
+/// One message to `model` under `system`: its text to `text` and its thinking summaries to
+/// `thought` as they stream, and its tokens.
 pub async fn stream(
     google: &Google,
     model: &str,
     system: &str,
     message: &str,
     text: &mut dyn FnMut(&str),
+    thought: &mut dyn FnMut(&str),
 ) -> Result<Option<Usage>, Failure> {
     let body = json!({
         "systemInstruction": {"parts": [{"text": system}]},
@@ -120,7 +122,7 @@ pub async fn stream(
         &google.base,
         &google.place(),
         move |events| post(&call, &url, &body, &events),
-        |chunk| reading.chunk(chunk, text),
+        |chunk| reading.chunk(chunk, text, thought),
     )
     .await?;
     Ok(reading.spent)
@@ -162,20 +164,26 @@ fn post(google: &Google, url: &str, body: &str, events: &mpsc::UnboundedSender<R
 mod tests {
     use super::*;
 
-    fn read(chunks: &[Value]) -> (String, Option<Usage>) {
+    fn read(chunks: &[Value]) -> (String, String, Option<Usage>) {
         let mut reading = Reading::new("gemini");
         let mut said = String::new();
+        let mut thought = String::new();
         for chunk in chunks {
-            reading.chunk(chunk, &mut |text| said.push_str(text)).unwrap();
+            reading
+                .chunk(chunk, &mut |text| said.push_str(text), &mut |t| {
+                    thought.push_str(t)
+                })
+                .unwrap();
         }
-        (said, reading.spent)
+        (said, thought, reading.spent)
     }
 
-    /// Text parts join as they stream, thoughts are none of the text, and the usage is the
-    /// last chunk's: the prompt's count holds the cached part, and the thoughts count as output.
+    /// Text parts join as they stream, thoughts stream separately to `thought`, and the usage
+    /// is the last chunk's: the prompt's count holds the cached part, and the thoughts count as
+    /// output.
     #[test]
     fn a_stream_reads_as_text_and_tokens() {
-        let (said, spent) = read(&[
+        let (said, thought, spent) = read(&[
             json!({"candidates": [{"content": {"role": "model", "parts": [
                 {"text": "thinking", "thought": true}, {"text": "box a"}]}}],
                 "usageMetadata": {"promptTokenCount": 10}}),
@@ -186,6 +194,7 @@ mod tests {
                     "totalTokenCount": 942}}),
         ]);
         assert_eq!(said, "box a \"A\"");
+        assert_eq!(thought, "thinking");
         let spent = spent.unwrap();
         assert_eq!((spent.input, spent.cached, spent.output), (900, 600, 42));
     }
@@ -194,11 +203,11 @@ mod tests {
     fn a_blocked_prompt_and_an_error_chunk_fail() {
         let mut reading = Reading::new("gemini");
         let blocked = json!({"promptFeedback": {"blockReason": "SAFETY"}});
-        let failure = reading.chunk(&blocked, &mut |_| {}).unwrap_err();
+        let failure = reading.chunk(&blocked, &mut |_| {}, &mut |_| {}).unwrap_err();
         assert_eq!(failure.kind, FailureKind::Other);
         assert!(failure.line.contains("SAFETY"), "{}", failure.line);
         let error = json!({"error": {"code": 429, "message": "Quota.", "status": "RESOURCE_EXHAUSTED"}});
-        let failure = reading.chunk(&error, &mut |_| {}).unwrap_err();
+        let failure = reading.chunk(&error, &mut |_| {}, &mut |_| {}).unwrap_err();
         assert_eq!((failure.kind, failure.line.as_str()), (FailureKind::RateLimit, "Quota."));
     }
 

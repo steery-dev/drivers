@@ -229,6 +229,7 @@ fn completed(item: &Value, at: u64, out: &mut Vec<Event>) {
     };
     let words = |voice: Voice, said: String, call: Option<String>, out: &mut Vec<Event>| {
         if !said.trim().is_empty() {
+            let message = call.is_none().then(|| id.to_owned());
             out.push(Event::Words {
                 at,
                 id: call
@@ -236,7 +237,7 @@ fn completed(item: &Value, at: u64, out: &mut Vec<Event>) {
                     .map_or_else(|| id.to_owned(), |call| format!("{call}:out")),
                 voice,
                 text: said,
-                message: None,
+                message,
                 call,
                 clips: Vec::new(),
             });

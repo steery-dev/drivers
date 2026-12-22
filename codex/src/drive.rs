@@ -303,9 +303,18 @@ impl Drive {
         let program = std::env::current_exe().map_err(|e| {
             Error::refused(steery_sdk::refusal::Word::StartFailed, format!("cannot find this driver's own path: {e}"))
         })?;
+        let door = std::fs::read_to_string(crate::setup::door_file(&self.config))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::var("STEERY_DOOR")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
         let (bare, bare_file, bare_tools) = match start.bare {
             Some(bare) => {
-                if bare.tools == BareTools::None {
+                if bare.tools == BareTools::None || door.is_some() {
                     std::fs::create_dir_all(&start.folder).map_err(|e| {
                         Error::refused(
                             steery_sdk::refusal::Word::StartFailed,
@@ -326,19 +335,6 @@ impl Drive {
             }
             None => (None, None, BareTools::Shell),
         };
-        let door = (bare_tools == BareTools::None)
-            .then(|| {
-                std::fs::read_to_string(crate::setup::door_file(&self.config))
-                    .ok()
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        std::env::var("STEERY_DOOR")
-                            .ok()
-                            .filter(|s| !s.trim().is_empty())
-                    })
-            })
-            .flatten();
         let held = door.is_some();
         let asked = crate::turn::Asked {
             codex,

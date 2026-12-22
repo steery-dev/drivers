@@ -466,7 +466,7 @@ impl State {
                         id: id(place, payload, 0),
                         voice: Voice::Agent,
                         text: said.join("\n\n"),
-                        message: None,
+                        message: text(payload, "id").map(str::to_owned),
                         call: None,
                         clips: Vec::new(),
                     });
@@ -490,7 +490,7 @@ impl State {
                         id: id(place, payload, 0),
                         voice: Voice::Thought,
                         text: thought.join("\n\n"),
-                        message: None,
+                        message: text(payload, "id").map(str::to_owned),
                         call: None,
                         clips: Vec::new(),
                     });

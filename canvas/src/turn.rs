@@ -128,16 +128,20 @@ fn refused(line: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
-/// The model call in hand: its key and its lines so far, joined with `"\n"`.
+/// The model call in hand: its key, its lines so far joined with `"\n"`, and any Gemini
+/// thinking text streamed before or beside those lines.
 struct Open {
     key: String,
     text: String,
+    thought: String,
 }
 
 struct Turn {
     turn: String,
     cwd: PathBuf,
     transcript: PathBuf,
+    /// Append-mode handle kept open across records so streaming lines avoid per-line open/close.
+    transcript_file: RefCell<Option<std::fs::File>>,
     began_at: u64,
     access: Access,
     /// The plotter's model: the session's.
@@ -175,6 +179,7 @@ impl Turn {
             turn: fresh(),
             cwd,
             transcript,
+            transcript_file: RefCell::new(None),
             began_at,
             access,
             plotter,
@@ -195,12 +200,27 @@ impl Turn {
             record.extend(fields);
         }
         let line = Value::Object(record);
-        let written = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.transcript)
-            .and_then(|mut file| writeln!(file, "{line}"));
+        let written = {
+            let mut slot = self.transcript_file.borrow_mut();
+            if slot.is_none() {
+                match std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.transcript)
+                {
+                    Ok(file) => *slot = Some(file),
+                    Err(e) => {
+                        eprintln!("cannot write {}: {e}", self.transcript.display());
+                    }
+                }
+            }
+            match slot.as_mut() {
+                Some(file) => writeln!(file, "{line}"),
+                None => Ok(()),
+            }
+        };
         if let Err(e) = written {
+            *self.transcript_file.borrow_mut() = None;
             eprintln!("cannot write {}: {e}", self.transcript.display());
         }
         if let Some(door) = &self.door {
@@ -377,6 +397,7 @@ impl Turn {
         *self.open.borrow_mut() = Some(Open {
             key: key.clone(),
             text: String::new(),
+            thought: String::new(),
         });
         if let Some(door) = &self.door {
             door.state(running(self.began_at, &self.plotter));
@@ -400,7 +421,16 @@ impl Turn {
         };
         let mut lines = Lines::default();
         let asked = line
-            .ask(message, &mut |text| lines.feed(text, &mut each))
+            .ask(
+                message,
+                &mut |text| lines.feed(text, &mut each),
+                &mut |delta| {
+                    if let Some(open) = self.open.borrow_mut().as_mut() {
+                        open.thought.push_str(delta);
+                        self.live(open, None);
+                    }
+                },
+            )
             .await;
         if asked.is_ok() {
             // A whole reply's last line is complete; a failed one drops its open line.
@@ -430,7 +460,7 @@ impl Turn {
 
     fn live(&self, open: &Open, end: Option<LiveStop>) {
         if let Some(door) = &self.door {
-            door.live(&open.key, &open.text, end);
+            door.live(&open.key, &open.text, &open.thought, end);
         }
     }
 
