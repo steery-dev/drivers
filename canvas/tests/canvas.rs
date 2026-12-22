@@ -273,10 +273,10 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
     let capacity = call(&driver, method::CAPACITY, json!({})).await.unwrap();
     assert_eq!(
         capacity["models"],
-        json!([{"model": "claude-sonnet-5-5",
-                "label": "claude-sonnet-5-5 (claude-haiku-5-5 sketches)",
-                "vendor": "anthropic", "vendor_model": "claude-sonnet-5-5", "levels": [],
-                "reach": "reached"}]),
+        json!([{"model": "claude-sonnet-5-6",
+                "label": "claude-sonnet-5-6 (claude-haiku-5-5 sketches)",
+                "vendor": "anthropic", "vendor_model": "claude-sonnet-5-6", "levels": [],
+                "access": "configured", "reach": "reached"}]),
         "{capacity}"
     );
     assert_eq!(
@@ -311,7 +311,7 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
     // The canvas names a new session by `start`'s `session_key` (`preset`).
     let key = "019ac4a0-2000-7000-8000-000000000002";
     let mut listed = new.clone();
-    listed["model"] = json!("claude-sonnet-5-5");
+    listed["model"] = json!("claude-sonnet-5-6");
     listed["session_key"] = json!(key);
     let launch = call(&driver, method::START, listed).await.unwrap();
     let argv: Vec<String> = serde_json::from_value(launch["argv"].clone()).unwrap();
@@ -348,7 +348,7 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
     assert_eq!(
         (&tokens[0]["voice"], &tokens[0]["model"], &tokens[0]["in"], &tokens[0]["cached"],
             &tokens[0]["out"]),
-        (&json!("plotter"), &json!("claude-sonnet-5-5"), &json!(900), &json!(600), &json!(30))
+        (&json!("plotter"), &json!("claude-sonnet-5-6"), &json!(900), &json!(600), &json!(30))
     );
     let ended = &said.last().unwrap()["ended"];
     assert_eq!(ended["state"], "finished", "{said:?}");
@@ -356,7 +356,7 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
 
     let asked = mock.asked();
     assert_eq!(asked.len(), 1, "settled turn makes one Sonnet call: {asked:?}");
-    assert_eq!(asked[0]["model"], "claude-sonnet-5-5");
+    assert_eq!(asked[0]["model"], "claude-sonnet-5-6");
     assert_eq!(
         asked[0]["messages"][0]["content"],
         "Canvas outline:\n(empty)\n\nWords (the person stopped):\ntype \"Sketch the login flow\""
@@ -401,7 +401,7 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
     let spent = of_type(&read, "tokens");
     let expected: Vec<&Value> = vec![words[1], words[2], words[3], spent[0]];
     assert_eq!(given.iter().collect::<Vec<_>>(), expected, "{read}");
-    assert_eq!(of_type(&read, "model")[0]["model"], "claude-sonnet-5-5");
+    assert_eq!(of_type(&read, "model")[0]["model"], "claude-sonnet-5-6");
 
     // 2. Partial speech runs single-pass Haiku sketcher only (`<turn>/sketcher`).
     let partial_msg = "Canvas outline:\n(empty)\n\nsay \"sketch login\" partial=true";
@@ -430,7 +430,7 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
     );
     let asked_after_simp = mock.asked();
     assert_eq!(asked_after_simp.len(), 3, "{asked_after_simp:?}");
-    assert_eq!(asked_after_simp[2]["model"], "claude-sonnet-5-5");
+    assert_eq!(asked_after_simp[2]["model"], "claude-sonnet-5-6");
 
     let mark = call(&driver, method::RECEIPT_MARK, json!({"external_id": id}))
         .await
@@ -464,7 +464,7 @@ async fn canvas_draws_a_turn_on_claude_and_continues_it() {
     assert_eq!(ended["state"], "failed");
     assert_eq!(
         ended["failure"],
-        json!({"kind": "sign_in", "service": mock.base, "model": "claude-sonnet-5-5",
+        json!({"kind": "sign_in", "service": mock.base, "model": "claude-sonnet-5-6",
                "line": format!("Your Claude gateway at {} answered HTTP 401: invalid x-api-key.",
                    mock.base)})
     );
@@ -814,7 +814,7 @@ fn canvas_takes_words_said_while_it_draws() {
         })
         .collect();
     assert!(
-        !models.is_empty() && models.iter().all(|model| *model == "claude-sonnet-5-5"),
+        !models.is_empty() && models.iter().all(|model| *model == "claude-sonnet-5-6"),
         "{models:?}"
     );
 

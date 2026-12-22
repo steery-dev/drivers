@@ -34,7 +34,7 @@ use serde_json::{Map, Value};
 use steery_driver_common::access::Endpoint;
 use steery_driver_common::reach::Proxies;
 use steery_driver_common::{anthropic, claude};
-use steery_sdk::wire::harness::FailureKind;
+use steery_sdk::wire::harness::{Access as RoadAccess, FailureKind};
 
 use crate::{code, gemini, messages};
 
@@ -188,6 +188,30 @@ impl Access {
                 Source::Plan(_) | Source::None => None,
             },
             Family::Google => self.google.as_ref().map(|google| google.base.as_str()),
+        }
+    }
+
+    /// Whose road calls of `model` take, for Steery's `runs_own` check (protocol 26):
+    /// `Configured` for a Claude gateway, `Maker` for a direct Anthropic/Gemini API key or
+    /// Claude Code plan, and `None` when unsigned.
+    pub fn road_access(&self, model: &str) -> Option<RoadAccess> {
+        match Family::of(model) {
+            Family::Google => self.google.as_ref().map(|_| RoadAccess::Maker),
+            Family::Anthropic => match &self.claude {
+                Source::Direct(direct) if direct.gateway => Some(RoadAccess::Configured),
+                Source::Direct(_) => Some(RoadAccess::Maker),
+                Source::Plan(_) => {
+                    let configured = std::env::var_os("HOME")
+                        .and_then(|home| claude::root(std::path::Path::new(&home)).ok())
+                        .and_then(|root| claude::Settings::read(&root, &claude::managed_files()))
+                        .is_some_and(|settings| settings.road().endpoint().is_some());
+                    Some(match configured {
+                        true => RoadAccess::Configured,
+                        false => RoadAccess::Maker,
+                    })
+                }
+                Source::None => None,
+            },
         }
     }
 

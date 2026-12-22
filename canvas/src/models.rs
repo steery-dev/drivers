@@ -71,6 +71,7 @@ pub async fn models() -> Models {
 /// [`models`] on `access`, its plotter's model `model`.
 async fn listed(access: &Access, model: String) -> Models {
     let signed_in = access.check(&model).await.is_none();
+    let road_access = access.road_access(&model);
     Models {
         models: vec![Model {
             provider: Some(Family::of(&model).provider().into()),
@@ -79,7 +80,7 @@ async fn listed(access: &Access, model: String) -> Models {
             thinking: Vec::new(),
             cost: None,
             runs: Vec::new(),
-            access: None,
+            access: road_access,
         }],
         unlisted: None,
         watch: Vec::new(),
@@ -178,5 +179,18 @@ mod tests {
         );
         let long = "gemini-4-neon-with-a-very-long-name-that-cannot-fit-in-a-label-at-all";
         assert!(label(long, "gemini-4-hydrogen").chars().count() <= LABEL);
+    }
+
+    #[test]
+    fn road_access_reports_configured_maker_and_none() {
+        use steery_sdk::wire::harness::Access as RoadAccess;
+        let direct_key = access(Source::Direct(Direct::key("k".into())), false);
+        assert_eq!(
+            direct_key.road_access("claude-sonnet-5-6"),
+            Some(RoadAccess::Maker)
+        );
+        let gemini = access(Source::None, true);
+        assert_eq!(gemini.road_access("gemini-4-neon"), Some(RoadAccess::Maker));
+        assert_eq!(gemini.road_access("claude-sonnet-5-6"), None);
     }
 }
