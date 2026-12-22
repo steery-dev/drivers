@@ -29,10 +29,15 @@ pub mod drive;
 pub mod hooks;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::Read as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::net::UnixDatagram as StdUnixDatagram;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use steery_driver_common::kernel;
 use steery_sdk::refusal;
@@ -127,11 +132,128 @@ pub enum Opens {
     Load,
 }
 
+/// Harness hook lifecycle signal delivered from a turn's isolated hooks to the kept door copy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LifecycleEvent {
+    /// A model invocation began (`PreInvocation`) for `session`.
+    Invoked { session: String },
+    /// A planner loop stopped (`Stop`) for `session`. When `fully_idle` is false, non-daemon
+    /// background tasks or sub-agents remain running and will wake the session again.
+    Stopped { session: String, fully_idle: bool },
+}
+
+/// Owned Unix datagram socket receiving [`LifecycleEvent`] datagrams from per-turn hooks.
+/// Removes its socket file on drop via [`LifecycleGuard`].
+#[derive(Debug)]
+pub struct LifecycleSocket {
+    socket: StdUnixDatagram,
+    guard: LifecycleGuard,
+}
+
+impl LifecycleSocket {
+    /// Bind a fresh `0600` non-blocking datagram socket under a short temp path (well below the
+    /// macOS 104-byte `sun_path` limit).
+    pub fn bind() -> std::io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("st-lc-{}-{seq}.sock", std::process::id());
+        let mut path = std::env::temp_dir().join(&name);
+        if path.as_os_str().len() >= 96 {
+            path = PathBuf::from("/tmp").join(&name);
+        }
+        let _ = std::fs::remove_file(&path);
+        let socket = StdUnixDatagram::bind(&path)?;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            socket,
+            guard: LifecycleGuard { path },
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.guard.path
+    }
+
+    /// Convert the underlying socket into a Tokio async datagram socket while keeping the RAII
+    /// unlink guard alive until dropped.
+    pub fn into_async(self) -> std::io::Result<(tokio::net::UnixDatagram, LifecycleGuard)> {
+        let Self { socket, guard } = self;
+        let async_sock = tokio::net::UnixDatagram::from_std(socket)?;
+        Ok((async_sock, guard))
+    }
+}
+
+/// Unlinks the [`LifecycleSocket`] path once dropped.
+#[derive(Debug)]
+pub struct LifecycleGuard {
+    path: PathBuf,
+}
+
+impl Drop for LifecycleGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Maximum hook stdin bytes read by [`hook_signal`].
+const HOOK_SIGNAL_MAX: u64 = 65_536;
+
+/// Parse a harness hook stdin JSON document and send one [`LifecycleEvent`] datagram to `sock`.
+/// Never fails loudly or writes stdout: hook signals are strictly best-effort observers.
+pub fn send_hook_signal(sock: &Path, event: &str, stdin: &str) -> bool {
+    let Ok(doc) = serde_json::from_str::<Value>(stdin) else {
+        return false;
+    };
+    let Some(session) = doc
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+    else {
+        return false;
+    };
+    let payload = match event {
+        "PreInvocation" => LifecycleEvent::Invoked { session },
+        "Stop" => LifecycleEvent::Stopped {
+            session,
+            fully_idle: doc
+                .get("fullyIdle")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+        },
+        _ => return false,
+    };
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return false;
+    };
+    let Ok(tx) = StdUnixDatagram::unbound() else {
+        return false;
+    };
+    let _ = tx.set_nonblocking(true);
+    tx.send_to(&bytes, sock).is_ok()
+}
+
+/// Entry point for `<driver> hook-signal <sock> <event>`.
+pub fn hook_signal(mut args: impl Iterator<Item = String>) {
+    let (Some(sock), Some(event)) = (args.next(), args.next()) else {
+        return;
+    };
+    let mut buf = String::new();
+    let _ = std::io::stdin()
+        .take(HOOK_SIGNAL_MAX)
+        .read_to_string(&mut buf);
+    let _ = send_hook_signal(Path::new(&sock), &event, &buf);
+}
+
 /// Extra CLI arguments and child environment overrides prepared by [`Host::prepare_launch`].
 #[derive(Debug, Default)]
 pub struct LaunchPrep {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    pub lifecycle: Option<LifecycleSocket>,
 }
 
 /// What one harness of the family adds to the turn.
@@ -996,6 +1118,8 @@ struct Acp {
     stderr: StderrTail,
     /// Background task draining the child's stderr pipe until EOF.
     stderr_task: Option<tokio::task::JoinHandle<()>>,
+    /// Optional per-turn hook lifecycle socket prepared by [`Host::prepare_launch`].
+    lifecycle: Option<LifecycleSocket>,
 }
 
 impl Acp {
@@ -1059,7 +1183,12 @@ impl Acp {
             stage: None,
             stderr,
             stderr_task,
+            lifecycle: prep.lifecycle,
         })
+    }
+
+    fn take_lifecycle(&mut self) -> Option<LifecycleSocket> {
+        self.lifecycle.take()
     }
 
     /// Append the newest captured child stderr line to `base`, if any was written.

@@ -181,6 +181,10 @@ pub async fn serve(harness: Harness) -> std::io::Result<()> {
         },
         Harness::Antigravity => match std::env::args().nth(1).as_deref() {
             Some("turn") => turn::main(antigravity::drive::Turns, std::env::args().skip(2)).await,
+            Some("hook-signal") => {
+                turn::hook_signal(std::env::args().skip(2));
+                Ok(())
+            }
             Some("bundle-spec") => {
                 println!("{}", bundle_spec(Harness::Antigravity));
                 Ok(())

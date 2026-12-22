@@ -73,12 +73,19 @@ impl crate::turn::Host for Turns {
             return Ok(prep);
         };
         if let Some(gemini_dir) = asked.gemini_dir.as_deref() {
+            let lifecycle = if bare.is_none() && asked.door.is_some() {
+                crate::turn::LifecycleSocket::bind().ok()
+            } else {
+                None
+            };
             prepare_isolated_gemini_dir(
                 gemini_dir,
                 &home,
                 asked.hooks_file.as_deref(),
                 bare.is_some(),
+                lifecycle.as_ref().map(|sock| sock.path()),
             )?;
+            prep.lifecycle = lifecycle;
             prep.args.extend([
                 "--gemini-dir".into(),
                 gemini_dir.to_string_lossy().into_owned(),
@@ -318,6 +325,33 @@ pub fn start(
     )
 }
 
+/// Shell-quote `raw` using single quotes so paths containing spaces or metacharacters stay
+/// intact in Antigravity's hook command strings.
+fn shell_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+/// Build the `"steery_door"` hook group that forwards `PreInvocation` and `Stop` lifecycle
+/// signals to this turn's kept plugin door socket so autonomous `<SYSTEM_MESSAGE>` wakeups and
+/// pending background tasks report `execution=running`.
+fn door_lifecycle_hooks(sock: &Path) -> Option<serde_json::Value> {
+    let exe = std::env::current_exe().ok()?;
+    let exe = shell_quote(&exe.to_string_lossy());
+    let sock = shell_quote(&sock.to_string_lossy());
+    Some(serde_json::json!({
+        "PreInvocation": [{
+            "type": "command",
+            "command": format!("{exe} hook-signal {sock} PreInvocation || true"),
+            "timeout": 5,
+        }],
+        "Stop": [{
+            "type": "command",
+            "command": format!("{exe} hook-signal {sock} Stop || true"),
+            "timeout": 5,
+        }],
+    }))
+}
+
 /// Prepare a per-turn isolated `--gemini-dir` that symlinks `antigravity-cli` to the turn's live
 /// `$HOME/.gemini/antigravity-cli` (preserving auth, brain transcripts, and settings) while
 /// mounting a clean `config/` holding only Steery's `hooks.json` on non-bare turns — stripping
@@ -327,6 +361,7 @@ pub(crate) fn prepare_isolated_gemini_dir(
     home: &Path,
     staged_hooks: Option<&Path>,
     bare: bool,
+    lifecycle_sock: Option<&Path>,
 ) -> Result<(), String> {
     let config_dir = gemini_dir.join("config");
     std::fs::create_dir_all(&config_dir)
@@ -354,20 +389,32 @@ pub(crate) fn prepare_isolated_gemini_dir(
         let _ = std::fs::remove_file(&hooks_dest);
         return Ok(());
     }
+    let mut merged = serde_json::Map::new();
     if let Some(staged) = staged_hooks.filter(|path| path.is_file()) {
-        std::fs::copy(staged, &hooks_dest).map_err(|e| {
-            format!(
-                "cannot stage {} to {}: {e}",
-                staged.display(),
-                hooks_dest.display()
-            )
-        })?;
+        let bytes = std::fs::read(staged)
+            .map_err(|e| format!("cannot read {}: {e}", staged.display()))?;
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(&bytes) {
+            merged = map;
+        } else {
+            std::fs::write(&hooks_dest, bytes)
+                .map_err(|e| format!("cannot stage {} to {}: {e}", staged.display(), hooks_dest.display()))?;
+            return Ok(());
+        }
     } else if let Ok(bytes) = std::fs::read(super::config(home).join("hooks.json"))
         && let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&bytes)
         && let Some(steery) = parsed.get("steery")
-        && let Ok(only_steery) = serde_json::to_vec_pretty(&serde_json::json!({ "steery": steery }))
     {
-        std::fs::write(&hooks_dest, only_steery)
+        merged.insert("steery".into(), steery.clone());
+    }
+    if let Some(sock) = lifecycle_sock
+        && let Some(group) = door_lifecycle_hooks(sock)
+    {
+        merged.insert("steery_door".into(), group);
+    }
+    if !merged.is_empty() {
+        let encoded = serde_json::to_vec_pretty(&serde_json::Value::Object(merged))
+            .map_err(|e| format!("cannot encode hooks.json: {e}"))?;
+        std::fs::write(&hooks_dest, encoded)
             .map_err(|e| format!("cannot write {}: {e}", hooks_dest.display()))?;
     }
     Ok(())
@@ -883,7 +930,9 @@ mod tests {
         std::fs::write(&staged, r#"{"steery":{"SessionStart":[]}}"#).unwrap();
 
         let turn_gemini = root.join("turn/gemini");
-        prepare_isolated_gemini_dir(&turn_gemini, &home, Some(&staged), false).unwrap();
+        let fake_sock = root.join("lc.sock");
+        prepare_isolated_gemini_dir(&turn_gemini, &home, Some(&staged), false, Some(&fake_sock))
+            .unwrap();
         assert!(turn_gemini.join("antigravity-cli").exists());
         assert!(!turn_gemini.join("config/mcp_config.json").exists());
         assert!(!turn_gemini.join("config/skills").exists());
@@ -892,10 +941,14 @@ mod tests {
             serde_json::from_slice(&std::fs::read(turn_gemini.join("config/hooks.json")).unwrap())
                 .unwrap();
         assert!(hooks.get("steery").is_some());
+        assert!(hooks.get("steery_door").is_some());
+        assert!(hooks["steery_door"]["PreInvocation"].is_array());
+        assert!(hooks["steery_door"]["Stop"].is_array());
         assert!(hooks.get("personal").is_none());
 
         // Bare turns mount no hooks.json at all.
-        prepare_isolated_gemini_dir(&turn_gemini, &home, Some(&staged), true).unwrap();
+        prepare_isolated_gemini_dir(&turn_gemini, &home, Some(&staged), true, Some(&fake_sock))
+            .unwrap();
         assert!(!turn_gemini.join("config/hooks.json").exists());
 
         // Scoped STEERY_ISOLATED_MCP_CONFIG converts cleanly to ACP HTTP server format.
