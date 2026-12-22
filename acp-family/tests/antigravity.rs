@@ -214,3 +214,407 @@ async fn hook_read_uses_disk_model_cache_without_spawning_agy() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Kept Antigravity ACP turns must keep reporting running (`idle: Some(false)`, active `turn` or
+/// `jobs > 0`) when a prompt ends with non-daemon background tasks running (`Stop` with
+/// `fullyIdle: false`) and when the session later wakes autonomously on `<SYSTEM_MESSAGE>`
+/// (`PreInvocation` hook and/or ACP `session/update` notifications without an active
+/// `session/prompt`), while ignoring sub-agent `Stop` hooks and returning to idle immediately on
+/// the lead's `Stop(fullyIdle: true)`.
+#[tokio::test]
+async fn kept_turn_reports_running_across_background_task_and_autonomous_wakeup() {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use steery_sdk::wire::door::{Ask, DoorSayMode, DoorStopped, PluginFrame, RuntimeFrame};
+    use steery_sdk::wire::harness::LiveState;
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let dir = std::env::temp_dir().join(format!(
+        "steery-antigravity-bg-wake-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let home = dir.join("home");
+    let turn_dir = dir.join("turn");
+    let gemini_dir = turn_dir.join("gemini");
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&turn_dir).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+
+    // Control FIFO lets the test drive the mock `agy acp` server step-by-step after `session/prompt`
+    // has already returned `end_turn`, exercising real `hooks.json` `steery_door` commands.
+    let ctl = dir.join("ctl");
+    let cancelled = dir.join("cancelled");
+    let fake_agy = bin.join("agy");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, subprocess, sys, threading, time
+
+gemini_dir = None
+args = sys.argv[1:]
+for i, a in enumerate(args):
+    if a == "--gemini-dir" and i + 1 < len(args):
+        gemini_dir = args[i + 1]
+
+hooks_path = os.path.join(gemini_dir, "config", "hooks.json") if gemini_dir else None
+
+def fire_hook(event, payload):
+    if not hooks_path or not os.path.exists(hooks_path):
+        return
+    cfg = json.load(open(hooks_path))
+    for group in cfg.values():
+        for h in group.get(event, []):
+            cmd = h.get("command")
+            if cmd:
+                subprocess.run(cmd, shell=True, input=json.dumps(payload), text=True, check=False)
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+ctl_path = {ctl:?}
+cancel_path = {cancelled:?}
+
+def watch_ctl():
+    seen = 0
+    while True:
+        if os.path.exists(ctl_path):
+            with open(ctl_path) as f:
+                lines = f.read().splitlines()
+            for line in lines[seen:]:
+                seen += 1
+                cmd = json.loads(line)
+                op = cmd["op"]
+                if op == "hook":
+                    fire_hook(cmd["event"], cmd["payload"])
+                elif op == "emit":
+                    emit(cmd["msg"])
+        time.sleep(0.02)
+
+threading.Thread(target=watch_ctl, daemon=True).start()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        emit({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
+    elif method == "session/new":
+        emit({{"jsonrpc": "2.0", "id": req_id, "result": {{
+            "sessionId": "s-bg-wake",
+            "configOptions": [{{"id": "model", "currentValue": "gemini-4-neon", "options": [{{"value": "gemini-4-neon"}}]}}]
+        }}}})
+    elif method == "session/prompt":
+        fire_hook("PreInvocation", {{"conversationId": "s-bg-wake", "invocationNum": 0}})
+        emit({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": "s-bg-wake",
+            "update": {{"sessionUpdate": "tool_call", "toolCallId": "bg-1", "status": "in_progress", "name": "run_command"}}
+        }}}})
+        # Background task still running when prompt ends early (mirrors Dec 17 step 309 / non-daemon bg task).
+        fire_hook("Stop", {{"conversationId": "s-bg-wake", "fullyIdle": False, "terminationReason": "ERROR"}})
+        emit({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+    elif method == "session/cancel":
+        open(cancel_path, "w").write("cancelled")
+"#,
+        ctl = ctl.to_string_lossy(),
+        cancelled = cancelled.to_string_lossy(),
+    );
+    std::fs::write(&fake_agy, script).unwrap();
+    std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Start a real loopback plugin-door WebSocket server.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let door_url = format!("ws://{addr}/door");
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_steery-driver-antigravity"))
+        .args([
+            "turn",
+            "--binary",
+            fake_agy.to_str().unwrap(),
+            "new",
+            "--door",
+            &door_url,
+            "--gemini-dir",
+            gemini_dir.to_str().unwrap(),
+            "--folder",
+            turn_dir.to_str().unwrap(),
+        ])
+        .env("HOME", &home)
+        .current_dir(&dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Drain child stdout so the pipe never stalls.
+    let stdout = child.stdout.take().unwrap();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(_)) = lines.next_line().await {}
+    });
+
+    let (tcp, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .expect("turn connects to door")
+        .unwrap();
+    let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+    let (mut sink, mut source) = ws.split();
+
+    // Read Hello and reply Welcome.
+    let hello = tokio::time::timeout(Duration::from_secs(5), source.next())
+        .await
+        .expect("hello frame")
+        .unwrap()
+        .unwrap();
+    let PluginFrame::Hello { session_id, .. } =
+        serde_json::from_str::<PluginFrame>(hello.to_text().unwrap()).unwrap()
+    else {
+        panic!("expected Hello frame");
+    };
+    assert_eq!(session_id, "s-bg-wake");
+
+    let welcome = RuntimeFrame::Welcome {
+        door: steery_sdk::wire::door::DOOR,
+        entries: None,
+        live: false,
+        dialog: false,
+        program_status: false,
+    };
+    sink.send(Message::text(serde_json::to_string(&welcome).unwrap()))
+        .await
+        .unwrap();
+
+    // Helpers: read frames until predicate matches a LiveState, recording any Answer frames too.
+    type DoorSource = futures_util::stream::SplitStream<
+        tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    >;
+    async fn wait_state(
+        source: &mut DoorSource,
+        answers: &mut Vec<PluginFrame>,
+        pred: impl Fn(&LiveState) -> bool,
+    ) -> LiveState {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let next = tokio::time::timeout(remaining, source.next())
+                .await
+                .expect("timed out waiting for expected LiveState")
+                .expect("door stream closed")
+                .expect("ws read error");
+            if let Message::Text(text) = next {
+                match serde_json::from_str::<PluginFrame>(text.as_str()).unwrap() {
+                    PluginFrame::State { state } => {
+                        if pred(&state) {
+                            return state;
+                        }
+                    }
+                    other @ PluginFrame::Answer { .. } => answers.push(other),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    async fn wait_answer(
+        source: &mut DoorSource,
+        answers: &mut Vec<PluginFrame>,
+        want_id: &str,
+    ) -> PluginFrame {
+        if let Some(pos) = answers.iter().position(
+            |f| matches!(f, PluginFrame::Answer { id, .. } if id == want_id),
+        ) {
+            return answers.remove(pos);
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let next = tokio::time::timeout(remaining, source.next())
+                .await
+                .expect("timed out waiting for Answer")
+                .expect("door stream closed")
+                .expect("ws read error");
+            if let Message::Text(text) = next
+                && let Ok(frame @ PluginFrame::Answer { .. }) =
+                    serde_json::from_str::<PluginFrame>(text.as_str())
+            {
+                if matches!(&frame, PluginFrame::Answer { id, .. } if id == want_id) {
+                    return frame;
+                }
+                answers.push(frame);
+            }
+        }
+    }
+
+    let mut answers: Vec<PluginFrame> = Vec::new();
+
+    let push_ctl = |cmd: serde_json::Value| {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&ctl)
+            .unwrap();
+        writeln!(f, "{cmd}").unwrap();
+    };
+
+    // 1. Send initial prompt. Mock `agy` fires Stop(fullyIdle: false) and answers `end_turn`.
+    let say1 = RuntimeFrame::Ask(Ask::Say {
+        id: "say-1".into(),
+        words: "start background build".into(),
+        mode: DoorSayMode::Steer,
+        idle: false,
+        throw: None,
+    });
+    sink.send(Message::text(serde_json::to_string(&say1).unwrap()))
+        .await
+        .unwrap();
+
+    // After prompt 1 settles, `turn` is None, `settled` has say-1, and `jobs == 1` + `idle == Some(false)`
+    // keeps the runtime emitting `execution=running` while the background shell task runs.
+    let bg_state = wait_state(&mut source, &mut answers, |s| {
+        !s.settled.is_empty() && s.turn.is_none() && s.jobs == 1 && s.idle == Some(false)
+    })
+    .await;
+    assert_eq!(bg_state.idle, Some(false));
+    assert_eq!(bg_state.jobs, 1);
+
+    // An idle-only chase while background tasks are pending must be refused `harness-busy`.
+    let chase = RuntimeFrame::Ask(Ask::Say {
+        id: "chase-1".into(),
+        words: "quiet chase".into(),
+        mode: DoorSayMode::Steer,
+        idle: true,
+        throw: None,
+    });
+    sink.send(Message::text(serde_json::to_string(&chase).unwrap()))
+        .await
+        .unwrap();
+    let chase_ans = wait_answer(&mut source, &mut answers, "chase-1").await;
+    assert!(
+        matches!(&chase_ans, PluginFrame::Answer { refused: Some(word), .. } if word == "harness-busy"),
+        "idle chase must be refused harness-busy during background wait, got {chase_ans:?}"
+    );
+
+    // 2. Background task wakes Antigravity via <SYSTEM_MESSAGE>: PreInvocation fires with NO
+    // `session/prompt` in flight. `LiveState` immediately reports active `turn` + `idle: Some(false)`.
+    push_ctl(json!({
+        "op": "hook",
+        "event": "PreInvocation",
+        "payload": {"conversationId": "s-bg-wake", "invocationNum": 0}
+    }));
+    let wake_state = wait_state(&mut source, &mut answers, |s| {
+        s.turn.is_some() && s.idle == Some(false) && s.jobs == 0
+    })
+    .await;
+    assert!(wake_state.turn.as_ref().unwrap().says.is_empty());
+
+    // A sub-agent's Stop(fullyIdle: true) must NEVER clear the lead's running wakeup.
+    push_ctl(json!({
+        "op": "hook",
+        "event": "Stop",
+        "payload": {"conversationId": "sub-agent-99", "fullyIdle": true}
+    }));
+    // Emit a tool call and completion during the autonomous wakeup; after completion, `turn` stays Some.
+    push_ctl(json!({
+        "op": "emit",
+        "msg": {"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "s-bg-wake",
+            "update": {"sessionUpdate": "tool_call", "toolCallId": "wake-call-1", "status": "in_progress", "name": "read_file"}
+        }}
+    }));
+    let calling_state = wait_state(&mut source, &mut answers, |s| {
+        s.turn.is_some() && s.calls.iter().any(|c| c.id == "wake-call-1")
+    })
+    .await;
+    assert_eq!(calling_state.idle, Some(false));
+
+    push_ctl(json!({
+        "op": "emit",
+        "msg": {"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "s-bg-wake",
+            "update": {"sessionUpdate": "tool_call_update", "toolCallId": "wake-call-1", "status": "completed", "name": "read_file"}
+        }}
+    }));
+    let thinking_state = wait_state(&mut source, &mut answers, |s| {
+        s.turn.is_some() && s.calls.is_empty() && s.idle == Some(false)
+    })
+    .await;
+    assert_eq!(thinking_state.idle, Some(false));
+
+    // 3. Lead's Stop(fullyIdle: true) settles the autonomous wakeup immediately to idle.
+    push_ctl(json!({
+        "op": "hook",
+        "event": "Stop",
+        "payload": {"conversationId": "s-bg-wake", "fullyIdle": true}
+    }));
+    let idle_state = wait_state(&mut source, &mut answers, |s| {
+        s.turn.is_none() && s.jobs == 0 && s.idle == Some(true)
+    })
+    .await;
+    assert_eq!(idle_state.idle, Some(true));
+
+    // Trailing usage_update right after Stop(fullyIdle: true) must NOT falsely reopen running.
+    push_ctl(json!({
+        "op": "emit",
+        "msg": {"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "s-bg-wake",
+            "update": {"sessionUpdate": "usage_update", "used": 20000, "size": 1000000}
+        }}
+    }));
+    let after_usage = wait_state(&mut source, &mut answers, |s| {
+        s.context_left.is_some_and(|c| (c - 0.98).abs() < 0.001)
+    })
+    .await;
+    assert_eq!(after_usage.turn, None);
+    assert_eq!(after_usage.idle, Some(true));
+
+    // 4. Pure-ACP autonomous wakeup (no PreInvocation hook, e.g. bare shell turn): a new
+    // `tool_call(in_progress)` opens an autonomous turn and `Ask::Stop` cancels it cleanly.
+    push_ctl(json!({
+        "op": "emit",
+        "msg": {"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "s-bg-wake",
+            "update": {"sessionUpdate": "tool_call", "toolCallId": "bare-wake-1", "status": "in_progress", "name": "run_command"}
+        }}
+    }));
+    let bare_wake = wait_state(&mut source, &mut answers, |s| {
+        s.turn.is_some() && s.idle == Some(false) && s.calls.iter().any(|c| c.id == "bare-wake-1")
+    })
+    .await;
+    assert_eq!(bare_wake.idle, Some(false));
+
+    let stop_ask = RuntimeFrame::Ask(Ask::Stop {
+        id: "stop-1".into(),
+        say: None,
+    });
+    sink.send(Message::text(serde_json::to_string(&stop_ask).unwrap()))
+        .await
+        .unwrap();
+    let stop_ans = wait_answer(&mut source, &mut answers, "stop-1").await;
+    let PluginFrame::Answer { ok: Some(val), .. } = stop_ans else {
+        panic!("expected Stop ok answer, got {stop_ans:?}");
+    };
+    let stopped: DoorStopped = serde_json::from_value(val).unwrap();
+    assert!(stopped.stopped);
+
+    let final_idle = wait_state(&mut source, &mut answers, |s| {
+        s.turn.is_none() && s.idle == Some(true) && s.calls.is_empty()
+    })
+    .await;
+    assert_eq!(final_idle.idle, Some(true));
+    assert!(
+        cancelled.exists(),
+        "Ask::Stop during autonomous wakeup must send session/cancel to agy acp"
+    );
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -44,12 +44,18 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 use super::{
-    Acp, Answering, Asked, CANCELLED, CANCELLED_WITHIN, Host, Told, abandon, ask, open_or_stop,
-    rejected, word,
+    Acp, Answering, Asked, CANCELLED, CANCELLED_WITHIN, Host, LifecycleEvent, Told, abandon, ask,
+    open_or_stop, rejected, word,
 };
 
 /// How long a stop waits for the turn to end before it answers `no-answer`.
 const STOP_WITHIN: Duration = Duration::from_millis(2500);
+/// How long an autonomous wakeup inferred solely from ACP `session/update` (without hook
+/// signals, e.g. on bare turns) stays active after its last update once no calls run.
+const AUTONOMOUS_QUIET: Duration = Duration::from_secs(15);
+/// Grace window after a hook `Stop(fullyIdle: true)` during which trailing stdout-buffered
+/// chunks or usage frames from the just-ended wakeup do not open a spurious non-hook wakeup.
+const POST_STOP_DRAIN: Duration = Duration::from_millis(500);
 /// How long a dial and its handshake, and then the runtime's welcome, may take.
 const DIAL_WITHIN: Duration = Duration::from_secs(5);
 /// The shortest time between two `state` frames.
@@ -87,6 +93,13 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
     let mut acp = Acp::open(host, &asked, bare_mode)
         .await
         .map_err(failed)?;
+    let (lifecycle_sock, _lifecycle_guard) = match acp.take_lifecycle() {
+        Some(sock) => match sock.into_async() {
+            Ok((async_sock, guard)) => (Some(async_sock), Some(guard)),
+            Err(_) => (None, None),
+        },
+        None => (None, None),
+    };
     let outcome = async {
         let (session, opened, _lock) =
             open_or_stop(host, &asked, &mut acp, &cwd, &mut terms, &mut interrupts).await?;
@@ -105,6 +118,7 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
             bare_system,
             asked.bare_tools,
             Arc::clone(&live_welcomed),
+            lifecycle_sock.is_some(),
             &opened,
             began,
             out,
@@ -128,8 +142,9 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
         let mut asking = JoinSet::new();
         let mut waiting: Vec<Value> = Vec::new();
         let mut ending: Option<Instant> = None;
+        let mut lifecycle_buf = [0u8; 4096];
         let result = loop {
-            if ending.is_some() && copy.turn.is_none() {
+            if ending.is_some() && copy.turn.is_none() && copy.autonomous.is_none() {
                 break Ok(());
             }
             for request in std::mem::take(&mut acp.asks) {
@@ -137,7 +152,7 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
                     continue;
                 };
                 let params = request.get("params").cloned().unwrap_or(Value::Null);
-                let cancelled = copy.turn.as_ref().is_some_and(|turn| turn.cancelled);
+                let cancelled = copy.is_cancelled();
                 match (&copy.hook, cancelled, no_tools) {
                     (_, _, true) => {
                         let rejection = json!({"outcome": rejected(params.get("options"))});
@@ -167,6 +182,18 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
                     None => std::future::pending().await,
                 }
             };
+            let autonomous_settle = async {
+                match copy.autonomous_settle_at() {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let lifecycle_event = async {
+                match &lifecycle_sock {
+                    Some(sock) => sock.recv(&mut lifecycle_buf).await,
+                    None => std::future::pending().await,
+                }
+            };
             let ended = async {
                 match ending {
                     Some(at) => tokio::time::sleep_until(at).await,
@@ -180,6 +207,13 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
                         if cancelled {
                             abandon(&mut acp, &mut asking, &mut waiting).await?;
                         }
+                    }
+                }
+                received = lifecycle_event => {
+                    if let Ok(len) = received
+                        && let Ok(event) = serde_json::from_slice::<LifecycleEvent>(&lifecycle_buf[..len])
+                    {
+                        copy.lifecycle(&mut acp, event).await?;
                     }
                 }
                 Some(Ok((id, answer))) = asking.join_next() => {
@@ -199,6 +233,7 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
                 },
                 () = stops => copy.unstopped(),
                 () = live_flush => copy.flush_live(),
+                () = autonomous_settle => copy.settle_autonomous(&mut acp).await?,
                 _ = terms.recv() => match ending {
                     Some(_) => break Ok(()),
                     None => {
@@ -290,6 +325,19 @@ struct Turn {
     live: LiveStream,
 }
 
+/// An autonomous turn running inside the kept ACP process without a Steery-initiated
+/// `session/prompt` in flight (for example, Antigravity waking on `<SYSTEM_MESSAGE>` from a
+/// background shell task, daemon exit, timer, or sub-agent).
+struct Autonomous {
+    began_at: u64,
+    /// True once a `PreInvocation` lifecycle hook confirmed this wakeup, so `Stop` settles it
+    /// immediately; false when inferred from ACP `session/update` alone (settled after quiet).
+    hook_driven: bool,
+    last_activity: Instant,
+    cancelled: bool,
+    live: LiveStream,
+}
+
 #[derive(Clone, Copy)]
 enum PickOption {
     Model,
@@ -336,6 +384,18 @@ struct Copy<'h, H: Host> {
     /// When the context starts.
     began: u64,
     turn: Option<Turn>,
+    /// Autonomous wakeup running outside any active `session/prompt` request.
+    autonomous: Option<Autonomous>,
+    /// Non-daemon background tasks or sub-agents remain running after a `Stop(fullyIdle: false)`.
+    background_waiting: bool,
+    /// True once at least one prompt has been sent on this copy (distinguishes startup frames
+    /// from post-prompt autonomous wakeups).
+    ever_prompted: bool,
+    /// True when the per-turn lifecycle hook socket is attached to this copy.
+    lifecycle_attached: bool,
+    /// Instant of the last `Stop(fullyIdle: true)` lifecycle hook, suppressing spurious wakeups
+    /// from trailing stdout-buffered chunks of the just-ended turn.
+    last_hook_stop: Option<Instant>,
     /// Words said while a turn runs, oldest first, by their say ids.
     held: Vec<(String, String)>,
     said: HashMap<String, Said>,
@@ -370,6 +430,7 @@ impl<'h, H: Host> Copy<'h, H> {
         pending_system: Option<String>,
         bare_tools: BareTools,
         live_welcomed: Arc<AtomicBool>,
+        lifecycle_attached: bool,
         opened: &Value,
         began: u64,
         out: mpsc::UnboundedSender<String>,
@@ -389,6 +450,11 @@ impl<'h, H: Host> Copy<'h, H> {
             config_options: false,
             began,
             turn: None,
+            autonomous: None,
+            background_waiting: false,
+            ever_prompted: false,
+            lifecycle_attached,
+            last_hook_stop: None,
             held: Vec::new(),
             said: HashMap::new(),
             throws: HashMap::new(),
@@ -478,7 +544,16 @@ impl<'h, H: Host> Copy<'h, H> {
     }
 
     fn idle(&self) -> bool {
-        self.turn.is_none() && self.held.is_empty()
+        self.turn.is_none()
+            && self.autonomous.is_none()
+            && !self.background_waiting
+            && self.calls.is_empty()
+            && self.held.is_empty()
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.turn.as_ref().is_some_and(|turn| turn.cancelled)
+            || self.autonomous.as_ref().is_some_and(|wake| wake.cancelled)
     }
 
     /// The say that `id` names: the first say of its throw.
@@ -488,14 +563,25 @@ impl<'h, H: Host> Copy<'h, H> {
 
     /// Send the state where it changed; the link sends it at most every [`STATE_EVERY`].
     fn publish(&self) {
-        let state = LiveState {
-            turn: self.turn.as_ref().map(|turn| LiveTurn {
+        let turn = self
+            .turn
+            .as_ref()
+            .map(|turn| LiveTurn {
                 began_at: turn.began_at,
                 says: turn.says.clone(),
-            }),
+            })
+            .or_else(|| {
+                self.autonomous.as_ref().map(|wake| LiveTurn {
+                    began_at: wake.began_at,
+                    says: Vec::new(),
+                })
+            });
+        let state = LiveState {
+            turn,
             idle: Some(self.idle()),
             pending: (!self.held.is_empty()).then_some(true),
             typing: Some(false),
+            jobs: u32::from(self.background_waiting),
             model: self.model.clone(),
             thinking: self.thinking.clone(),
             context_left: self.context_left,
@@ -566,6 +652,11 @@ impl<'h, H: Host> Copy<'h, H> {
                 self.turn
                     .as_ref()
                     .and_then(|turn| turn.live.next_flush_at())
+                    .or_else(|| {
+                        self.autonomous
+                            .as_ref()
+                            .and_then(|wake| wake.live.next_flush_at())
+                    })
                     .map(Instant::from_std)
             })
             .flatten()
@@ -577,13 +668,131 @@ impl<'h, H: Host> Copy<'h, H> {
         }
         let now_ms = super::drive::now();
         let now = std::time::Instant::now();
-        let frame = self
-            .turn
-            .as_mut()
-            .and_then(|turn| turn.live.flush(now_ms, now));
+        let frame = if let Some(turn) = self.turn.as_mut() {
+            turn.live.flush(now_ms, now)
+        } else if let Some(wake) = self.autonomous.as_mut() {
+            wake.live.flush(now_ms, now)
+        } else {
+            None
+        };
         if let Some(frame) = frame {
             self.send_frame(frame);
         }
+    }
+
+    /// When a non-hook autonomous wakeup (inferred solely from ACP `session/update`) settles
+    /// once no calls remain in flight.
+    fn autonomous_settle_at(&self) -> Option<Instant> {
+        if self.turn.is_some() || self.background_waiting || !self.calls.is_empty() {
+            return None;
+        }
+        let wake = self.autonomous.as_ref()?;
+        (!wake.hook_driven).then(|| wake.last_activity + AUTONOMOUS_QUIET)
+    }
+
+    /// Finish an autonomous wakeup, resolve pending stops, and drain any held words.
+    async fn finish_autonomous(&mut self, acp: &mut Acp, stop: LiveStop) -> Result<(), String> {
+        if let Some(mut wake) = self.autonomous.take()
+            && self.streams_live()
+            && let Some(frame) = wake
+                .live
+                .finish(stop, super::drive::now(), std::time::Instant::now())
+        {
+            self.send_frame(frame);
+        }
+        self.calls.clear();
+        let stopped = json!(DoorStopped {
+            stopped: true,
+            running: Vec::new(),
+        });
+        for (ask, _) in std::mem::take(&mut self.stops) {
+            self.reply(&ask, Ok(stopped.clone()));
+        }
+        if self.parked || self.ending {
+            self.drop_held();
+        } else if !self.held.is_empty() {
+            let held = std::mem::take(&mut self.held);
+            self.prompt(acp, held).await?;
+        }
+        self.publish();
+        Ok(())
+    }
+
+    /// Settle a quiet non-hook autonomous wakeup.
+    async fn settle_autonomous(&mut self, acp: &mut Acp) -> Result<(), String> {
+        if self.autonomous_settle_at().is_none() {
+            return Ok(());
+        }
+        self.finish_autonomous(acp, LiveStop::Stop).await
+    }
+
+    /// Apply one per-turn hook lifecycle event (`PreInvocation` or `Stop`).
+    async fn lifecycle(&mut self, acp: &mut Acp, event: LifecycleEvent) -> Result<(), String> {
+        match event {
+            LifecycleEvent::Invoked { session } => {
+                if session != self.session {
+                    return Ok(());
+                }
+                self.background_waiting = false;
+                if self.turn.is_none() {
+                    let now = Instant::now();
+                    match self.autonomous.as_mut() {
+                        Some(wake) => {
+                            wake.hook_driven = true;
+                            wake.last_activity = now;
+                        }
+                        None => {
+                            let at = super::drive::now();
+                            self.autonomous = Some(Autonomous {
+                                began_at: at,
+                                hook_driven: true,
+                                last_activity: now,
+                                cancelled: false,
+                                live: LiveStream::new(format!("acp-wake-{at}")),
+                            });
+                        }
+                    }
+                }
+                self.publish();
+            }
+            LifecycleEvent::Stopped {
+                session,
+                fully_idle,
+            } => {
+                if session != self.session {
+                    return Ok(());
+                }
+                if !fully_idle {
+                    self.background_waiting = true;
+                    if self.turn.is_none()
+                        && let Some(mut wake) = self.autonomous.take()
+                        && self.streams_live()
+                        && let Some(frame) = wake.live.finish(
+                            LiveStop::Stop,
+                            super::drive::now(),
+                            std::time::Instant::now(),
+                        )
+                    {
+                        self.send_frame(frame);
+                    }
+                    self.publish();
+                } else {
+                    self.background_waiting = false;
+                    self.last_hook_stop = Some(Instant::now());
+                    if self.turn.is_none() {
+                        let stop = if self.autonomous.as_ref().is_some_and(|w| w.cancelled) {
+                            LiveStop::Aborted
+                        } else {
+                            LiveStop::Stop
+                        };
+                        self.finish_autonomous(acp, stop).await?;
+                    } else {
+                        self.publish();
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Prompt the harness with the words of `says`, held or new, joined.
@@ -616,6 +825,16 @@ impl<'h, H: Host> Copy<'h, H> {
                 _ => self.owed.push((ask, say)),
             }
         }
+        if let Some(mut wake) = self.autonomous.take()
+            && self.streams_live()
+            && let Some(frame) = wake
+                .live
+                .finish(LiveStop::Aborted, at, std::time::Instant::now())
+        {
+            self.send_frame(frame);
+        }
+        self.ever_prompted = true;
+        self.background_waiting = false;
         self.turn = Some(Turn {
             prompt,
             superseded: Vec::new(),
@@ -659,14 +878,30 @@ impl<'h, H: Host> Copy<'h, H> {
         Ok(())
     }
 
-    /// Ask the harness to cancel the running turn, once; true where it asked now.
+    /// Ask the harness to cancel the running turn or autonomous wakeup, once; true where it asked now.
     async fn cancel(&mut self, acp: &mut Acp) -> Result<bool, String> {
-        let Some(turn) = self.turn.as_mut().filter(|turn| !turn.cancelled) else {
-            return Ok(false);
-        };
-        turn.cancelled = true;
-        acp.cancel(&self.session).await?;
-        Ok(true)
+        if let Some(turn) = self.turn.as_mut().filter(|turn| !turn.cancelled) {
+            turn.cancelled = true;
+            acp.cancel(&self.session).await?;
+            return Ok(true);
+        }
+        if let Some(wake) = self.autonomous.as_mut().filter(|wake| !wake.cancelled) {
+            wake.cancelled = true;
+            let hook_driven = wake.hook_driven;
+            acp.cancel(&self.session).await?;
+            if !hook_driven {
+                self.background_waiting = false;
+                self.finish_autonomous(acp, LiveStop::Aborted).await?;
+            }
+            return Ok(true);
+        }
+        if self.background_waiting {
+            self.background_waiting = false;
+            acp.cancel(&self.session).await?;
+            self.finish_autonomous(acp, LiveStop::Aborted).await?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Let the held words go unseen: re-asks of them hear `not-taken`.
@@ -811,6 +1046,9 @@ impl<'h, H: Host> Copy<'h, H> {
         if self.settled.len() > SETTLED_KEPT {
             self.settled.pop_front();
         }
+        if matches!(stop, LiveStop::Aborted) {
+            self.background_waiting = false;
+        }
         self.calls.clear();
         let stopped = json!(DoorStopped {
             stopped: true,
@@ -843,38 +1081,97 @@ impl<'h, H: Host> Copy<'h, H> {
     }
 
     /// A `session/update` of the session: live text chunks, the calls that run and end,
-    /// failure text, and context left.
+    /// failure text, and context left. Updates arriving with no active `session/prompt`
+    /// (for example, Antigravity waking on `<SYSTEM_MESSAGE>` after a prompt already ended)
+    /// open or refresh an autonomous wakeup so `execution=running` stays accurate.
     fn update(&mut self, update: &Value) {
-        let streams = self.streams_live();
-        let mut live_frame = None;
-        if let Some(turn) = self.turn.as_mut() {
-            turn.answering.hear(self.host, update);
-            if streams {
-                let kind = update.get("sessionUpdate").and_then(Value::as_str);
-                let voice = match kind {
-                    Some("agent_message_chunk") => Some(Voice::Agent),
-                    Some("agent_thought_chunk") => Some(Voice::Thought),
-                    _ => None,
-                };
-                if let Some(voice) = voice
-                    && let Some(delta) = update.pointer("/content/text").and_then(Value::as_str)
-                {
-                    live_frame = turn.live.push(
-                        voice,
-                        delta,
-                        super::drive::now(),
-                        std::time::Instant::now(),
-                    );
+        let text = |key: &str| update.get(key).and_then(Value::as_str);
+        let kind = text("sessionUpdate");
+        let mut publish = false;
+        if self.turn.is_none() {
+            let status = text("status");
+            let post_stop_drain = self.lifecycle_attached
+                && self
+                    .last_hook_stop
+                    .is_some_and(|at| at.elapsed() < POST_STOP_DRAIN);
+            let wakes = match kind {
+                Some("tool_call") => matches!(status, Some("pending" | "in_progress")),
+                Some("tool_call_update") => {
+                    matches!(status, Some("pending" | "in_progress"))
+                        || (self.ever_prompted
+                            && !post_stop_drain
+                            && matches!(status, Some("completed" | "failed")))
+                }
+                Some("agent_message_chunk" | "agent_thought_chunk" | "plan") => !post_stop_drain,
+                Some("usage_update") => {
+                    self.ever_prompted
+                        && !post_stop_drain
+                        && update
+                            .get("used")
+                            .and_then(Value::as_f64)
+                            .is_some_and(|used| used > 0.0)
+                }
+                _ => false,
+            };
+            if wakes {
+                let now = Instant::now();
+                match self.autonomous.as_mut() {
+                    Some(wake) => wake.last_activity = now,
+                    None => {
+                        let at = super::drive::now();
+                        self.autonomous = Some(Autonomous {
+                            began_at: at,
+                            hook_driven: false,
+                            last_activity: now,
+                            cancelled: false,
+                            live: LiveStream::new(format!("acp-wake-{at}")),
+                        });
+                        publish = true;
+                    }
                 }
             }
+        }
+        let streams = self.streams_live();
+        let mut live_frame = None;
+        let voice = match kind {
+            Some("agent_message_chunk") => Some(Voice::Agent),
+            Some("agent_thought_chunk") => Some(Voice::Thought),
+            _ => None,
+        };
+        if let Some(turn) = self.turn.as_mut() {
+            turn.answering.hear(self.host, update);
+            if streams
+                && let Some(voice) = voice
+                && let Some(delta) = update.pointer("/content/text").and_then(Value::as_str)
+            {
+                live_frame = turn.live.push(
+                    voice,
+                    delta,
+                    super::drive::now(),
+                    std::time::Instant::now(),
+                );
+            }
+        } else if let Some(wake) = self.autonomous.as_mut()
+            && streams
+            && let Some(voice) = voice
+            && let Some(delta) = update.pointer("/content/text").and_then(Value::as_str)
+        {
+            live_frame = wake.live.push(
+                voice,
+                delta,
+                super::drive::now(),
+                std::time::Instant::now(),
+            );
         }
         if let Some(frame) = live_frame {
             self.send_frame(frame);
         }
-        let text = |key: &str| update.get(key).and_then(Value::as_str);
-        match text("sessionUpdate") {
+        match kind {
             Some("tool_call" | "tool_call_update") => {
                 let Some(id) = text("toolCallId") else {
+                    if publish {
+                        self.publish();
+                    }
                     return;
                 };
                 let running = self.calls.iter().position(|call| call.id == id);
@@ -888,6 +1185,7 @@ impl<'h, H: Host> Copy<'h, H> {
                         if self.ended.len() > ENDED_KEPT {
                             self.ended.pop_front();
                         }
+                        publish = true;
                     }
                     (Some("pending" | "in_progress"), None) => {
                         self.calls.push(LiveCall {
@@ -897,29 +1195,31 @@ impl<'h, H: Host> Copy<'h, H> {
                             children: Vec::new(),
                             jobs: Vec::new(),
                         });
+                        publish = true;
                     }
                     (Some("pending" | "in_progress") | None, Some(at)) => {
                         let refined = self.host.tool(id, update);
                         if refined != "other" && self.calls[at].tool != refined {
                             self.calls[at].tool = refined;
-                        } else {
-                            return;
+                            publish = true;
                         }
                     }
-                    _ => return,
+                    _ => {}
                 }
             }
             Some("usage_update") => {
                 let used = update.get("used").and_then(Value::as_f64);
                 let size = update.get("size").and_then(Value::as_f64);
-                let (Some(used), Some(size)) = (used, size.filter(|size| *size > 0.0)) else {
-                    return;
-                };
-                self.context_left = Some((1.0 - used / size).clamp(0.0, 1.0));
+                if let (Some(used), Some(size)) = (used, size.filter(|size| *size > 0.0)) {
+                    self.context_left = Some((1.0 - used / size).clamp(0.0, 1.0));
+                    publish = true;
+                }
             }
-            _ => return,
+            _ => {}
         }
-        self.publish();
+        if publish {
+            self.publish();
+        }
     }
 
     /// One ask of the runtime; true where the copy cancelled the turn on it.
@@ -980,12 +1280,18 @@ impl<'h, H: Host> Copy<'h, H> {
                         if let Some(throw) = throw {
                             self.throws.insert(throw, id.clone());
                         }
-                        if self.turn.is_none() {
+                        if self.turn.is_none()
+                            && (self.autonomous.is_none()
+                                || (self.host.told() == Told::Prompt
+                                    && mode == DoorSayMode::Steer
+                                    && !self.autonomous.as_ref().is_some_and(|w| w.cancelled)))
+                        {
                             self.prompt(acp, vec![(id.clone(), words)]).await?;
                             if let Some(Said::Taken(queued, taken)) = self.said.get(&id).copied() {
                                 self.reply(&id, Ok(Self::taken(queued, taken)));
                             }
-                        } else if self.host.told() == Told::Prompt
+                        } else if self.turn.is_some()
+                            && self.host.told() == Told::Prompt
                             && mode == DoorSayMode::Steer
                             && !self.turn.as_ref().is_some_and(|turn| turn.cancelled)
                         {
@@ -1068,26 +1374,36 @@ impl<'h, H: Host> Copy<'h, H> {
                 }
             }
             Ask::Stop { say, .. } => {
-                let Some(turn) = &self.turn else {
-                    let stopped = DoorStopped {
-                        stopped: false,
-                        running: Vec::new(),
-                    };
-                    self.reply(&id, Ok(json!(stopped)));
-                    return Ok(false);
-                };
-                if let Some(say) = &say
-                    && !turn.says.iter().any(|began| began == self.say(say))
-                {
-                    let line = "the running turn is not one that the say began".to_owned();
-                    self.reply(&id, Err((refusal::OTHER_TURN, line)));
-                    return Ok(false);
+                if let Some(turn) = &self.turn {
+                    if let Some(say) = &say
+                        && !turn.says.iter().any(|began| began == self.say(say))
+                    {
+                        let line = "the running turn is not one that the say began".to_owned();
+                        self.reply(&id, Err((refusal::OTHER_TURN, line)));
+                        return Ok(false);
+                    }
+                    if say.is_none() {
+                        self.parked = true;
+                    }
+                    self.stops.push((id, Instant::now() + STOP_WITHIN));
+                    return self.cancel(acp).await;
                 }
-                if say.is_none() {
+                if self.autonomous.is_some() || self.background_waiting {
+                    if say.is_some() {
+                        let line = "the running turn is not one that the say began".to_owned();
+                        self.reply(&id, Err((refusal::OTHER_TURN, line)));
+                        return Ok(false);
+                    }
                     self.parked = true;
+                    self.stops.push((id, Instant::now() + STOP_WITHIN));
+                    return self.cancel(acp).await;
                 }
-                self.stops.push((id, Instant::now() + STOP_WITHIN));
-                self.cancel(acp).await
+                let stopped = DoorStopped {
+                    stopped: false,
+                    running: Vec::new(),
+                };
+                self.reply(&id, Ok(json!(stopped)));
+                Ok(false)
             }
             Ask::Force { say, .. } => {
                 let say = self.say(&say).to_owned();
@@ -1108,7 +1424,9 @@ impl<'h, H: Host> Copy<'h, H> {
                 let forced = self.held.remove(at);
                 self.held.insert(0, forced);
                 self.parked = false;
-                if self.turn.is_none() {
+                if self.turn.is_none()
+                    && (self.autonomous.is_none() || self.host.told() == Told::Prompt)
+                {
                     let held = std::mem::take(&mut self.held);
                     self.prompt(acp, held).await?;
                     let stopped = DoorStopped {
