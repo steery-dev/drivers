@@ -31,9 +31,37 @@ cd "$root"
 # `package-release`): `build` as this script starts, then `shipped`, or `fail` if it stops
 # first. Each takes the release as `version`, and the commit's URL as `commit` (`fail`: the
 # `reason`). The train's release-of-commit then finds the first release that carries a commit.
+# Wait for each action's flow and require `state == "done"` because `weaves call` exits 0
+# with JSON `{"state": "queued"|"refused"|"failed", ...}` when unawaited or refused.
 record() {
-  "${STEERY:-steery}" --workspace steery-dev weaves call --address resource/drivers-releases \
-    --action "$1" --arguments "$2" "${@:3}" >/dev/null
+  local action=$1 args=$2 said
+  shift 2
+  said=$("${STEERY:-steery}" --workspace steery-dev weaves call --wait=120 \
+    --address resource/drivers-releases --action "$action" --arguments "$args" \
+    ${@+"$@"} </dev/null) || return 1
+  python3 -c '
+import json, sys
+action, raw = sys.argv[1], sys.argv[2]
+try:
+    answer = json.loads(raw)
+except Exception as exc:
+    sys.stderr.write("release.sh: drivers-releases %s returned invalid JSON (%s): %s\n" % (action, exc, raw))
+    sys.exit(1)
+if not isinstance(answer, dict):
+    sys.stderr.write("release.sh: drivers-releases %s returned unexpected payload: %s\n" % (action, raw))
+    sys.exit(1)
+state = answer.get("state")
+if state == "done":
+    sys.exit(0)
+why = answer.get("why") or ""
+if not why and answer.get("cards"):
+    why = ", ".join(str(c) for c in answer["cards"])
+if not why and answer.get("place") is not None:
+    why = "place %s in queue" % answer["place"]
+detail = (": " + why) if why else ""
+sys.stderr.write("release.sh: drivers-releases %s %s%s\n" % (action, state or "unknown", detail))
+sys.exit(1)
+' "$action" "$said"
 }
 # A UUIDv7, the id `weaves call` takes: the same id again reads the act and acts nothing.
 uuid7() {
@@ -107,6 +135,6 @@ id=$(uuid7)
 record shipped "$shipment" --id "$id" \
   --words "Published [its GitHub release](https://github.com/steery-dev/drivers/releases/tag/$tag)" || {
   echo "release.sh: $tag is published, but drivers-releases did not record it. Record it with:" >&2
-  echo "  steery --workspace steery-dev weaves call --address resource/drivers-releases --action shipped --id $id --arguments '$shipment'" >&2
+  echo "  steery --workspace steery-dev weaves call --wait=120 --address resource/drivers-releases --action shipped --id $id --arguments '$shipment'" >&2
   exit 1
 }
