@@ -138,11 +138,7 @@ fn servers(root: &Path, cwd: Option<&Path>, places: &Places) -> McpServers {
             .trust
             .unwrap_or_else(|| !enabled || trusts(&places.trusted, cwd));
         if !trusted {
-            return McpServers {
-                servers: Vec::new(),
-                complete: false,
-                watch,
-            };
+            return steery_driver_common::mcp::split_bare_engine(Vec::new(), false, watch);
         }
         // Gemini's home folder is the parent of its root: there the project's file is the
         // person's own.
@@ -241,11 +237,7 @@ fn servers(root: &Path, cwd: Option<&Path>, places: &Places) -> McpServers {
             McpServer::new(name, url)
         })
         .collect();
-    McpServers {
-        servers,
-        complete: false,
-        watch,
-    }
+    steery_driver_common::mcp::split_bare_engine(servers, false, watch)
 }
 
 /// Whether a JavaScript `||` takes `value`.
@@ -486,7 +478,7 @@ mod tests {
 
     fn listed(servers: &McpServers) -> Vec<(&str, Option<&str>)> {
         servers
-            .servers
+            .ambient
             .iter()
             .map(|server| (server.server.as_str(), server.url.as_deref()))
             .collect()
@@ -591,6 +583,7 @@ mod tests {
             ]
         );
 
-        assert!(servers(&root, Some(&elsewhere), &places).servers.is_empty());
+        let elsewhere_listed = servers(&root, Some(&elsewhere), &places);
+        assert!(elsewhere_listed.servers.is_empty() && elsewhere_listed.ambient.is_empty());
     }
 }

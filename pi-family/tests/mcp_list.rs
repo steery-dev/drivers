@@ -174,6 +174,58 @@ async fn omp_and_pi_list_the_servers_a_conversation_loads_and_no_secret() {
     assert_eq!(servers(&pi, json!({"cwd": other})).await, user);
     pi.shutdown().await.unwrap();
 
+    // Negotiating mcp/list v2 keeps host-local omp/pi MCPs in `ambient` instead of `servers`.
+    for (bin, expected_ambient) in [
+        (
+            env!("CARGO_BIN_EXE_steery-driver-omp"),
+            json!([
+                {"server": "forced"},
+                {"server": "tracker", "url": "https://mcp.example.com/mcp"},
+            ]),
+        ),
+        (
+            env!("CARGO_BIN_EXE_steery-driver-pi"),
+            json!([
+                {"server": "files"},
+                {"server": "tracker", "url": "https://mcp.example.com/mcp"},
+            ]),
+        ),
+    ] {
+        let v2 = Client::spawn(
+            Path::new("/usr/bin/env"),
+            &[
+                "-i".into(),
+                format!("HOME={}", home.display()),
+                bin.into(),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+        v2.initialize(&wire::InitializeParams {
+            protocol: vec![27],
+            runtime: wire::Runtime {
+                release: "7.1.0".into(),
+                os: std::env::consts::OS.into(),
+                arch: std::env::consts::ARCH.into(),
+            },
+            home: home.to_owned(),
+            config: home.join(".config/steery"),
+            settings: Default::default(),
+            methods: Some(method::spoken()),
+        })
+        .await
+        .unwrap();
+        assert_eq!(v2.agreed(method::MCP_LIST), Some(method::MCP_LIST_AMBIENT));
+        let listed = v2
+            .call(method::MCP_LIST, json!({}), Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(listed["servers"], json!([]));
+        assert_eq!(listed["ambient"], expected_ambient);
+        v2.shutdown().await.unwrap();
+    }
+
     // `capacity`: each model of a provider that `models.yml` gives an address says whether
     // omp reaches it, naming only its scheme, host and port: never the path or the query,
     // which can hold a key. A built-in provider whose address the driver does not know says

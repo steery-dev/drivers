@@ -58,11 +58,7 @@ pub fn list(harness: Harness, root: &Path, asked: McpList) -> McpServers {
         Harness::Omp => watch.extend(OMP_CONFIG.map(|name| root.join(name))),
         Harness::Pi => watch.push(root.join("trust.json")),
     }
-    McpServers {
-        servers: servers.on(),
-        complete: false,
-        watch,
-    }
+    mcp::split_bare_engine(servers.on(), false, watch)
 }
 
 /// omp's files, the one it ranks highest first.

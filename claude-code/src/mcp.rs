@@ -50,11 +50,7 @@ pub fn list(home: &Path, root: &Path, asked: McpList) -> McpServers {
         if let Some(file) = &read {
             add(&mut servers, file, |_| true);
         }
-        return McpServers {
-            servers: servers.on(),
-            complete: read.is_some() && !administered,
-            watch,
-        };
+        return mcp::split_bare_engine(servers.on(), read.is_some() && !administered, watch);
     }
     let mut settings: Vec<Value> = mcp::json(&root.join("settings.json")).into_iter().collect();
     let mut off = Vec::new();
@@ -107,11 +103,11 @@ pub fn list(home: &Path, root: &Path, asked: McpList) -> McpServers {
             .and_then(Value::as_object)
             .is_some_and(|plugins| plugins.values().any(|on| on.as_bool() == Some(true)))
     });
-    McpServers {
-        servers: servers.on(),
-        complete: !plugins && !administered && state.get("oauthAccount").is_none(),
+    mcp::split_bare_engine(
+        servers.on(),
+        !plugins && !administered && state.get("oauthAccount").is_none(),
         watch,
-    }
+    )
 }
 
 /// Each server `config` names that Claude Code loads and `loads` keeps.

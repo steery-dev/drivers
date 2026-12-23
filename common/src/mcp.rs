@@ -8,10 +8,10 @@
 //! "timeout": ...}}}`) shared by every harness driver.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use steery_sdk::wire::harness::McpServer;
+use steery_sdk::wire::harness::{McpServer, McpServers};
 
 /// Environment variable set by the Steery runtime pointing at a turn-scoped JSON file
 /// declaring only the Steery gateway MCP server (`mcpServers.steery`).
@@ -243,6 +243,34 @@ impl Servers {
     }
 }
 
+/// Partition host-configured MCP servers for bare-engine drivers that isolate Steery-managed turns
+/// to Steery's own gateway MCP server (`steery`).
+///
+/// Managed-reachable servers (`steery`) stay in `servers`; all other host-local servers go into
+/// `ambient`. When talking to a runtime that agreed on `mcp/list` version 1, `steery_sdk::serve`
+/// folds `ambient` back into `servers` and omits `ambient`.
+pub fn split_bare_engine(
+    configured: Vec<McpServer>,
+    complete: bool,
+    watch: Vec<PathBuf>,
+) -> McpServers {
+    let mut servers = Vec::new();
+    let mut ambient = Vec::new();
+    for server in configured {
+        if server.server.trim().eq_ignore_ascii_case("steery") {
+            servers.push(server);
+        } else {
+            ambient.push(server);
+        }
+    }
+    McpServers {
+        servers,
+        ambient,
+        complete,
+        watch,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,5 +361,25 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_bare_engine_partitions_steery_from_ambient() {
+        let listed = split_bare_engine(
+            vec![
+                McpServer::new("Steery", Some("https://steery.dev/mcp")),
+                McpServer::new("github", Some("https://api.githubcopilot.com/mcp")),
+                McpServer::new("files", None),
+            ],
+            false,
+            vec![PathBuf::from("/tmp/mcp.json")],
+        );
+        assert_eq!(listed.servers.len(), 1);
+        assert_eq!(listed.servers[0].server, "Steery");
+        assert_eq!(listed.ambient.len(), 2);
+        assert_eq!(listed.ambient[0].server, "github");
+        assert_eq!(listed.ambient[1].server, "files");
+        assert!(!listed.complete);
+        assert_eq!(listed.watch, vec![PathBuf::from("/tmp/mcp.json")]);
     }
 }

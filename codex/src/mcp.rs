@@ -38,11 +38,9 @@ pub async fn list(codex: &Path, root: &Path, asked: McpList) -> Result<McpServer
     if cwd != Path::new("/") {
         watch.push(cwd.join(".codex/config.toml"));
     }
-    Ok(McpServers {
-        servers,
-        complete: false,
-        watch,
-    })
+    Ok(steery_driver_common::mcp::split_bare_engine(
+        servers, false, watch,
+    ))
 }
 
 /// What `codex mcp list --json` prints, run in `cwd` with the features `off` taken away and,

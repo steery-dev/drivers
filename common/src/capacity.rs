@@ -13,11 +13,11 @@ use steery_sdk::wire::harness::{self, QuotaWindow};
 
 use crate::quota::LOW_PCT;
 
-/// Each method of `answered`, at version 1: every method of protocol 26 is.
+/// Each method of `answered`, at the newest version that `steery-sdk` speaks for it.
 pub fn methods(answered: &[&str]) -> BTreeMap<String, u32> {
     answered
         .iter()
-        .map(|method| ((*method).to_owned(), 1))
+        .map(|method| ((*method).to_owned(), steery_sdk::method::version(method)))
         .collect()
 }
 

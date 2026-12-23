@@ -117,7 +117,46 @@ async fn codex_lists_the_servers_a_conversation_loads_and_no_secret() {
             .unwrap()
             .contains(&json!(work.join(".codex/config.toml")))
     );
+    assert!(everywhere.get("ambient").is_none());
     driver.shutdown().await.unwrap();
+
+    // Negotiating mcp/list v2 keeps host-local Codex MCPs in `ambient` instead of `servers`.
+    let v2_client = Client::spawn(
+        Path::new("/usr/bin/env"),
+        &[
+            "-i".into(),
+            format!("HOME={}", home.display()),
+            format!("CODEX_HOME={}", home.join(".codex").display()),
+            format!("PATH={}:/usr/bin:/bin", bin.display()),
+            env!("CARGO_BIN_EXE_steery-driver-codex").into(),
+        ],
+        None,
+    )
+    .await
+    .unwrap();
+    v2_client
+        .initialize(&wire::InitializeParams {
+            protocol: vec![27],
+            runtime: wire::Runtime {
+                release: "7.1.0".into(),
+                os: std::env::consts::OS.into(),
+                arch: std::env::consts::ARCH.into(),
+            },
+            home: home.to_owned(),
+            config: home.join(".config/steery"),
+            settings: Default::default(),
+            methods: Some(method::spoken()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        v2_client.agreed(method::MCP_LIST),
+        Some(method::MCP_LIST_AMBIENT)
+    );
+    let v2_listed = list(&v2_client, json!({})).await;
+    assert_eq!(v2_listed["servers"], json!([]));
+    assert_eq!(v2_listed["ambient"], servers("/"));
+    v2_client.shutdown().await.unwrap();
 
     let missing = start(&home, "/usr/bin:/bin").await;
     let refused = missing
