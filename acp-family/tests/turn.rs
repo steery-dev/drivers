@@ -128,6 +128,7 @@ impl Turn {
             .env("FAKE_MODE", mode)
             .env("FAKE_LOG", &log)
             .env_remove("STEERY_STARTED")
+            .env_remove("STEERY_ISOLATED_MCP_CONFIG")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

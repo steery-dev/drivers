@@ -20,7 +20,7 @@ use steery_sdk::wire::door::{
     RuntimeFrame,
 };
 use steery_sdk::wire::harness::{
-    BareTools, Group, LiveCall, LiveEnded, LiveSettled, LiveState, LiveTurn, Picked, Voice,
+    BareTools, Dialog, Group, LiveCall, LiveEnded, LiveSettled, LiveState, LiveTurn, Picked, Voice,
 };
 use tokio::net::TcpStream;
 use tokio::signal::unix::{SignalKind, signal};
@@ -99,6 +99,7 @@ struct Copy {
     answers: VecDeque<(String, PluginFrame)>,
     calls: Vec<LiveCall>,
     ended: VecDeque<LiveEnded>,
+    dialog: Option<Dialog>,
     settled: VecDeque<LiveSettled>,
     parked: bool,
     ending: bool,
@@ -132,6 +133,7 @@ impl Copy {
             answers: VecDeque::new(),
             calls: Vec::new(),
             ended: VecDeque::new(),
+            dialog: None,
             settled: VecDeque::new(),
             parked: false,
             ending: false,
@@ -223,6 +225,7 @@ impl Copy {
             thinking: self.thinking.clone(),
             calls: self.calls.clone(),
             ended: self.ended.iter().cloned().collect(),
+            dialog: self.dialog.clone(),
             settled: self.settled.iter().cloned().collect(),
             ..LiveState::default()
         };
@@ -357,6 +360,7 @@ impl Copy {
 
     async fn end(&mut self, server: &mut AppServer) -> Result<bool, String> {
         self.ending = true;
+        self.dialog = None;
         self.drop_held();
         self.publish();
         self.interrupt(server).await
@@ -486,6 +490,28 @@ impl Copy {
                     }
                 }
             }
+            Some("thread/status/changed") => {
+                let next = params
+                    .and_then(|p| p.get("status"))
+                    .and_then(crate::router::dialog_from_status);
+                let updated = match (next, self.dialog.as_ref()) {
+                    (Some((kind, title)), Some(current)) if current.kind == kind => Some(Dialog {
+                        kind,
+                        title: title.to_owned(),
+                        since: current.since,
+                    }),
+                    (Some((kind, title)), _) => Some(Dialog {
+                        kind,
+                        title: title.to_owned(),
+                        since: now_ms(),
+                    }),
+                    (None, _) => None,
+                };
+                if self.dialog != updated {
+                    self.dialog = updated;
+                    self.publish();
+                }
+            }
             Some("turn/completed") => {
                 let done_id = params
                     .and_then(|p| p.pointer("/turn/id"))
@@ -518,6 +544,7 @@ impl Copy {
                         ));
                     }
                     self.calls.clear();
+                    self.dialog = None;
                     self.settled.push_back(LiveSettled {
                         began_at: turn.began_at,
                         at,
@@ -798,6 +825,7 @@ pub async fn keep(asked: Asked) -> Result<(), String> {
         )),
         None => None,
     };
+    let session_id = asked.id.as_deref().filter(|_| asked.act == "continue");
     let extra_config = match (bare.is_none(), asked.steery_config.as_deref()) {
         (true, Some(config)) => {
             let state = crate::turn::config_state(&mut server, place).await?;
@@ -806,7 +834,7 @@ pub async fn keep(asked: Asked) -> Result<(), String> {
                 .and_then(Value::as_object)
                 .map(|servers| servers.keys().cloned().collect())
                 .unwrap_or_default();
-            Some(crate::turn::steery_mcp(config, servers)?)
+            Some(crate::turn::steery_mcp(config, servers, session_id)?)
         }
         _ => None,
     };
@@ -1479,6 +1507,9 @@ for raw in sys.stdin:
         send({"method": "item/reasoning/summaryPartAdded", "params": {"threadId": "thr-code-1", "itemId": "rsn_1"}})
         send({"method": "item/reasoning/summaryTextDelta", "params": {"threadId": "thr-code-1", "itemId": "rsn_1", "delta": "Running tests."}})
         send({"method": "item/started", "params": {"threadId": "thr-code-1", "item": {"id": "cmd_1", "type": "commandExecution", "command": "cargo test -p codex"}}})
+        send({"method": "thread/status/changed", "params": {"threadId": "thr-code-1", "status": {"type": "active", "activeFlags": ["waitingOnApproval"]}}})
+        time.sleep(0.05)
+        send({"method": "thread/status/changed", "params": {"threadId": "thr-code-1", "status": {"type": "active", "activeFlags": []}}})
         send({"method": "item/commandExecution/outputDelta", "params": {"threadId": "thr-code-1", "itemId": "cmd_1", "delta": "test door::wake ... ok\n"}})
         time.sleep(0.08)
         send({"method": "item/completed", "params": {"threadId": "thr-code-1", "item": {"id": "cmd_1", "type": "commandExecution", "status": "completed"}}})
@@ -1523,6 +1554,8 @@ for raw in sys.stdin:
             let mut thought = String::new();
             let mut agent = String::new();
             let mut saw_call_with_output = None;
+            let mut saw_dialog = None;
+            let mut dialog_cleared_at_settle = false;
             let mut saw_ended = false;
             while let Some(Ok(Message::Text(text))) = ws.next().await {
                 match serde_json::from_str::<PluginFrame>(text.as_str()).unwrap() {
@@ -1536,6 +1569,9 @@ for raw in sys.stdin:
                         }
                     }
                     PluginFrame::State { state } => {
+                        if let Some(dialog) = state.dialog.clone() {
+                            saw_dialog = Some(dialog);
+                        }
                         if let Some(c) = state
                             .calls
                             .iter()
@@ -1547,6 +1583,7 @@ for raw in sys.stdin:
                             saw_ended = true;
                         }
                         if !state.settled.is_empty() {
+                            dialog_cleared_at_settle = state.dialog.is_none();
                             break;
                         }
                     }
@@ -1555,6 +1592,9 @@ for raw in sys.stdin:
             }
             assert_eq!(thought, "Checking door.\n\nRunning tests.");
             assert_eq!(agent, "Done.");
+            let dialog = saw_dialog.expect("expected LiveState.dialog from thread/status/changed");
+            assert_eq!(dialog.kind, steery_sdk::wire::harness::DialogKind::Confirm);
+            assert!(dialog_cleared_at_settle, "dialog must clear once turn settles");
             let call = saw_call_with_output.expect("expected LiveCall with outputDelta");
             assert_eq!(call.group, Some(steery_sdk::wire::harness::Group::Shell));
             assert_eq!(call.detail.as_deref(), Some("cargo test -p codex"));

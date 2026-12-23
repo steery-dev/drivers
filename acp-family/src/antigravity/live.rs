@@ -292,6 +292,7 @@ struct Fold {
     pending: bool,
     calls: Vec<LiveCall>,
     ended: VecDeque<LiveEnded>,
+    waiting: Vec<(String, steery_sdk::wire::harness::Dialog)>,
     settled: VecDeque<LiveSettled>,
     /// The model the window runs, as Antigravity names it at its level (`gemini-4-neon-high`).
     model: Option<String>,
@@ -380,7 +381,8 @@ impl Fold {
         }
     }
 
-    /// One step of the conversation: words that went in, or a tool call.
+    /// One step of the conversation: words that went in, a waiting prompt/confirmation, or a
+    /// tool call.
     fn step(&mut self, step: &Value, at: u64) {
         if let Some(say) = step
             .pointer("/userInput/clientMessageId")
@@ -390,6 +392,57 @@ impl Fold {
             self.sent.remove(index);
             self.says.push(say.to_owned());
         }
+        let status = text(step, "status");
+        let wait_key = step
+            .pointer("/metadata/toolCall/id")
+            .and_then(Value::as_str)
+            .or_else(|| text(step, "stepId"))
+            .or_else(|| text(step, "id"))
+            .or_else(|| text(step, "type"))
+            .unwrap_or("step");
+        if status == Some("CORTEX_STEP_STATUS_WAITING") {
+            if !self.waiting.iter().any(|(key, _)| key == wait_key) {
+                let since = step
+                    .pointer("/metadata/createdAt")
+                    .and_then(Value::as_str)
+                    .and_then(events::millis)
+                    .unwrap_or(at);
+                let tool_name = step
+                    .pointer("/metadata/toolCall/name")
+                    .and_then(Value::as_str);
+                let step_type = text(step, "type").unwrap_or_default();
+                let is_input = tool_name.is_some_and(|name| {
+                    let lower = name.to_ascii_lowercase();
+                    lower.contains("ask_question") || lower.contains("user_input")
+                }) || {
+                    let upper = step_type.to_ascii_uppercase();
+                    upper.contains("ASK") || upper.contains("INPUT") || upper.contains("QUESTION")
+                };
+                let (kind, title) = if is_input {
+                    (
+                        steery_sdk::wire::harness::DialogKind::Input,
+                        "Input needed".to_owned(),
+                    )
+                } else if let Some(name) = tool_name.filter(|name| !name.is_empty()) {
+                    let parsed = events::call(wait_key, name, Value::Null);
+                    (
+                        steery_sdk::wire::harness::DialogKind::Confirm,
+                        format!("Allow {}?", parsed.tool),
+                    )
+                } else {
+                    (
+                        steery_sdk::wire::harness::DialogKind::Confirm,
+                        "Approval needed".to_owned(),
+                    )
+                };
+                self.waiting.push((
+                    wait_key.to_owned(),
+                    steery_sdk::wire::harness::Dialog { kind, title, since },
+                ));
+            }
+        } else {
+            self.waiting.retain(|(key, _)| key != wait_key);
+        }
         let Some(call) = step.pointer("/metadata/toolCall") else {
             return;
         };
@@ -397,8 +450,12 @@ impl Fold {
             return;
         };
         let running = matches!(
-            text(step, "status"),
-            Some("CORTEX_STEP_STATUS_PENDING" | "CORTEX_STEP_STATUS_RUNNING")
+            status,
+            Some(
+                "CORTEX_STEP_STATUS_PENDING"
+                    | "CORTEX_STEP_STATUS_RUNNING"
+                    | "CORTEX_STEP_STATUS_WAITING"
+            )
         );
         let known = self.calls.iter().position(|call| call.id == id);
         match (running, known) {
@@ -458,6 +515,7 @@ impl Fold {
         for call in std::mem::take(&mut self.calls) {
             self.end(call.id, at);
         }
+        self.waiting.clear();
         // The stream says only that an error ended the turn; the conversation says which.
         let error = self.error.take().map(|general| {
             self.failures
@@ -504,7 +562,7 @@ impl Fold {
             context_left: self.context_left,
             calls: self.calls.clone(),
             ended: self.ended.iter().cloned().collect(),
-            dialog: None,
+            dialog: self.waiting.first().map(|(_, dialog)| dialog.clone()),
             settled: self.settled.iter().cloned().collect(),
             account: None,
             vendor_model: None,
@@ -556,5 +614,88 @@ mod tests {
         assert_eq!(listed.thinking.as_deref(), Some("high"));
         let unlisted = fold.state(&[]);
         assert_eq!((unlisted.model, unlisted.thinking), (None, None));
+    }
+
+    #[test]
+    fn waiting_step_reports_live_dialog_and_clears_on_progress_or_idle() {
+        let mut fold = Fold::default();
+        fold.apply(
+            &json!({
+                "update": {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "steps": [{
+                                "status": "CORTEX_STEP_STATUS_WAITING",
+                                "metadata": {
+                                    "toolCall": {
+                                        "id": "tc-1",
+                                        "name": "run_command",
+                                        "argumentsJson": "{\"CommandLine\":\"rm -rf tmp\"}"
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }),
+            1_000,
+        );
+        let waiting = fold.state(&[]);
+        let dialog = waiting.dialog.expect("waiting tool call sets LiveState.dialog");
+        assert_eq!(dialog.kind, steery_sdk::wire::harness::DialogKind::Confirm);
+        assert_eq!(dialog.title, "Allow run_command?");
+        assert_eq!(dialog.since, 1_000);
+        assert_eq!(waiting.calls.len(), 1, "waiting tool call stays active");
+
+        // Moving to RUNNING clears dialog while keeping the tool call running.
+        fold.apply(
+            &json!({
+                "update": {
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "steps": [{
+                                "status": "CORTEX_STEP_STATUS_RUNNING",
+                                "metadata": {
+                                    "toolCall": { "id": "tc-1", "name": "run_command" }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }),
+            1_500,
+        );
+        let running = fold.state(&[]);
+        assert!(running.dialog.is_none());
+        assert_eq!(running.calls.len(), 1);
+
+        // Input-question waiting step reports DialogKind::Input, cleared on IDLE.
+        fold.apply(
+            &json!({
+                "update": {
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "steps": [{
+                                "stepId": "ask-1",
+                                "type": "CORTEX_STEP_TYPE_ASK_USER",
+                                "status": "CORTEX_STEP_STATUS_WAITING"
+                            }]
+                        }
+                    }
+                }
+            }),
+            2_000,
+        );
+        let asking = fold.state(&[]);
+        assert_eq!(
+            asking.dialog.as_ref().map(|d| d.kind),
+            Some(steery_sdk::wire::harness::DialogKind::Input)
+        );
+        fold.apply(
+            &json!({ "update": { "status": "CASCADE_RUN_STATUS_IDLE" } }),
+            2_500,
+        );
+        assert!(fold.state(&[]).dialog.is_none());
     }
 }

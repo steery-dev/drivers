@@ -583,15 +583,23 @@ async fn open(
     let cwd = cwd.to_string_lossy();
     let mcp_servers = match &asked.bare {
         None => {
-            let scoped = isolated_acp_mcp_server()
+            let harness = host.harness().id();
+            let session_id = asked.id.as_deref().filter(|_| asked.act == "continue");
+            let scoped = isolated_acp_mcp_server(harness, session_id)
                 .map_err(|why| format!("{}: {why}", refusal::START_FAILED))?;
             scoped
                 .or_else(|| {
-                    asked
+                    let mut server = asked
                         .mcp
                         .as_deref()
                         .and_then(|path| std::fs::read_to_string(path).ok())
-                        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())?;
+                    if let Some(obj) = server.as_object_mut() {
+                        steery_driver_common::mcp::apply_session_headers_list(
+                            obj, harness, session_id,
+                        );
+                    }
+                    Some(server)
                 })
                 .map(|server| json!([server]))
                 .unwrap_or_else(|| json!([]))
@@ -1537,18 +1545,27 @@ fn structured_refusal(error: &Value) -> Option<&'static str> {
 }
 
 /// Convert the runtime's per-turn `STEERY_ISOLATED_MCP_CONFIG` (`{"mcpServers":{"steery":...}}`)
-/// into an ACP HTTP `mcpServers` entry, preserving scoped workspace/session URL and headers.
+/// into an ACP HTTP `mcpServers` entry, preserving scoped workspace/session URL and headers and
+/// ensuring `Steery-Harness` plus optional `Steery-External-Id` are present.
 /// Fails closed when `STEERY_ISOLATED_MCP_CONFIG` is set and empty, unreadable, or invalid.
-pub(crate) fn isolated_acp_mcp_server() -> Result<Option<Value>, String> {
+pub(crate) fn isolated_acp_mcp_server(
+    harness: &str,
+    session_id: Option<&str>,
+) -> Result<Option<Value>, String> {
     let env_path = std::env::var_os(steery_driver_common::mcp::ISOLATED_MCP_CONFIG_ENV)
         .map(PathBuf::from);
-    isolated_acp_mcp_server_from(env_path.as_deref())
+    isolated_acp_mcp_server_from(env_path.as_deref(), harness, session_id)
 }
 
-pub(crate) fn isolated_acp_mcp_server_from(path: Option<&Path>) -> Result<Option<Value>, String> {
-    let Some(iso) = steery_driver_common::mcp::isolated_steery_mcp_from(path)? else {
+pub(crate) fn isolated_acp_mcp_server_from(
+    path: Option<&Path>,
+    harness: &str,
+    session_id: Option<&str>,
+) -> Result<Option<Value>, String> {
+    let Some(mut iso) = steery_driver_common::mcp::isolated_steery_mcp_from(path)? else {
         return Ok(None);
     };
+    steery_driver_common::mcp::merge_session_headers(&mut iso.headers, harness, session_id);
     let headers: Vec<Value> = iso
         .headers
         .into_iter()

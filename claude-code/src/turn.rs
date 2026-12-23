@@ -608,6 +608,7 @@ async fn follow(
                 &iso_config_dir,
                 isolated.as_deref(),
                 iso_env.as_deref(),
+                goes_on,
             )?;
             command.args(["--mcp-config".to_owned(), mcp_arg]);
             if let Some(dir) = isolated.as_deref() {
@@ -1177,15 +1178,36 @@ pub(crate) fn through_helper(key: bool, gateway: bool, marker: bool, signed: Opt
 
 /// Build the `--mcp-config` value for a Steery-started Claude Code turn: parses
 /// `STEERY_ISOLATED_MCP_CONFIG` fail-closed via the shared parser (preserving `url`, `headers`,
-/// and `timeout` in ms) and writes `<iso_config_dir>/mcp.json`, else falls back to Steery's
-/// staged `mcp.json` only when `STEERY_ISOLATED_MCP_CONFIG` is unset, else an empty
-/// `mcpServers` object so `--strict-mcp-config` always locks out user MCP configs.
+/// and `timeout` in ms), injects `Steery-Harness: claude-code` and optional `Steery-External-Id`,
+/// and writes `<iso_config_dir>/mcp.json`. When `STEERY_ISOLATED_MCP_CONFIG` is unset, falls
+/// back to Steery's staged `mcp.json` materialized into `<iso_config_dir>/mcp.json` with the
+/// same session headers (never mutating the shared staged file), else an empty `mcpServers`
+/// object so `--strict-mcp-config` always locks out user MCP configs.
 pub(crate) fn isolated_mcp_config(
     iso_config_dir: &Path,
     launch_dir: Option<&Path>,
     isolated_env: Option<&Path>,
+    session_id: Option<&str>,
 ) -> Result<String, String> {
-    if let Some(iso) = steery_driver_common::mcp::isolated_steery_mcp_from(isolated_env)? {
+    let write_iso_mcp = |doc: &Value| -> Result<String, String> {
+        let dest = iso_config_dir.join("mcp.json");
+        let bytes = serde_json::to_vec_pretty(doc)
+            .map_err(|e| format!("cannot format {}: {e}", dest.display()))?;
+        std::fs::write(&dest, bytes)
+            .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(text(&dest)?.to_owned())
+    };
+    if let Some(mut iso) = steery_driver_common::mcp::isolated_steery_mcp_from(isolated_env)? {
+        steery_driver_common::mcp::merge_session_headers(
+            &mut iso.headers,
+            "claude-code",
+            session_id,
+        );
         let mut entry = serde_json::Map::new();
         entry.insert("type".to_owned(), json!("http"));
         entry.insert("url".to_owned(), json!(iso.url));
@@ -1200,25 +1222,29 @@ pub(crate) fn isolated_mcp_config(
         if let Some(secs) = iso.timeout {
             entry.insert("timeout".to_owned(), json!(secs.saturating_mul(1_000)));
         }
-        let dest = iso_config_dir.join("mcp.json");
-        let bytes = serde_json::to_vec_pretty(&json!({
+        return write_iso_mcp(&json!({
             "mcpServers": {
                 crate::STEERY: Value::Object(entry)
             }
-        }))
-        .map_err(|e| format!("cannot format {}: {e}", dest.display()))?;
-        std::fs::write(&dest, bytes)
-            .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600));
-        }
-        return Ok(text(&dest)?.to_owned());
+        }));
     }
     if let Some(dir) = launch_dir {
         let mcp = dir.join("mcp.json");
         if mcp.is_file() {
+            if let Ok(bytes) = std::fs::read(&mcp)
+                && let Ok(mut doc) = serde_json::from_slice::<Value>(&bytes)
+                && let Some(entry) = doc
+                    .pointer_mut(&format!("/mcpServers/{}", crate::STEERY))
+                    .and_then(Value::as_object_mut)
+            {
+                steery_driver_common::mcp::apply_session_headers_object(
+                    entry,
+                    "headers",
+                    "claude-code",
+                    session_id,
+                );
+                return write_iso_mcp(&doc);
+            }
             return Ok(text(&mcp)?.to_owned());
         }
     }
@@ -1739,14 +1765,16 @@ mod tests {
             );
         }
 
-        // Valid STEERY_ISOLATED_MCP_CONFIG preserves url, headers, and timeout (ms).
+        // Valid STEERY_ISOLATED_MCP_CONFIG preserves url, headers, and timeout (ms), and
+        // overlays Steery-External-Id when the session id is known.
         let scoped = dir.path().join("scoped-mcp.json");
         std::fs::write(
             &scoped,
             r#"{"mcpServers":{"steery":{"url":"http://127.0.0.1:9999/mcp?workspace=ws1","headers":{"Steery-Harness":"claude-code"},"timeout":90}}}"#,
         )
         .unwrap();
-        let mcp_path = isolated_mcp_config(&iso, None, Some(&scoped)).unwrap();
+        let mcp_path =
+            isolated_mcp_config(&iso, None, Some(&scoped), Some("ses-claude-1")).unwrap();
         let written: Value = serde_json::from_slice(&std::fs::read(&mcp_path).unwrap()).unwrap();
         assert_eq!(written["mcpServers"]["steery"]["type"], "http");
         assert_eq!(
@@ -1757,18 +1785,48 @@ mod tests {
             written["mcpServers"]["steery"]["headers"]["Steery-Harness"],
             "claude-code"
         );
+        assert_eq!(
+            written["mcpServers"]["steery"]["headers"]["Steery-External-Id"],
+            "ses-claude-1"
+        );
         assert_eq!(written["mcpServers"]["steery"]["timeout"], 90_000);
 
         // Missing or corrupt STEERY_ISOLATED_MCP_CONFIG fails closed even when staged mcp.json exists.
         let launch_dir = dir.path().join("launch");
         std::fs::create_dir_all(&launch_dir).unwrap();
-        std::fs::write(launch_dir.join("mcp.json"), r#"{"mcpServers":{"steery":{"url":"http://127.0.0.1:1/mcp"}}}"#).unwrap();
-        assert!(isolated_mcp_config(&iso, Some(&launch_dir), Some(&dir.path().join("missing.json"))).is_err());
-        assert!(isolated_mcp_config(&iso, Some(&launch_dir), Some(Path::new(""))).is_err());
-        // Unset STEERY_ISOLATED_MCP_CONFIG uses staged launch mcp.json.
+        let staged_raw = r#"{"mcpServers":{"steery":{"url":"http://127.0.0.1:1/mcp"}}}"#;
+        std::fs::write(launch_dir.join("mcp.json"), staged_raw).unwrap();
+        assert!(
+            isolated_mcp_config(
+                &iso,
+                Some(&launch_dir),
+                Some(&dir.path().join("missing.json")),
+                Some("ses-claude-1"),
+            )
+            .is_err()
+        );
+        assert!(
+            isolated_mcp_config(&iso, Some(&launch_dir), Some(Path::new("")), None).is_err()
+        );
+        // Unset STEERY_ISOLATED_MCP_CONFIG materializes staged launch mcp.json into the
+        // per-turn isolated directory with Steery-Harness and Steery-External-Id without
+        // mutating the shared staged file.
+        let fallback_path =
+            isolated_mcp_config(&iso, Some(&launch_dir), None, Some("ses-claude-2")).unwrap();
+        assert_eq!(fallback_path, iso.join("mcp.json").to_string_lossy());
+        let fallback: Value =
+            serde_json::from_slice(&std::fs::read(&fallback_path).unwrap()).unwrap();
         assert_eq!(
-            isolated_mcp_config(&iso, Some(&launch_dir), None).unwrap(),
-            launch_dir.join("mcp.json").to_string_lossy()
+            fallback["mcpServers"]["steery"]["headers"]["Steery-Harness"],
+            "claude-code"
+        );
+        assert_eq!(
+            fallback["mcpServers"]["steery"]["headers"]["Steery-External-Id"],
+            "ses-claude-2"
+        );
+        assert_eq!(
+            std::fs::read_to_string(launch_dir.join("mcp.json")).unwrap(),
+            staged_raw
         );
     }
 

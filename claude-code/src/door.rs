@@ -180,6 +180,7 @@ impl ClaudeChild {
                         &iso_config_dir,
                         isolated.as_deref(),
                         iso_env.as_deref(),
+                        Some(&spec.session_id),
                     )?;
                     command.args(["--mcp-config".to_owned(), mcp_arg]);
                     if let Some(dir) = isolated.as_deref() {

@@ -66,9 +66,15 @@ impl crate::turn::Host for Turns {
         if bare.is_none() {
             let iso_path = std::env::var_os(steery_driver_common::mcp::ISOLATED_MCP_CONFIG_ENV)
                 .map(PathBuf::from);
-            if let Some(iso) =
+            if let Some(mut iso) =
                 steery_driver_common::mcp::isolated_steery_mcp_from(iso_path.as_deref())?
             {
+                let session_id = asked.id.as_deref().filter(|_| asked.act == "continue");
+                steery_driver_common::mcp::merge_session_headers(
+                    &mut iso.headers,
+                    "gemini",
+                    session_id,
+                );
                 let settings_path = asked
                     .folder
                     .as_deref()
@@ -250,7 +256,11 @@ pub fn start(
         bare_env(&start.folder, &bare.system)
             .map_err(|why| Error::refused(steery_sdk::refusal::Word::StartFailed, why))?
     } else {
-        launch_env(config, &start.folder)
+        let session_id = start
+            .external_id
+            .as_deref()
+            .filter(|_| start.act == Act::Continue);
+        launch_env(config, &start.folder, session_id)
             .map_err(|why| Error::refused(steery_sdk::refusal::Word::StartFailed, why))?
     };
     shared::launch(
@@ -328,7 +338,11 @@ fn bare_env(turn_folder: &Path, system: &str) -> Result<BTreeMap<String, String>
 /// Environment variables injected into a Steery-started Gemini CLI process: always writes a
 /// dedicated per-turn copy of system settings (`<turn_folder>/gemini-system-settings.json`),
 /// never pointing at or mutating shared `<config>/gemini/settings.json`.
-fn launch_env(config: &Path, turn_folder: &Path) -> Result<BTreeMap<String, String>, String> {
+fn launch_env(
+    config: &Path,
+    turn_folder: &Path,
+    session_id: Option<&str>,
+) -> Result<BTreeMap<String, String>, String> {
     let mut env = BTreeMap::new();
     let staged = super::setup::staged_settings_file(config);
     let mut settings = if staged.is_file() {
@@ -339,6 +353,16 @@ fn launch_env(config: &Path, turn_folder: &Path) -> Result<BTreeMap<String, Stri
     let obj = settings
         .as_object_mut()
         .ok_or_else(|| format!("{} must be a JSON object", staged.display()))?;
+    if let Some(steery) = obj
+        .get_mut("mcpServers")
+        .and_then(Value::as_object_mut)
+        .and_then(|servers| servers.get_mut("steery"))
+        .and_then(Value::as_object_mut)
+    {
+        steery_driver_common::mcp::apply_session_headers_object(
+            steery, "headers", "gemini", session_id,
+        );
+    }
     enforce_gemini_isolation_policy(obj, json!(["steery"]));
     let out = turn_folder.join(PER_TURN_SETTINGS_FILE);
     write_settings_file_0600(&out, &settings)?;
@@ -587,7 +611,7 @@ mod tests {
         let turn_dir = dir.join("turn");
 
         // Even without staged settings.json, launch_env writes a per-turn isolated settings file.
-        let bare_launch = launch_env(&config, &turn_dir).unwrap();
+        let bare_launch = launch_env(&config, &turn_dir, None).unwrap();
         assert_eq!(
             bare_launch.get("GEMINI_CLI_SYSTEM_SETTINGS_PATH").map(String::as_str),
             Some(turn_dir.join(PER_TURN_SETTINGS_FILE).to_string_lossy().as_ref())
@@ -598,7 +622,7 @@ mod tests {
         let staged_raw = r#"{"mcpServers":{"steery":{"httpUrl":"http://127.0.0.1:1/mcp"}},"hooks":{"SessionStart":[]}}"#;
         std::fs::write(&staged, staged_raw).unwrap();
 
-        let env = launch_env(&config, &turn_dir).unwrap();
+        let env = launch_env(&config, &turn_dir, Some("gem-ses-1")).unwrap();
         let settings_path = env
             .get("GEMINI_CLI_SYSTEM_SETTINGS_PATH")
             .expect("sets GEMINI_CLI_SYSTEM_SETTINGS_PATH");
@@ -618,6 +642,14 @@ mod tests {
         assert_eq!(written["skills"]["enabled"], json!(false));
         assert_eq!(written["admin"]["extensions"]["enabled"], json!(false));
         assert!(written["mcpServers"]["steery"].is_object());
+        assert_eq!(
+            written["mcpServers"]["steery"]["headers"]["Steery-Harness"],
+            "gemini"
+        );
+        assert_eq!(
+            written["mcpServers"]["steery"]["headers"]["Steery-External-Id"],
+            "gem-ses-1"
+        );
 
         let iso_file = dir.join("isolated-mcp.json");
         std::fs::write(

@@ -122,7 +122,14 @@ pub async fn plan(
         .join("extension")
         .join(format!("{}-{}.ts", harness.id(), &digest[..16]));
     let loader = LOADER.replace("__STEERY_CURRENT__", literal(&named)?);
-    let omp_mcp = json!({ "type": "http", "url": setup.mcp_url, "timeout": 0 });
+    let omp_mcp = json!({
+        "type": "http",
+        "url": setup.mcp_url,
+        "headers": {
+            steery_driver_common::mcp::HARNESS_HEADER: "omp",
+        },
+        "timeout": 0,
+    });
     let mut entries = Vec::new();
     entries.extend([
         Entry {

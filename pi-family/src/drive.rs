@@ -224,8 +224,13 @@ pub async fn start(
             to_utf8(
                 crate::setup::launch_extension(Harness::Omp, config, false).join(".mcp.json"),
             )?,
-            "--".to_owned(),
         ];
+        if start.act == Act::Continue
+            && let Some(id) = start.external_id.as_deref()
+        {
+            wrapped.extend(["--session-id".to_owned(), id.to_owned()]);
+        }
+        wrapped.push("--".to_owned());
         wrapped.extend(inner_argv);
         wrapped
     } else {
@@ -381,12 +386,14 @@ pub fn exec_omp_launch(mut args: impl Iterator<Item = String>) -> ! {
     let mut omp_pkg: Option<PathBuf> = None;
     let mut index: Option<PathBuf> = None;
     let mut fallback_mcp: Option<PathBuf> = None;
+    let mut session_id: Option<String> = None;
     let mut command: Vec<String> = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--omp-pkg" => omp_pkg = Some(PathBuf::from(args.next().unwrap_or_default())),
             "--index" => index = Some(PathBuf::from(args.next().unwrap_or_default())),
             "--fallback-mcp" => fallback_mcp = Some(PathBuf::from(args.next().unwrap_or_default())),
+            "--session-id" => session_id = Some(args.next().unwrap_or_default()),
             "--" => {
                 command.extend(args);
                 break;
@@ -402,7 +409,13 @@ pub fn exec_omp_launch(mut args: impl Iterator<Item = String>) -> ! {
     };
     let isolated_env = std::env::var_os(steery_driver_common::mcp::ISOLATED_MCP_CONFIG_ENV)
         .map(PathBuf::from);
-    if let Err(why) = prepare_omp_pkg(&omp_pkg, &index, &fallback_mcp, isolated_env.as_deref()) {
+    if let Err(why) = prepare_omp_pkg(
+        &omp_pkg,
+        &index,
+        &fallback_mcp,
+        isolated_env.as_deref(),
+        session_id.as_deref(),
+    ) {
         fail(why);
     }
     let mut cmd = std::process::Command::new(binary);
@@ -437,13 +450,15 @@ pub fn exec_omp_launch(mut args: impl Iterator<Item = String>) -> ! {
 }
 
 /// Build the per-turn `<folder>/omp-pkg/` directory with a symlinked `index.ts` and a
-/// `.mcp.json` derived fail-closed from `STEERY_ISOLATED_MCP_CONFIG` (or copied from
-/// `fallback_mcp` only when `STEERY_ISOLATED_MCP_CONFIG` is unset).
+/// `.mcp.json` derived fail-closed from `STEERY_ISOLATED_MCP_CONFIG` (or materialized from
+/// `fallback_mcp` with `Steery-Harness` and optional `Steery-External-Id` only when
+/// `STEERY_ISOLATED_MCP_CONFIG` is unset).
 fn prepare_omp_pkg(
     omp_pkg: &Path,
     index: &Path,
     fallback_mcp: &Path,
     isolated_mcp_path: Option<&Path>,
+    session_id: Option<&str>,
 ) -> Result<(), String> {
     if !index.exists() {
         return Err(format!("Steery's omp extension is missing at {}", index.display()));
@@ -453,7 +468,8 @@ fn prepare_omp_pkg(
     steery_driver_common::isolation::symlink_replace(index, &omp_pkg.join("index.ts"))?;
     let mcp_dest = omp_pkg.join(".mcp.json");
     match steery_driver_common::mcp::isolated_steery_mcp_from(isolated_mcp_path)? {
-        Some(iso) => {
+        Some(mut iso) => {
+            steery_driver_common::mcp::merge_session_headers(&mut iso.headers, "omp", session_id);
             let mut entry = serde_json::Map::new();
             entry.insert("type".to_owned(), serde_json::json!("http"));
             entry.insert("url".to_owned(), serde_json::json!(iso.url));
@@ -481,13 +497,29 @@ fn prepare_omp_pkg(
                 .map_err(|e| format!("cannot write {}: {e}", mcp_dest.display()))?;
         }
         None => {
-            std::fs::copy(fallback_mcp, &mcp_dest).map_err(|e| {
+            let bytes = std::fs::read(fallback_mcp).map_err(|e| {
                 format!(
-                    "cannot copy {} to {}: {e}",
+                    "cannot read {} for {}: {e}",
                     fallback_mcp.display(),
                     mcp_dest.display()
                 )
             })?;
+            if let Ok(mut doc) = serde_json::from_slice::<Value>(&bytes)
+                && let Some(entry) = doc
+                    .pointer_mut("/mcpServers/steery")
+                    .and_then(Value::as_object_mut)
+            {
+                steery_driver_common::mcp::apply_session_headers_object(
+                    entry, "headers", "omp", session_id,
+                );
+                let out = serde_json::to_vec_pretty(&doc)
+                    .map_err(|e| format!("cannot serialize {}: {e}", mcp_dest.display()))?;
+                std::fs::write(&mcp_dest, out)
+                    .map_err(|e| format!("cannot write {}: {e}", mcp_dest.display()))?;
+            } else {
+                std::fs::write(&mcp_dest, bytes)
+                    .map_err(|e| format!("cannot write {}: {e}", mcp_dest.display()))?;
+            }
         }
     }
     Ok(())
@@ -1151,6 +1183,7 @@ mod tests {
             &package.join("index.ts"),
             &package.join(".mcp.json"),
             Some(&iso),
+            None,
         )
         .unwrap();
         assert!(per_turn_pkg.join("index.ts").symlink_metadata().is_ok());
@@ -1179,15 +1212,17 @@ mod tests {
                 &package.join("index.ts"),
                 &package.join(".mcp.json"),
                 Some(&dir.join("missing.json")),
+                None,
             )
             .is_err()
         );
-        // Unset STEERY_ISOLATED_MCP_CONFIG falls back to staged .mcp.json.
+        // Unset STEERY_ISOLATED_MCP_CONFIG falls back to staged .mcp.json and injects headers.
         prepare_omp_pkg(
             &per_turn_pkg,
             &package.join("index.ts"),
             &package.join(".mcp.json"),
             None,
+            Some("omp-ses-2"),
         )
         .unwrap();
         let fallback: Value =
@@ -1196,6 +1231,14 @@ mod tests {
         assert_eq!(
             fallback["mcpServers"]["steery"]["url"],
             "http://127.0.0.1:7777/mcp"
+        );
+        assert_eq!(
+            fallback["mcpServers"]["steery"]["headers"]["Steery-Harness"],
+            "omp"
+        );
+        assert_eq!(
+            fallback["mcpServers"]["steery"]["headers"]["Steery-External-Id"],
+            "omp-ses-2"
         );
 
         let normal_pi = pi_flags(&config).unwrap();
