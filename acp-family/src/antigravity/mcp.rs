@@ -81,15 +81,15 @@ pub fn list(home: &Path, asked: McpList) -> McpServers {
             add(format!("{plugin}_{name}"), entry);
         }
     }
-    McpServers {
-        servers: servers
+    steery_driver_common::mcp::split_bare_engine(
+        servers
             .into_iter()
             .filter(|(.., on)| *on)
             .map(|(name, url, _)| McpServer::new(&name, url.as_deref()))
             .collect(),
-        complete: false,
+        false,
         watch,
-    }
+    )
 }
 
 /// The plugins in `folder`, by their folder's name, in name order.
@@ -153,8 +153,9 @@ mod tests {
         );
 
         let listed = list(&home, McpList { cwd: Some(cwd) });
+        assert!(listed.servers.is_empty(), "{listed:?}");
         let names: Vec<(&str, Option<&str>)> = listed
-            .servers
+            .ambient
             .iter()
             .map(|server| (server.server.as_str(), server.url.as_deref()))
             .collect();
@@ -171,7 +172,8 @@ mod tests {
         );
         assert!(!listed.complete);
         let mine = list(&home, McpList { cwd: None });
-        assert_eq!(mine.servers.len(), 3);
+        assert!(mine.servers.is_empty());
+        assert_eq!(mine.ambient.len(), 3);
         let _ = std::fs::remove_dir_all(&home);
     }
 }

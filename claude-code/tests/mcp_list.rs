@@ -153,6 +153,11 @@ async fn claude_code_lists_the_servers_a_conversation_loads_and_no_secret() {
     assert_eq!(initialized.protocol, 27);
     let methods = &initialized.harness.as_ref().unwrap().methods;
     assert_eq!(methods.get(method::CAPACITY), Some(&1), "{methods:?}");
+    assert_eq!(
+        methods.get(method::MCP_LIST),
+        Some(&method::MCP_LIST_AMBIENT),
+        "{methods:?}"
+    );
     assert!(!methods.contains_key(method::MODELS) && !methods.contains_key(method::QUOTA));
     assert!(!initialized.harness.as_ref().unwrap().preset);
     let everywhere = list(&driver, json!({})).await;
@@ -179,6 +184,19 @@ async fn claude_code_lists_the_servers_a_conversation_loads_and_no_secret() {
     );
     let in_untrusted = list(&driver, json!({"cwd": untrusted})).await;
     assert_eq!(in_untrusted["servers"], user);
+    assert!(everywhere.get("ambient").is_none());
+
+    // When the runtime negotiates mcp/list v2 via `methods`, personal host-local MCP servers are
+    // reported in `ambient`, leaving `servers` strictly for Steery-managed-reachable servers.
+    let v2 = start(&home).await;
+    let mut v2_offer = offer(vec![27], &home);
+    v2_offer.methods = Some(method::spoken());
+    v2.initialize(&v2_offer).await.unwrap();
+    assert_eq!(v2.agreed(method::MCP_LIST), Some(method::MCP_LIST_AMBIENT));
+    let v2_listed = list(&v2, json!({})).await;
+    assert_eq!(v2_listed["servers"], json!([]));
+    assert_eq!(v2_listed["ambient"], user);
+    v2.shutdown().await.unwrap();
 
     // The runtime hands a hook only the variables its entry names: Cursor's version, never
     // its sign-in token.
