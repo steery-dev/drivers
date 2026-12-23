@@ -958,20 +958,40 @@ mod tests {
             r#"{"mcpServers":{"steery":{"url":"http://127.0.0.1:8888/mcp?workspace=w1","headers":{"Steery-Harness":"antigravity"},"timeout":120}}}"#,
         )
         .unwrap();
-        let acp_mcp = crate::turn::isolated_acp_mcp_server_from(Some(&iso))
-            .expect("valid isolated MCP")
-            .expect("ACP MCP entry");
+        let acp_mcp = crate::turn::isolated_acp_mcp_server_from(
+            Some(&iso),
+            "antigravity",
+            Some("agy-conv-1"),
+        )
+        .expect("valid isolated MCP")
+        .expect("ACP MCP entry");
         assert_eq!(acp_mcp["name"], "steery");
         assert_eq!(acp_mcp["type"], "http");
         assert_eq!(acp_mcp["url"], "http://127.0.0.1:8888/mcp?workspace=w1");
         assert_eq!(
             acp_mcp["headers"],
-            serde_json::json!([{"name": "Steery-Harness", "value": "antigravity"}])
+            serde_json::json!([
+                {"name": "Steery-External-Id", "value": "agy-conv-1"},
+                {"name": "Steery-Harness", "value": "antigravity"}
+            ])
         );
         // Corrupt/missing STEERY_ISOLATED_MCP_CONFIG fails closed.
-        assert!(crate::turn::isolated_acp_mcp_server_from(Some(&root.join("missing.json"))).is_err());
-        assert!(crate::turn::isolated_acp_mcp_server_from(Some(Path::new(""))).is_err());
-        assert_eq!(crate::turn::isolated_acp_mcp_server_from(None).unwrap(), None);
+        assert!(
+            crate::turn::isolated_acp_mcp_server_from(
+                Some(&root.join("missing.json")),
+                "antigravity",
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            crate::turn::isolated_acp_mcp_server_from(Some(Path::new("")), "antigravity", None)
+                .is_err()
+        );
+        assert_eq!(
+            crate::turn::isolated_acp_mcp_server_from(None, "antigravity", None).unwrap(),
+            None
+        );
 
         // Unbundled `~/.agents/` is stripped when projecting HOME for Antigravity turns.
         std::fs::create_dir_all(home.join(".agents/skills/personal")).unwrap();

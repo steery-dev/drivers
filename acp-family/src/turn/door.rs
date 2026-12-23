@@ -31,7 +31,8 @@ use steery_sdk::wire::door::{
     RuntimeFrame,
 };
 use steery_sdk::wire::harness::{
-    BareTools, Group, LiveCall, LiveEnded, LiveSettled, LiveState, LiveTurn, Picked, Voice,
+    BareTools, Dialog, DialogKind, Group, LiveCall, LiveEnded, LiveSettled, LiveState, LiveTurn,
+    Picked, Voice,
 };
 use tokio::net::TcpStream;
 use tokio::signal::unix::{SignalKind, signal};
@@ -160,8 +161,10 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
                     }
                     (_, true, false) => acp.answer(&id, CANCELLED.clone()).await?,
                     (Some(hook), false, false) => {
+                        let hook = hook.clone();
                         waiting.push(id.clone());
-                        asking.spawn(ask(hook.clone(), id, params));
+                        copy.open_dialog(id.clone(), &params);
+                        asking.spawn(ask(hook, id, params));
                     }
                     (None, false, false) => {
                         let rejection = json!({"outcome": rejected(params.get("options"))});
@@ -206,6 +209,7 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
                         let cancelled = copy.message(&mut acp, message).await?;
                         if cancelled {
                             abandon(&mut acp, &mut asking, &mut waiting).await?;
+                            copy.clear_dialogs();
                         }
                     }
                 }
@@ -218,12 +222,14 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
                 }
                 Some(Ok((id, answer))) = asking.join_next() => {
                     waiting.retain(|waits| *waits != id);
+                    copy.close_dialog(&id);
                     acp.answer(&id, answer).await?;
                 }
                 heard = heard.recv() => match heard {
                     Some(Heard::Ask(asked)) => {
                         if copy.ask(&mut acp, asked).await? {
                             abandon(&mut acp, &mut asking, &mut waiting).await?;
+                            copy.clear_dialogs();
                         }
                     }
                     Some(Heard::Gone(why)) => {
@@ -240,6 +246,7 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
                         ending = Some(Instant::now() + CANCELLED_WITHIN);
                         if copy.end(&mut acp).await? {
                             abandon(&mut acp, &mut asking, &mut waiting).await?;
+                            copy.clear_dialogs();
                         }
                     }
                 },
@@ -249,6 +256,7 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
                         ending = Some(Instant::now() + CANCELLED_WITHIN);
                         if copy.end(&mut acp).await? {
                             abandon(&mut acp, &mut asking, &mut waiting).await?;
+                            copy.clear_dialogs();
                         }
                     }
                 },
@@ -414,6 +422,8 @@ struct Copy<'h, H: Host> {
     answers: VecDeque<(String, PluginFrame)>,
     calls: Vec<LiveCall>,
     ended: VecDeque<LiveEnded>,
+    /// Open ACP `session/request_permission` prompts awaiting a hook answer, oldest first.
+    dialogs: Vec<(Value, Dialog)>,
     settled: VecDeque<LiveSettled>,
     context_left: Option<f64>,
     /// The person paused the conversation: words held for it are let go at the turn's end.
@@ -464,6 +474,7 @@ impl<'h, H: Host> Copy<'h, H> {
             answers: VecDeque::new(),
             calls: Vec::new(),
             ended: VecDeque::new(),
+            dialogs: Vec::new(),
             settled: VecDeque::new(),
             context_left: None,
             parked: false,
@@ -560,6 +571,29 @@ impl<'h, H: Host> Copy<'h, H> {
         self.aliases.get(id).map_or(id, String::as_str)
     }
 
+    fn open_dialog(&mut self, id: Value, params: &Value) {
+        let dialog = dialog_from_permission(params, super::drive::now());
+        if !self.dialogs.iter().any(|(existing, _)| existing == &id) {
+            self.dialogs.push((id, dialog));
+            self.publish();
+        }
+    }
+
+    fn close_dialog(&mut self, id: &Value) {
+        let before = self.dialogs.len();
+        self.dialogs.retain(|(existing, _)| existing != id);
+        if self.dialogs.len() != before {
+            self.publish();
+        }
+    }
+
+    fn clear_dialogs(&mut self) {
+        if !self.dialogs.is_empty() {
+            self.dialogs.clear();
+            self.publish();
+        }
+    }
+
     /// Send the state where it changed; the link sends it at most every [`STATE_EVERY`].
     fn publish(&self) {
         let turn = self
@@ -586,6 +620,7 @@ impl<'h, H: Host> Copy<'h, H> {
             context_left: self.context_left,
             calls: self.calls.clone(),
             ended: self.ended.iter().cloned().collect(),
+            dialog: self.dialogs.first().map(|(_, dialog)| dialog.clone()),
             settled: self.settled.iter().cloned().collect(),
             ..LiveState::default()
         };
@@ -739,6 +774,7 @@ impl<'h, H: Host> Copy<'h, H> {
             ));
         }
         self.calls.clear();
+        self.dialogs.clear();
         let stopped = json!(DoorStopped {
             stopped: true,
             running: Vec::new(),
@@ -1093,6 +1129,7 @@ impl<'h, H: Host> Copy<'h, H> {
             self.background_waiting = false;
         }
         self.calls.clear();
+        self.dialogs.clear();
         let stopped = json!(DoorStopped {
             stopped: true,
             running: Vec::new(),
@@ -1911,6 +1948,25 @@ fn acp_call_output(update: &Value) -> Option<String> {
     live_call::bound_output_tail(&parts.join("\n"))
 }
 
+/// Build a structured [`Dialog`] from an ACP `session/request_permission` payload.
+fn dialog_from_permission(params: &Value, since: u64) -> Dialog {
+    let tool = params
+        .pointer("/toolCall/title")
+        .or_else(|| params.pointer("/toolCall/kind"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let title = match tool {
+        Some(name) => live_call::cap_chars(&format!("Allow {name}?"), 80),
+        None => "Permission needed".to_owned(),
+    };
+    Dialog {
+        kind: DialogKind::Confirm,
+        title,
+        since,
+    }
+}
+
 /// Send one frame.
 async fn send(
     sink: &mut futures_util::stream::SplitSink<WebSocketStream<TcpStream>, Message>,
@@ -1918,4 +1974,57 @@ async fn send(
 ) -> Result<(), ()> {
     let text = serde_json::to_string(frame).map_err(drop)?;
     sink.send(Message::text(text)).await.map_err(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestHost;
+    impl Host for TestHost {
+        fn harness(&self) -> crate::Harness {
+            crate::Harness::Gemini
+        }
+        fn told(&self) -> Told {
+            Told::After
+        }
+    }
+
+    #[test]
+    fn open_and_close_permission_dialogs_publish_live_state_dialog() {
+        let (out, _outgoing) = mpsc::unbounded_channel();
+        let (state_tx, state_rx) = watch::channel(LiveState::default());
+        let host = TestHost;
+        let mut copy = Copy::new(
+            &host,
+            "ses-1".into(),
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            false,
+            &json!({}),
+            1_000,
+            out,
+            state_tx,
+        );
+        copy.open_dialog(
+            json!(7),
+            &json!({"toolCall": {"title": "run_shell_command"}}),
+        );
+        let opened = state_rx.borrow().clone();
+        let dialog = opened.dialog.expect("permission request opens LiveState.dialog");
+        assert_eq!(dialog.kind, DialogKind::Confirm);
+        assert_eq!(dialog.title, "Allow run_shell_command?");
+
+        copy.close_dialog(&json!(7));
+        assert!(state_rx.borrow().dialog.is_none());
+
+        copy.open_dialog(json!(8), &json!({}));
+        assert_eq!(
+            state_rx.borrow().dialog.as_ref().map(|d| d.title.as_str()),
+            Some("Permission needed")
+        );
+        copy.clear_dialogs();
+        assert!(state_rx.borrow().dialog.is_none());
+    }
 }

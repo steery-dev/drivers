@@ -87,11 +87,14 @@ pub async fn plan(
 fn entries(home: &Path, root: &Path, config: &Path, setup: &Setup, picked: u32) -> Vec<Entry> {
     let state = crate::state_file(home, root);
     // A per-server `timeout`, in milliseconds, is at once the bound on one call and the
-    // floor of Claude Code's idle watchdog on an `http` server. Claude Code reads no
-    // per-conversation headers from this file.
+    // floor of Claude Code's idle watchdog on an `http` server. Per-turn launches overlay
+    // `Steery-External-Id` into `<iso_config_dir>/mcp.json` when the conversation id is known.
     let mcp_server = json!({
         "type": "http",
         "url": setup.mcp_url,
+        "headers": {
+            steery_driver_common::mcp::HARNESS_HEADER: "claude-code",
+        },
         "timeout": u64::from(setup.timeout) * 1_000,
     });
     let hook_entry = |event_name: &str, waits: u32| {
@@ -290,7 +293,16 @@ mod tests {
             .expect("staged mcp.json");
         assert_eq!(
             mcp.value,
-            json!({"mcpServers": {"steery": {"type": "http", "url": "http://127.0.0.1:7777/mcp", "timeout": 120_000}}})
+            json!({
+                "mcpServers": {
+                    "steery": {
+                        "type": "http",
+                        "url": "http://127.0.0.1:7777/mcp",
+                        "headers": {"Steery-Harness": "claude-code"},
+                        "timeout": 120_000,
+                    }
+                }
+            })
         );
         assert!(isolated.iter().any(|entry| entry.path == cfg.join("claude-code/SKILL.md")));
         assert!(isolated.iter().any(|entry| entry.path == cfg.join("claude-code/hooks.json")));

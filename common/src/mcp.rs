@@ -17,6 +17,92 @@ use steery_sdk::wire::harness::{McpServer, McpServers};
 /// declaring only the Steery gateway MCP server (`mcpServers.steery`).
 pub const ISOLATED_MCP_CONFIG_ENV: &str = "STEERY_ISOLATED_MCP_CONFIG";
 
+/// HTTP header naming the harness on Steery MCP requests (`tools/list` and `tools/call`).
+pub const HARNESS_HEADER: &str = "Steery-Harness";
+
+/// HTTP header naming the conversation on Steery MCP requests so `tools/list` refreshes
+/// attribute to the session on both local and remote hosts.
+pub const EXTERNAL_ID_HEADER: &str = "Steery-External-Id";
+
+fn clean_header_value(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty() && !trimmed.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0))
+        .then_some(trimmed)
+}
+
+/// Ensure `headers` carries [`HARNESS_HEADER`] (preserving an existing non-empty value) and,
+/// when `session_id` is provided, [`EXTERNAL_ID_HEADER`].
+pub fn merge_session_headers(
+    headers: &mut BTreeMap<String, String>,
+    harness: &str,
+    session_id: Option<&str>,
+) {
+    if headers
+        .get(HARNESS_HEADER)
+        .and_then(|v| clean_header_value(v))
+        .is_none()
+        && let Some(harness) = clean_header_value(harness)
+    {
+        headers.insert(HARNESS_HEADER.to_owned(), harness.to_owned());
+    }
+    if let Some(id) = session_id.and_then(clean_header_value) {
+        headers.insert(EXTERNAL_ID_HEADER.to_owned(), id.to_owned());
+    }
+}
+
+/// Merge [`HARNESS_HEADER`] and optional [`EXTERNAL_ID_HEADER`] into a JSON header-map field
+/// (for example `"headers"` or `"http_headers"`) on an MCP server entry object.
+pub fn apply_session_headers_object(
+    entry: &mut serde_json::Map<String, Value>,
+    field: &str,
+    harness: &str,
+    session_id: Option<&str>,
+) {
+    let mut headers: BTreeMap<String, String> = entry
+        .get(field)
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+        .collect();
+    merge_session_headers(&mut headers, harness, session_id);
+    if !headers.is_empty() {
+        let map: serde_json::Map<String, Value> = headers
+            .into_iter()
+            .map(|(k, v)| (k, Value::String(v)))
+            .collect();
+        entry.insert(field.to_owned(), Value::Object(map));
+    }
+}
+
+/// Merge [`HARNESS_HEADER`] and optional [`EXTERNAL_ID_HEADER`] into an ACP HTTP `mcpServers`
+/// entry whose `"headers"` field is an array of `{"name": ..., "value": ...}` objects.
+pub fn apply_session_headers_list(
+    entry: &mut serde_json::Map<String, Value>,
+    harness: &str,
+    session_id: Option<&str>,
+) {
+    let mut headers: BTreeMap<String, String> = entry
+        .get("headers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let name = item.get("name")?.as_str()?;
+            let value = item.get("value")?.as_str()?;
+            Some((name.to_owned(), value.to_owned()))
+        })
+        .collect();
+    merge_session_headers(&mut headers, harness, session_id);
+    if !headers.is_empty() {
+        let list: Vec<Value> = headers
+            .into_iter()
+            .map(|(name, value)| serde_json::json!({ "name": name, "value": value }))
+            .collect();
+        entry.insert("headers".to_owned(), Value::Array(list));
+    }
+}
+
 /// Validated Steery gateway MCP server descriptor parsed from [`ISOLATED_MCP_CONFIG_ENV`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IsolatedSteeryMcp {
@@ -381,5 +467,50 @@ mod tests {
         assert_eq!(listed.ambient[1].server, "files");
         assert!(!listed.complete);
         assert_eq!(listed.watch, vec![PathBuf::from("/tmp/mcp.json")]);
+    }
+
+    #[test]
+    fn session_header_helpers_merge_harness_and_external_id_cleanly() {
+        let mut map = BTreeMap::new();
+        map.insert("X-Custom".to_owned(), "keep".to_owned());
+        merge_session_headers(&mut map, "claude-code", Some("ses-1"));
+        assert_eq!(map.get("X-Custom").map(String::as_str), Some("keep"));
+        assert_eq!(
+            map.get(HARNESS_HEADER).map(String::as_str),
+            Some("claude-code")
+        );
+        assert_eq!(
+            map.get(EXTERNAL_ID_HEADER).map(String::as_str),
+            Some("ses-1")
+        );
+
+        // Control characters and blank session ids are ignored.
+        let mut safe = BTreeMap::new();
+        merge_session_headers(&mut safe, "codex", Some("bad\nid"));
+        assert_eq!(safe.get(HARNESS_HEADER).map(String::as_str), Some("codex"));
+        assert!(!safe.contains_key(EXTERNAL_ID_HEADER));
+
+        // JSON header-map object helper preserves existing keys.
+        let mut obj = serde_json::Map::new();
+        obj.insert("http_headers".into(), serde_json::json!({"X-A": "1"}));
+        apply_session_headers_object(&mut obj, "http_headers", "codex", Some("thr-9"));
+        assert_eq!(obj["http_headers"]["X-A"], "1");
+        assert_eq!(obj["http_headers"][HARNESS_HEADER], "codex");
+        assert_eq!(obj["http_headers"][EXTERNAL_ID_HEADER], "thr-9");
+
+        // ACP header-list helper preserves existing headers and inserts missing ones.
+        let mut acp = serde_json::Map::new();
+        acp.insert(
+            "headers".into(),
+            serde_json::json!([{"name": "Steery-Harness", "value": "antigravity"}]),
+        );
+        apply_session_headers_list(&mut acp, "antigravity", Some("conv-42"));
+        assert_eq!(
+            acp["headers"],
+            serde_json::json!([
+                {"name": "Steery-External-Id", "value": "conv-42"},
+                {"name": "Steery-Harness", "value": "antigravity"}
+            ])
+        );
     }
 }

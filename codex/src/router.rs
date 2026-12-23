@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use steery_sdk::Notifier;
-use steery_sdk::wire::harness::{Execution, LiveState, LiveTurn, SessionChanged};
+use steery_sdk::wire::harness::{Dialog, DialogKind, Execution, LiveState, LiveTurn, SessionChanged};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
@@ -346,6 +346,8 @@ struct Follow {
     queue_missed: Option<Instant>,
     /// What was last said of it, and since when it ran.
     said: Option<(Execution, u64)>,
+    /// Active interactive dialog (approval or user input) with its stable opening timestamp.
+    dialog: Option<Dialog>,
     /// The state last sent.
     sent: LiveState,
 }
@@ -359,6 +361,7 @@ pub(crate) struct Queued {
     pub pending: bool,
     pub model: Option<String>,
     pub thinking: Option<String>,
+    pub dialog: Option<(DialogKind, &'static str)>,
 }
 
 impl Follow {
@@ -372,6 +375,7 @@ impl Follow {
             queue_watched: false,
             queue_missed: None,
             said: None,
+            dialog: None,
             sent: LiveState::default(),
         }
     }
@@ -527,6 +531,31 @@ impl Followers {
             follow.said = now.map(|state| (state, since));
             let settled = self.says.settled(thread);
             let queued = follow.queue.as_ref();
+            let active_dialog = match (&follow.owner, queued) {
+                (Some(_), q) => follow
+                    .projection
+                    .dialog()
+                    .or_else(|| q.and_then(|queued| queued.dialog)),
+                (None, Some(q)) => q.dialog,
+                (None, None) => None,
+            };
+            follow.dialog = match (now, active_dialog, follow.dialog.as_ref()) {
+                (Some(Execution::Running), Some((kind, title)), Some(current))
+                    if current.kind == kind =>
+                {
+                    Some(Dialog {
+                        kind,
+                        title: title.to_owned(),
+                        since: current.since,
+                    })
+                }
+                (Some(Execution::Running), Some((kind, title)), _) => Some(Dialog {
+                    kind,
+                    title: title.to_owned(),
+                    since: at,
+                }),
+                _ => None,
+            };
             let mut state = match now {
                 Some(Execution::Running) => LiveState {
                     turn: Some(LiveTurn {
@@ -538,6 +567,7 @@ impl Followers {
                         Some(_) => tail.calls.clone(),
                         None => Vec::new(),
                     },
+                    dialog: follow.dialog.clone(),
                     ..LiveState::default()
                 },
                 Some(_) => LiveState {
@@ -969,7 +999,43 @@ pub(crate) async fn look(server: &mut AppServer, thread: &str) -> Result<Queued,
         pending: !native::queue_empty(server, thread).await?,
         model: text(&said["model"]),
         thinking: text(&said["reasoningEffort"]),
+        dialog: dialog_from_status(&said["status"]),
     })
+}
+
+/// Extract a waiting approval or user-input dialog from a Codex `ThreadStatus` object
+/// (`{"type": "active", "activeFlags": ["waitingOnApproval" | "waitingOnUserInput"]}`).
+pub(crate) fn dialog_from_status(status: &Value) -> Option<(DialogKind, &'static str)> {
+    if status.get("type").and_then(Value::as_str) != Some("active") {
+        return None;
+    }
+    let flags: Vec<String> = status
+        .get("activeFlags")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(|flag| flag.as_str().map(str::to_owned))
+        .collect();
+    dialog_from_flags(&flags)
+}
+
+fn dialog_from_flags(flags: &[String]) -> Option<(DialogKind, &'static str)> {
+    for flag in flags {
+        match flag.as_str() {
+            "waitingOnApproval" => return Some((DialogKind::Confirm, "Approval needed")),
+            "waitingOnUserInput" => return Some((DialogKind::Input, "Input needed")),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_active_flags(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|flag| flag.as_str().map(str::to_owned))
+        .collect()
 }
 
 /// Whether an app server's message says `thread`'s status changed, or anything of the
@@ -983,12 +1049,21 @@ fn status_changed(message: &Value, thread: &str) -> bool {
 struct Projection {
     revision: Option<u64>,
     runtime: Option<String>,
+    active_flags: Vec<String>,
     history_valid: bool,
     latest: Option<String>,
     status: Option<String>,
 }
 
 impl Projection {
+    fn dialog(&self) -> Option<(DialogKind, &'static str)> {
+        self.revision?;
+        if self.runtime.as_deref() != Some("active") {
+            return None;
+        }
+        dialog_from_flags(&self.active_flags)
+    }
+
     fn execution(&self) -> Option<Execution> {
         self.revision?;
         if self.runtime.as_deref() == Some("active") || self.status.as_deref() == Some("inProgress")
@@ -1030,6 +1105,8 @@ impl Projection {
                     .pointer("/threadRuntimeStatus/type")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
+                self.active_flags =
+                    parse_active_flags(state.pointer("/threadRuntimeStatus/activeFlags"));
                 let history = (state.pointer("/turnHistory/kind").and_then(Value::as_str)
                     == Some("canonical"))
                 .then(|| state.pointer("/turnHistory/history"))
@@ -1108,9 +1185,19 @@ impl Projection {
                         *self = Self::default();
                         return false;
                     }
-                    if path.as_slice() == ["threadRuntimeStatus"]
-                        || path.as_slice() == ["threadRuntimeStatus", "type"]
-                    {
+                    if path.as_slice() == ["threadRuntimeStatus"] {
+                        if remove {
+                            self.runtime = None;
+                            self.active_flags.clear();
+                        } else {
+                            self.runtime = value
+                                .and_then(|value| value.get("type").or(Some(value)))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
+                            self.active_flags =
+                                parse_active_flags(value.and_then(|v| v.get("activeFlags")));
+                        }
+                    } else if path.as_slice() == ["threadRuntimeStatus", "type"] {
                         self.runtime = if remove {
                             None
                         } else {
@@ -1119,6 +1206,47 @@ impl Projection {
                                 .and_then(Value::as_str)
                                 .map(str::to_owned)
                         };
+                        if self.runtime.as_deref() != Some("active") {
+                            self.active_flags.clear();
+                        }
+                    } else if path.as_slice() == ["threadRuntimeStatus", "activeFlags"] {
+                        self.active_flags = if remove {
+                            Vec::new()
+                        } else {
+                            parse_active_flags(value)
+                        };
+                    } else if path.len() == 3
+                        && path[0..2] == ["threadRuntimeStatus", "activeFlags"]
+                    {
+                        if remove {
+                            if let Ok(idx) = path[2].parse::<usize>()
+                                && idx < self.active_flags.len()
+                            {
+                                self.active_flags.remove(idx);
+                            } else {
+                                *self = Self::default();
+                                return false;
+                            }
+                        } else if let Some(flag) = value.and_then(Value::as_str) {
+                            if path[2] == "-" {
+                                self.active_flags.push(flag.to_owned());
+                            } else if let Ok(idx) = path[2].parse::<usize>() {
+                                if op == Some("add") && idx <= self.active_flags.len() {
+                                    self.active_flags.insert(idx, flag.to_owned());
+                                } else if op == Some("replace") && idx < self.active_flags.len() {
+                                    self.active_flags[idx] = flag.to_owned();
+                                } else {
+                                    *self = Self::default();
+                                    return false;
+                                }
+                            } else {
+                                *self = Self::default();
+                                return false;
+                            }
+                        } else {
+                            *self = Self::default();
+                            return false;
+                        }
                     } else if path.len() >= 4
                         && path[0..3] == ["turnHistory", "history", "entitiesByKey"]
                     {
@@ -1467,5 +1595,59 @@ mod tests {
         );
         assert!(started[1].get("model").is_none() && started[1].get("effort").is_none());
         assert_eq!(started[0]["threadId"], "thread-1");
+    }
+
+    #[test]
+    fn projection_and_status_track_waiting_approval_and_input_dialogs() {
+        assert_eq!(
+            dialog_from_status(&json!({"type": "active", "activeFlags": ["waitingOnApproval"]})),
+            Some((DialogKind::Confirm, "Approval needed"))
+        );
+        assert_eq!(
+            dialog_from_status(&json!({"type": "active", "activeFlags": ["waitingOnUserInput"]})),
+            Some((DialogKind::Input, "Input needed"))
+        );
+        assert_eq!(
+            dialog_from_status(&json!({"type": "idle", "activeFlags": ["waitingOnApproval"]})),
+            None
+        );
+
+        let mut projection = Projection::default();
+        assert!(projection.change(&json!({
+            "type": "snapshot",
+            "revision": 1,
+            "conversationState": {
+                "threadRuntimeStatus": {"type": "active", "activeFlags": ["waitingOnApproval"]},
+                "turnHistory": {"kind": "canonical", "history": {
+                    "islands": [{"entries": [], "newerBoundary": {"status": "exhausted"}}],
+                    "entitiesByKey": {}
+                }}
+            }
+        })));
+        assert_eq!(
+            projection.dialog(),
+            Some((DialogKind::Confirm, "Approval needed"))
+        );
+        assert!(projection.change(&json!({
+            "type": "patches",
+            "revision": 2,
+            "baseRevision": 1,
+            "patches": [
+                {"op": "replace", "path": ["threadRuntimeStatus", "activeFlags"], "value": ["waitingOnUserInput"]}
+            ]
+        })));
+        assert_eq!(
+            projection.dialog(),
+            Some((DialogKind::Input, "Input needed"))
+        );
+        assert!(projection.change(&json!({
+            "type": "patches",
+            "revision": 3,
+            "baseRevision": 2,
+            "patches": [
+                {"op": "replace", "path": ["threadRuntimeStatus"], "value": {"type": "idle"}}
+            ]
+        })));
+        assert_eq!(projection.dialog(), None);
     }
 }
