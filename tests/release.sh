@@ -36,22 +36,25 @@ if [[ "${CARGO_FAIL:-0}" == "1" ]]; then
   exit 1
 fi
 target=""
+profile="release"
 prev=""
 for a in "$@"; do
   if [[ "$prev" == "--target" ]]; then
     target=${a%.2.30}
-    break
+  elif [[ "$prev" == "--profile" ]]; then
+    profile=$a
   fi
   prev=$a
 done
 crate=$(basename "$PWD")
-mkdir -p "target/$target/release"
+out_dir="${CARGO_TARGET_DIR:-target}/$target/$profile"
+mkdir -p "$out_dir"
 case "$crate" in
-  pi-family) touch "target/$target/release/steery-driver-omp" "target/$target/release/steery-driver-pi" ;;
-  claude-code) touch "target/$target/release/steery-driver-claude-code" ;;
-  codex) touch "target/$target/release/steery-driver-codex" ;;
-  acp-family) touch "target/$target/release/steery-driver-gemini" "target/$target/release/steery-driver-antigravity" ;;
-  canvas) touch "target/$target/release/steery-driver-canvas" ;;
+  pi-family) touch "$out_dir/steery-driver-omp" "$out_dir/steery-driver-pi" ;;
+  claude-code) touch "$out_dir/steery-driver-claude-code" ;;
+  codex) touch "$out_dir/steery-driver-codex" ;;
+  acp-family) touch "$out_dir/steery-driver-gemini" "$out_dir/steery-driver-antigravity" ;;
+  canvas) touch "$out_dir/steery-driver-canvas" ;;
 esac
 EOF
   chmod +x "$dir/bin/cargo"
@@ -164,13 +167,14 @@ log2=$(cat "$case2/log" 2>/dev/null || true)
 assert_contains "$err2" "queued" "case2 prints queued state"
 assert_not_contains "$log2" "cargo " "case2 skips cargo builds"
 
-# 3. Happy path: awaits build, builds all targets, packs, creates GitHub release, awaits shipped.
+# 3. Happy path: awaits build, builds all targets with fast ship profile + shared warm cache, packs, creates GitHub release, awaits shipped.
 case3="$tmp/case3"
 setup_fixture "$case3"
-PATH="$case3/bin:$PATH" STEERY="$case3/bin/steery" TEST_LOG="$case3/log" \
+PATH="$case3/bin:$PATH" STEERY="$case3/bin/steery" STEERY_CARGO_CACHE_DIR="$case3/warm-cache" TEST_LOG="$case3/log" \
   /bin/bash "$case3/work/release.sh" v3.98.29 --publish
 log3=$(cat "$case3/log")
 assert_contains "$log3" "--action build" "case3 records build"
+assert_contains "$log3" "--profile ship" "case3 builds with fast incremental ship profile"
 assert_contains "$log3" "gh release create v3.98.29" "case3 publishes GitHub release"
 assert_contains "$log3" "--action shipped" "case3 records shipped"
 assert_not_contains "$log3" "--action fail" "case3 does not call fail"
