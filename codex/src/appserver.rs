@@ -208,6 +208,26 @@ impl AppServer {
         }
     }
 
+    /// Bounded RPC call: times out after `within` and marks the wire broken so a wedged
+    /// app-server never stalls the door event loop.
+    pub(crate) async fn call_within(
+        &mut self,
+        method: &str,
+        params: Value,
+        within: Duration,
+    ) -> Result<Value, Failed> {
+        match tokio::time::timeout(within, self.call(method, params)).await {
+            Ok(result) => result,
+            Err(_) => {
+                self.broken = true;
+                Err(Failed::Io(format!(
+                    "did not answer {method} within {} ms",
+                    within.as_millis()
+                )))
+            }
+        }
+    }
+
     /// A notification to the app server.
     pub(crate) async fn notify(
         &mut self,

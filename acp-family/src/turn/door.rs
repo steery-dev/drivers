@@ -52,6 +52,7 @@ use super::{
 
 /// How long a stop waits for the turn to end before it answers `no-answer`.
 const STOP_WITHIN: Duration = Duration::from_millis(2500);
+const STEER_CANCEL_WITHIN: Duration = Duration::from_millis(2000);
 /// How long an autonomous wakeup inferred solely from ACP `session/update` (without hook
 /// signals, e.g. on bare turns) stays active after its last update once no calls run.
 const AUTONOMOUS_QUIET: Duration = Duration::from_secs(15);
@@ -172,7 +173,12 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
                     }
                 }
             }
-            let stopping = copy.stops.iter().map(|(_, at)| *at).min();
+            let stopping = copy
+                .stops
+                .iter()
+                .chain(copy.steers.iter())
+                .map(|(_, at)| *at)
+                .min();
             let stops = async {
                 match stopping {
                     Some(at) => tokio::time::sleep_until(at).await,
@@ -416,6 +422,8 @@ struct Copy<'h, H: Host> {
     owed: Vec<(String, String)>,
     /// Stops that wait for the turn to end, and until when.
     stops: Vec<(String, Instant)>,
+    /// Immediate steers waiting for the cancelled turn to end, and until when.
+    steers: Vec<(String, Instant)>,
     /// Picks that wait for the harness's answer, by the request id.
     picks: HashMap<u64, PendingPick>,
     /// The answers kept for asks asked again, newest last.
@@ -470,6 +478,7 @@ impl<'h, H: Host> Copy<'h, H> {
             aliases: HashMap::new(),
             owed: Vec::new(),
             stops: Vec::new(),
+            steers: Vec::new(),
             picks: HashMap::new(),
             answers: VecDeque::new(),
             calls: Vec::new(),
@@ -899,6 +908,12 @@ impl<'h, H: Host> Copy<'h, H> {
                 _ => self.owed.push((ask, say)),
             }
         }
+        let aliases = &self.aliases;
+        let said = &self.said;
+        self.steers.retain(|(ask, _)| {
+            let key = aliases.get(ask).map_or(ask.as_str(), String::as_str);
+            !matches!(said.get(key), Some(Said::Taken(..)))
+        });
         if let Some(mut wake) = self.autonomous.take()
             && self.streams_live()
         {
@@ -921,36 +936,6 @@ impl<'h, H: Host> Copy<'h, H> {
             live: LiveStream::new(format!("acp-{prompt}")),
         });
         self.parked = false;
-        self.publish();
-        Ok(())
-    }
-
-    /// Steer words directly into a running turn on a harness that takes a second `session/prompt`
-    /// mid-turn ([`Told::Prompt`]): the older prompt is superseded and ignored when it answers.
-    async fn steer(&mut self, acp: &mut Acp, id: String, words: String) -> Result<(), String> {
-        let prompt = acp.prompt(&self.session, &words).await?;
-        let at = super::drive::now();
-        let now = std::time::Instant::now();
-        let streams = self.streams_live();
-        self.said.insert(id.clone(), Said::Taken(at, at));
-        let ended = if let Some(turn) = self.turn.as_mut() {
-            let ended = if streams {
-                turn.live.finish_all(LiveStop::Aborted, at, now)
-            } else {
-                Vec::new()
-            };
-            turn.superseded.push(turn.prompt);
-            turn.prompt = prompt;
-            turn.says.push(id.clone());
-            turn.answering = Answering::default();
-            turn.live_seq = 0;
-            turn.live = LiveStream::new(format!("acp-{prompt}"));
-            ended
-        } else {
-            Vec::new()
-        };
-        self.send_frames(ended);
-        self.reply(&id, Ok(Self::taken(at, at)));
         self.publish();
         Ok(())
     }
@@ -993,6 +978,12 @@ impl<'h, H: Host> Copy<'h, H> {
                 _ => self.owed.push((ask, say)),
             }
         }
+        let aliases = &self.aliases;
+        let said = &self.said;
+        self.steers.retain(|(ask, _)| {
+            let key = aliases.get(ask).map_or(ask.as_str(), String::as_str);
+            !matches!(said.get(key), Some(Said::Dropped))
+        });
     }
 
     /// The runtime ends the copy: from here on every ask is answered `ending`, held words are
@@ -1147,7 +1138,9 @@ impl<'h, H: Host> Copy<'h, H> {
         Ok(())
     }
 
-    /// Stops whose turn still runs past [`STOP_WITHIN`] hear `no-answer`.
+    /// Stops whose turn still runs past [`STOP_WITHIN`] hear `no-answer`, and immediate steers
+    /// whose cancel did not settle within [`STEER_CANCEL_WITHIN`] answer held so the runtime can
+    /// escalate instead of timing out.
     fn unstopped(&mut self) {
         let now = Instant::now();
         let (late, waits): (Vec<_>, Vec<_>) = std::mem::take(&mut self.stops)
@@ -1157,6 +1150,20 @@ impl<'h, H: Host> Copy<'h, H> {
         for (ask, _) in late {
             let line = "a turn still runs".to_owned();
             self.reply(&ask, Err((refusal::NO_ANSWER, line)));
+        }
+        let (late_steers, wait_steers): (Vec<_>, Vec<_>) = std::mem::take(&mut self.steers)
+            .into_iter()
+            .partition(|(_, at)| *at <= now);
+        self.steers = wait_steers;
+        for (ask, _) in late_steers {
+            self.owed.retain(|(owed_ask, _)| owed_ask != &ask);
+            if let Some(Said::Held(at)) = self.said.get(self.say(&ask)).copied() {
+                let held = DoorSaid {
+                    queued_at: Some(at),
+                    taken_at: None,
+                };
+                self.reply(&ask, Ok(json!(held)));
+            }
         }
     }
 
@@ -1412,22 +1419,24 @@ impl<'h, H: Host> Copy<'h, H> {
                         if let Some(throw) = throw {
                             self.throws.insert(throw, id.clone());
                         }
-                        if self.turn.is_none()
-                            && (self.autonomous.is_none()
-                                || (self.host.told() == Told::Prompt
-                                    && mode == DoorSayMode::Steer
-                                    && !self.autonomous.as_ref().is_some_and(|w| w.cancelled)))
-                        {
+                        if self.turn.is_none() && self.autonomous.is_none() {
                             self.prompt(acp, vec![(id.clone(), words)]).await?;
                             if let Some(Said::Taken(queued, taken)) = self.said.get(&id).copied() {
                                 self.reply(&id, Ok(Self::taken(queued, taken)));
                             }
-                        } else if self.turn.is_some()
-                            && self.host.told() == Told::Prompt
-                            && mode == DoorSayMode::Steer
-                            && !self.turn.as_ref().is_some_and(|turn| turn.cancelled)
-                        {
-                            self.steer(acp, id, words).await?;
+                        } else if mode == DoorSayMode::Steer {
+                            // Force-steer immediately: cancel whatever turn or tool runs and feed
+                            // the words as soon as the harness settles (measured ~16 ms on agy acp).
+                            let at = super::drive::now();
+                            self.held.push((id.clone(), words));
+                            self.said.insert(id.clone(), Said::Held(at));
+                            self.owed.push((id.clone(), id.clone()));
+                            self.steers
+                                .push((id.clone(), Instant::now() + STEER_CANCEL_WITHIN));
+                            self.parked = false;
+                            let cancelled = self.cancel(acp).await?;
+                            self.publish();
+                            return Ok(cancelled);
                         } else {
                             let at = super::drive::now();
                             self.held.push((id.clone(), words));

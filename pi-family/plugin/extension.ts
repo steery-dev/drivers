@@ -4042,6 +4042,22 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
         }
         if (held) {
           if (!running && preparation?.opener === id) preparation.busy = true;
+          // Immediate force-steer: abort any active turn or tool as soon as OMP holds the
+          // steer so the agent acts in milliseconds instead of waiting for tool/turn end.
+          if (running && mode === "steer" && ctx.abort && !preparation) {
+            say.queued_at ??= Date.now();
+            const stillRunning = () => turning || ctx.isIdle?.() === false;
+            let forced = forcing.get(say);
+            if (!forced) {
+              forced = abortFor(ctx, say, session, stillRunning).finally(() => forcing.delete(say));
+              forcing.set(say, forced);
+            }
+            void forced.finally(() => {
+              if (say.taken_at !== undefined) return;
+              for (const waiter of pending.filter((p) => p.say === say)) waiter.answer(saidOf(say));
+            });
+            return;
+          }
           queued(say);
           return;
         }
@@ -4285,6 +4301,10 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
               // Context became stale before the late rejection was handled.
             }
           });
+        }
+        const takeDeadline = Math.min(deadline, Date.now() + 500);
+        while (inSession(session) && one.taken_at === undefined && Date.now() < takeDeadline) {
+          await waitTurnChange(Math.min(25, Math.max(1, takeDeadline - Date.now())));
         }
       } catch (error) {
         if (preparation?.opener === one.id) preparation = undefined;
