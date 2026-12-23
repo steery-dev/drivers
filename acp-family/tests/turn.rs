@@ -1129,3 +1129,242 @@ for line in sys.stdin:
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// When Antigravity's `session/new` opens without a model catalog (as `agy 1.6.3` does during
+/// transient backend model-fetch failures, returning only `mode` in `configOptions`), the turn
+/// must fail with `unavailable` instead of sending `session/set_config_option` and reporting a
+/// false `model-missing` (`Unknown model ID: gemini-4-neon`). A genuinely missing model against a
+/// populated catalog still classifies as `model-missing`.
+#[tokio::test]
+async fn antigravity_missing_model_catalog_reports_unavailable_not_model_missing() {
+    use futures_util::{SinkExt, StreamExt};
+    use steery_sdk::wire::door::{Ask, PluginFrame, RuntimeFrame};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let root = std::env::temp_dir().join(format!(
+        "steery-antigravity-missing-catalog-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let binary = root.join("harness");
+    let log = root.join("log");
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys
+
+log = open(os.environ["FAKE_LOG"], "a")
+mode = os.environ["CATALOG_MODE"]
+
+def send(msg):
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    method, id = msg.get("method"), msg.get("id")
+    log.write(json.dumps({"method": method, "params": msg.get("params")}) + "\n")
+    log.flush()
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/new":
+        if mode == "empty":
+            opts = [{
+                "id": "mode",
+                "name": "Mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": "default",
+                "options": [{"value": "default", "name": "Default"}],
+            }]
+        else:
+            opts = [{
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "gemini-4-carbon",
+                "options": [{"value": "gemini-4-carbon", "name": "Gemini Carbon"}],
+            }]
+        send({"jsonrpc": "2.0", "id": id, "result": {"sessionId": "sess-cat-1", "configOptions": opts}})
+    elif method == "session/set_config_option":
+        val = msg["params"]["value"]
+        send({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": f"Unknown model ID: {val}"}})
+"#;
+    std::fs::write(&binary, script).unwrap();
+    std::fs::set_permissions(&binary, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+    // Helper: ask the real antigravity driver RPC server to classify a stderr line via `turn/read`.
+    let classify_stderr = async |home: &Path, stderr_line: &str| -> steery_sdk::wire::harness::TurnLine {
+        use steery_sdk::{client::Client, method, wire};
+        let driver = Client::spawn(Path::new(bin("antigravity")), &[], None)
+            .await
+            .unwrap();
+        let init = wire::InitializeParams {
+            protocol: vec![steery_sdk::METHODS],
+            runtime: wire::Runtime {
+                release: "7.1.798".into(),
+                os: std::env::consts::OS.into(),
+                arch: std::env::consts::ARCH.into(),
+            },
+            home: home.to_path_buf(),
+            config: home.join(".config/steery"),
+            settings: Default::default(),
+            methods: None,
+        };
+        driver.initialize(&init).await.unwrap();
+        let raw = driver
+            .call(
+                method::TURN_READ,
+                serde_json::to_value(&wire::harness::TurnRead {
+                    turn: "t1".into(),
+                    stream: wire::harness::Stream::Stderr,
+                    line: stderr_line.to_owned(),
+                    delivery: None,
+                })
+                .unwrap(),
+                WAIT,
+            )
+            .await
+            .unwrap();
+        serde_json::from_value(raw).unwrap()
+    };
+
+    // 1. Empty model catalog on `new --model gemini-4-neon`: fails with `unavailable` without
+    // calling `session/set_config_option`, and `turn/read` classifies it as `unavailable`.
+    let out = Command::new(bin("antigravity"))
+        .args(["turn", "--binary"])
+        .arg(&binary)
+        .args(["new", "--model", "gemini-4-neon", "--thinking", "high"])
+        .current_dir(&root)
+        .env("HOME", &root)
+        .env("FAKE_LOG", &log)
+        .env("CATALOG_MODE", "empty")
+        .env_remove("STEERY_STARTED")
+        .env_remove("STEERY_ISOLATED_MCP_CONFIG")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr_empty = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    assert!(
+        stderr_empty.starts_with("unavailable:"),
+        "expected unavailable refusal, got: {stderr_empty}"
+    );
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        !logged.contains("session/set_config_option"),
+        "must not call session/set_config_option when model catalog failed to load: {logged}"
+    );
+    let classified_empty = classify_stderr(&root, &stderr_empty).await;
+    assert_eq!(
+        classified_empty
+            .outcome
+            .as_ref()
+            .map(|o| o.word.as_str()),
+        Some(steery_sdk::refusal::UNAVAILABLE),
+        "turn/read must classify empty-catalog failure as unavailable, not model-missing: {classified_empty:?}"
+    );
+
+    // 2. Kept door opened without `--model` on an empty model catalog refuses `Ask::Pick` with
+    // `unavailable` instead of sending `session/set_config_option`.
+    let _ = std::fs::write(&log, "");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("ws://{addr}/door");
+    let mut door_child = Command::new(bin("antigravity"))
+        .args(["turn", "--binary"])
+        .arg(&binary)
+        .args(["new", "--door", &url])
+        .current_dir(&root)
+        .env("HOME", &root)
+        .env("FAKE_LOG", &log)
+        .env("CATALOG_MODE", "empty")
+        .env_remove("STEERY_STARTED")
+        .env_remove("STEERY_ISOLATED_MCP_CONFIG")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (stream, _) = tokio::time::timeout(WAIT, listener.accept())
+        .await
+        .expect("door dial")
+        .unwrap();
+    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+    let _ = ws.next().await.unwrap().unwrap();
+    let welcome = serde_json::to_string(&RuntimeFrame::Welcome {
+        door: steery_sdk::wire::door::DOOR,
+        entries: None,
+        live: false,
+        program_status: false,
+        dialog: false,
+        call_details: false,
+    })
+    .unwrap();
+    ws.send(Message::text(welcome)).await.unwrap();
+    let pick = serde_json::to_string(&RuntimeFrame::Ask(Ask::Pick {
+        id: "pick-empty".into(),
+        model: Some("gemini-4-neon".into()),
+        thinking: Some("high".into()),
+    }))
+    .unwrap();
+    ws.send(Message::text(pick)).await.unwrap();
+    let mut refused_word = None;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while let Ok(Some(Ok(Message::Text(text)))) =
+        tokio::time::timeout_at(deadline, ws.next()).await
+    {
+        if let Ok(PluginFrame::Answer { id, refused, .. }) =
+            serde_json::from_str::<PluginFrame>(&text)
+            && id == "pick-empty"
+        {
+            refused_word = refused;
+            break;
+        }
+    }
+    assert_eq!(
+        refused_word.as_deref(),
+        Some(steery_sdk::refusal::UNAVAILABLE),
+        "door Ask::Pick on empty model catalog must return unavailable"
+    );
+    let pid = door_child.id().to_string();
+    let _ = Command::new("kill").args(["-TERM", &pid]).status();
+    let _ = door_child.wait();
+
+    // 3. Control case: populated model catalog (`gemini-4-carbon` only) rejecting `gemini-4-neon`
+    // still classifies as `model-missing`.
+    let out_populated = Command::new(bin("antigravity"))
+        .args(["turn", "--binary"])
+        .arg(&binary)
+        .args(["new", "--model", "gemini-4-neon"])
+        .current_dir(&root)
+        .env("HOME", &root)
+        .env("FAKE_LOG", &log)
+        .env("CATALOG_MODE", "populated")
+        .env_remove("STEERY_STARTED")
+        .env_remove("STEERY_ISOLATED_MCP_CONFIG")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!out_populated.status.success());
+    let stderr_pop = String::from_utf8_lossy(&out_populated.stderr)
+        .trim()
+        .to_owned();
+    assert!(
+        stderr_pop.contains("Unknown model ID: gemini-4-neon"),
+        "expected Unknown model ID on populated catalog, got: {stderr_pop}"
+    );
+    let classified_pop = classify_stderr(&root, &stderr_pop).await;
+    assert_eq!(
+        classified_pop.outcome.as_ref().map(|o| o.word.as_str()),
+        Some(steery_sdk::refusal::MODEL_MISSING),
+        "genuinely missing model against populated catalog must stay model-missing: {classified_pop:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

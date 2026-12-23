@@ -667,6 +667,12 @@ async fn open(
         }
     };
     let lock = host.opened(&session).map_err(failed)?;
+    if asked.model.is_some() && missing_model_catalog(&opened) {
+        return Err(format!(
+            "{}: {label} opened the session without a model catalog",
+            refusal::UNAVAILABLE
+        ));
+    }
     for (option, value) in [("model", &asked.model), (host.thinking(), &asked.thinking)] {
         if let Some(value) = value {
             if current_option(&opened, option) == Some(value.as_str()) {
@@ -682,6 +688,46 @@ async fn open(
         }
     }
     Ok((session, opened, lock))
+}
+
+/// Whether an ACP session open response exposes session metadata (`configOptions` or `models`)
+/// yet loaded no models at all — as Antigravity 1.6.3 does when its backend model-catalog fetch
+/// fails during `session/new` and returns only `mode` in `configOptions`. Sending
+/// `session/set_config_option` for `model` into such a session fails with `Unknown model ID`,
+/// falsely classifying a transient catalog outage as `model-missing`.
+pub(super) fn missing_model_catalog(opened: &Value) -> bool {
+    let config_options = opened.get("configOptions").and_then(Value::as_array);
+    let models_obj = opened.get("models").and_then(Value::as_object);
+    if config_options.is_none() && models_obj.is_none() {
+        return false;
+    }
+    let config_has_models = config_options.is_some_and(|options| {
+        options.iter().any(|entry| {
+            let is_model = entry.get("id").and_then(Value::as_str) == Some("model")
+                || entry.get("category").and_then(Value::as_str) == Some("model");
+            if !is_model {
+                return false;
+            }
+            let has_current = entry
+                .get("currentValue")
+                .and_then(Value::as_str)
+                .is_some_and(|v| !v.is_empty());
+            let has_options = entry
+                .get("options")
+                .and_then(Value::as_array)
+                .is_some_and(|opts| !opts.is_empty());
+            has_current || has_options
+        })
+    });
+    let legacy_has_models = opened
+        .pointer("/models/currentModelId")
+        .and_then(Value::as_str)
+        .is_some_and(|v| !v.is_empty())
+        || opened
+            .pointer("/models/availableModels")
+            .and_then(Value::as_array)
+            .is_some_and(|models| !models.is_empty());
+    !config_has_models && !legacy_has_models
 }
 
 /// The current value ACP already selected for `option` on `opened`, if reported.

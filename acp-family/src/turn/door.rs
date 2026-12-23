@@ -396,6 +396,9 @@ struct Copy<'h, H: Host> {
     thinking: Option<String>,
     thinking_options: Vec<String>,
     config_options: bool,
+    /// True when the harness opened the session with ACP metadata (`configOptions` or `models`)
+    /// but no loaded model catalog; cleared once `configOptions` later delivers models.
+    model_catalog_missing: bool,
     /// When the context starts.
     began: u64,
     turn: Option<Turn>,
@@ -465,6 +468,7 @@ impl<'h, H: Host> Copy<'h, H> {
             thinking: None,
             thinking_options: Vec::new(),
             config_options: false,
+            model_catalog_missing: super::missing_model_catalog(opened),
             began,
             turn: None,
             autonomous: None,
@@ -522,6 +526,9 @@ impl<'h, H: Host> Copy<'h, H> {
             .get("currentValue")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        if !self.models.is_empty() || self.model.as_deref().is_some_and(|m| !m.is_empty()) {
+            self.model_catalog_missing = false;
+        }
         if let Some(think_opt) = config_option(options, self.host.thinking()) {
             self.thinking_options = option_values(Some(think_opt));
             self.thinking = think_opt
@@ -1456,6 +1463,11 @@ impl<'h, H: Host> Copy<'h, H> {
                 model, thinking, ..
             } => {
                 let (model, thinking) = self.normalize_pick(model, thinking);
+                if (model.is_some() || thinking.is_some()) && self.model_catalog_missing {
+                    let line = format!("{label} opened the session without a model catalog");
+                    self.reply(&id, Err((refusal::UNAVAILABLE, line)));
+                    return Ok(false);
+                }
                 if thinking.is_some() && !self.config_options {
                     let line = format!("{label} takes no thinking level from its ACP client");
                     self.reply(&id, Err((refusal::SELECTION_UNSUPPORTED, line)));
