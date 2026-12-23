@@ -453,13 +453,10 @@ for line in sys.stdin:
                   "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text",
                   "text": "\n\u26a0 Individual quota reached. Resets in 3h10m24s.\n"}}}})
             send({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}})
+        elif text == "mid-turn steer":
+            send({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}})
         else:
             open_prompts.append(id)
-            if len(open_prompts) == 2:
-                send({"jsonrpc": "2.0", "id": open_prompts[0], "result": {"stopReason": "end_turn"}})
-                time.sleep(0.15)
-                send({"jsonrpc": "2.0", "id": open_prompts[1], "result": {"stopReason": "end_turn"}})
-                open_prompts = []
     elif method == "session/cancel":
         note({"cancel": True})
         for pid in open_prompts:
@@ -654,8 +651,8 @@ async fn antigravity_kept_door_handles_config_options_mid_turn_steer_and_quota_f
         Some(steery_sdk::refusal::SELECTION_UNSUPPORTED)
     );
 
-    // 5. Immediate mid-turn steer (`Told::Prompt`): s1 stays open until s2 arrives; s2 enters
-    // immediately without cancel and both settle in one turn with failed=false.
+    // 5. Immediate mid-turn force-steer: s1 stays open until s2 arrives; s2 immediately sends
+    // `session/cancel` so s1 aborts and s2 enters as the next prompt with `taken_at` at once.
     let s1 = serde_json::to_string(&RuntimeFrame::Ask(Ask::Say {
         id: "s1".into(),
         words: "first prompt".into(),
@@ -682,13 +679,20 @@ async fn antigravity_kept_door_handles_config_options_mid_turn_steer_and_quota_f
     assert_eq!(refused, None);
     assert!(
         ok.unwrap().get("taken_at").is_some(),
-        "mid-turn steer enters immediately with taken_at"
+        "mid-turn force-steer cancels running turn and enters immediately with taken_at"
     );
 
-    let settled = wait_settled(&mut ws, &mut last_state, 1).await;
-    assert_eq!(settled.len(), 1);
-    assert_eq!(settled[0].says, vec!["s1", "s2"]);
+    let settled = wait_settled(&mut ws, &mut last_state, 2).await;
+    assert_eq!(settled.len(), 2);
+    assert_eq!(settled[0].says, vec!["s1"]);
     assert!(!settled[0].failed);
+    assert_eq!(settled[1].says, vec!["s2"]);
+    assert!(!settled[1].failed);
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        logged.contains(r#"{"cancel": true}"#),
+        "mid-turn steer must send session/cancel immediately: {logged}"
+    );
 
     // 6. Silent `⚠` end_turn refusal settles with failed=true and the refusal message.
     let q = serde_json::to_string(&RuntimeFrame::Ask(Ask::Say {
@@ -703,10 +707,10 @@ async fn antigravity_kept_door_handles_config_options_mid_turn_steer_and_quota_f
     let (_, refused, _) = next_answer(&mut ws, "s3", &mut last_state).await;
     assert_eq!(refused, None);
 
-    let settled = wait_settled(&mut ws, &mut last_state, 2).await;
-    assert!(settled[1].failed);
+    let settled = wait_settled(&mut ws, &mut last_state, 3).await;
+    assert!(settled[2].failed);
     assert_eq!(
-        settled[1].error.as_deref(),
+        settled[2].error.as_deref(),
         Some("Individual quota reached. Resets in 3h10m24s.")
     );
 

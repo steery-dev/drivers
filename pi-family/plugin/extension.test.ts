@@ -574,3 +574,64 @@ test("pi Steery-started RPC relays ctx.ui dialogs over the door with cancel, rec
     }
   });
 });
+
+test("omp immediate steer aborts active turn and returns taken_at while queue does not abort", async () => {
+  await withFakeWebSocket(async () => {
+    const { mod, cleanup } = await loadExtension("omp");
+    try {
+      const sentCalls: Array<{ content: unknown; options?: { deliverAs: string } }> = [];
+      let abortCalls = 0;
+      let isIdleVal = false;
+      let hasPendingVal = false;
+      const pi = makeApi();
+      pi.sendUserMessage = (content, options) => {
+        sentCalls.push({ content, options });
+        hasPendingVal = true;
+      };
+      const ctx = makeCtx("omp-fast-steer", { idle: false, pending: false });
+      ctx.mode = "rpc";
+      ctx.isIdle = () => isIdleVal;
+      ctx.hasPendingMessages = () => hasPendingVal;
+      ctx.abort = () => {
+        abortCalls += 1;
+        // Simulate OMP aborting active tool/turn and immediately taking the steered message.
+        queueMicrotask(() => {
+          hasPendingVal = false;
+          void pi.emit("message_start", { message: { role: "user", content: "pivot now" } }, ctx);
+        });
+      };
+
+      const running = mod.default(pi);
+      await pi.emit("session_start", { reason: "startup" }, ctx);
+      await pi.emit("agent_start", {}, ctx);
+      const ws = FakeWebSocket.instances.at(-1);
+      assert.ok(ws);
+      ws.open();
+      ws.receive({ t: "welcome", door: 1 });
+
+      // 1. Queue mode must NOT abort the active turn.
+      ws.receive({ t: "ask", id: "q-1", op: "say", words: "later please", mode: "queue", idle: false });
+      await delay(20);
+      const qAnswer = ws.sent.find((f) => f.t === "answer" && f.id === "q-1");
+      assert.ok(qAnswer && qAnswer.ok && (qAnswer.ok as Record<string, unknown>).queued_at !== undefined);
+      assert.equal((qAnswer.ok as Record<string, unknown>).taken_at, undefined);
+      assert.equal(abortCalls, 0);
+
+      // 2. Steer mode while busy MUST immediately call ctx.abort() and answer with taken_at.
+      hasPendingVal = false;
+      const t0 = Date.now();
+      ws.receive({ t: "ask", id: "s-1", op: "say", words: "pivot now", mode: "steer", idle: false });
+      await delay(30);
+      const sAnswer = ws.sent.find((f) => f.t === "answer" && f.id === "s-1");
+      assert.ok(sAnswer && sAnswer.ok, `expected ok answer for s-1, got ${JSON.stringify(sAnswer)}`);
+      assert.ok((sAnswer.ok as Record<string, unknown>).taken_at !== undefined, "immediate steer must return taken_at");
+      assert.equal(abortCalls, 1, "immediate steer must invoke ctx.abort() immediately");
+      assert.ok(Date.now() - t0 < 500);
+      assert.equal(sentCalls.at(-1)?.options?.deliverAs, "steer");
+
+      await running.stop();
+    } finally {
+      cleanup();
+    }
+  });
+});

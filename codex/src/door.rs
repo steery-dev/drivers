@@ -32,10 +32,11 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
-use crate::appserver::{self, AppServer};
+use crate::appserver::AppServer;
 use crate::turn::{Asked, opening, turn_start};
 
 const STOP_WITHIN: Duration = Duration::from_millis(2500);
+const CALL_WITHIN: Duration = Duration::from_secs(5);
 const DIAL_WITHIN: Duration = Duration::from_secs(5);
 const STATE_EVERY: Duration = Duration::from_millis(15);
 const REDIAL_FIRST: Duration = Duration::from_millis(250);
@@ -96,6 +97,7 @@ struct Copy {
     aliases: HashMap<String, String>,
     owed: Vec<(String, String)>,
     stops: Vec<(String, Instant)>,
+    steers: Vec<(String, Instant)>,
     answers: VecDeque<(String, PluginFrame)>,
     calls: Vec<LiveCall>,
     ended: VecDeque<LiveEnded>,
@@ -130,6 +132,7 @@ impl Copy {
             aliases: HashMap::new(),
             owed: Vec::new(),
             stops: Vec::new(),
+            steers: Vec::new(),
             answers: VecDeque::new(),
             calls: Vec::new(),
             ended: VecDeque::new(),
@@ -284,7 +287,7 @@ impl Copy {
             .collect::<Vec<_>>()
             .join("\n\n");
         let started = server
-            .call(
+            .call_within(
                 "turn/start",
                 turn_start(
                     &self.thread,
@@ -292,6 +295,7 @@ impl Copy {
                     self.model.as_deref(),
                     self.thinking.as_deref(),
                 ),
+                CALL_WITHIN,
             )
             .await
             .map_err(|e| e.to_string())?;
@@ -318,6 +322,12 @@ impl Copy {
                 _ => self.owed.push((ask, say)),
             }
         }
+        let aliases = &self.aliases;
+        let said = &self.said;
+        self.steers.retain(|(ask, _)| {
+            let key = aliases.get(ask).map_or(ask.as_str(), String::as_str);
+            !matches!(said.get(key), Some(Said::Taken(..)))
+        });
         self.turn = Some(ActiveTurn {
             live_seq: 0,
             live: LiveStream::new(format!("codex-{turn_id}")),
@@ -337,9 +347,10 @@ impl Copy {
         };
         turn.cancelled = true;
         let _ = server
-            .call(
+            .call_within(
                 "turn/interrupt",
                 json!({"threadId": self.thread, "turnId": turn.id}),
+                CALL_WITHIN,
             )
             .await;
         Ok(true)
@@ -356,6 +367,12 @@ impl Copy {
                 _ => self.owed.push((ask, say)),
             }
         }
+        let aliases = &self.aliases;
+        let said = &self.said;
+        self.steers.retain(|(ask, _)| {
+            let key = aliases.get(ask).map_or(ask.as_str(), String::as_str);
+            !matches!(said.get(key), Some(Said::Dropped))
+        });
     }
 
     async fn end(&mut self, server: &mut AppServer) -> Result<bool, String> {
@@ -585,6 +602,22 @@ impl Copy {
         for (ask, _) in late {
             self.reply(&ask, Err((refusal::NO_ANSWER, "a turn still runs".into())));
         }
+        let (late_steers, wait_steers): (Vec<_>, Vec<_>) = std::mem::take(&mut self.steers)
+            .into_iter()
+            .partition(|(_, at)| *at <= now);
+        self.steers = wait_steers;
+        for (ask, _) in late_steers {
+            self.owed.retain(|(owed_ask, _)| owed_ask != &ask);
+            if let Some(Said::Held(at)) = self.said.get(self.say(&ask)).copied() {
+                self.reply(
+                    &ask,
+                    Ok(json!(DoorSaid {
+                        queued_at: Some(at),
+                        taken_at: None,
+                    })),
+                );
+            }
+        }
     }
 
     async fn ask(&mut self, server: &mut AppServer, ask: Ask) -> Result<(), String> {
@@ -651,38 +684,16 @@ impl Copy {
                             if let Some(Said::Taken(q, t)) = self.said.get(&id).copied() {
                                 self.reply(&id, Ok(Self::taken(q, t)));
                             }
-                        } else if mode == DoorSayMode::Steer
-                            && let Some(turn) = self.turn.as_mut().filter(|t| !t.cancelled)
-                        {
-                            if server
-                                .call(
-                                    "turn/steer",
-                                    json!({
-                                        "threadId": self.thread,
-                                        "expectedTurnId": turn.id,
-                                        "input": appserver::said(&words),
-                                    }),
-                                )
-                                .await
-                                .is_ok()
-                            {
-                                let at = now_ms();
-                                self.said.insert(id.clone(), Said::Taken(at, at));
-                                turn.says.push(id.clone());
-                                self.reply(&id, Ok(Self::taken(at, at)));
-                                self.publish();
-                                return Ok(());
-                            }
+                        } else if mode == DoorSayMode::Steer {
+                            // Force-steer immediately: interrupt whatever turn or tool runs so
+                            // `turn/completed` starts the new turn with these words at once.
                             let at = now_ms();
                             self.held.push((id.clone(), words));
                             self.said.insert(id.clone(), Said::Held(at));
-                            self.reply(
-                                &id,
-                                Ok(json!(DoorSaid {
-                                    queued_at: Some(at),
-                                    taken_at: None,
-                                })),
-                            );
+                            self.owed.push((id.clone(), id.clone()));
+                            self.steers.push((id.clone(), Instant::now() + STOP_WITHIN));
+                            self.parked = false;
+                            self.interrupt(server).await?;
                             self.publish();
                         } else {
                             let at = now_ms();
@@ -879,7 +890,13 @@ pub async fn keep(asked: Asked) -> Result<(), String> {
             break Ok(());
         }
         let stops = async {
-            match copy.stops.iter().map(|(_, at)| *at).min() {
+            match copy
+                .stops
+                .iter()
+                .chain(copy.steers.iter())
+                .map(|(_, at)| *at)
+                .min()
+            {
                 Some(at) => tokio::time::sleep_until(at).await,
                 None => std::future::pending().await,
             }
@@ -1632,6 +1649,190 @@ for raw in sys.stdin:
         };
         let _ = keep(asked).await;
         server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn kept_door_force_steers_immediately_via_turn_interrupt() {
+        use std::os::unix::fs::PermissionsExt;
+        use steery_sdk::wire::door::DoorSayMode;
+
+        let dir = std::env::temp_dir().join(format!("codex-door-steer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let codex = dir.join("codex");
+        let log = dir.join("rpc.log");
+        std::fs::write(
+            &codex,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def note(method):
+    with open({log:?}, "a") as f:
+        f.write(method + "\n")
+
+turn_seq = 0
+active = None
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method:
+        note(method)
+    if method == "initialize":
+        send({{"id": mid, "result": {{"userAgent": "codex-fake/1.0"}}}})
+    elif method == "thread/start":
+        send({{"id": mid, "result": {{"thread": {{"id": "thr-steer-1"}}}}}})
+    elif method == "turn/start":
+        turn_seq += 1
+        tid = f"turn-{{turn_seq}}"
+        send({{"id": mid, "result": {{"turn": {{"id": tid}}}}}})
+        text = msg["params"]["input"][0]["text"]
+        if text == "long tool":
+            active = tid
+            send({{"method": "item/started", "params": {{"threadId": "thr-steer-1", "item": {{"id": "cmd_1", "type": "commandExecution", "command": "sleep 30"}}}}}})
+        else:
+            active = None
+            send({{"method": "item/started", "params": {{"threadId": "thr-steer-1", "item": {{"id": "msg_2", "type": "agentMessage"}}}}}})
+            send({{"method": "item/agentMessage/delta", "params": {{"threadId": "thr-steer-1", "itemId": "msg_2", "delta": "steered:" + text}}}})
+            send({{"method": "turn/completed", "params": {{"threadId": "thr-steer-1", "turn": {{"id": tid, "status": "completed"}}}}}})
+    elif method == "turn/interrupt":
+        send({{"id": mid, "result": {{}}}})
+        if active:
+            tid = active
+            active = None
+            send({{"method": "turn/completed", "params": {{"threadId": "thr-steer-1", "turn": {{"id": tid, "status": "interrupted"}}}}}})
+"#,
+                log = log.display().to_string(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://{addr}/door");
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+            let welcome = RuntimeFrame::Welcome {
+                door: door::DOOR,
+                entries: None,
+                live: true,
+                program_status: false,
+                dialog: false,
+                call_details: true,
+            };
+            ws.send(Message::text(serde_json::to_string(&welcome).unwrap()))
+                .await
+                .unwrap();
+
+            ws.send(Message::text(
+                serde_json::to_string(&RuntimeFrame::Ask(Ask::Say {
+                    id: "s1".into(),
+                    words: "long tool".into(),
+                    mode: DoorSayMode::Steer,
+                    idle: false,
+                    throw: None,
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                if let PluginFrame::Answer { id, ok, .. } = serde_json::from_str(&text).unwrap()
+                    && id == "s1"
+                {
+                    assert!(ok.unwrap().get("taken_at").is_some());
+                    break;
+                }
+            }
+
+            let t0 = std::time::Instant::now();
+            ws.send(Message::text(
+                serde_json::to_string(&RuntimeFrame::Ask(Ask::Say {
+                    id: "s2".into(),
+                    words: "pivot now".into(),
+                    mode: DoorSayMode::Steer,
+                    idle: false,
+                    throw: None,
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+
+            let mut s2_taken = false;
+            let mut saw_steered = false;
+            let mut settled = 0usize;
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                match serde_json::from_str::<PluginFrame>(&text).unwrap() {
+                    PluginFrame::Answer { id, ok, refused, .. } if id == "s2" => {
+                        assert_eq!(refused, None);
+                        assert!(ok.unwrap().get("taken_at").is_some());
+                        assert!(t0.elapsed() < Duration::from_millis(500));
+                        s2_taken = true;
+                    }
+                    PluginFrame::Live(live) => {
+                        if live.parts.iter().any(|p| p.text.contains("steered:pivot now")) {
+                            saw_steered = true;
+                        }
+                    }
+                    PluginFrame::State { state } => {
+                        settled = state.settled.len();
+                        if s2_taken && saw_steered && settled >= 2 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert!(s2_taken && saw_steered && settled >= 2);
+            let close = CloseFrame {
+                code: CloseCode::from(4410),
+                reason: "done".into(),
+            };
+            let _ = ws.send(Message::Close(Some(close))).await;
+        });
+
+        let asked = Asked {
+            codex,
+            act: "new".into(),
+            id: None,
+            worktree: false,
+            model: Some("gpt-5.4".into()),
+            thinking: None,
+            bare: None,
+            bare_file: None,
+            bare_tools: BareTools::Shell,
+            inbox: None,
+            door: Some(url),
+            steery_config: None,
+            folder: Some(dir.clone()),
+            rollout: None,
+        };
+        let _ = keep(asked).await;
+        server.await.unwrap();
+
+        let methods = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            methods.lines().any(|m| m == "turn/interrupt"),
+            "mid-tool steer must call turn/interrupt immediately: {methods}"
+        );
+        assert!(
+            !methods.lines().any(|m| m == "turn/steer"),
+            "immediate force-steer must not defer to soft turn/steer: {methods}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

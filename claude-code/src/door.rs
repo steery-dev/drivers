@@ -19,7 +19,8 @@ use steery_driver_common::live_call;
 use steery_sdk::refusal;
 use steery_sdk::start::{AsyncChild, Command, Stdio};
 use steery_sdk::wire::door::{
-    self, Ask, DoorCompacted, DoorMode, DoorSaid, DoorStopped, LiveStop, PluginFrame, RuntimeFrame,
+    self, Ask, DoorCompacted, DoorMode, DoorSaid, DoorSayMode, DoorStopped, LiveStop, PluginFrame,
+    RuntimeFrame,
 };
 use steery_sdk::wire::harness::{
     Act, BareTools, LiveCall, LiveEnded, LiveRetry, LiveSettled, LiveState, LiveTurn, Picked, Voice,
@@ -39,6 +40,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use crate::turn::{BARE_ENV, BYPASS_FLAG, STEERY, Turn, efforts};
 
 const DIAL_WITHIN: Duration = Duration::from_secs(5);
+const INTERRUPT_WITHIN: Duration = Duration::from_millis(1500);
 const STATE_EVERY: Duration = Duration::from_millis(15);
 const REDIAL_FIRST: Duration = Duration::from_millis(250);
 const REDIAL_MOST: Duration = Duration::from_secs(2);
@@ -299,6 +301,24 @@ impl ClaudeChild {
             .map_err(|e| format!("Claude Code flush failed: {e}"))
     }
 
+    async fn interrupt(&mut self, request_id: &str) -> Result<(), String> {
+        let line = json!({
+            "type": "control_request",
+            "request_id": request_id,
+            "request": {
+                "subtype": "interrupt",
+            }
+        });
+        self.stdin
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .map_err(|e| format!("Claude Code took no interrupt: {e}"))?;
+        self.stdin
+            .flush()
+            .await
+            .map_err(|e| format!("Claude Code flush failed: {e}"))
+    }
+
     fn stderr_tail(&self) -> String {
         let kept = self.err.lock().unwrap_or_else(PoisonError::into_inner);
         let skip = kept.len().saturating_sub(STDERR_SAID);
@@ -338,6 +358,8 @@ struct FormingTool {
 struct ActiveTurn {
     began_at: u64,
     says: Vec<String>,
+    cancelled: bool,
+    interrupt_deadline: Option<Instant>,
     saw_stream_delta: bool,
     stop_reason: Option<String>,
     retry: Option<LiveRetry>,
@@ -374,6 +396,7 @@ struct Copy {
     child: Option<ClaudeChild>,
     child_dirty: bool,
     turn_seq: u64,
+    interrupt_seq: u64,
     began: u64,
     turn: Option<ActiveTurn>,
     held: Vec<(String, String)>,
@@ -381,6 +404,7 @@ struct Copy {
     throws: HashMap<String, String>,
     aliases: HashMap<String, String>,
     owed: Vec<(String, String)>,
+    stops: Vec<(String, Instant)>,
     answers: VecDeque<(String, PluginFrame)>,
     calls: Vec<LiveCall>,
     ended: VecDeque<LiveEnded>,
@@ -406,6 +430,7 @@ impl Copy {
             child,
             child_dirty: false,
             turn_seq: 0,
+            interrupt_seq: 0,
             began,
             turn: None,
             held: Vec::new(),
@@ -413,6 +438,7 @@ impl Copy {
             throws: HashMap::new(),
             aliases: HashMap::new(),
             owed: Vec::new(),
+            stops: Vec::new(),
             answers: VecDeque::new(),
             calls: Vec::new(),
             ended: VecDeque::new(),
@@ -591,6 +617,8 @@ impl Copy {
         self.turn = Some(ActiveTurn {
             began_at: at,
             says: ids,
+            cancelled: false,
+            interrupt_deadline: None,
             saw_stream_delta: false,
             stop_reason: None,
             retry: None,
@@ -599,6 +627,54 @@ impl Copy {
         });
         self.parked = false;
         self.publish();
+        Ok(())
+    }
+
+    fn interrupt_deadline(&self) -> Option<Instant> {
+        self.turn
+            .as_ref()
+            .and_then(|t| t.interrupt_deadline)
+            .into_iter()
+            .chain(self.stops.iter().map(|(_, at)| *at))
+            .min()
+    }
+
+    async fn request_interrupt(&mut self) -> Result<(), String> {
+        let Some(turn) = self.turn.as_mut() else {
+            return Ok(());
+        };
+        if turn.cancelled {
+            return Ok(());
+        }
+        turn.cancelled = true;
+        turn.interrupt_deadline = Some(Instant::now() + INTERRUPT_WITHIN);
+        self.interrupt_seq += 1;
+        let req_id = format!("int-{}", self.interrupt_seq);
+        let sent = match self.child.as_mut() {
+            Some(child) => child.interrupt(&req_id).await,
+            None => Err("Claude Code child is not running".into()),
+        };
+        if sent.is_err() {
+            self.escalate_interrupt().await?;
+        }
+        Ok(())
+    }
+
+    async fn escalate_interrupt(&mut self) -> Result<(), String> {
+        let stopped = self.abort_turn().await;
+        let answer = json!(DoorStopped {
+            stopped,
+            running: Vec::new(),
+        });
+        for (ask, _) in std::mem::take(&mut self.stops) {
+            self.reply(&ask, Ok(answer.clone()));
+        }
+        if !self.parked && !self.ending && !self.held.is_empty() {
+            let held = std::mem::take(&mut self.held);
+            self.start_turn(held).await?;
+        } else if !self.ending {
+            let _ = self.respawn_child().await;
+        }
         Ok(())
     }
 
@@ -700,6 +776,16 @@ impl Copy {
             Some("user") => {
                 if let Some(message) = frame.get("message").filter(|v| v.is_object()) {
                     self.handle_user(message);
+                }
+            }
+            Some("control_response") => {
+                if frame
+                    .pointer("/response/subtype")
+                    .and_then(Value::as_str)
+                    == Some("error")
+                    && self.turn.as_ref().is_some_and(|t| t.cancelled)
+                {
+                    self.escalate_interrupt().await?;
                 }
             }
             Some("result") => {
@@ -1061,6 +1147,8 @@ impl Copy {
         });
         let stop = if is_error {
             LiveStop::Error
+        } else if turn.cancelled {
+            LiveStop::Aborted
         } else if turn.stop_reason.as_deref() == Some("max_tokens") {
             LiveStop::Length
         } else {
@@ -1087,6 +1175,13 @@ impl Copy {
         });
         if self.settled.len() > SETTLED_KEPT {
             self.settled.pop_front();
+        }
+        let stopped_reply = json!(DoorStopped {
+            stopped: true,
+            running: Vec::new(),
+        });
+        for (ask, _) in std::mem::take(&mut self.stops) {
+            self.reply(&ask, Ok(stopped_reply.clone()));
         }
         if self.child_dirty && !self.ending {
             let _ = self.respawn_child().await;
@@ -1161,6 +1256,7 @@ impl Copy {
         match ask {
             Ask::Say {
                 words,
+                mode,
                 idle,
                 throw,
                 ..
@@ -1207,6 +1303,19 @@ impl Copy {
                                     self.reply(&id, Err((refusal::START_FAILED, why)));
                                 }
                             }
+                        } else if mode == DoorSayMode::Steer {
+                            // Force-steer immediately over stream-json `interrupt` on the warm
+                            // process (falling back to kill+respawn only past INTERRUPT_WITHIN).
+                            let at = now_ms();
+                            self.held.push((id.clone(), words));
+                            self.said.insert(id.clone(), Said::Held(at));
+                            self.owed.push((id.clone(), id.clone()));
+                            self.parked = false;
+                            if let Err(why) = self.request_interrupt().await {
+                                self.owed.retain(|(owed_ask, _)| owed_ask != &id);
+                                self.reply(&id, Err((refusal::START_FAILED, why)));
+                            }
+                            self.publish();
                         } else {
                             let at = now_ms();
                             self.held.push((id.clone(), words));
@@ -1284,20 +1393,8 @@ impl Copy {
                 if say.is_none() {
                     self.parked = true;
                 }
-                let stopped = self.abort_turn().await;
-                if !self.parked && !self.ending && !self.held.is_empty() {
-                    let held = std::mem::take(&mut self.held);
-                    let _ = self.start_turn(held).await;
-                } else if !self.ending {
-                    let _ = self.respawn_child().await;
-                }
-                self.reply(
-                    &id,
-                    Ok(json!(DoorStopped {
-                        stopped,
-                        running: Vec::new(),
-                    })),
-                );
+                self.stops.push((id, Instant::now() + INTERRUPT_WITHIN));
+                self.request_interrupt().await?;
             }
             Ask::Force { say, .. } => {
                 let say = self.say(&say).to_owned();
@@ -1315,19 +1412,23 @@ impl Copy {
                 let forced = self.held.remove(at);
                 self.held.insert(0, forced);
                 self.parked = false;
-                let stopped = self.abort_turn().await;
-                let held = std::mem::take(&mut self.held);
-                if let Err(why) = self.start_turn(held).await {
-                    self.reply(&id, Err((refusal::START_FAILED, why)));
-                    return Ok(());
+                if self.turn.is_none() {
+                    let held = std::mem::take(&mut self.held);
+                    if let Err(why) = self.start_turn(held).await {
+                        self.reply(&id, Err((refusal::START_FAILED, why)));
+                        return Ok(());
+                    }
+                    self.reply(
+                        &id,
+                        Ok(json!(DoorStopped {
+                            stopped: false,
+                            running: Vec::new(),
+                        })),
+                    );
+                } else {
+                    self.stops.push((id, Instant::now() + INTERRUPT_WITHIN));
+                    self.request_interrupt().await?;
                 }
-                self.reply(
-                    &id,
-                    Ok(json!(DoorStopped {
-                        stopped,
-                        running: Vec::new(),
-                    })),
-                );
             }
             Ask::Compact { .. } => {
                 let answer = match self.turn {
@@ -1419,6 +1520,13 @@ pub async fn keep(turn: Turn) -> Result<(), String> {
         Arc::clone(&live_welcomed),
     ));
     let outcome = loop {
+        let interrupt_at = copy.interrupt_deadline();
+        let interrupt_timeout = async {
+            match interrupt_at {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
         let flush_at = copy.live_flush_at();
         let live_flush = async {
             match flush_at {
@@ -1441,6 +1549,7 @@ pub async fn keep(turn: Turn) -> Result<(), String> {
                 Some(Heard::Gone(why)) => break Err(format!("{}: the door closed: {why}", refusal::REFUSED)),
                 None => break Err(format!("{}: the door's link ended", refusal::REFUSED)),
             },
+            () = interrupt_timeout => copy.escalate_interrupt().await?,
             () = live_flush => copy.flush_live(),
             _ = terms.recv() => {
                 copy.end().await;
@@ -1971,5 +2080,173 @@ done
         };
         let _ = keep(turn).await;
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn kept_door_force_steers_immediately_via_stream_json_interrupt() {
+        let dir = crate::registry::tests::Scratch::new("door-fast-steer");
+        let binary = dir.path().join("claude");
+        let log = dir.path().join("spawns.log");
+        crate::tests::stand_in(
+            &binary,
+            &format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+
+with open({log:?}, "a") as f:
+    f.write("spawn\n")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+active = False
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    t = msg.get("type")
+    if t == "user":
+        text = msg["message"]["content"]
+        if text == "long tool":
+            active = True
+            send({{"type": "stream_event", "event": {{"type": "content_block_start", "index": 0, "content_block": {{"type": "tool_use", "id": "t1", "name": "Bash", "input": {{}}}}}}}})
+        else:
+            active = False
+            send({{"type": "stream_event", "event": {{"type": "content_block_delta", "index": 0, "delta": {{"type": "text_delta", "text": "steered:" + text}}}}}})
+            send({{"type": "result", "subtype": "success", "is_error": False, "result": "ok"}})
+    elif t == "control_request" and msg.get("request", {{}}).get("subtype") == "interrupt":
+        rid = msg["request_id"]
+        send({{"type": "control_response", "response": {{"subtype": "success", "request_id": rid, "response": {{"still_queued": []}}}}}})
+        if active:
+            active = False
+            send({{"type": "result", "subtype": "success", "is_error": False, "result": ""}})
+"#,
+                log = log.display().to_string(),
+            ),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://{addr}/door");
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+            let welcome = RuntimeFrame::Welcome {
+                door: door::DOOR,
+                entries: None,
+                live: true,
+                program_status: false,
+                dialog: false,
+                call_details: true,
+            };
+            ws.send(Message::text(serde_json::to_string(&welcome).unwrap()))
+                .await
+                .unwrap();
+
+            // 1. Start a long running tool call.
+            ws.send(Message::text(
+                serde_json::to_string(&RuntimeFrame::Ask(Ask::Say {
+                    id: "s1".into(),
+                    words: "long tool".into(),
+                    mode: DoorSayMode::Steer,
+                    idle: false,
+                    throw: None,
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                if let PluginFrame::Answer { id, ok, .. } = serde_json::from_str(&text).unwrap()
+                    && id == "s1"
+                {
+                    assert!(ok.unwrap().get("taken_at").is_some());
+                    break;
+                }
+            }
+
+            // 2. Send an immediate steer mid-tool: must interrupt via control_request on the
+            // same warm process and return taken_at in milliseconds.
+            let t0 = std::time::Instant::now();
+            ws.send(Message::text(
+                serde_json::to_string(&RuntimeFrame::Ask(Ask::Say {
+                    id: "s2".into(),
+                    words: "pivot now".into(),
+                    mode: DoorSayMode::Steer,
+                    idle: false,
+                    throw: None,
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+            let mut s2_taken = false;
+            let mut saw_steered_text = false;
+            let mut settled_count = 0usize;
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                match serde_json::from_str::<PluginFrame>(&text).unwrap() {
+                    PluginFrame::Answer { id, ok, refused, .. } if id == "s2" => {
+                        assert_eq!(refused, None);
+                        assert!(
+                            ok.unwrap().get("taken_at").is_some(),
+                            "immediate steer must resolve with taken_at"
+                        );
+                        assert!(
+                            t0.elapsed() < Duration::from_millis(500),
+                            "immediate steer took too long: {:?}",
+                            t0.elapsed()
+                        );
+                        s2_taken = true;
+                    }
+                    PluginFrame::Live(live) => {
+                        if live.parts.iter().any(|p| p.text.contains("steered:pivot now")) {
+                            saw_steered_text = true;
+                        }
+                    }
+                    PluginFrame::State { state } => {
+                        settled_count = state.settled.len();
+                        if s2_taken && saw_steered_text && settled_count >= 2 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert!(s2_taken && saw_steered_text && settled_count >= 2);
+            let close = CloseFrame {
+                code: CloseCode::from(4410),
+                reason: "done".into(),
+            };
+            let _ = ws.send(Message::Close(Some(close))).await;
+        });
+
+        let turn = Turn {
+            binary,
+            act: Act::New,
+            id: None,
+            worktree: false,
+            model: Some("sonnet".into()),
+            thinking: None,
+            reads: Vec::new(),
+            bare: None,
+            bare_file: None,
+            bare_tools: steery_sdk::wire::harness::BareTools::Shell,
+            door: Some(url),
+            steery_config: None,
+            folder: Some(dir.path().to_path_buf()),
+        };
+        let _ = keep(turn).await;
+        server.await.unwrap();
+
+        let spawns = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            spawns.lines().count(),
+            1,
+            "warm stream-json interrupt must NOT SIGKILL/respawn claude: {spawns}"
+        );
     }
 }
