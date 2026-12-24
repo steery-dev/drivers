@@ -7,7 +7,9 @@
 #
 # Needs cargo-zigbuild and zig, the four targets installed with rustup, and `steery`
 # on PATH (or STEERY=/path/to/steery) for the pack step; --publish also needs `steery`
-# signed in to the steery-dev workspace. A `runtime-minimum` file at the root names the
+# signed in to the steery-dev workspace, and STEERY_RELEASE_SIGN: the path of Steery's
+# release signer (release-sign.py), run on a Mac that holds a release key. Steery adds
+# these drivers only from a signed release. A `runtime-minimum` file at the root names the
 # oldest Steery runtime that reads what these drivers send; the manifest carries it, so an
 # older runtime keeps the drivers it runs.
 set -euo pipefail
@@ -140,6 +142,11 @@ minimum=()
   --out dist/release "${folders[@]}"
 
 [[ $publish -eq 1 ]] || exit 0
+step=signing
+# The signature is a file beside the manifest, which the release uploads with it.
+[[ -n ${STEERY_RELEASE_SIGN:-} ]] || { echo "release.sh: set STEERY_RELEASE_SIGN to Steery's release signer" >&2; exit 1; }
+python3 "$STEERY_RELEASE_SIGN" sign-release --kind programs --channel https://github.com/steery-dev/drivers \
+  --manifest dist/release/steery-programs.json --commit "$commit" --seq "$(git rev-list --count "$commit")"
 step="publishing on GitHub"
 # Pass --generate-notes and disable prompts so TTY runs never block waiting for title or notes input.
 GH_PROMPT_DISABLED=1 gh release create "$tag" --title "$tag" --target "$commit" --generate-notes dist/release/* </dev/null
