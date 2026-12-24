@@ -7,7 +7,7 @@
 //! `Ask::Stop`, `Ask::Force`, and `Ask::Compact`.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -83,8 +83,42 @@ struct ChildSpec {
     thinking: Option<String>,
 }
 
+impl ChildSpec {
+    /// Whether the conversation has begun: a turn of it ended well, or its transcript is on
+    /// disk. Claude Code refuses a `--session-id` whose transcript exists, and a child that
+    /// died or failed in its first turn leaves one behind.
+    fn begun(&self, root: Option<&Path>) -> bool {
+        self.has_transcript
+            || root
+                .and_then(|root| std::fs::read_dir(root.join("projects")).ok())
+                .is_some_and(|projects| {
+                    let name = format!("{}.jsonl", self.session_id);
+                    projects.flatten().any(|project| project.path().join(&name).is_file())
+                })
+    }
+
+    /// The arguments that name the conversation a child runs.
+    fn conversation(&self, begun: bool) -> Vec<&str> {
+        match self.source_id.as_deref() {
+            _ if begun => vec!["--resume", &self.session_id],
+            Some(source) if self.act == Act::Fork => vec![
+                "--resume",
+                source,
+                "--fork-session",
+                "--session-id",
+                &self.session_id,
+            ],
+            _ => vec!["--session-id", &self.session_id],
+        }
+    }
+}
+
 impl ClaudeChild {
     fn spawn(spec: &ChildSpec) -> Result<Self, String> {
+        let root = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .and_then(|home| steery_driver_common::claude::root(&home).ok());
+        let begun = spec.begun(root.as_deref());
         let mut command = Command::new(&spec.binary);
         let steery_env: serde_json::Map<String, Value> = std::env::vars_os()
             .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
@@ -134,7 +168,7 @@ impl ClaudeChild {
                 "--disable-slash-commands",
                 "--no-chrome",
             ]);
-            if spec.worktree && spec.act != Act::Continue && !spec.has_transcript {
+            if spec.worktree && spec.act != Act::Continue && !begun {
                 command.arg("-w");
             }
             if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
@@ -205,21 +239,7 @@ impl ClaudeChild {
                 command.args(["--settings".to_owned(), settings]);
             }
         }
-        if spec.has_transcript {
-            command.args(["--resume", &spec.session_id]);
-        } else if spec.act == Act::Fork
-            && let Some(source) = spec.source_id.as_deref()
-        {
-            command.args([
-                "--resume",
-                source,
-                "--fork-session",
-                "--session-id",
-                &spec.session_id,
-            ]);
-        } else {
-            command.args(["--session-id", &spec.session_id]);
-        }
+        command.args(spec.conversation(begun));
         if let Some(system) = spec.system.as_deref().filter(|s| !s.is_empty()) {
             command.args(["--system-prompt", system]);
         }
@@ -1781,6 +1801,43 @@ mod tests {
     use super::*;
     use steery_sdk::wire::door::DoorSayMode;
     use tokio::net::TcpListener;
+
+    /// A fork whose first turn left a transcript goes on in it: a second launch of the same
+    /// fork is one Claude Code refuses for good ("Session ID … is already in use").
+    #[test]
+    fn a_begun_fork_resumes_its_own_conversation() {
+        let dir = crate::registry::tests::Scratch::new("door-begun-fork");
+        let spec = ChildSpec {
+            binary: PathBuf::from("claude"),
+            cwd: dir.path().to_path_buf(),
+            reads: Vec::new(),
+            system: None,
+            is_bare: false,
+            bare_tools: BareTools::None,
+            worktree: false,
+            steery_config: None,
+            folder: None,
+            keyed: false,
+            act: Act::Fork,
+            source_id: Some("source".into()),
+            session_id: "copy".into(),
+            has_transcript: false,
+            model: None,
+            thinking: None,
+        };
+        let project = dir.path().join("projects/-tmp-work");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("source.jsonl"), "{}\n").unwrap();
+        assert_eq!(
+            spec.conversation(spec.begun(Some(dir.path()))),
+            ["--resume", "source", "--fork-session", "--session-id", "copy"]
+        );
+        std::fs::write(project.join("copy.jsonl"), "{}\n").unwrap();
+        assert_eq!(
+            spec.conversation(spec.begun(Some(dir.path()))),
+            ["--resume", "copy"]
+        );
+    }
 
     /// A kept tool-less Claude Code door launches `claude -p --tools ""` with stream-json,
     /// streams `stream_event` deltas over `PluginFrame::Live` with the real message id,
