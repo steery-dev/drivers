@@ -41,15 +41,18 @@ pub fn bundle_spec(harness: Harness) -> Value {
         Harness::Omp => serde_json::json!({
             "workspace_state": true,
             "history_dirs": ["omp/agent/sessions"],
-            "description": "Isolated omp account & provider auth overlay via PI_CONFIG_DIR and PI_CODING_AGENT_DIR.",
+            "description": "Isolated omp account & provider auth overlay via PI_CODING_AGENT_DIR.",
             "recommended_tier": "member",
             "recommended_lease_mode": "exclusive",
             "mount": {
                 "env_dirs": {
-                    "PI_CONFIG_DIR": "omp",
                     "PI_CODING_AGENT_DIR": "omp/agent"
                 },
-                "shield_home_paths": shield_home_paths(&[".omp"]),
+                // Shield `~/.omp/agent`, `~/.omp/secrets`, and `~/.omp/profiles` rather than all
+                // of `~/.omp`: omp 19+ extracts and loads its compiled native addon from
+                // `~/.omp/natives/<version>/`, which fails with EPERM if `~/.omp` itself is
+                // denied by Seatbelt or bind-mounted over.
+                "shield_home_paths": shield_home_paths(&[".omp/agent", ".omp/secrets", ".omp/profiles"]),
                 "exclude_globs": exclude_globs(&[
                     "sessions/",
                     "logs/",
@@ -493,6 +496,24 @@ mod tests {
                 .filter_map(Value::as_str)
                 .collect();
             assert!(shields.contains(&".agents"), "{harness:?} missing .agents shield");
+            if harness == Harness::Omp {
+                assert!(
+                    shields.contains(&".omp/agent"),
+                    "omp must shield .omp/agent"
+                );
+                assert!(
+                    !shields.contains(&".omp"),
+                    "omp must not shield all of .omp or pi_natives extraction hits EPERM"
+                );
+                assert!(
+                    spec["mount"]["env_dirs"].get("PI_CONFIG_DIR").is_none(),
+                    "omp treats PI_CONFIG_DIR as a relative name under HOME, not an absolute path"
+                );
+                assert_eq!(
+                    spec["mount"]["env_dirs"]["PI_CODING_AGENT_DIR"].as_str(),
+                    Some("omp/agent")
+                );
+            }
             let excludes: Vec<&str> = spec["mount"]["exclude_globs"]
                 .as_array()
                 .unwrap()

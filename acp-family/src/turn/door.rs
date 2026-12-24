@@ -1081,7 +1081,9 @@ impl<'h, H: Host> Copy<'h, H> {
             return Ok(());
         };
         let label = self.host.harness().label();
-        let (failed, error, stop) =
+        let (failed, error, stop) = if turn.cancelled {
+            (false, None, LiveStop::Aborted)
+        } else {
             match (answer.get("error"), answer.pointer("/result/stopReason")) {
                 (Some(error), _) => (true, Some(said(error)), LiveStop::Error),
                 (None, Some(Value::String(reason))) if reason == "end_turn" => {
@@ -1104,7 +1106,8 @@ impl<'h, H: Host> Copy<'h, H> {
                     )),
                     LiveStop::Error,
                 ),
-            };
+            }
+        };
         let now_ms = super::drive::now();
         if self.streams_live() {
             self.send_frames(turn.live.finish_all(
