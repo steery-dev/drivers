@@ -35,3 +35,9 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = ["h
 
 # Its own workspace, so it builds alone.
 [workspace]
+
+[profile.ship]
+inherits = "release"
+lto = false
+codegen-units = 256
+incremental = true
