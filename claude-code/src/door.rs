@@ -1489,6 +1489,42 @@ impl Copy {
     }
 }
 
+/// Recover the conversation's last recorded model and effort from its transcript on
+/// `Act::Continue` when either was omitted, so resuming inside Steery's isolated
+/// `CLAUDE_CONFIG_DIR` never reverts `--effort` to `medium`.
+fn recover_continue_selection(
+    act: Act,
+    session_id: &str,
+    model: Option<String>,
+    thinking: Option<String>,
+    root: Option<&Path>,
+) -> (Option<String>, Option<String>) {
+    if act != Act::Continue || (model.is_some() && thinking.is_some()) {
+        return (model, thinking);
+    }
+    let Some(root) = root else {
+        return (model, thinking);
+    };
+    let store = crate::transcripts::Store::new(root.to_path_buf());
+    let Ok(transcript) = store.transcript(session_id) else {
+        return (model, thinking);
+    };
+    let now = store.now(&transcript);
+    let same_model = model.is_none() || model.as_deref() == now.model.as_deref();
+    let recovered_model = model.or(now.model);
+    let recovered_thinking = thinking.or_else(|| {
+        same_model
+            .then_some(now.thinking)
+            .flatten()
+            .filter(|_| {
+                recovered_model
+                    .as_deref()
+                    .is_none_or(|m| !efforts(m).is_empty())
+            })
+    });
+    (recovered_model, recovered_thinking)
+}
+
 pub async fn keep(turn: Turn) -> Result<(), String> {
     let url = turn.door.clone().unwrap_or_default();
     let cwd =
@@ -1515,6 +1551,19 @@ pub async fn keep(turn: Turn) -> Result<(), String> {
         }
         (Act::Hand, _) => return Err("a hand over is not a turn".into()),
     };
+    // Belt-and-suspenders recovery for `Act::Continue`: if the caller omitted `--model` or
+    // `--thinking`, seed from the transcript's last observed values so `claude --resume` in
+    // Steery's isolated `CLAUDE_CONFIG_DIR` never silently reverts effort to `medium`.
+    let (model, thinking) = recover_continue_selection(
+        turn.act,
+        &session_id,
+        turn.model,
+        turn.thinking,
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .and_then(|home| steery_driver_common::claude::root(&home).ok())
+            .as_deref(),
+    );
     let spec = ChildSpec {
         binary: turn.binary,
         cwd: cwd.clone(),
@@ -1530,8 +1579,8 @@ pub async fn keep(turn: Turn) -> Result<(), String> {
         source_id,
         session_id: session_id.clone(),
         has_transcript,
-        model: turn.model,
-        thinking: turn.thinking,
+        model,
+        thinking,
     };
     // Boot Claude Code warm immediately so Turn 1 pays zero CLI startup latency.
     let child = ClaudeChild::spawn(&spec)?;
@@ -2499,5 +2548,57 @@ for raw in sys.stdin:
         };
         let _ = keep(turn).await;
         server.await.unwrap();
+    }
+
+    #[test]
+    fn continue_recovers_missing_model_and_effort_from_transcript() {
+        let dir = crate::registry::tests::Scratch::new("door-recover-effort");
+        let root = dir.path().join(".claude");
+        let proj = root.join("projects").join("-tmp-work");
+        std::fs::create_dir_all(&proj).unwrap();
+        let sid = "01a2a827-0e2d-73d3-93d2-0482826ef20b";
+        let transcript = proj.join(format!("{sid}.jsonl"));
+        std::fs::write(
+            &transcript,
+            concat!(
+                r#"{"type":"user","timestamp":"2026-12-24T14:05:16.000Z","message":{"role":"user","content":"start"}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-12-24T14:05:18.000Z","message":{"id":"m1","role":"assistant","model":"claude-opus-5-5","content":[{"type":"thinking","thinking":"deep"},{"type":"text","text":"ok"}]},"effort":"max"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        // Missing both model and thinking on Continue -> recovered from transcript.
+        let (model, thinking) =
+            recover_continue_selection(Act::Continue, sid, None, None, Some(&root));
+        assert_eq!(model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(thinking.as_deref(), Some("max"));
+
+        // Explicit new thinking is never overwritten.
+        let (model, thinking) = recover_continue_selection(
+            Act::Continue,
+            sid,
+            Some("claude-opus-5-5".into()),
+            Some("high".into()),
+            Some(&root),
+        );
+        assert_eq!(model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(thinking.as_deref(), Some("high"));
+
+        // Switching to a different model does not blindly carry old model's effort.
+        let (model, thinking) = recover_continue_selection(
+            Act::Continue,
+            sid,
+            Some("claude-haiku-4-5".into()),
+            None,
+            Some(&root),
+        );
+        assert_eq!(model.as_deref(), Some("claude-haiku-4-5"));
+        assert_eq!(thinking, None);
+
+        // Act::New does not read transcript.
+        let (model, thinking) = recover_continue_selection(Act::New, sid, None, None, Some(&root));
+        assert_eq!((model, thinking), (None, None));
     }
 }

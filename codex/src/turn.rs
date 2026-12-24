@@ -132,12 +132,12 @@ impl Asked {
     }
     // Resolve the native file before a turn switches accounts. Codex may otherwise resolve
     // the id against a different index. Never send input before the server confirms the id.
-    pub(crate) async fn open_thread(
+    pub(crate) async fn open_thread_state(
         &self,
         server: &mut AppServer,
         method: &str,
         mut params: Value,
-    ) -> Result<String, String> {
+    ) -> Result<(String, Option<String>, Option<String>), String> {
         if let Some(path) = &self.rollout {
             if self.act == "new" || !path.is_absolute() {
                 return Err("invalid Codex history path".into());
@@ -173,7 +173,21 @@ impl Asked {
                 return Err("Codex returned an unexpected thread".into());
             }
         }
-        Ok(thread.to_owned())
+        let model = opened
+            .pointer("/model")
+            .or_else(|| opened.pointer("/thread/model"))
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+        let effort = opened
+            .pointer("/reasoningEffort")
+            .or_else(|| opened.pointer("/effort"))
+            .or_else(|| opened.pointer("/thread/reasoningEffort"))
+            .or_else(|| opened.pointer("/thread/effort"))
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+        Ok((thread.to_owned(), model, effort))
     }
 
     pub(crate) fn command(&self) -> Result<Command, String> {
@@ -270,13 +284,16 @@ pub async fn run(asked: Asked) -> Result<(), String> {
         bare,
         extra_config,
     )?;
-    let thread = asked.open_thread(&mut server, method, params).await?;
+    let (thread, opened_model, opened_effort) =
+        asked.open_thread_state(&mut server, method, params).await?;
+    let effective_model = asked.model.as_deref().or(opened_model.as_deref());
+    let effective_thinking = asked.thinking.as_deref().or(opened_effort.as_deref());
     let mut current = start(
         &mut server,
         &thread,
         &words,
-        asked.model.as_deref(),
-        asked.thinking.as_deref(),
+        effective_model,
+        effective_thinking,
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -290,7 +307,15 @@ pub async fn run(asked: Asked) -> Result<(), String> {
         let message = tokio::select! {
             message = server.recv() => message.map_err(|e| e.to_string())?,
             Ok((stream, _)) = accept(heard.as_ref()) => {
-                hear(&mut server, &thread, &mut current, stream).await;
+                hear(
+                    &mut server,
+                    &thread,
+                    &mut current,
+                    effective_model,
+                    effective_thinking,
+                    stream,
+                )
+                .await;
                 continue;
             }
         };
@@ -355,7 +380,14 @@ async fn accept(
 
 /// Words told on the inbox: steered into the turn running, or a turn of their own when
 /// that one has ended. The caller hears `heard`, or what the app server said.
-async fn hear(server: &mut AppServer, thread: &str, current: &mut String, mut stream: UnixStream) {
+async fn hear(
+    server: &mut AppServer,
+    thread: &str,
+    current: &mut String,
+    model: Option<&str>,
+    effort: Option<&str>,
+    mut stream: UnixStream,
+) {
     let mut words = String::new();
     let read = tokio::time::timeout(WORDS_WITHIN, stream.read_to_string(&mut words)).await;
     if !matches!(read, Ok(Ok(_))) || words.trim().is_empty() {
@@ -369,7 +401,7 @@ async fn hear(server: &mut AppServer, thread: &str, current: &mut String, mut st
         .await;
     let answer = match steered {
         Ok(_) => HEARD.to_owned(),
-        Err(_) => match start(server, thread, &words, None, None).await {
+        Err(_) => match start(server, thread, &words, model, effort).await {
             Ok(next) => {
                 *current = next;
                 HEARD.to_owned()

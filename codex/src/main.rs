@@ -506,10 +506,11 @@ fn info(protocol: u32) -> wire::HarnessInfo {
             // `thread/resume` takes no folder: the thread runs where it ran.
             resumes_in_place: false,
             forks_beside: true,
-            // A thread holds the model and effort a turn set, from that turn on.
+            // Re-assert model and reasoning effort on every continue so resumed turns in
+            // isolated homes or across account switches never revert to Codex's default.
             keeps: wire::Keeps {
-                model: true,
-                thinking: true,
+                model: false,
+                thinking: false,
             },
             door: Some(harness::LiveDoor::Picks),
             checks_idle: false,
@@ -575,5 +576,12 @@ mod tests {
         for glob in ["skills/", "prompts/", "AGENTS.md", "mcp.json", ".mcp.json"] {
             assert!(excludes.contains(&glob), "missing exclude {glob}");
         }
+    }
+
+    #[test]
+    fn info_requires_runtime_to_reassert_model_and_thinking_on_continue() {
+        let info = super::info(*steery_sdk::PROTOCOLS.last().unwrap());
+        assert!(!info.facts.keeps.model);
+        assert!(!info.facts.keeps.thinking);
     }
 }
