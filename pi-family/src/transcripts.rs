@@ -24,10 +24,10 @@ use steery_driver_common::follow::Followed;
 use steery_driver_common::lines::{BATCH, Line, RECORD, capped};
 use steery_driver_common::quiet::{Quiet, Stamp};
 use steery_driver_common::tree::{Cursor, Trees};
+use steery_sdk::Error;
 use steery_sdk::wire::harness::{
     self, Events, Fold, Folded, List, Listed, Locate, Located, Read, Session, SubAgent,
 };
-use steery_sdk::Error;
 
 use crate::Harness;
 use crate::events::{self, Reading, millis, text};
@@ -176,7 +176,10 @@ impl Store {
         let session = self
             .session(&locate.external_id, &file, None, &mut stats)
             .ok_or_else(|| {
-                steery_driver_common::outcome::unclassified(format!("the driver cannot read {}", file.display()))
+                steery_driver_common::outcome::unclassified(format!(
+                    "the driver cannot read {}",
+                    file.display()
+                ))
             })?;
         Ok(Located { session })
     }
@@ -345,7 +348,10 @@ impl Store {
                         found.external_id == *agent || found.name.as_deref() == Some(agent)
                     })
                     .ok_or_else(|| {
-                        Error::refused(steery_sdk::refusal::Word::Gone, format!("{} has no sub-agent {agent} in {id}", self.harness.id(),))
+                        Error::refused(
+                            steery_sdk::refusal::Word::Gone,
+                            format!("{} has no sub-agent {agent} in {id}", self.harness.id(),),
+                        )
                     })?;
                 found.transcripts.into_iter().next().unwrap_or(lead.clone())
             }
@@ -371,12 +377,17 @@ impl Store {
     pub fn find(&self, id: &str) -> Result<PathBuf, Error> {
         let mut files = self.transcripts(id);
         match files.len() {
-            0 => Err(Error::refused(steery_sdk::refusal::Word::Gone, format!("{} has no conversation {id} here", self.harness.id()))),
+            0 => Err(Error::refused(
+                steery_sdk::refusal::Word::Gone,
+                format!("{} has no conversation {id} here", self.harness.id()),
+            )),
             1 => Ok(files.remove(0)),
-            _ => Err(steery_driver_common::outcome::unclassified(format!(
-                "more than one {} transcript has the id {id}",
-                self.harness.id()
-            ))),
+            _ => fullest(&files).cloned().ok_or_else(|| {
+                steery_driver_common::outcome::unclassified(format!(
+                    "more than one {} transcript has the id {id}",
+                    self.harness.id()
+                ))
+            }),
         }
     }
 
@@ -458,14 +469,17 @@ impl Store {
         let mut managed = Vec::new();
         if let Some(base) = &self.workspaces {
             for workspace in directories(base, &mut complete) {
-                if !workspace.file_name().is_some_and(|name| {
-                    uuid::Uuid::parse_str(&name.to_string_lossy()).is_ok()
-                }) {
+                if !workspace
+                    .file_name()
+                    .is_some_and(|name| uuid::Uuid::parse_str(&name.to_string_lossy()).is_ok())
+                {
                     continue;
                 }
                 let sessions = self.harness.default_root(&workspace).join("sessions");
                 // Never follow a link out of a workspace, including at a parent.
-                if sessions.ancestors().take_while(|dir| *dir != workspace)
+                if sessions
+                    .ancestors()
+                    .take_while(|dir| *dir != workspace)
                     .all(|dir| dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()))
                 {
                     for folder in directories(&sessions, &mut complete) {
@@ -1459,9 +1473,53 @@ fn still(stamp: Stamp) -> bool {
         .is_ok_and(|still| still >= events::SETTLE)
 }
 
+/// Of transcripts filed under one id, the one that holds every record of each other one.
+/// omp writes a whole transcript again when a file it holds open is renamed away, so the
+/// rewrite holds every record of the renamed copy and more. None when no file holds all.
+fn fullest(files: &[PathBuf]) -> Option<&PathBuf> {
+    let ids = |file: &PathBuf| -> Option<HashSet<String>> {
+        let bytes = std::fs::read(file).ok()?;
+        Some(
+            bytes
+                .split(|b| *b == b'\n')
+                .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+                .filter_map(|record| text(&record, "id").map(str::to_owned))
+                .collect(),
+        )
+    };
+    let sets: Vec<HashSet<String>> = files.iter().map(ids).collect::<Option<_>>()?;
+    let at = (0..sets.len()).find(|&i| sets.iter().all(|other| other.is_subset(&sets[i])))?;
+    Some(&files[at])
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A transcript renamed away while omp held it open, and the whole rewrite omp left at
+    /// the old path: the lookup takes the rewrite. Two files with records apart stay refused.
+    #[test]
+    fn duplicate_transcripts_resolve_to_the_rewrite_that_holds_all() {
+        let dir = std::env::temp_dir().join(format!("steery-omp-split-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, ids: &[&str]| {
+            let path = dir.join(name);
+            let lines: Vec<String> = ids
+                .iter()
+                .map(|id| format!(r#"{{"type":"message","id":"{id}"}}"#))
+                .collect();
+            std::fs::write(&path, lines.join("\n")).unwrap();
+            path
+        };
+        let renamed = write("renamed.jsonl", &["s", "a", "b"]);
+        let rewrite = write("rewrite.jsonl", &["s", "a", "b", "c"]);
+        let apart = write("apart.jsonl", &["s", "x"]);
+        let both = [renamed.clone(), rewrite.clone()];
+        assert_eq!(fullest(&both), Some(&rewrite));
+        assert_eq!(fullest(&[rewrite.clone(), renamed]), Some(&rewrite));
+        assert_eq!(fullest(&[rewrite, apart]), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     use steery_sdk::wire::harness::{Event, Voice};
 
     /// A home of one test's own, gone once the test ends.
@@ -2195,8 +2253,14 @@ pub(crate) mod tests {
             "managed",
         );
         let restart = || home.store(Harness::Omp, None).with_workspaces(&home.0);
-        assert_eq!(ids(&listed(&restart(), std::slice::from_ref(&managed))), ["managed"]);
-        assert_eq!(restart().find("managed").unwrap(), managed.canonicalize().unwrap());
+        assert_eq!(
+            ids(&listed(&restart(), std::slice::from_ref(&managed))),
+            ["managed"]
+        );
+        assert_eq!(
+            restart().find("managed").unwrap(),
+            managed.canonicalize().unwrap()
+        );
         let pi = home.store(Harness::Pi, None).with_workspaces(&home.0);
 
         settings("~/elsewhere");

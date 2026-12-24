@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 use steery_driver_common::program::helper;
-use steery_sdk::wire::harness::{Model, Models};
 use steery_sdk::Error;
+use steery_sdk::wire::harness::{Model, Models};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 use tokio::sync::watch;
 
@@ -230,7 +230,14 @@ async fn ask(harness: Harness, root: &Path) -> Result<Vec<Model>, String> {
 /// gateway's `!printenv STEERY_OMP_GATEWAY_KEY` provider lists no models until
 /// `omp models refresh --json` runs with command credentials enabled.
 async fn omp_models(binary: &Path, gateway_configured: bool) -> Result<Vec<Model>, String> {
-    let models = omp_offers(&said(binary, &["models", "--json", "--no-extensions"], LISTED_WITHIN).await?)?;
+    let models = omp_offers(
+        &said(
+            binary,
+            &["models", "--json", "--no-extensions"],
+            LISTED_WITHIN,
+        )
+        .await?,
+    )?;
     let has_gateway = models.iter().any(|offer| {
         matches!(
             offer.provider.as_deref(),
@@ -239,9 +246,13 @@ async fn omp_models(binary: &Path, gateway_configured: bool) -> Result<Vec<Model
     });
     if gateway_configured
         && !has_gateway
-        && let Ok(refreshed) = said(binary, &["models", "refresh", "--json", "--no-extensions"], LISTED_WITHIN)
-            .await
-            .and_then(|bytes| omp_offers(&bytes))
+        && let Ok(refreshed) = said(
+            binary,
+            &["models", "refresh", "--json", "--no-extensions"],
+            LISTED_WITHIN,
+        )
+        .await
+        .and_then(|bytes| omp_offers(&bytes))
         && !refreshed.is_empty()
     {
         return Ok(refreshed);
@@ -787,7 +798,14 @@ pub fn address<'a>(addresses: &'a Addresses, model: &Model) -> Option<&'a str> {
 pub fn proxies(harness: Harness, home: &Path, root: &Path) -> steery_driver_common::reach::Proxies {
     let files: Vec<BTreeMap<String, String>> = env_files(harness, home, root)
         .iter()
-        .filter_map(|file| Some(dotenvy::from_path_iter(file).ok()?.filter_map(Result::ok).collect()))
+        .filter_map(|file| {
+            Some(
+                dotenvy::from_path_iter(file)
+                    .ok()?
+                    .filter_map(Result::ok)
+                    .collect(),
+            )
+        })
         .collect();
     steery_driver_common::reach::proxies(|name| {
         std::env::var(name)
@@ -822,12 +840,12 @@ pub fn addresses(harness: Harness, root: &Path) -> Option<Addresses> {
         Harness::Omp => &["models.yml", "models.yaml", "models.json"],
         Harness::Pi => &["models.json"],
     };
-    let mut read = names.iter().filter_map(|name| {
-        match std::fs::read_to_string(root.join(name)) {
+    let mut read = names
+        .iter()
+        .filter_map(|name| match std::fs::read_to_string(root.join(name)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             text => Some((*name, text)),
-        }
-    });
+        });
     let Some((name, text)) = read.next() else {
         return Some(BTreeMap::new());
     };
@@ -837,7 +855,10 @@ pub fn addresses(harness: Harness, root: &Path) -> Option<Addresses> {
     } else {
         crate::harness::yaml(&text)?
     };
-    let Some(providers) = file.get("providers").filter(|providers| !providers.is_null()) else {
+    let Some(providers) = file
+        .get("providers")
+        .filter(|providers| !providers.is_null())
+    else {
         return Some(BTreeMap::new());
     };
     Some(
@@ -1045,7 +1066,9 @@ mod tests {
             ("vercel-ai-gateway", "claude-opus-5-5"),
             ("local", "tiny"),
         ]
-        .map(|(provider, id)| json!({"provider": provider, "selector": format!("{provider}/{id}")}));
+        .map(
+            |(provider, id)| json!({"provider": provider, "selector": format!("{provider}/{id}")}),
+        );
         let mut models = omp_offers(json!({"models": rows}).to_string().as_bytes()).unwrap();
         let roads = |models: &mut [Model]| {
             access(addresses(Harness::Omp, &root).as_ref(), models);
@@ -1157,14 +1180,20 @@ mod tests {
         std::fs::write(&log, "").unwrap();
         let models = omp_models(&script, false).await.unwrap();
         assert!(models.is_empty());
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), "models --json --no-extensions\n");
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "models --json --no-extensions\n"
+        );
 
         // Gateway already present in cached list -> skips refresh.
         std::fs::write(&cached_flag, "").unwrap();
         std::fs::write(&log, "").unwrap();
         let models = omp_models(&script, true).await.unwrap();
         assert_eq!(models.len(), 1);
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), "models --json --no-extensions\n");
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "models --json --no-extensions\n"
+        );
 
         // Refresh fails (e.g. older omp) -> falls back to initial list without error.
         std::fs::remove_file(&cached_flag).unwrap();
