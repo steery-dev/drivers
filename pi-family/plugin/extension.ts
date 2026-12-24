@@ -3980,10 +3980,11 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
         abortedForSteerAt = Date.now();
         ctx.abort();
         const abortDeadline = abortedForSteerAt + STOPPED_WITHIN_MS;
-        const stillRunning = () => turning || ctx.isIdle?.() === false;
+        // OMP passes a fresh ctx object on agent_end; track live ?? ctx and rely on
+        // here() to detect session switches instead of bailing on object identity.
+        const stillRunning = () => turning || (live ?? ctx).isIdle?.() === false;
         while (
           !ending &&
-          live === ctx &&
           here() &&
           pending.includes(one) &&
           stillRunning() &&
@@ -3991,11 +3992,12 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
         ) {
           await waitTurnChange(Math.min(25, Math.max(1, abortDeadline - Date.now())));
         }
-        if (ending || live !== ctx || !pending.includes(one)) return;
+        if (ending || !pending.includes(one)) return;
         if (!here()) {
           one.answer({ refused: "ending", error: "the session moved to another conversation" });
           return;
         }
+        if (live) ctx = live;
         running = stillRunning();
       }
       // Handed as the call begins: pi says it took them from inside the call, and a turn

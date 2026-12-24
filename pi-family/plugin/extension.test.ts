@@ -606,11 +606,12 @@ test("omp immediate steer aborts active turn before sending so tools stop instea
       ctx.abort = () => {
         abortCalls += 1;
         events.push("abort");
-        // Simulate OMP 19.8.9 killing active bash tool and emitting agent_end (~8 ms).
+        // Simulate OMP 19.8.9 killing active bash tool and emitting agent_end with a fresh ctx (~8 ms).
         queueMicrotask(() => {
           isIdleVal = true;
           hasPendingVal = false;
-          void pi.emit("agent_end", {}, ctx);
+          const refreshedCtx = { ...ctx, isIdle: () => isIdleVal, hasPendingMessages: () => hasPendingVal };
+          void pi.emit("agent_end", {}, refreshedCtx);
         });
       };
 
