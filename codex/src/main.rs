@@ -142,6 +142,9 @@ fn bundle_spec() -> Value {
         "provider_setup_url": "https://developers.openai.com/codex/cli/",
         "supports_bundle_login": true,
         "supports_refresh": true,
+        "refresh_secrets": [
+            {"path": "codex/auth.json", "json_path": "tokens.refresh_token"}
+        ],
         "description": "Isolated OpenAI Codex account overlay via CODEX_HOME.",
         "recommended_tier": "member",
         "recommended_lease_mode": "exclusive",
