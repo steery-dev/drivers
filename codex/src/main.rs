@@ -578,5 +578,11 @@ mod tests {
         for glob in ["skills/", "prompts/", "AGENTS.md", "mcp.json", ".mcp.json"] {
             assert!(excludes.contains(&glob), "missing exclude {glob}");
         }
+        assert_eq!(
+            spec["refresh_secrets"],
+            serde_json::json!([
+                {"path": "codex/auth.json", "json_path": "tokens.refresh_token"}
+            ])
+        );
     }
 }

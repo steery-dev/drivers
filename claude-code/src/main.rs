@@ -727,5 +727,12 @@ mod tests {
         ] {
             assert!(excludes.contains(&glob), "missing exclude {glob}");
         }
+        assert_eq!(
+            spec["refresh_secrets"],
+            serde_json::json!([
+                {"path": "claude/.credentials.json", "json_path": "claudeAiOauth.refreshToken"}
+            ])
+        );
+        assert_eq!(spec["gathers_sign_in"], cfg!(target_os = "macos"));
     }
 }

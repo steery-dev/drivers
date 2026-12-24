@@ -911,13 +911,16 @@ pub(crate) async fn bundle_gather() -> Result<(), String> {
         .filter(|root| in_bundle() && root.is_absolute())
         .ok_or("bundle-gather needs the CLAUDE_CONFIG_DIR of a bundle")?;
     let service = service_for(root.as_os_str());
+    // A wiped bundle has no folder, and keeps no login.
+    if !root.is_dir() {
+        return credentials::keychain_forget(&service).await;
+    }
     let Some(held) = credentials::keychain_json(&service).await? else {
         return Ok(());
     };
     let ends = |login: &Value| login["claudeAiOauth"]["expiresAt"].as_i64();
     let newer = bundle_credentials_json().is_none_or(|(_, file)| ends(&held) > ends(&file));
-    // A wiped bundle has no folder, and keeps no login.
-    if newer && root.is_dir() {
+    if newer {
         write_json_0600(&root.join(".credentials.json"), &held)
             .map_err(|err| format!("writing the gathered credentials: {err}"))?;
     }

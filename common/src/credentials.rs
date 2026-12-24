@@ -78,8 +78,11 @@ pub async fn keychain_json(service: &str) -> Result<Option<Value>, String> {
     let printed = answer.stdout.trim_ascii();
     // `security` prints a password with a byte beyond ASCII in hexadecimal.
     let unhexed = || -> Option<Vec<u8>> {
+        if !printed.len().is_multiple_of(2) {
+            return None;
+        }
         printed
-            .chunks(2)
+            .chunks_exact(2)
             .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
             .collect()
     };
@@ -92,6 +95,9 @@ pub async fn keychain_json(service: &str) -> Result<Option<Value>, String> {
 
 /// Delete the macOS keychain's generic password of `service`, where it has one.
 pub async fn keychain_forget(service: &str) -> Result<(), String> {
+    if !cfg!(target_os = "macos") {
+        return Ok(());
+    }
     let mut command = crate::program::helper(Path::new("/usr/bin/security"));
     command.args(["delete-generic-password", "-s", service]);
     let answer = crate::program::ask(command)
