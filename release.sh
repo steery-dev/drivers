@@ -25,6 +25,11 @@ for arg in "$@"; do
     *) usage ;;
   esac
 done
+# A published release carries a signature, so a publish run needs the signer before it builds.
+if [[ $publish -eq 1 ]]; then
+  [[ -f ${STEERY_RELEASE_SIGN:-} ]] || { echo "release.sh: --publish needs STEERY_RELEASE_SIGN, the path of Steery's release signer" >&2; exit 1; }
+  signer=$(cd "$(dirname "$STEERY_RELEASE_SIGN")" && pwd)/$(basename "$STEERY_RELEASE_SIGN")
+fi
 
 root=$(cd "$(dirname "$0")" && pwd)
 cd "$root"
@@ -144,8 +149,7 @@ minimum=()
 [[ $publish -eq 1 ]] || exit 0
 step=signing
 # The signature is a file beside the manifest, which the release uploads with it.
-[[ -n ${STEERY_RELEASE_SIGN:-} ]] || { echo "release.sh: set STEERY_RELEASE_SIGN to Steery's release signer" >&2; exit 1; }
-python3 "$STEERY_RELEASE_SIGN" sign-release --kind programs --channel https://github.com/steery-dev/drivers \
+python3 "$signer" sign-release --kind programs --channel https://github.com/steery-dev/drivers \
   --manifest dist/release/steery-programs.json --commit "$commit" --seq "$(git rev-list --count "$commit")"
 step="publishing on GitHub"
 # Pass --generate-notes and disable prompts so TTY runs never block waiting for title or notes input.
