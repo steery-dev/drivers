@@ -3971,6 +3971,33 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
         }
         running = false;
       }
+      // Immediate force-steer: abort any active turn or tool BEFORE calling
+      // sendUserMessage so OMP kills running commands (instead of backgrounding
+      // them on deliverAs:"steer" and waking up 30s later) and starts the steered
+      // turn immediately once idle (~8-12 ms measured on OMP 19.8.9).
+      let abortedForSteerAt: number | undefined;
+      if (running && mode === "steer" && ctx.abort && !preparation && !alone) {
+        abortedForSteerAt = Date.now();
+        ctx.abort();
+        const abortDeadline = abortedForSteerAt + STOPPED_WITHIN_MS;
+        const stillRunning = () => turning || ctx.isIdle?.() === false;
+        while (
+          !ending &&
+          live === ctx &&
+          here() &&
+          pending.includes(one) &&
+          stillRunning() &&
+          Date.now() < abortDeadline
+        ) {
+          await waitTurnChange(Math.min(25, Math.max(1, abortDeadline - Date.now())));
+        }
+        if (ending || live !== ctx || !pending.includes(one)) return;
+        if (!here()) {
+          one.answer({ refused: "ending", error: "the session moved to another conversation" });
+          return;
+        }
+        running = stillRunning();
+      }
       // Handed as the call begins: pi says it took them from inside the call, and a turn
       // they start may be under way before the call returns.
       one.handed = true;
@@ -4042,6 +4069,15 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
         }
         if (held) {
           if (!running && preparation?.opener === id) preparation.busy = true;
+          // After abort-first steer, wait briefly for message_start/took (~4 ms on OMP)
+          // so the door answers with both queued_at and taken_at in one round-trip.
+          if (abortedForSteerAt !== undefined && !running && say.taken_at === undefined && Date.now() - abortedForSteerAt < 500) {
+            tries += 1;
+            if (tries === 1) queueMicrotask(look);
+            else if (tries === 2) bgImmediate(look);
+            else bgTimeout(look, 10);
+            return;
+          }
           // Immediate force-steer: abort any active turn or tool as soon as OMP holds the
           // steer so the agent acts in milliseconds instead of waiting for tool/turn end.
           if (running && mode === "steer" && ctx.abort && !preparation) {
