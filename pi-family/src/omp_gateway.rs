@@ -221,12 +221,7 @@ fn write(path: &Path, text: &str) -> std::io::Result<()> {
 /// (`anthropic-messages`) and `openai-gateway` (`openai-responses`) so OpenAI models are
 /// never advertised under the Anthropic protocol. For Claude-only gateways, keeps
 /// `discovery: openai-models-list` on `claude-gateway`.
-fn provider(
-    url: &str,
-    header: Header,
-    claude_models: &[String],
-    openai_models: &[String],
-) -> String {
+fn provider(url: &str, header: Header, claude_models: &[String], openai_models: &[String]) -> String {
     let reference = format!("\"!printenv {KEY}\"");
     let key = match header {
         Header::Bearer => format!("  apiKey: {reference}\n"),
@@ -367,14 +362,9 @@ fn merged(text: &str, provider: Option<&str>) -> Result<Option<Merged>, String> 
         let added = [PROVIDER, OPENAI_PROVIDER]
             .into_iter()
             .filter(|name| provider.contains(&format!("{name}:")))
-            .all(|name| {
-                file.pointer(&format!("/providers/{name}/baseUrl"))
-                    .is_some()
-            });
+            .all(|name| file.pointer(&format!("/providers/{name}/baseUrl")).is_some());
         added
-            && keys(&own, "/providers")
-                .iter()
-                .all(|name| providers.contains(name))
+            && keys(&own, "/providers").iter().all(|name| providers.contains(name))
             && keys(&own, "").iter().all(|key| file.get(key).is_some())
     };
     if !after.as_ref().is_some_and(kept) {
@@ -485,10 +475,7 @@ mod tests {
         assert_eq!(merged(&alone, None).unwrap(), Some(Merged::Remove));
         assert_eq!(merged("other: 1\n", None).unwrap(), None);
         let loose = merge("8080: port\nother: 1\nother: 2\n", Header::Bearer);
-        assert!(
-            loose.contains("\nproviders:\n  claude-gateway:\n"),
-            "{loose}"
-        );
+        assert!(loose.contains("\nproviders:\n  claude-gateway:\n"), "{loose}");
     }
 
     /// A file that Steery cannot add to is refused in one line, and not changed: a provider
@@ -497,9 +484,7 @@ mod tests {
     #[test]
     fn a_file_that_cannot_take_the_block_is_refused() {
         let own = format!("providers:\n  {PROVIDER}:\n    baseUrl: http://x\n");
-        let flow = format!(
-            "providers:\n  local: {{baseUrl: http://y}}\n  \"{PROVIDER}\": {{baseUrl: http://x}}\n"
-        );
+        let flow = format!("providers:\n  local: {{baseUrl: http://y}}\n  \"{PROVIDER}\": {{baseUrl: http://x}}\n");
         for text in [
             "providers: {}\n",
             "{\"providers\": {}}",
@@ -551,12 +536,11 @@ mod tests {
     fn mixed_gateway_writes_and_removes_openai_responses_provider() {
         let claude = vec!["claude-opus-5-5".to_owned()];
         let openai = vec!["gpt-6.3-astra".to_owned(), "gpt-6.2-sol".to_owned()];
-        let Merged::Write(with) = merged(
-            "",
-            Some(&provider(URL_GIVEN, Header::Bearer, &claude, &openai)),
-        )
-        .unwrap()
-        .unwrap() else {
+        let Merged::Write(with) =
+            merged("", Some(&provider(URL_GIVEN, Header::Bearer, &claude, &openai)))
+                .unwrap()
+                .unwrap()
+        else {
             panic!("expected write");
         };
         assert!(with.contains("claude-gateway:"), "{with}");

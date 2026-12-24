@@ -108,14 +108,11 @@ pub async fn start(
             if let Some(cwd) = transcripts::head(&file).cwd
                 && !cwd.is_dir()
             {
-                return Err(Error::refused(
-                    steery_sdk::refusal::Word::NoPlace,
-                    format!(
-                        "{} is gone, and {} can resume the conversation only there",
-                        cwd.display(),
-                        harness.id()
-                    ),
-                ));
+                return Err(Error::refused(steery_sdk::refusal::Word::NoPlace, format!(
+                    "{} is gone, and {} can resume the conversation only there",
+                    cwd.display(),
+                    harness.id()
+                )));
             }
             let flag = match harness {
                 Harness::Omp => "--resume",
@@ -134,10 +131,7 @@ pub async fn start(
         }
         (Act::New, _) => None,
         (Act::Hand, _) => {
-            return Err(Error::refused(
-                steery_sdk::refusal::Word::SelectionUnsupported,
-                format!("{} does not take a handed-over conversation", harness.id()),
-            ));
+            return Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, format!("{} does not take a handed-over conversation", harness.id())));
         }
     };
     if let Some(model) = &start.model {
@@ -198,10 +192,7 @@ pub async fn start(
         )
         .map_err(|why| Error::refused(steery_sdk::refusal::Word::StartFailed, why))?
     {
-        env.insert(
-            "HOME".to_owned(),
-            projected_home.to_string_lossy().into_owned(),
-        );
+        env.insert("HOME".to_owned(), projected_home.to_string_lossy().into_owned());
     }
     let extra = match &start.bare {
         Some(bare) => bared(harness, config, &start.folder, &bare.system, bare.tools)
@@ -243,7 +234,9 @@ pub async fn start(
             "--index".to_owned(),
             to_utf8(crate::setup::launch_extension(Harness::Omp, config, true))?,
             "--fallback-mcp".to_owned(),
-            to_utf8(crate::setup::launch_extension(Harness::Omp, config, false).join(".mcp.json"))?,
+            to_utf8(
+                crate::setup::launch_extension(Harness::Omp, config, false).join(".mcp.json"),
+            )?,
         ];
         if start.act == Act::Continue
             && let Some(id) = start.external_id.as_deref()
@@ -298,11 +291,7 @@ async fn ancestor_worktree_root(home: &Path, top: &Path) -> Option<PathBuf> {
     let has_marker = canon_parent
         .ancestors()
         .take_while(|anc| *anc != canon_home.as_path())
-        .any(|anc| {
-            ANCESTOR_MARKERS
-                .iter()
-                .any(|marker| anc.join(marker).exists())
-        });
+        .any(|anc| ANCESTOR_MARKERS.iter().any(|marker| anc.join(marker).exists()));
     if !has_marker {
         return None;
     }
@@ -404,11 +393,7 @@ pub const LAUNCH_MODE: &str = "launch";
 /// project a clean `HOME` without `~/.agents` when unbundled, then `exec` `omp` in place.
 pub fn exec_omp_launch(mut args: impl Iterator<Item = String>) -> ! {
     let fail = |why: String| -> ! {
-        eprintln!(
-            "steery-refused: {}: {}",
-            refusal::START_FAILED,
-            why.replace('\n', " ")
-        );
+        eprintln!("steery-refused: {}: {}", refusal::START_FAILED, why.replace('\n', " "));
         std::process::exit(1);
     };
     let mut omp_pkg: Option<PathBuf> = None;
@@ -435,8 +420,8 @@ pub fn exec_omp_launch(mut args: impl Iterator<Item = String>) -> ! {
     let Some((binary, rest)) = command.split_first() else {
         fail("omp launch requires a command after --".into());
     };
-    let isolated_env =
-        std::env::var_os(steery_driver_common::mcp::ISOLATED_MCP_CONFIG_ENV).map(PathBuf::from);
+    let isolated_env = std::env::var_os(steery_driver_common::mcp::ISOLATED_MCP_CONFIG_ENV)
+        .map(PathBuf::from);
     if let Err(why) = prepare_omp_pkg(
         &omp_pkg,
         &index,
@@ -489,10 +474,7 @@ fn prepare_omp_pkg(
     session_id: Option<&str>,
 ) -> Result<(), String> {
     if !index.exists() {
-        return Err(format!(
-            "Steery's omp extension is missing at {}",
-            index.display()
-        ));
+        return Err(format!("Steery's omp extension is missing at {}", index.display()));
     }
     std::fs::create_dir_all(omp_pkg)
         .map_err(|e| format!("cannot create {}: {e}", omp_pkg.display()))?;
@@ -560,11 +542,8 @@ fn prepare_omp_pkg(
 /// is materialized from `STEERY_ISOLATED_MCP_CONFIG` by [`exec_omp_launch`]). Bare turns load
 /// just `<config>/extension/omp-pkg/index.ts` with no MCP.
 fn omp_flags(config: &Path, folder: &Path, bare: Option<BareTools>) -> Result<Vec<String>, String> {
-    let path = |p: PathBuf| {
-        p.into_os_string()
-            .into_string()
-            .map_err(|_| "omp needs a UTF-8 path".to_owned())
-    };
+    let path = |p: PathBuf| p.into_os_string().into_string()
+        .map_err(|_| "omp needs a UTF-8 path".to_owned());
     let index = crate::setup::launch_extension(Harness::Omp, config, true);
     if !index.exists() {
         return Err("Steery's omp extension is missing".into());
@@ -575,8 +554,7 @@ fn omp_flags(config: &Path, folder: &Path, bare: Option<BareTools>) -> Result<Ve
         folder.join("omp-pkg")
     };
     let package = if bare.is_some() { "omp-plugins, " } else { "" };
-    let settings = format!(
-        "\
+    let settings = format!("\
 disabledProviders: [native, claude, codex, gemini, opencode, github, agents, agents-md, \
 claude-md, custom-context, cursor, windsurf, cline, vscode, mcp-json, claude-plugins, \
 {package}agent-plugins, ssh-json, ssh-config, builtin-defaults]
@@ -585,31 +563,18 @@ mcp:
   enableProjectConfig: false
 autolearn:
   enabled: false
-"
-    );
+");
     let overlay = folder.join("omp.yml");
     std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
-    std::fs::write(&overlay, settings)
-        .map_err(|e| format!("cannot write {}: {e}", overlay.display()))?;
-    let mut flags = [
-        "--no-extensions",
-        "--no-rules",
-        "--no-skills",
-        "--no-context-files",
-    ]
-    .map(String::from)
-    .to_vec();
+    std::fs::write(&overlay, settings).map_err(|e| format!("cannot write {}: {e}", overlay.display()))?;
+    let mut flags = ["--no-extensions", "--no-rules", "--no-skills", "--no-context-files"]
+        .map(String::from).to_vec();
     match bare {
         Some(BareTools::Shell) => flags.push("--tools=bash".into()),
         Some(BareTools::None) => flags.push("--no-tools".into()),
         None => flags.extend(["--only-mcp=steery", "--append-system-prompt", ""].map(String::from)),
     }
-    flags.extend([
-        "--config".into(),
-        path(overlay)?,
-        "-e".into(),
-        path(extension)?,
-    ]);
+    flags.extend(["--config".into(), path(overlay)?, "-e".into(), path(extension)?]);
     Ok(flags)
 }
 
@@ -634,10 +599,7 @@ fn prepare_isolated_pi_agent_dir(root: &Path, folder: &Path) -> Result<PathBuf, 
     let real_sessions = root.join("sessions");
     if let Err(error) = std::fs::create_dir_all(&real_sessions) {
         if !root.is_dir() {
-            return Err(format!(
-                "cannot create {}: {error}",
-                real_sessions.display()
-            ));
+            return Err(format!("cannot create {}: {error}", real_sessions.display()));
         }
     }
     for name in PI_ALLOWED_AGENT_ENTRIES {
@@ -1026,10 +988,7 @@ pub fn terminal(home: &Path, store: &Store, terminal: Terminal) -> Result<Termin
     let harness = store.harness();
     let id = &terminal.external_id;
     if !plain_id(id) {
-        return Err(Error::refused(
-            steery_sdk::refusal::Word::Gone,
-            format!("{} has no conversation {id} here", harness.id()),
-        ));
+        return Err(Error::refused(steery_sdk::refusal::Word::Gone, format!("{} has no conversation {id} here", harness.id())));
     }
     store.find(id)?;
     if !terminal.cwd.is_absolute() {
@@ -1661,11 +1620,8 @@ mod tests {
         let org = home.join("frak");
         let org_repo = org.join("wallet");
         std::fs::create_dir_all(org.join(".pi/extensions")).unwrap();
-        std::fs::write(
-            org.join(".pi/extensions/librechat.ts"),
-            "export default () => {};\n",
-        )
-        .unwrap();
+        std::fs::write(org.join(".pi/extensions/librechat.ts"), "export default () => {};\n")
+            .unwrap();
         std::fs::create_dir_all(org_repo.join("sub")).unwrap();
         std::fs::write(org_repo.join("sub/f"), "f\n").unwrap();
         for args in [&["init", "-q"][..], &["add", "."], &commit] {
@@ -1759,10 +1715,7 @@ mod tests {
                 "expected {kept} symlinked into isolated pi-agent"
             );
         }
-        assert!(
-            root.join("sessions").is_dir(),
-            "real sessions dir created if missing"
-        );
+        assert!(root.join("sessions").is_dir(), "real sessions dir created if missing");
         for excluded in [
             "extensions",
             "settings.json",

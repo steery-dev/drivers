@@ -193,7 +193,11 @@ async fn omp_and_pi_list_the_servers_a_conversation_loads_and_no_secret() {
     ] {
         let v2 = Client::spawn(
             Path::new("/usr/bin/env"),
-            &["-i".into(), format!("HOME={}", home.display()), bin.into()],
+            &[
+                "-i".into(),
+                format!("HOME={}", home.display()),
+                bin.into(),
+            ],
             None,
         )
         .await

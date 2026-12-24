@@ -22,8 +22,8 @@
 use steery_driver_common::login::{self, Login, Waiting};
 use steery_driver_common::program::terminal_helper;
 use steery_driver_common::{anthropic, claude, gateway};
-use steery_sdk::Error;
 use steery_sdk::wire::harness::{Field, Give, Given, Need, NeedLink, Way};
+use steery_sdk::Error;
 
 use crate::{Harness, omp_gateway, pi_gateway};
 
@@ -372,12 +372,14 @@ impl SignIns {
     async fn start(&self, harness: Harness, provider: &Provider) -> Result<Given, Error> {
         self.0.end();
         let label = harness.label();
-        let binary = harness.binary().ok_or_else(|| {
-            Error::refused(
-                steery_sdk::refusal::Word::NoBinary,
-                format!("{label} is not installed here"),
-            )
-        })?;
+        let binary = harness
+            .binary()
+            .ok_or_else(|| {
+                Error::refused(
+                    steery_sdk::refusal::Word::NoBinary,
+                    format!("{label} is not installed here"),
+                )
+            })?;
         let mut command = terminal_helper(&binary);
         let cmd_name = match harness {
             Harness::Omp => {
@@ -618,10 +620,7 @@ mod tests {
                 };
                 assert_eq!(
                     line,
-                    format!(
-                        "{} uses your company's gateway at {address}",
-                        harness.label()
-                    )
+                    format!("{} uses your company's gateway at {address}", harness.label())
                 );
                 assert_eq!(
                     env,
