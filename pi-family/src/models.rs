@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 use steery_driver_common::program::helper;
-use steery_sdk::wire::harness::{Model, Models};
 use steery_sdk::Error;
+use steery_sdk::wire::harness::{Model, Models};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 use tokio::sync::watch;
 
@@ -89,25 +89,29 @@ impl Catalog {
         })
     }
 
-    /// Whether omp runs `model` as itself: one of its catalog's entries, which its
-    /// `--model` finds exactly. omp resolves anything else loosely and runs what it found
-    /// without a word, so a pick it does not list is never handed to it.
+    /// Resolve `model` liberally against the harness's catalog, returning the exact native
+    /// `provider/id` spelling that `--model` accepts:
+    /// 1. Exact id match (case-sensitive, then case-insensitive).
+    /// 2. Same canonical bare model across any provider prefix (e.g.
+    ///    `openai-gateway/gpt-6.3-astra` → `steery-openai/gpt-6.3-astra`).
+    /// 3. Liberal family/alias/version match (`opus` → newest `claude-opus-*`, `opus-5.6` →
+    ///    `steery-claude/claude-opus-5-6`, `astra` → newest `gpt-*-astra`) without crossing
+    ///    families or conflicting version components.
     ///
-    /// A catalog omp listed before that names `model` answers, however old: an entry goes
-    /// only when omp's configuration or sign-ins change, which the runtime watches and
-    /// answers by asking `models` again, which lists afresh here. Only a model no catalog
-    /// here names is asked about, within what a `start` may wait. A start once threw away
-    /// a catalog naming the conversation's own model the moment it was ten minutes old —
-    /// as long as the runtime keeps a list before asking again — and `omp models` then
-    /// took over 8 s on a busy Mac, so a resume and each of its Retries failed "omp did not
-    /// list its models within 8 s" (2026-10-13 and 10-14, on two members' Macs).
-    ///
-    /// The ask joins one in flight, and a start that stops waiting leaves it running: a
-    /// slow `omp models` killed with each start never finished, so no Retry could pass.
-    pub async fn lists(&self, harness: Harness, root: &Path, model: &str) -> Result<bool, String> {
-        let named = |models: &[Model]| models.iter().any(|offer| offer.model == model);
-        if self.listed().as_deref().is_some_and(named) {
-            return Ok(true);
+    /// A cached catalog that already resolves `model` answers without re-running `omp models`;
+    /// only a miss refreshes within [`A_TURN_WAITS`].
+    pub async fn resolve(
+        &self,
+        harness: Harness,
+        root: &Path,
+        model: &str,
+    ) -> Result<Option<String>, String> {
+        if let Some(found) = self
+            .listed()
+            .as_deref()
+            .and_then(|models| resolve_in_catalog(models, model))
+        {
+            return Ok(Some(found));
         }
         let asked = answer(self.asking(harness, root, false));
         let models = tokio::time::timeout(A_TURN_WAITS, asked)
@@ -119,7 +123,13 @@ impl Catalog {
                     A_TURN_WAITS.as_secs()
                 )
             })??;
-        Ok(named(&models))
+        Ok(resolve_in_catalog(&models, model))
+    }
+
+    /// Whether the harness lists a model matching `model` here ([`Self::resolve`]).
+    #[allow(dead_code)]
+    pub async fn lists(&self, harness: Harness, root: &Path, model: &str) -> Result<bool, String> {
+        Ok(self.resolve(harness, root, model).await?.is_some())
     }
 
     /// Whether the harness lists no model here, which is how it says no model provider is
@@ -230,7 +240,14 @@ async fn ask(harness: Harness, root: &Path) -> Result<Vec<Model>, String> {
 /// gateway's `!printenv STEERY_OMP_GATEWAY_KEY` provider lists no models until
 /// `omp models refresh --json` runs with command credentials enabled.
 async fn omp_models(binary: &Path, gateway_configured: bool) -> Result<Vec<Model>, String> {
-    let models = omp_offers(&said(binary, &["models", "--json", "--no-extensions"], LISTED_WITHIN).await?)?;
+    let models = omp_offers(
+        &said(
+            binary,
+            &["models", "--json", "--no-extensions"],
+            LISTED_WITHIN,
+        )
+        .await?,
+    )?;
     let has_gateway = models.iter().any(|offer| {
         matches!(
             offer.provider.as_deref(),
@@ -239,9 +256,13 @@ async fn omp_models(binary: &Path, gateway_configured: bool) -> Result<Vec<Model
     });
     if gateway_configured
         && !has_gateway
-        && let Ok(refreshed) = said(binary, &["models", "refresh", "--json", "--no-extensions"], LISTED_WITHIN)
-            .await
-            .and_then(|bytes| omp_offers(&bytes))
+        && let Ok(refreshed) = said(
+            binary,
+            &["models", "refresh", "--json", "--no-extensions"],
+            LISTED_WITHIN,
+        )
+        .await
+        .and_then(|bytes| omp_offers(&bytes))
         && !refreshed.is_empty()
     {
         return Ok(refreshed);
@@ -787,7 +808,14 @@ pub fn address<'a>(addresses: &'a Addresses, model: &Model) -> Option<&'a str> {
 pub fn proxies(harness: Harness, home: &Path, root: &Path) -> steery_driver_common::reach::Proxies {
     let files: Vec<BTreeMap<String, String>> = env_files(harness, home, root)
         .iter()
-        .filter_map(|file| Some(dotenvy::from_path_iter(file).ok()?.filter_map(Result::ok).collect()))
+        .filter_map(|file| {
+            Some(
+                dotenvy::from_path_iter(file)
+                    .ok()?
+                    .filter_map(Result::ok)
+                    .collect(),
+            )
+        })
         .collect();
     steery_driver_common::reach::proxies(|name| {
         std::env::var(name)
@@ -822,12 +850,12 @@ pub fn addresses(harness: Harness, root: &Path) -> Option<Addresses> {
         Harness::Omp => &["models.yml", "models.yaml", "models.json"],
         Harness::Pi => &["models.json"],
     };
-    let mut read = names.iter().filter_map(|name| {
-        match std::fs::read_to_string(root.join(name)) {
+    let mut read = names
+        .iter()
+        .filter_map(|name| match std::fs::read_to_string(root.join(name)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             text => Some((*name, text)),
-        }
-    });
+        });
     let Some((name, text)) = read.next() else {
         return Some(BTreeMap::new());
     };
@@ -837,7 +865,10 @@ pub fn addresses(harness: Harness, root: &Path) -> Option<Addresses> {
     } else {
         crate::harness::yaml(&text)?
     };
-    let Some(providers) = file.get("providers").filter(|providers| !providers.is_null()) else {
+    let Some(providers) = file
+        .get("providers")
+        .filter(|providers| !providers.is_null())
+    else {
         return Some(BTreeMap::new());
     };
     Some(
@@ -850,6 +881,506 @@ pub fn addresses(harness: Harness, root: &Path) -> Option<Addresses> {
             })
             .collect(),
     )
+}
+
+/// Split a `provider/bare` model spelling at the last `/`.
+fn split_provider_bare(model: &str) -> (Option<&str>, &str) {
+    let trimmed = model.trim();
+    match trimmed.rsplit_once('/') {
+        Some((provider, bare)) if !provider.is_empty() && !bare.is_empty() => {
+            (Some(provider), bare)
+        }
+        _ => (None, trimmed),
+    }
+}
+
+/// Remove bracketed context tags (`[1m]`, `(200k)`) from a bare model spelling.
+fn strip_context_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut square = 0usize;
+    let mut round = 0usize;
+    for ch in text.chars() {
+        match ch {
+            '[' => square += 1,
+            ']' if square > 0 => square -= 1,
+            '(' => round += 1,
+            ')' if round > 0 => round -= 1,
+            _ if square == 0 && round == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn is_thinking_word(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "off" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "thinking"
+    )
+}
+
+/// Strip trailing thinking-level suffixes (`-high`, `:xhigh`, `-thinking`) from a bare spelling.
+fn strip_thinking_suffix(bare: &str) -> &str {
+    let mut trimmed = bare.trim();
+    loop {
+        let Some((base, suffix)) = trimmed.rsplit_once(['-', ':']) else {
+            break;
+        };
+        if base.is_empty() || !is_thinking_word(suffix) {
+            break;
+        }
+        trimmed = base;
+    }
+    trimmed
+}
+
+fn normalized_tokens(spelled: &str) -> Vec<String> {
+    strip_context_tags(strip_thinking_suffix(split_provider_bare(spelled).1))
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_ascii_lowercase())
+        .collect()
+}
+
+fn split_date_stamp(tokens: &[String]) -> (&[String], Option<String>) {
+    if let Some(last) = tokens.last()
+        && tokens.len() > 1
+        && last.len() == 8
+        && last.starts_with("20")
+        && last.bytes().all(|b| b.is_ascii_digit())
+    {
+        return (&tokens[..tokens.len() - 1], Some(last.clone()));
+    }
+    if tokens.len() >= 4 {
+        let tail = &tokens[tokens.len() - 3..];
+        let ok_y = tail[0].len() == 4
+            && tail[0].starts_with("20")
+            && tail[0].bytes().all(|b| b.is_ascii_digit());
+        let ok_m = tail[1].len() == 2 && tail[1].parse::<u8>().is_ok_and(|m| (1..=12).contains(&m));
+        let ok_d = tail[2].len() == 2 && tail[2].parse::<u8>().is_ok_and(|d| (1..=31).contains(&d));
+        if ok_y && ok_m && ok_d {
+            return (
+                &tokens[..tokens.len() - 3],
+                Some(format!("{}{}{}", tail[0], tail[1], tail[2])),
+            );
+        }
+    }
+    (tokens, None)
+}
+
+fn core_and_versions(spelled: &str) -> (Vec<String>, Vec<u64>) {
+    let tokens = normalized_tokens(spelled);
+    let (base, _) = split_date_stamp(&tokens);
+    let mut core = Vec::new();
+    let mut versions = Vec::new();
+    for token in base {
+        if token.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(n) = token.parse::<u64>() {
+                versions.push(n);
+            }
+        } else if !is_thinking_word(token) {
+            core.push(token.clone());
+        }
+    }
+    (core, versions)
+}
+
+fn same_canonical_bare(a: &str, b: &str) -> bool {
+    let ba = strip_thinking_suffix(split_provider_bare(a).1);
+    let bb = strip_thinking_suffix(split_provider_bare(b).1);
+    if ba.eq_ignore_ascii_case(bb) {
+        return true;
+    }
+    let ta = normalized_tokens(a);
+    let tb = normalized_tokens(b);
+    if ta.is_empty() || tb.is_empty() {
+        return false;
+    }
+    if ta == tb {
+        return true;
+    }
+    let (base_a, date_a) = split_date_stamp(&ta);
+    let (base_b, date_b) = split_date_stamp(&tb);
+    base_a == base_b && (date_a.is_none() || date_b.is_none())
+}
+
+fn same_model_liberal(a: &str, b: &str) -> bool {
+    if same_canonical_bare(a, b) {
+        return true;
+    }
+    let (core_a, ver_a) = core_and_versions(a);
+    let (core_b, ver_b) = core_and_versions(b);
+    if core_a.is_empty() || core_b.is_empty() {
+        return false;
+    }
+    let subset = |small: &[String], large: &[String]| {
+        !small.is_empty() && small.iter().all(|w| large.iter().any(|l| l == w))
+    };
+    let compatible = ver_a.iter().zip(ver_b.iter()).all(|(x, y)| x == y);
+    (subset(&core_a, &core_b) || subset(&core_b, &core_a)) && compatible
+}
+
+/// Resolve `wanted` liberally against `models`, returning the native `provider/id` entry.
+pub fn resolve_in_catalog(models: &[Model], wanted: &str) -> Option<String> {
+    let wanted = wanted.trim();
+    if wanted.is_empty() {
+        return None;
+    }
+    let (want_provider, _) = split_provider_bare(wanted);
+    models
+        .iter()
+        .enumerate()
+        .filter_map(|(at, offer)| {
+            let tier: u8 = if offer.model == wanted {
+                0
+            } else if offer.model.eq_ignore_ascii_case(wanted) {
+                1
+            } else if same_canonical_bare(wanted, &offer.model) {
+                let (offer_provider, _) = split_provider_bare(&offer.model);
+                if want_provider
+                    .zip(offer_provider)
+                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                {
+                    2
+                } else {
+                    3
+                }
+            } else if same_model_liberal(wanted, &offer.model)
+                || offer
+                    .label
+                    .as_deref()
+                    .is_some_and(|label| same_model_liberal(wanted, label))
+            {
+                4
+            } else {
+                return None;
+            };
+            let (_, ver) = core_and_versions(&offer.model);
+            Some(((tier, std::cmp::Reverse(ver), at), offer.model.clone()))
+        })
+        .min_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, model)| model)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FamilyHint {
+    Claude,
+    OpenAi,
+    Gemini,
+    Other,
+}
+
+fn family_hint(spelled: &str) -> FamilyHint {
+    let (core, _) = core_and_versions(spelled);
+    if core
+        .iter()
+        .any(|w| matches!(w.as_str(), "claude" | "opus" | "sonnet" | "haiku" | "fable"))
+    {
+        FamilyHint::Claude
+    } else if core.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "gpt" | "astra" | "sol" | "luna" | "terra" | "codex" | "o1" | "o3" | "o4"
+        )
+    }) {
+        FamilyHint::OpenAi
+    } else if core.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "gemini" | "neon" | "carbon" | "helium" | "hydrogen"
+        )
+    }) {
+        FamilyHint::Gemini
+    } else {
+        FamilyHint::Other
+    }
+}
+
+fn provider_compat_score(
+    name: &str,
+    provider: &Value,
+    req_provider: Option<&str>,
+    hint: FamilyHint,
+) -> Option<u8> {
+    let name_l = name.to_ascii_lowercase();
+    let api_l = provider
+        .get("api")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let base_l = provider
+        .get("baseUrl")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let models = provider
+        .get("models")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let has_family_model = |target: FamilyHint| {
+        models.iter().any(|m| {
+            m.get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| family_hint(id) == target)
+        })
+    };
+    let is_exact_provider = req_provider.is_some_and(|p| p.eq_ignore_ascii_case(name));
+    let is_proxy = base_l.contains("proxy.steery.dev")
+        || name_l.contains("steery")
+        || name_l.contains("gateway")
+        || name_l.contains("proxy");
+    match hint {
+        FamilyHint::Claude => {
+            let compatible = api_l.contains("anthropic")
+                || name_l.contains("claude")
+                || name_l.contains("anthropic")
+                || has_family_model(FamilyHint::Claude);
+            if !compatible {
+                return None;
+            }
+            Some(if is_exact_provider {
+                0
+            } else if name_l.contains("claude") || api_l.contains("anthropic") {
+                if is_proxy { 1 } else { 2 }
+            } else {
+                3
+            })
+        }
+        FamilyHint::OpenAi => {
+            let compatible = api_l.contains("openai")
+                || name_l.contains("openai")
+                || name_l.contains("codex")
+                || has_family_model(FamilyHint::OpenAi);
+            if !compatible {
+                return None;
+            }
+            Some(if is_exact_provider {
+                0
+            } else if name_l.contains("openai") || api_l.contains("openai") {
+                if is_proxy { 1 } else { 2 }
+            } else {
+                3
+            })
+        }
+        FamilyHint::Gemini => {
+            let compatible = api_l.contains("google")
+                || api_l.contains("gemini")
+                || name_l.contains("google")
+                || name_l.contains("gemini")
+                || has_family_model(FamilyHint::Gemini);
+            if !compatible {
+                return None;
+            }
+            Some(if is_exact_provider { 0 } else { 1 })
+        }
+        FamilyHint::Other => {
+            if is_exact_provider {
+                Some(0)
+            } else if is_proxy && !models.is_empty() {
+                Some(2)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Synthesize a per-turn isolated `PI_CODING_AGENT_DIR` (`<folder>/omp-agent`) when `omp` does
+/// not yet configure `requested` in `root/models.yml`, adding the model under the best compatible
+/// provider in the isolated copy without ever touching the user's own `~/.omp/agent/` config.
+pub fn synthesize_isolated_omp_model(
+    root: &Path,
+    folder: &Path,
+    requested: &str,
+) -> Result<Option<(PathBuf, String)>, String> {
+    let requested = requested.trim();
+    if requested.is_empty() {
+        return Ok(None);
+    }
+    let (req_provider, raw_bare) = split_provider_bare(requested);
+    let bare = strip_thinking_suffix(raw_bare).trim();
+    if bare.is_empty() {
+        return Ok(None);
+    }
+    let names: &[&str] = &["models.yml", "models.yaml", "models.json"];
+    let Some((models_file_name, raw_text)) = names.iter().find_map(|name| {
+        std::fs::read_to_string(root.join(name))
+            .ok()
+            .map(|text| (*name, text))
+    }) else {
+        return Ok(None);
+    };
+    let mut parsed: Value = if models_file_name.ends_with(".json") {
+        let Ok(v) = serde_json::from_str(&raw_text) else {
+            return Ok(None);
+        };
+        v
+    } else {
+        let Some(v) = crate::harness::yaml(&raw_text) else {
+            return Ok(None);
+        };
+        v
+    };
+    let Some(providers) = parsed.get_mut("providers").and_then(Value::as_object_mut) else {
+        return Ok(None);
+    };
+    let hint = family_hint(bare);
+    let Some(chosen_provider) = providers
+        .iter()
+        .filter_map(|(name, cfg)| {
+            provider_compat_score(name, cfg, req_provider, hint).map(|score| (score, name.clone()))
+        })
+        .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+        .map(|(_, name)| name)
+    else {
+        return Ok(None);
+    };
+    let Some(provider_obj) = providers
+        .get_mut(&chosen_provider)
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(None);
+    };
+    let existing_models = provider_obj
+        .get("models")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let already_present = existing_models.iter().any(|entry| {
+        entry
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| same_canonical_bare(id, bare))
+    });
+    if !already_present {
+        // Clone capabilities (thinking, promptCache, compat, cost, contextWindow, maxTokens)
+        // from the newest sibling model in the same family under this provider when available.
+        let template = existing_models
+            .iter()
+            .filter(|m| {
+                m.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| family_hint(id) == hint)
+            })
+            .max_by_key(|m| {
+                m.get("id")
+                    .and_then(Value::as_str)
+                    .map(|id| core_and_versions(id).1)
+                    .unwrap_or_default()
+            })
+            .or_else(|| existing_models.first());
+        let mut entry = match template.and_then(Value::as_object) {
+            Some(obj) => obj.clone(),
+            None => {
+                let mut map = serde_json::Map::new();
+                map.insert("reasoning".into(), Value::Bool(true));
+                map.insert("input".into(), serde_json::json!(["text", "image"]));
+                map.insert("contextWindow".into(), serde_json::json!(1_000_000));
+                map.insert("maxTokens".into(), serde_json::json!(128_000));
+                map
+            }
+        };
+        entry.insert("id".into(), Value::String(bare.to_owned()));
+        entry.insert("name".into(), Value::String(bare.to_owned()));
+        let mut next_models = existing_models;
+        next_models.push(Value::Object(entry));
+        provider_obj.insert("models".into(), Value::Array(next_models));
+    }
+    let agent_dir = folder.join("omp-agent");
+    if agent_dir.exists() {
+        std::fs::remove_dir_all(&agent_dir)
+            .map_err(|e| format!("cannot reset {}: {e}", agent_dir.display()))?;
+    }
+    std::fs::create_dir_all(&agent_dir)
+        .map_err(|e| format!("cannot create {}: {e}", agent_dir.display()))?;
+    let real_sessions = root.join("sessions");
+    if !real_sessions.exists() && root.is_dir() {
+        let _ = std::fs::create_dir_all(&real_sessions);
+    }
+    let synthesized_id = format!("{chosen_provider}/{bare}");
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if matches!(
+                name_str,
+                "models.yml" | "models.yaml" | "models.json" | "config.yml" | "config.yaml"
+            ) {
+                continue;
+            }
+            steery_driver_common::isolation::symlink_replace(
+                &entry.path(),
+                &agent_dir.join(name_str),
+            )?;
+        }
+    }
+    let serialized_models = if models_file_name.ends_with(".json") {
+        serde_json::to_string_pretty(&parsed)
+            .map_err(|e| format!("cannot serialize isolated models.json: {e}"))?
+    } else {
+        serde_yaml_ng::to_string(&parsed)
+            .map_err(|e| format!("cannot serialize isolated models.yml: {e}"))?
+    };
+    write_private_file(
+        &agent_dir.join(models_file_name),
+        serialized_models.as_bytes(),
+    )?;
+
+    // Mirror config.yml/config.yaml: if `enabledModels` is non-empty, ensure the synthesized
+    // model is enabled inside the isolated copy without touching the user's real config.yml.
+    if let Some((cfg_name, cfg_path)) = ["config.yml", "config.yaml"]
+        .iter()
+        .map(|name| (*name, root.join(name)))
+        .find(|(_, path)| path.symlink_metadata().is_ok())
+    {
+        let mut wrote_custom_cfg = false;
+        if let Ok(cfg_text) = std::fs::read_to_string(&cfg_path)
+            && let Some(mut cfg_val) = crate::harness::yaml(&cfg_text)
+            && let Some(enabled) = cfg_val
+                .get_mut("enabledModels")
+                .and_then(Value::as_array_mut)
+            && !enabled.is_empty()
+        {
+            if !enabled
+                .iter()
+                .any(|v| v.as_str().is_some_and(|s| s == synthesized_id))
+            {
+                enabled.push(Value::String(synthesized_id.clone()));
+            }
+            if let Ok(serialized_cfg) = serde_yaml_ng::to_string(&cfg_val) {
+                write_private_file(&agent_dir.join(cfg_name), serialized_cfg.as_bytes())?;
+                wrote_custom_cfg = true;
+            }
+        }
+        if !wrote_custom_cfg {
+            steery_driver_common::isolation::symlink_replace(&cfg_path, &agent_dir.join(cfg_name))?;
+        }
+    }
+    Ok(Some((agent_dir, synthesized_id)))
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        file.write_all(bytes)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    }
 }
 
 /// The files whose change changes what the harness lists. omp: its configuration and
@@ -1045,7 +1576,9 @@ mod tests {
             ("vercel-ai-gateway", "claude-opus-5-5"),
             ("local", "tiny"),
         ]
-        .map(|(provider, id)| json!({"provider": provider, "selector": format!("{provider}/{id}")}));
+        .map(
+            |(provider, id)| json!({"provider": provider, "selector": format!("{provider}/{id}")}),
+        );
         let mut models = omp_offers(json!({"models": rows}).to_string().as_bytes()).unwrap();
         let roads = |models: &mut [Model]| {
             access(addresses(Harness::Omp, &root).as_ref(), models);
@@ -1157,14 +1690,20 @@ mod tests {
         std::fs::write(&log, "").unwrap();
         let models = omp_models(&script, false).await.unwrap();
         assert!(models.is_empty());
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), "models --json --no-extensions\n");
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "models --json --no-extensions\n"
+        );
 
         // Gateway already present in cached list -> skips refresh.
         std::fs::write(&cached_flag, "").unwrap();
         std::fs::write(&log, "").unwrap();
         let models = omp_models(&script, true).await.unwrap();
         assert_eq!(models.len(), 1);
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), "models --json --no-extensions\n");
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "models --json --no-extensions\n"
+        );
 
         // Refresh fails (e.g. older omp) -> falls back to initial list without error.
         std::fs::remove_file(&cached_flag).unwrap();
@@ -1173,5 +1712,136 @@ mod tests {
         assert!(models.is_empty());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn resolves_models_liberally_across_providers_and_aliases() {
+        let model = |id: &str, label: Option<&str>| Model {
+            model: id.to_owned(),
+            label: label.map(str::to_owned),
+            provider: id.split_once('/').map(|(p, _)| p.to_owned()),
+            runs: Vec::new(),
+            thinking: Vec::new(),
+            cost: None,
+            access: None,
+        };
+        let catalog = vec![
+            model("steery-claude/claude-opus-5-5", Some("Claude Opus 5.5")),
+            model("steery-claude/claude-opus-5-6", Some("Claude Opus 5.6")),
+            model("steery-claude/claude-sonnet-5-6", Some("Claude Sonnet 5.6")),
+            model("steery-openai/gpt-6.3-astra", Some("GPT-6.3 Astra")),
+        ];
+        // Cross-provider prefix mismatch resolves cleanly to the active provider's native id.
+        assert_eq!(
+            resolve_in_catalog(&catalog, "openai-gateway/gpt-6.3-astra").as_deref(),
+            Some("steery-openai/gpt-6.3-astra")
+        );
+        assert_eq!(
+            resolve_in_catalog(&catalog, "claude-gateway/claude-opus-5-6").as_deref(),
+            Some("steery-claude/claude-opus-5-6")
+        );
+        // Bare / dot-separated / alias spellings resolve liberally, preferring newest version.
+        assert_eq!(
+            resolve_in_catalog(&catalog, "opus").as_deref(),
+            Some("steery-claude/claude-opus-5-6")
+        );
+        assert_eq!(
+            resolve_in_catalog(&catalog, "opus-5.6").as_deref(),
+            Some("steery-claude/claude-opus-5-6")
+        );
+        assert_eq!(
+            resolve_in_catalog(&catalog, "astra").as_deref(),
+            Some("steery-openai/gpt-6.3-astra")
+        );
+        assert_eq!(
+            resolve_in_catalog(&catalog, "sonnet").as_deref(),
+            Some("steery-claude/claude-sonnet-5-6")
+        );
+        // Never crosses families or conflicting explicit versions.
+        assert_eq!(resolve_in_catalog(&catalog, "claude-opus-4-1"), None);
+        assert_eq!(resolve_in_catalog(&catalog, "claude-opus-5-7"), None);
+        assert_eq!(resolve_in_catalog(&catalog, "gemini-4-neon"), None);
+    }
+
+    #[test]
+    fn synthesizes_missing_omp_model_in_isolated_dir_without_touching_user_config() {
+        let base = std::env::temp_dir().join(format!("omp-synth-test-{}", std::process::id(),));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("user-omp");
+        let turn_dir = base.join("turn");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&turn_dir).unwrap();
+        let original_models = "\
+providers:
+  steery-claude:
+    baseUrl: https://proxy.steery.dev/v1
+    api: anthropic-messages
+    apiKey: test-key
+    models:
+      - id: claude-opus-5-5
+        name: Claude Opus 5.5
+        reasoning: true
+        contextWindow: 1000000
+        maxTokens: 128000
+  steery-openai:
+    baseUrl: https://proxy.steery.dev/v1
+    api: openai-responses
+    apiKey: test-key
+    models:
+      - id: gpt-6-luna
+        name: GPT-6 Luna
+        reasoning: true
+        contextWindow: 400000
+        maxTokens: 128000
+";
+        let original_config = "\
+enabledModels:
+  - steery-claude/claude-opus-5-5
+  - steery-openai/gpt-6-luna
+";
+        std::fs::write(root.join("models.yml"), original_models).unwrap();
+        std::fs::write(root.join("config.yml"), original_config).unwrap();
+
+        let (agent_dir, synthesized) =
+            synthesize_isolated_omp_model(&root, &turn_dir, "openai-gateway/gpt-6.3-astra")
+                .unwrap()
+                .expect("should synthesize gpt-6.3-astra under steery-openai");
+        assert_eq!(synthesized, "steery-openai/gpt-6.3-astra");
+        assert!(agent_dir.starts_with(&turn_dir));
+
+        // User's original config files remain 100% untouched.
+        assert_eq!(
+            std::fs::read_to_string(root.join("models.yml")).unwrap(),
+            original_models
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("config.yml")).unwrap(),
+            original_config
+        );
+
+        // Isolated config contains the synthesized model inheriting sibling capabilities.
+        let iso_models = std::fs::read_to_string(agent_dir.join("models.yml")).unwrap();
+        assert!(iso_models.contains("gpt-6.3-astra"));
+        assert!(iso_models.contains("400000"));
+        let iso_config = std::fs::read_to_string(agent_dir.join("config.yml")).unwrap();
+        assert!(iso_config.contains("steery-openai/gpt-6.3-astra"));
+
+        // Also works for a newer Claude model on steery-claude.
+        let (_, synthesized_claude) =
+            synthesize_isolated_omp_model(&root, &turn_dir, "claude-opus-5-6")
+                .unwrap()
+                .expect("should synthesize claude-opus-5-6 under steery-claude");
+        assert_eq!(synthesized_claude, "steery-claude/claude-opus-5-6");
+        let iso_models = std::fs::read_to_string(agent_dir.join("models.yml")).unwrap();
+        assert!(iso_models.contains("claude-opus-5-6"));
+        assert!(iso_models.contains("1000000"));
+
+        // Incompatible family with no compatible provider returns None cleanly.
+        assert_eq!(
+            synthesize_isolated_omp_model(&root, &turn_dir, "gemini-4-neon").unwrap(),
+            None
+        );
+
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }
