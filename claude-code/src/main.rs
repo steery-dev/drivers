@@ -542,9 +542,12 @@ fn info(protocol: u32) -> wire::HarnessInfo {
             // 2.1.316, 2026-10-31: forked beside a live background session, it answered with
             // the whole history in hand).
             forks_beside: true,
+            // Resuming inside Steery's isolated `CLAUDE_CONFIG_DIR` reverts effort to
+            // `medium` (and can drift `--model`) when flags are omitted, so the runtime must
+            // re-assert both on every continue.
             keeps: wire::Keeps {
-                model: true,
-                thinking: true,
+                model: false,
+                thinking: false,
             },
             door: Some(harness::LiveDoor::Keeps),
             checks_idle: false,
@@ -709,5 +712,12 @@ mod tests {
         ] {
             assert!(excludes.contains(&glob), "missing exclude {glob}");
         }
+    }
+
+    #[test]
+    fn info_requires_runtime_to_reassert_model_and_thinking_on_continue() {
+        let info = super::info(*steery_sdk::PROTOCOLS.last().unwrap());
+        assert!(!info.facts.keeps.model);
+        assert!(!info.facts.keeps.thinking);
     }
 }

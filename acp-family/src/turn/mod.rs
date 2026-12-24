@@ -682,12 +682,36 @@ async fn open(
             let set = acp.call(method, params).await?;
             if let Some(options) = set.get("configOptions") {
                 opened["configOptions"] = options.clone();
+                verify_set_option(label, option, value, &opened)?;
             } else if option == "model" && opened.pointer("/models/currentModelId").is_some() {
                 opened["models"]["currentModelId"] = json!(value);
             }
         }
     }
     Ok((session, opened, lock))
+}
+
+/// Refuse when ACP's `session/set_config_option` returns `configOptions` whose active value
+/// silently ignored or clamped the requested model or thinking level.
+pub(super) fn verify_set_option(
+    label: &str,
+    option: &str,
+    expected: &str,
+    opened: &Value,
+) -> Result<(), String> {
+    if let Some(actual) = current_option(opened, option)
+        && actual != expected
+    {
+        let word = if option == "model" {
+            refusal::MODEL_MISSING
+        } else {
+            refusal::SELECTION_UNSUPPORTED
+        };
+        return Err(format!(
+            "{word}: {label} kept {option} at {actual} instead of {expected}"
+        ));
+    }
+    Ok(())
 }
 
 /// Whether an ACP session open response exposes session metadata (`configOptions` or `models`)
@@ -1951,5 +1975,31 @@ mod tests {
         assert_eq!(session, "ses-fallback");
         acp.close().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_set_option_refuses_silent_thinking_or_model_downgrade() {
+        let clamped = json!({
+            "configOptions": [
+                {"id": "model", "currentValue": "gemini-4-neon"},
+                {"id": "thought_level", "currentValue": "low"}
+            ]
+        });
+        assert!(verify_set_option("Antigravity", "model", "gemini-4-neon", &clamped).is_ok());
+        let err = verify_set_option("Antigravity", "thought_level", "xhigh", &clamped)
+            .expect_err("silent clamp to low must refuse");
+        assert!(err.starts_with(&format!("{}: ", refusal::SELECTION_UNSUPPORTED)));
+
+        let wrong_model = json!({
+            "configOptions": [{"id": "model", "currentValue": "gemini-4-carbon"}]
+        });
+        let err = verify_set_option("Antigravity", "model", "gemini-4-neon", &wrong_model)
+            .expect_err("silent model fallback must refuse");
+        assert!(err.starts_with(&format!("{}: ", refusal::MODEL_MISSING)));
+
+        let fixed_effort = json!({
+            "configOptions": [{"id": "model", "currentValue": "gemini-pro-orchestrator-neon"}]
+        });
+        assert!(verify_set_option("Antigravity", "thought_level", "xhigh", &fixed_effort).is_ok());
     }
 }

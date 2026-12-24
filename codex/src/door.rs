@@ -857,7 +857,8 @@ pub async fn keep(asked: Asked) -> Result<(), String> {
         bare,
         extra_config,
     )?;
-    let thread = asked.open_thread(&mut server, method, params).await?;
+    let (thread, opened_model, opened_effort) =
+        asked.open_thread_state(&mut server, method, params).await?;
     let began = now_ms();
     let (out, outgoing) = mpsc::unbounded_channel();
     let (state, watched) = watch::channel(LiveState::default());
@@ -865,8 +866,8 @@ pub async fn keep(asked: Asked) -> Result<(), String> {
     let live_welcomed = Arc::new(AtomicBool::new(false));
     let mut copy = Copy::new(
         thread.clone(),
-        asked.model,
-        asked.thinking,
+        asked.model.or(opened_model),
+        asked.thinking.or(opened_effort),
         began,
         Arc::clone(&live_welcomed),
         out,
