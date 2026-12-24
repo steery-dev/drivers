@@ -2213,7 +2213,8 @@ pub(crate) mod tests {
     /// folder: pi's `sessionDir` (`~` its person's home), `PI_CODING_AGENT_SESSION_DIR`, and
     /// the folder of a transcript a moment named, remembered from then on. A chosen folder
     /// that is one of the agent folder's own is walked once; two transcripts for one id
-    /// are neither read, and the listing says it is not complete.
+    /// are neither listed, and the listing says it is not complete. The lookup takes one that
+    /// holds every record of the other, and refuses two that each hold records of their own.
     #[test]
     fn conversations_are_found_wherever_the_harness_was_told_to_keep_them() {
         let home = Home::new("chosen");
@@ -2265,9 +2266,20 @@ pub(crate) mod tests {
         assert_eq!(ids(&once), ["p1"]);
         assert!(once.complete);
 
-        transcript(".pi/agent/sessions/--tmp-pi-again--", "p1");
+        let again = transcript(".pi/agent/sessions/--tmp-pi-again--", "p1");
         let twice = listed(&pi, &[]);
         assert!(ids(&twice).is_empty() && !twice.complete);
+        let add = |file: &Path, id: &str| {
+            let mut held = std::fs::read_to_string(file).unwrap();
+            held.push_str(&format!("\n{{\"type\":\"message\",\"id\":\"{id}\"}}\n"));
+            std::fs::write(file, held).unwrap();
+        };
+        add(&again, "b");
+        assert_eq!(
+            pi.find("p1").unwrap().canonicalize().unwrap(),
+            again.canonicalize().unwrap()
+        );
+        add(&own, "c");
         assert!(pi.find("p1").is_err());
 
         let omp = home.store(Harness::Omp, Some(home.0.join("by-environment")));
