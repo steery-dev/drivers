@@ -575,18 +575,29 @@ test("pi Steery-started RPC relays ctx.ui dialogs over the door with cancel, rec
   });
 });
 
-test("omp immediate steer aborts active turn and returns taken_at while queue does not abort", async () => {
+test("omp immediate steer aborts active turn before sending so tools stop instead of backgrounding, while queue does not abort", async () => {
   await withFakeWebSocket(async () => {
     const { mod, cleanup } = await loadExtension("omp");
     try {
+      const events: string[] = [];
       const sentCalls: Array<{ content: unknown; options?: { deliverAs: string } }> = [];
       let abortCalls = 0;
       let isIdleVal = false;
       let hasPendingVal = false;
       const pi = makeApi();
       pi.sendUserMessage = (content, options) => {
+        events.push(`send:${options?.deliverAs ?? "direct"}`);
         sentCalls.push({ content, options });
-        hasPendingVal = true;
+        if (options?.deliverAs) {
+          hasPendingVal = true;
+        } else {
+          // Direct send after abort starts the steered turn immediately.
+          isIdleVal = false;
+          queueMicrotask(() => {
+            void pi.emit("agent_start", {}, ctx);
+            void pi.emit("message_start", { message: { role: "user", content: "pivot now" } }, ctx);
+          });
+        }
       };
       const ctx = makeCtx("omp-fast-steer", { idle: false, pending: false });
       ctx.mode = "rpc";
@@ -594,10 +605,12 @@ test("omp immediate steer aborts active turn and returns taken_at while queue do
       ctx.hasPendingMessages = () => hasPendingVal;
       ctx.abort = () => {
         abortCalls += 1;
-        // Simulate OMP aborting active tool/turn and immediately taking the steered message.
+        events.push("abort");
+        // Simulate OMP 19.8.9 killing active bash tool and emitting agent_end (~8 ms).
         queueMicrotask(() => {
+          isIdleVal = true;
           hasPendingVal = false;
-          void pi.emit("message_start", { message: { role: "user", content: "pivot now" } }, ctx);
+          void pi.emit("agent_end", {}, ctx);
         });
       };
 
@@ -617,17 +630,19 @@ test("omp immediate steer aborts active turn and returns taken_at while queue do
       assert.equal((qAnswer.ok as Record<string, unknown>).taken_at, undefined);
       assert.equal(abortCalls, 0);
 
-      // 2. Steer mode while busy MUST immediately call ctx.abort() and answer with taken_at.
+      // 2. Steer mode while busy MUST abort FIRST, wait for idle, then send directly.
+      events.length = 0;
       hasPendingVal = false;
       const t0 = Date.now();
       ws.receive({ t: "ask", id: "s-1", op: "say", words: "pivot now", mode: "steer", idle: false });
-      await delay(30);
+      await delay(40);
       const sAnswer = ws.sent.find((f) => f.t === "answer" && f.id === "s-1");
       assert.ok(sAnswer && sAnswer.ok, `expected ok answer for s-1, got ${JSON.stringify(sAnswer)}`);
       assert.ok((sAnswer.ok as Record<string, unknown>).taken_at !== undefined, "immediate steer must return taken_at");
-      assert.equal(abortCalls, 1, "immediate steer must invoke ctx.abort() immediately");
+      assert.equal(abortCalls, 1, "immediate steer must invoke ctx.abort() before sendUserMessage");
+      assert.deepEqual(events, ["abort", "send:direct"]);
       assert.ok(Date.now() - t0 < 500);
-      assert.equal(sentCalls.at(-1)?.options?.deliverAs, "steer");
+      assert.equal(sentCalls.at(-1)?.options, undefined);
 
       await running.stop();
     } finally {

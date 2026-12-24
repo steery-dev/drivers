@@ -225,6 +225,23 @@ impl Store {
         self.find(id).map(|(file, _)| file)
     }
 
+    /// The transcript for `receipt/mark` or `receipt/find`: prefers the conversation a
+    /// person or Steery is in, and falls back to a single `sdk-cli` transcript under `id`
+    /// when a kept door session has not yet written a delivery marker.
+    pub fn transcript_for_receipt(&self, id: &str) -> Result<PathBuf, Error> {
+        let filed = lock(&self.filing)
+            .get(id)
+            .filter(|files| files.iter().all(|file| regular(file)))
+            .cloned();
+        let files =
+            filed.unwrap_or_else(|| self.filed(Some(id)).by_id.remove(id).unwrap_or_default());
+        match self.person(id, files.clone()) {
+            Ok((file, _)) => Ok(file),
+            Err(_) if files.len() == 1 => Ok(files.into_iter().next().unwrap()),
+            Err(err) => Err(err),
+        }
+    }
+
     /// `sessions/read`: the events of a conversation, or of one of its sub-agents. The
     /// same read that said nothing is answered again without finding or reading the
     /// transcript ([`Quiet`]) while the transcript read stands as it did, and the
@@ -772,6 +789,10 @@ struct Head {
     /// The conversation that wrote its first record, where an opening record says another
     /// than itself did (`session_id` beside its own `sessionId`): what a fork copied keeps.
     copied_from: Option<String>,
+    /// Whether Steery delivered words (`steery-delivery:`) into this conversation: a kept
+    /// door launches Claude Code with `-p --input-format stream-json`, which writes
+    /// `entrypoint: sdk-cli` even though a Steery user owns the conversation.
+    steery: bool,
     headless: bool,
 }
 
@@ -836,10 +857,16 @@ impl Head {
                     .filter(|cwd| cwd.starts_with('/') && !cwd.chars().any(char::is_control))
                     .map(PathBuf::from);
             }
-            if self.asked.is_none()
+            if (self.asked.is_none() || !self.steery)
                 && record.get("isSidechain").and_then(Value::as_bool) != Some(true)
+                && let Some(said) = events::instruction(&record)
             {
-                self.asked = events::instruction(&record).as_deref().and_then(asked);
+                if said.contains(DELIVERED) {
+                    self.steery = true;
+                }
+                if self.asked.is_none() {
+                    self.asked = asked(&said);
+                }
             }
         }
     }
@@ -856,6 +883,9 @@ impl Head {
 /// transcript that names none is a person's: hiding their conversation is the worse
 /// mistake.
 fn headless(open: &mut File, length: u64, head: &Head) -> std::io::Result<bool> {
+    if head.steery {
+        return Ok(false);
+    }
     let start = first_whole(open, length.saturating_sub(ENTRYPOINT_TAIL), length)?;
     open.seek(SeekFrom::Start(start))?;
     let mut reader = BufReader::new((&*open).take(length - start));
@@ -866,11 +896,13 @@ fn headless(open: &mut File, length: u64, head: &Head) -> std::io::Result<bool> 
             Line::Partial => break,
             Line::Long => {}
             Line::Whole => {
-                if let Some(entrypoint) = serde_json::from_slice::<Value>(&line)
-                    .ok()
-                    .and_then(|record| text(&record, "entrypoint").map(str::to_owned))
-                {
-                    newest = Some(entrypoint);
+                if let Ok(record) = serde_json::from_slice::<Value>(&line) {
+                    if events::instruction(&record).is_some_and(|said| said.contains(DELIVERED)) {
+                        return Ok(false);
+                    }
+                    if let Some(entrypoint) = text(&record, "entrypoint") {
+                        newest = Some(entrypoint.to_owned());
+                    }
                 }
             }
         }
@@ -1452,6 +1484,57 @@ mod tests {
             "carried on by a session that says cli"
         );
         assert_eq!(store.session(id).unwrap().external_id, id);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A kept Claude Code door runs `claude -p --input-format stream-json`, which writes
+    /// `entrypoint: sdk-cli` into every record. A conversation carrying Steery's delivery
+    /// marker (`steery-delivery:`) is owned by Steery (not an unrelated headless run), so
+    /// `sessions/list`, `sessions/locate`, `sessions/read`, and `receipt/mark` all find it.
+    /// A single `sdk-cli` transcript without a marker stays excluded from `sessions/list`
+    /// while `transcript_for_receipt` still resolves it for `receipt/mark` / `receipt/find`.
+    #[test]
+    fn a_steery_started_sdk_cli_session_is_not_headless() {
+        let root = scratch();
+        let steery_id = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+        let steery_file = root.join(format!("projects/-private-tmp/{steery_id}.jsonl"));
+        let bare_id = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+        let bare_file = root.join(format!("projects/-private-tmp/{bare_id}.jsonl"));
+        write(
+            &steery_file,
+            &[json!({
+                "type": "user",
+                "uuid": "u1",
+                "entrypoint": "sdk-cli",
+                "cwd": "/private/tmp",
+                "message": {
+                    "role": "user",
+                    "content": "Fix the bug\n\nDelivery reference: steery-delivery:landing.abc"
+                }
+            })],
+        );
+        write(
+            &bare_file,
+            &[json!({
+                "type": "user",
+                "uuid": "u2",
+                "entrypoint": "sdk-cli",
+                "cwd": "/private/tmp",
+                "message": {"role": "user", "content": "Unrelated headless run"}
+            })],
+        );
+        let store = Store::new(root.clone());
+        let listed = listed(&store);
+        assert_eq!(listed.sessions.len(), 1);
+        assert_eq!(listed.sessions[0].external_id, steery_id);
+        assert_eq!(listed.excluded, [bare_id]);
+        assert_eq!(store.session(steery_id).unwrap().external_id, steery_id);
+        assert_eq!(store.transcript(steery_id).unwrap(), steery_file);
+        assert_eq!(store.transcript_for_receipt(steery_id).unwrap(), steery_file);
+        // Non-Steery sdk-cli remains excluded from session(), yet receipt lookup still
+        // resolves a single transcript when Steery explicitly targets that id.
+        assert_eq!(refused(store.session(bare_id).unwrap_err()), Word::Gone);
+        assert_eq!(store.transcript_for_receipt(bare_id).unwrap(), bare_file);
         std::fs::remove_dir_all(root).unwrap();
     }
 

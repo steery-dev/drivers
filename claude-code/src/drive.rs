@@ -479,13 +479,17 @@ fn said_turn(
 }
 
 pub fn mark(root: &Path, store: &Store, mark: ReceiptMark) -> Result<Marked, Error> {
-    let path = store.transcript(&mark.external_id)?;
+    let path = store.transcript_for_receipt(&mark.external_id)?;
     let owner = registry::job(&registry::dir(root), &mark.external_id).and_then(|job| job.token());
     receipt::mark_file(path, owner)
 }
 
 pub fn find(store: &Store, find: ReceiptFind) -> Result<Receipt, Error> {
-    receipt::find_file(&store.transcript(&find.external_id)?, &find, input_carries)
+    receipt::find_file(
+        &store.transcript_for_receipt(&find.external_id)?,
+        &find,
+        input_carries,
+    )
 }
 
 /// Whether a record is a person's input whose text carries `marker` whole. Words sent
