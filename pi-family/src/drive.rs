@@ -181,6 +181,19 @@ pub async fn start(
             );
         }
     }
+    // A bare omp turn gets the private HOME the `launch` wrapper gives every other omp turn.
+    // omp moves each `--<home>-X--` session folder into `-X` as it starts, so one omp on the
+    // real HOME renamed the live transcripts of the others in the shared sessions folder.
+    if harness == Harness::Omp
+        && start.bare.is_some()
+        && let Some(projected_home) = steery_driver_common::isolation::project_home_without_agents(
+            home,
+            &start.folder.join("home"),
+        )
+        .map_err(|why| Error::refused(steery_sdk::refusal::Word::StartFailed, why))?
+    {
+        env.insert("HOME".to_owned(), projected_home.to_string_lossy().into_owned());
+    }
     let extra = match &start.bare {
         Some(bare) => bared(harness, config, &start.folder, &bare.system, bare.tools)
             .map_err(|why| Error::refused(steery_sdk::refusal::Word::StartFailed, why))?,

@@ -373,10 +373,12 @@ impl Store {
         match files.len() {
             0 => Err(Error::refused(steery_sdk::refusal::Word::Gone, format!("{} has no conversation {id} here", self.harness.id()))),
             1 => Ok(files.remove(0)),
-            _ => Err(steery_driver_common::outcome::unclassified(format!(
-                "more than one {} transcript has the id {id}",
-                self.harness.id()
-            ))),
+            _ => fullest(&files).cloned().ok_or_else(|| {
+                steery_driver_common::outcome::unclassified(format!(
+                    "more than one {} transcript has the id {id}",
+                    self.harness.id()
+                ))
+            }),
         }
     }
 
@@ -1459,9 +1461,53 @@ fn still(stamp: Stamp) -> bool {
         .is_ok_and(|still| still >= events::SETTLE)
 }
 
+/// Of transcripts filed under one id, the one that holds every record of each other one.
+/// omp writes a whole transcript again when a file it holds open is renamed away, so the
+/// rewrite holds every record of the renamed copy and more. None when no file holds all.
+fn fullest(files: &[PathBuf]) -> Option<&PathBuf> {
+    let ids = |file: &PathBuf| -> Option<HashSet<String>> {
+        let bytes = std::fs::read(file).ok()?;
+        Some(
+            bytes
+                .split(|b| *b == b'\n')
+                .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+                .filter_map(|record| text(&record, "id").map(str::to_owned))
+                .collect(),
+        )
+    };
+    let sets: Vec<HashSet<String>> = files.iter().map(ids).collect::<Option<_>>()?;
+    let at = (0..sets.len()).find(|&i| sets.iter().all(|other| other.is_subset(&sets[i])))?;
+    Some(&files[at])
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A transcript renamed away while omp held it open, and the whole rewrite omp left at
+    /// the old path: the lookup takes the rewrite. Two files with records apart stay refused.
+    #[test]
+    fn duplicate_transcripts_resolve_to_the_rewrite_that_holds_all() {
+        let dir = std::env::temp_dir().join(format!("steery-omp-split-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, ids: &[&str]| {
+            let path = dir.join(name);
+            let lines: Vec<String> = ids
+                .iter()
+                .map(|id| format!(r#"{{"type":"message","id":"{id}"}}"#))
+                .collect();
+            std::fs::write(&path, lines.join("\n")).unwrap();
+            path
+        };
+        let renamed = write("renamed.jsonl", &["s", "a", "b"]);
+        let rewrite = write("rewrite.jsonl", &["s", "a", "b", "c"]);
+        let apart = write("apart.jsonl", &["s", "x"]);
+        let both = [renamed.clone(), rewrite.clone()];
+        assert_eq!(fullest(&both), Some(&rewrite));
+        assert_eq!(fullest(&[rewrite.clone(), renamed]), Some(&rewrite));
+        assert_eq!(fullest(&[rewrite, apart]), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     use steery_sdk::wire::harness::{Event, Voice};
 
     /// A home of one test's own, gone once the test ends.
