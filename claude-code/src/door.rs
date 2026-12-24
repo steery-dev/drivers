@@ -1129,26 +1129,47 @@ impl Copy {
         let Some(mut turn) = self.turn.take() else {
             return Ok(());
         };
-        let is_error = frame.get("is_error").and_then(Value::as_bool) == Some(true)
-            || frame
-                .get("subtype")
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.starts_with("error"));
+        // Real Claude Code 2.1.x emits `subtype: "error_during_execution"` (sometimes with
+        // `is_error: true`) when cleanly interrupted via `control_request: interrupt` during a
+        // warm steer or stop. An intentionally cancelled turn must always settle as `Aborted`
+        // (`failed: false`, `error: None`) rather than flashing a spurious execution failure.
+        let is_error = !turn.cancelled
+            && (frame.get("is_error").and_then(Value::as_bool) == Some(true)
+                || frame
+                    .get("subtype")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.starts_with("error")));
         let error = is_error.then(|| {
-            [
-                frame.get("result").and_then(Value::as_str),
-                frame.get("subtype").and_then(Value::as_str),
-            ]
-            .into_iter()
-            .flatten()
-            .find(|s| !s.is_empty())
-            .unwrap_or("the turn failed")
-            .to_owned()
+            let errors = frame
+                .get("errors")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                })
+                .filter(|s| !s.is_empty());
+            errors.unwrap_or_else(|| {
+                [
+                    frame.get("result").and_then(Value::as_str),
+                    frame.get("subtype").and_then(Value::as_str),
+                ]
+                .into_iter()
+                .flatten()
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+                .unwrap_or("the turn failed")
+                .to_owned()
+            })
         });
-        let stop = if is_error {
-            LiveStop::Error
-        } else if turn.cancelled {
+        let stop = if turn.cancelled {
             LiveStop::Aborted
+        } else if is_error {
+            LiveStop::Error
         } else if turn.stop_reason.as_deref() == Some("max_tokens") {
             LiveStop::Length
         } else {
@@ -2248,5 +2269,178 @@ for raw in sys.stdin:
             1,
             "warm stream-json interrupt must NOT SIGKILL/respawn claude: {spawns}"
         );
+    }
+
+    #[tokio::test]
+    async fn kept_door_interrupt_with_error_during_execution_settles_aborted_not_failed() {
+        let dir = crate::registry::tests::Scratch::new("door-interrupt-error-during-execution");
+        let binary = dir.path().join("claude");
+        crate::tests::stand_in(
+            &binary,
+            r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+active = False
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    t = msg.get("type")
+    if t == "user":
+        text = msg["message"]["content"]
+        if text == "long tool":
+            active = True
+            send({"type": "stream_event", "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}}})
+        elif text == "real fail":
+            active = False
+            send({"type": "result", "subtype": "error_during_execution", "is_error": True, "errors": ["upstream API returned 500"]})
+        else:
+            active = False
+            send({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "steered:" + text}}})
+            send({"type": "result", "subtype": "success", "is_error": False, "result": "ok"})
+    elif t == "control_request" and msg.get("request", {}).get("subtype") == "interrupt":
+        rid = msg["request_id"]
+        send({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"still_queued": []}}})
+        if active:
+            active = False
+            # Real Claude Code 2.1.x emits `subtype: "error_during_execution"` when interrupted.
+            send({"type": "result", "subtype": "error_during_execution", "is_error": True, "errors": []})
+"#,
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://{addr}/door");
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+            let welcome = RuntimeFrame::Welcome {
+                door: door::DOOR,
+                entries: None,
+                live: true,
+                program_status: false,
+                dialog: false,
+                call_details: true,
+            };
+            ws.send(Message::text(serde_json::to_string(&welcome).unwrap()))
+                .await
+                .unwrap();
+
+            // 1. Start a long running tool call.
+            ws.send(Message::text(
+                serde_json::to_string(&RuntimeFrame::Ask(Ask::Say {
+                    id: "s1".into(),
+                    words: "long tool".into(),
+                    mode: DoorSayMode::Steer,
+                    idle: false,
+                    throw: None,
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                if let PluginFrame::Answer { id, ok, .. } = serde_json::from_str(&text).unwrap()
+                    && id == "s1"
+                {
+                    assert!(ok.unwrap().get("taken_at").is_some());
+                    break;
+                }
+            }
+
+            // 2. Steer immediately: Claude Code responds to interrupt with `error_during_execution`.
+            // Turn 1 MUST settle with `failed: false, error: None` (never a failure pill).
+            ws.send(Message::text(
+                serde_json::to_string(&RuntimeFrame::Ask(Ask::Say {
+                    id: "s2".into(),
+                    words: "ship the link".into(),
+                    mode: DoorSayMode::Steer,
+                    idle: false,
+                    throw: None,
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+            let mut settled = Vec::new();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                if let PluginFrame::State { state } = serde_json::from_str(&text).unwrap() {
+                    settled = state.settled;
+                    if settled.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(settled.len(), 2);
+            assert!(
+                !settled[0].failed && settled[0].error.is_none(),
+                "interrupted turn with error_during_execution must NOT fail: {:?}",
+                settled[0]
+            );
+            assert!(
+                !settled[1].failed && settled[1].error.is_none(),
+                "steered turn must succeed: {:?}",
+                settled[1]
+            );
+
+            // 3. A genuine non-cancelled `error_during_execution` MUST still fail and surface `errors`.
+            ws.send(Message::text(
+                serde_json::to_string(&RuntimeFrame::Ask(Ask::Say {
+                    id: "s3".into(),
+                    words: "real fail".into(),
+                    mode: DoorSayMode::Steer,
+                    idle: false,
+                    throw: None,
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                if let PluginFrame::State { state } = serde_json::from_str(&text).unwrap() {
+                    if state.settled.len() >= 3 {
+                        settled = state.settled;
+                        break;
+                    }
+                }
+            }
+            assert!(settled[2].failed, "genuine error_during_execution must fail");
+            assert_eq!(
+                settled[2].error.as_deref(),
+                Some("upstream API returned 500"),
+                "must surface detailed message from `errors` array"
+            );
+
+            let close = CloseFrame {
+                code: CloseCode::from(4410),
+                reason: "done".into(),
+            };
+            let _ = ws.send(Message::Close(Some(close))).await;
+        });
+
+        let turn = Turn {
+            binary,
+            act: Act::New,
+            id: None,
+            worktree: false,
+            model: Some("sonnet".into()),
+            thinking: None,
+            reads: Vec::new(),
+            bare: None,
+            bare_file: None,
+            bare_tools: steery_sdk::wire::harness::BareTools::Shell,
+            door: Some(url),
+            steery_config: None,
+            folder: Some(dir.path().to_path_buf()),
+        };
+        let _ = keep(turn).await;
+        server.await.unwrap();
     }
 }
