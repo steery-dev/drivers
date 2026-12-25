@@ -132,17 +132,22 @@ impl Store {
         let filed = self.filed(&mut stats);
         let mut complete = filed.complete;
         let mut sessions = Vec::new();
-        // A read that said nothing is answered again only while its conversation is still
-        // filed once, at the transcript it was read from.
+        let resolved: BTreeMap<&str, Option<&PathBuf>> = filed
+            .by_id
+            .iter()
+            .map(|(id, files)| (id.as_str(), resolve_one(self.harness, files)))
+            .collect();
+        // A read that said nothing is answered again only while its conversation still
+        // resolves to the same single transcript it was read from.
         self.quiet.keep(|id, _, at| {
-            filed
-                .by_id
+            resolved
                 .get(id)
-                .is_some_and(|files| files.as_slice() == at)
+                .and_then(|file| *file)
+                .is_some_and(|file| at.len() == 1 && &at[0] == file)
         });
-        for (id, files) in &filed.by_id {
-            // Two transcripts answering to one id name it ambiguously: neither is read.
-            let [file] = files.as_slice() else {
+        for (id, _) in &filed.by_id {
+            // Unresolved duplicate transcripts name one id ambiguously: neither is read.
+            let Some(file) = resolved.get(id.as_str()).and_then(|file| *file) else {
                 complete = false;
                 continue;
             };
@@ -373,7 +378,7 @@ impl Store {
         match files.len() {
             0 => Err(Error::refused(steery_sdk::refusal::Word::Gone, format!("{} has no conversation {id} here", self.harness.id()))),
             1 => Ok(files.remove(0)),
-            _ => fullest(&files).cloned().ok_or_else(|| {
+            _ => resolve_duplicate(self.harness, &files).cloned().ok_or_else(|| {
                 steery_driver_common::outcome::unclassified(format!(
                     "more than one {} transcript has the id {id}",
                     self.harness.id()
@@ -1461,23 +1466,148 @@ fn still(stamp: Stamp) -> bool {
         .is_ok_and(|still| still >= events::SETTLE)
 }
 
-/// Of transcripts filed under one id, the one that holds every record of each other one.
-/// omp writes a whole transcript again when a file it holds open is renamed away, so the
-/// rewrite holds every record of the renamed copy and more. None when no file holds all.
+fn record_ids(file: &Path) -> Option<HashSet<String>> {
+    let bytes = std::fs::read(file).ok()?;
+    Some(
+        bytes
+            .split(|b| *b == b'\n')
+            .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+            .filter_map(|record| text(&record, "id").map(str::to_owned))
+            .collect(),
+    )
+}
+
+/// Of transcripts filed under one id, the unique file that holds every record of each other
+/// file and strictly more records than each other file. omp writes a whole transcript again
+/// when a file it holds open is renamed away, so the rewrite holds every record of the
+/// renamed copy and more. None when no file strictly holds all others.
 fn fullest(files: &[PathBuf]) -> Option<&PathBuf> {
-    let ids = |file: &PathBuf| -> Option<HashSet<String>> {
-        let bytes = std::fs::read(file).ok()?;
-        Some(
-            bytes
-                .split(|b| *b == b'\n')
-                .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-                .filter_map(|record| text(&record, "id").map(str::to_owned))
-                .collect(),
-        )
-    };
-    let sets: Vec<HashSet<String>> = files.iter().map(ids).collect::<Option<_>>()?;
-    let at = (0..sets.len()).find(|&i| sets.iter().all(|other| other.is_subset(&sets[i])))?;
+    let sets: Vec<HashSet<String>> = files.iter().map(|f| record_ids(f)).collect::<Option<_>>()?;
+    let at = (0..sets.len()).find(|&i| {
+        sets.iter()
+            .enumerate()
+            .all(|(j, other)| i == j || (other.is_subset(&sets[i]) && other.len() < sets[i].len()))
+    })?;
     Some(&files[at])
+}
+
+fn resolve_one(harness: Harness, files: &[PathBuf]) -> Option<&PathBuf> {
+    match files {
+        [] => None,
+        [file] => Some(file),
+        _ => resolve_duplicate(harness, files),
+    }
+}
+
+/// Resolve duplicate transcripts filed under one conversation id.
+///
+/// 1. If one file strictly contains every record id of every other file (`fullest`), choose it.
+/// 2. For `omp`, if every file sits under two cwd-folder encodings of the same `cwd` inside the
+///    same `sessions/` root and shares the same `session` header (`cwd` and `created_at`), they
+///    are provably split copies of one conversation (e.g. `-Projects` vs `--Users-aram-Projects--`).
+///    Even if the stale copy picked up a stray record or diverged on compaction, choose the copy
+///    with the most records (tie-broken by byte size, modified time, projected `--...--` folder,
+///    and path).
+fn resolve_duplicate(harness: Harness, files: &[PathBuf]) -> Option<&PathBuf> {
+    if let Some(winner) = fullest(files) {
+        return Some(winner);
+    }
+    if harness != Harness::Omp || !is_omp_cwd_alias_split(files) {
+        return None;
+    }
+    let sets: Vec<HashSet<String>> = files.iter().map(|f| record_ids(f)).collect::<Option<_>>()?;
+    files
+        .iter()
+        .enumerate()
+        .max_by(|(i, left), (j, right)| {
+            let left_meta = std::fs::metadata(left).ok();
+            let right_meta = std::fs::metadata(right).ok();
+            let left_len = left_meta.as_ref().map_or(0, std::fs::Metadata::len);
+            let right_len = right_meta.as_ref().map_or(0, std::fs::Metadata::len);
+            let left_mtime = left_meta.and_then(|m| m.modified().ok());
+            let right_mtime = right_meta.and_then(|m| m.modified().ok());
+            let left_abs = is_legacy_abs_folder(left);
+            let right_abs = is_legacy_abs_folder(right);
+            sets[*i]
+                .len()
+                .cmp(&sets[*j].len())
+                .then_with(|| left_len.cmp(&right_len))
+                .then_with(|| left_mtime.cmp(&right_mtime))
+                .then_with(|| left_abs.cmp(&right_abs))
+                .then_with(|| left.cmp(right))
+        })
+        .map(|(_, file)| file)
+}
+
+fn is_legacy_abs_folder(file: &Path) -> bool {
+    file.parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("--") && name.ends_with("--"))
+}
+
+fn encode_cwd_segments(cwd: &Path) -> String {
+    cwd.to_string_lossy()
+        .replace(['/', '\\', ':'], "-")
+        .trim_matches('-')
+        .to_owned()
+}
+
+fn is_omp_cwd_folder_alias(folder: &str, cwd: &Path) -> bool {
+    let encoded = encode_cwd_segments(cwd);
+    if encoded.is_empty() {
+        return folder == "--" || folder == "-";
+    }
+    if let Some(inner) = folder.strip_prefix("--").and_then(|s| s.strip_suffix("--")) {
+        return inner == encoded;
+    }
+    if let Some(rel) = folder.strip_prefix('-')
+        && !rel.starts_with('-')
+    {
+        return rel.is_empty() || rel == encoded || encoded.ends_with(&format!("-{rel}"));
+    }
+    false
+}
+
+/// Whether `files` are split copies of one `omp` conversation across cwd-folder encodings
+/// (such as `-Projects` and `--Users-aram-Projects--`) inside the same `sessions/` root.
+fn is_omp_cwd_alias_split(files: &[PathBuf]) -> bool {
+    if files.len() < 2 {
+        return false;
+    }
+    let mut sessions_root: Option<PathBuf> = None;
+    let mut origin: Option<(PathBuf, u64)> = None;
+    for file in files {
+        let Some(folder) = file.parent() else {
+            return false;
+        };
+        let Some(folder_name) = folder.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        let Some(root) = folder.parent().and_then(|p| p.canonicalize().ok()) else {
+            return false;
+        };
+        match &sessions_root {
+            Some(prev) if prev != &root => return false,
+            None => sessions_root = Some(root),
+            _ => {}
+        }
+        let h = head(file);
+        let (Some(cwd), Some(created_at)) = (h.cwd, h.created_at) else {
+            return false;
+        };
+        if !is_omp_cwd_folder_alias(folder_name, &cwd) {
+            return false;
+        }
+        match &origin {
+            Some((prev_cwd, prev_created)) if prev_cwd != &cwd || *prev_created != created_at => {
+                return false;
+            }
+            None => origin = Some((cwd, created_at)),
+            _ => {}
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -1507,6 +1637,72 @@ pub(crate) mod tests {
         assert_eq!(fullest(&[rewrite.clone(), renamed]), Some(&rewrite));
         assert_eq!(fullest(&[rewrite, apart]), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An omp session split across `-Projects` and `--Users-aram-Projects--` inside
+    /// `session-state/<ws>/.omp/agent/sessions/` resolves in both `find()` and `list()`
+    /// (keeping `complete == true`), even when the stale copy carries a stray entry id.
+    /// Two unrelated omp transcripts in non-alias folders or with different session headers
+    /// stay refused.
+    #[test]
+    fn omp_cwd_folder_alias_splits_resolve_in_find_and_list() {
+        let home = Home::new("omp-alias-split");
+        let sessions =
+            "session-state/00000000-0000-4000-8000-000000000001/.omp/agent/sessions";
+        let header = r#"{"type":"session","version":3,"id":"s1","cwd":"/Users/aram/Projects","timestamp":"2026-12-24T14:00:00Z"}"#;
+        let stale = home.write(
+            &format!("{sessions}/-Projects/2026-12-24T14-00-00-000Z_s1.jsonl"),
+            &[
+                header.to_owned(),
+                r#"{"type":"model_change","id":"stale-only","parentId":null,"timestamp":"2026-12-24T14:14:00Z"}"#.to_owned(),
+                r#"{"type":"message","id":"m1","parentId":"stale-only","timestamp":"2026-12-24T14:14:01Z","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}"#.to_owned(),
+            ],
+        );
+        let active = home.write(
+            &format!("{sessions}/--Users-aram-Projects--/2026-12-24T14-00-00-000Z_s1.jsonl"),
+            &[
+                header.to_owned(),
+                r#"{"type":"message","id":"m1","parentId":null,"timestamp":"2026-12-24T14:14:01Z","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}"#.to_owned(),
+                r#"{"type":"message","id":"m2","parentId":"m1","timestamp":"2026-12-24T17:03:00Z","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}"#.to_owned(),
+                r#"{"type":"message","id":"m3","parentId":"m2","timestamp":"2026-12-24T17:03:05Z","message":{"role":"user","content":[{"type":"text","text":"next"}]}}"#.to_owned(),
+            ],
+        );
+        let omp = home.store(Harness::Omp, None).with_workspaces(&home.0);
+        let list = listed(&omp, &[]);
+        assert!(list.complete, "resolved omp alias split keeps listing complete");
+        assert_eq!(ids(&list), ["s1"]);
+        assert_eq!(
+            list.sessions[0].transcripts[0].canonicalize().unwrap(),
+            active.canonicalize().unwrap()
+        );
+        assert_eq!(
+            omp.find("s1").unwrap().canonicalize().unwrap(),
+            active.canonicalize().unwrap()
+        );
+        assert_ne!(
+            stale.canonicalize().unwrap(),
+            active.canonicalize().unwrap()
+        );
+
+        // Two transcripts with different session creation times stay refused.
+        home.write(
+            &format!("{sessions}/-Projects/2026-12-24T14-00-00-000Z_s2.jsonl"),
+            &[
+                r#"{"type":"session","version":3,"id":"s2","cwd":"/Users/aram/Projects","timestamp":"2026-12-24T14:00:00Z"}"#.to_owned(),
+                r#"{"type":"message","id":"a","parentId":null,"timestamp":"2026-12-24T14:00:01Z","message":{"role":"user","content":[{"type":"text","text":"one"}]}}"#.to_owned(),
+            ],
+        );
+        home.write(
+            &format!("{sessions}/--Users-aram-Projects--/2026-12-24T15-00-00-000Z_s2.jsonl"),
+            &[
+                r#"{"type":"session","version":3,"id":"s2","cwd":"/Users/aram/Projects","timestamp":"2026-12-24T15:00:00Z"}"#.to_owned(),
+                r#"{"type":"message","id":"b","parentId":null,"timestamp":"2026-12-24T15:00:01Z","message":{"role":"user","content":[{"type":"text","text":"two"}]}}"#.to_owned(),
+            ],
+        );
+        let list2 = listed(&omp, &[]);
+        assert!(!list2.complete);
+        assert_eq!(ids(&list2), ["s1"]);
+        assert!(omp.find("s2").is_err());
     }
     use steery_sdk::wire::harness::{Event, Voice};
 

@@ -83,6 +83,30 @@ pub fn project_home_without_agents(
     if !has_shielded {
         return Ok(None);
     }
+    project_home_always_without_agents(real_home, target_home)
+}
+
+/// Create or refresh an isolated per-turn `HOME` at `target_home` that symlinks every top-level
+/// entry from `real_home` except `.agents`, even when `real_home` has no `.agents` directory.
+///
+/// Used by harnesses whose session directory naming depends on `$HOME` (such as `omp`), so
+/// managed turns never flip between relative (`-Projects`) and absolute (`--Users-...-Projects--`)
+/// session folder encodings across hosts or when `.agents` appears or disappears.
+///
+/// Returns `Ok(None)` only when `real_home` already resolves to `target_home`.
+pub fn project_home_always_without_agents(
+    real_home: &Path,
+    target_home: &Path,
+) -> Result<Option<PathBuf>, String> {
+    if real_home == target_home
+        || real_home
+            .canonicalize()
+            .ok()
+            .zip(target_home.canonicalize().ok())
+            .is_some_and(|(a, b)| a == b)
+    {
+        return Ok(None);
+    }
     std::fs::create_dir_all(target_home)
         .map_err(|e| format!("cannot create isolated home {}: {e}", target_home.display()))?;
     #[cfg(unix)]
@@ -106,10 +130,14 @@ pub fn project_home_without_agents(
         {
             continue;
         }
+        let src = entry.path();
+        if src == target_home {
+            continue;
+        }
         let dst = target_home.join(&name);
         // Never self-nest if target_home lives inside real_home and already shares this top-level dir:
         // symlinking e.g. `.config -> /Users/aram/.config` is safe and mirrors steery-bundles.
-        symlink_replace(&entry.path(), &dst)?;
+        symlink_replace(&src, &dst)?;
     }
     Ok(Some(target_home.to_path_buf()))
 }
@@ -188,6 +216,33 @@ mod tests {
             .expect("projected home reused");
         assert_eq!(again, projected);
         assert!(again.join(".agents").symlink_metadata().is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn project_home_always_without_agents_projects_even_when_dot_agents_absent() {
+        let base = std::env::temp_dir().join(format!(
+            "steery-iso-home-always-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("real");
+        let projected = base.join("turn/home");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join(".gitconfig"), "[user]\n").unwrap();
+
+        let out = project_home_always_without_agents(&real, &projected)
+            .unwrap()
+            .expect("projected home created even without .agents");
+        assert_eq!(out, projected);
+        assert!(out.join(".gitconfig").symlink_metadata().is_ok());
+
+        // No-op when real_home is already target_home.
+        assert_eq!(
+            project_home_always_without_agents(&projected, &projected).unwrap(),
+            None
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
