@@ -22,15 +22,8 @@ pub(crate) fn door_file(config: &Path) -> PathBuf {
     launch_dir(config).join("door")
 }
 
-/// The plan for this machine; with its needs where the protocol picked has them, and the
-/// sign-in again where the person asked and the protocol picked is 15 or newer.
-pub async fn plan(
-    home: &Path,
-    root: &Path,
-    config: &Path,
-    setup: Setup,
-    protocol: u32,
-) -> Result<Planned, Error> {
+/// The plan for this machine; with its needs, and the sign-in again where the person asked.
+pub async fn plan(home: &Path, root: &Path, config: &Path, setup: Setup) -> Result<Planned, Error> {
     let Some(binary) = crate::binary() else {
         let (install, refused) = match crate::install() {
             Ok(install) => (Some(install), None),
@@ -50,14 +43,11 @@ pub async fn plan(
         });
     };
     let release = named(version(&binary).await.as_deref().and_then(release_within));
-    let needs = match protocol >= steery_driver_common::program::NEEDS {
-        true => asked(
-            &SIGNED,
-            sure(|| crate::drive::signed_in(true)).await,
-            asking(protocol, &setup),
-        ),
-        false => Vec::new(),
-    };
+    let needs = asked(
+        &SIGNED,
+        sure(|| crate::drive::signed_in(true)).await,
+        asking(&setup),
+    );
     let mut notes = Vec::new();
     if release.is_none() {
         notes.push(
@@ -72,19 +62,19 @@ pub async fn plan(
             root: root.to_owned(),
         }),
         refused: None,
-        entries: entries(home, root, config, &setup, protocol),
+        entries: entries(home, root, config, &setup),
         notes,
         install: None,
         needs,
     })
 }
 
-/// Every entry, in the order Claude Code reads them, under the protocol `picked`.
+/// Every entry, in the order Claude Code reads them.
 ///
 /// Steery stages per-launch files (`mcp.json`, `SKILL.md`, `hooks.json`, `door`) under
 /// Steery's own `config` folder and never writes global entries into `~/.claude.json`,
 /// `~/.claude/skills/`, or `~/.claude/settings.json` (except `trusts` on remote hosts).
-fn entries(home: &Path, root: &Path, config: &Path, setup: &Setup, picked: u32) -> Vec<Entry> {
+fn entries(home: &Path, root: &Path, config: &Path, setup: &Setup) -> Vec<Entry> {
     let state = crate::state_file(home, root);
     // A per-server `timeout`, in milliseconds, is at once the bound on one call and the
     // floor of Claude Code's idle watchdog on an `http` server. Per-turn launches overlay
@@ -108,8 +98,8 @@ fn entries(home: &Path, root: &Path, config: &Path, setup: &Setup, picked: u32) 
         })
     };
     let launch = launch_dir(config);
-    let hooks_map: Map<String, Value> = crate::hooks::declared(picked)
-        .map(|(event, _)| {
+    let hooks_map: Map<String, Value> = crate::hooks::declared()
+        .map(|event| {
             (
                 event.name.to_owned(),
                 Value::Array(vec![hook_entry(event.name, event.waits)]),
@@ -181,10 +171,9 @@ fn named(release: Option<(u64, u64, u64)>) -> Option<String> {
     release.map(|(major, minor, patch)| format!("{major}.{minor}.{patch}"))
 }
 
-/// Whether the person asked to give the sign-in again: the protocol picked is 15 or newer
-/// and `setup.ask` names it.
-fn asking(protocol: u32, setup: &Setup) -> bool {
-    steery_driver_common::program::asks(protocol, &setup.ask, crate::sign_in::NEED)
+/// Whether the person asked to give the sign-in again.
+fn asking(setup: &Setup) -> bool {
+    setup.ask.iter().any(|id| id == crate::sign_in::NEED)
 }
 
 #[cfg(test)]
@@ -233,15 +222,15 @@ mod tests {
     /// did not ask plans none while Claude Code is signed in.
     #[test]
     fn a_signed_in_claude_code_plans_the_sign_in_only_where_asked() {
-        let asking = |protocol, ask: &[&str]| {
+        let asking = |ask: &[&str]| {
             let setup = Setup {
                 ask: ask.iter().map(|id| (*id).to_owned()).collect(),
                 ..setup()
             };
-            asking(protocol, &setup)
+            asking(&setup)
         };
         let planned = |ask: bool| asked(&Known::new(), Some(true), ask);
-        let plan = planned(asking(15, &["sign-in"]));
+        let plan = planned(asking(&["sign-in"]));
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].id, "sign-in");
         assert_eq!(plan[0].title, "Change how Claude Code signs in?");
@@ -249,10 +238,8 @@ mod tests {
             plan[0].line,
             "Claude Code is signed in on this host. Pick a new way to sign in."
         );
-        assert!(planned(asking(15, &[])).is_empty());
-        assert!(planned(asking(15, &["other"])).is_empty());
-        // Protocol 14 ignores `ask`.
-        assert!(planned(asking(14, &["sign-in"])).is_empty());
+        assert!(planned(asking(&[])).is_empty());
+        assert!(planned(asking(&["other"])).is_empty());
     }
 
     /// Where Claude Code is not signed in, the need is the one that lacks, asked or not.
@@ -278,13 +265,7 @@ mod tests {
     fn claude_code_is_pointed_at_the_local_server_in_its_own_spelling() {
         let home = Path::new("/home/a");
         let cfg = Path::new("/home/a/.config/steery");
-        let isolated = super::entries(
-            home,
-            &home.join(".claude"),
-            cfg,
-            &setup(),
-            steery_sdk::PROTOCOLS[0],
-        );
+        let isolated = super::entries(home, &home.join(".claude"), cfg, &setup());
         assert_eq!(isolated.len(), 4);
         assert!(isolated.iter().all(|entry| entry.path.starts_with(cfg)));
         let mcp = isolated
@@ -309,39 +290,35 @@ mod tests {
         assert!(isolated.iter().any(|entry| entry.path == cfg.join("claude-code/door")));
     }
 
-    /// Every event Steery reads under the protocol picked is hooked once in staged
-    /// `hooks.json`, running the command the runtime named with the event added, within the
-    /// bound the runtime is told it has, and unable to fail as far as Claude Code can tell:
-    /// from 17 a sub-agent's end and a compaction too.
+    /// Every event Steery reads is hooked once in staged `hooks.json`, running the command
+    /// the runtime named with the event added, within the bound the runtime is told it has,
+    /// and unable to fail as far as Claude Code can tell.
     #[test]
     fn what_setup_writes_is_what_the_command_reads() {
         let root = Path::new("/home/a/.claude");
         let cfg = Path::new("/home/a/.config/steery");
-        for picked in [steery_sdk::BARE, steery_sdk::WORDS] {
-            let entries = entries(Path::new("/home/a"), root, cfg, &setup(), picked);
-            let hooks_entry = entries
-                .iter()
-                .find(|entry| entry.path == cfg.join("claude-code/hooks.json"))
-                .expect("staged hooks.json");
-            let hooks_map = hooks_entry.value.as_object().expect("hooks object");
-            let table = crate::hooks::table(picked);
-            assert_eq!(hooks_map.len(), table.len());
-            for hook in &table {
-                let group = &hooks_map[&hook.event][0];
-                assert_eq!(group["matcher"], "");
-                let command = &group["hooks"][0];
-                assert_eq!(
-                    command["command"],
-                    format!(
-                        "/usr/local/bin/steery hook claude-code {} || true",
-                        hook.event
-                    )
-                );
-                assert_eq!(command["timeout"], json!(hook.waits));
-            }
-            let compacts = hooks_map.contains_key("PreCompact");
-            assert_eq!(compacts, picked >= steery_sdk::WORDS);
+        let entries = entries(Path::new("/home/a"), root, cfg, &setup());
+        let hooks_entry = entries
+            .iter()
+            .find(|entry| entry.path == cfg.join("claude-code/hooks.json"))
+            .expect("staged hooks.json");
+        let hooks_map = hooks_entry.value.as_object().expect("hooks object");
+        let table = crate::hooks::table();
+        assert_eq!(hooks_map.len(), table.len());
+        for hook in &table {
+            let group = &hooks_map[&hook.event][0];
+            assert_eq!(group["matcher"], "");
+            let command = &group["hooks"][0];
+            assert_eq!(
+                command["command"],
+                format!(
+                    "/usr/local/bin/steery hook claude-code {} || true",
+                    hook.event
+                )
+            );
+            assert_eq!(command["timeout"], json!(hook.waits));
         }
+        assert!(hooks_map.contains_key("PreCompact"));
     }
 
     /// A folder the runtime names is trusted where Claude Code looks for its person's
@@ -352,7 +329,7 @@ mod tests {
         let root = home.join(".claude");
         let cfg = home.join(".config/steery");
         let trusted = |setup: &Setup| -> Vec<Entry> {
-            entries(home, &root, &cfg, setup, steery_sdk::WORDS)
+            entries(home, &root, &cfg, setup)
                 .into_iter()
                 .filter(|entry| entry.carries.is_empty())
                 .collect()

@@ -40,7 +40,7 @@ pub const ASKS_WAITS: u32 = 86_400;
 /// The hooks `initialize` declares. The harness keeps an `allow_always` as rules of its own,
 /// which are its own suggestions; it keeps no "this tool" or "everything" that an ACP client
 /// can ask for.
-pub fn table(protocol: u32) -> Vec<Hook> {
+pub fn table() -> Vec<Hook> {
     vec![
         Hook {
             event: PERMISSION.to_owned(),
@@ -50,7 +50,7 @@ pub fn table(protocol: u32) -> Vec<Hook> {
             waits: Some(ASKS_WAITS),
             env: Vec::new(),
             room: None,
-            keeps: (protocol >= steery_sdk::KEEPS).then(Vec::new),
+            keeps: Some(Vec::new()),
         },
         Hook {
             event: ENDED.to_owned(),

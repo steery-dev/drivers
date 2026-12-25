@@ -268,7 +268,7 @@ mod tests {
             (hooks_file(&steery_cfg), None)
         );
         let steery_hooks = hooks.value.get("steery").expect("steery hook group");
-        for hook in super::super::hooks::table(steery_sdk::PROTOCOLS[0]) {
+        for hook in super::super::hooks::table() {
             let command = json!({"type": "command",
                 "command": format!("/opt/steery/hook {} || true", hook.event),
                 "timeout": hook.waits.unwrap()});

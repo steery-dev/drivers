@@ -42,24 +42,20 @@ pub fn need() -> Need {
     }
 }
 
-/// The `done` of the plan's own sign-in. With `unsets`, the variables of the key (and its
-/// marker) and the gateway are unset: Claude Code uses them before a plan's sign-in, so the
-/// sign-in just made is used only where none is kept.
-fn signed_in(unsets: bool) -> Given {
+/// The `done` of the plan's own sign-in: the variables of the key (and its marker) and the
+/// gateway are unset, since Claude Code uses them before a plan's sign-in.
+fn signed_in() -> Given {
     Given::Done {
         line: "Claude Code is signed in on this host".into(),
         env: Default::default(),
-        unset: match unsets {
-            true => [
-                anthropic::VARIABLE,
-                claude::AUTH_TOKEN,
-                claude::BASE_URL,
-                KEY_MARKER,
-            ]
-            .map(str::to_owned)
-            .into(),
-            false => Vec::new(),
-        },
+        unset: [
+            anthropic::VARIABLE,
+            claude::AUTH_TOKEN,
+            claude::BASE_URL,
+            KEY_MARKER,
+        ]
+        .map(str::to_owned)
+        .into(),
     }
 }
 
@@ -97,15 +93,12 @@ pub const KEY_MARKER: &str = "CLAUDE_KEY_FROM_STEERY";
 
 /// The key's way: the key is checked and given, with [`KEY_MARKER`]. Nothing is signed out:
 /// a plan stays signed in, and the marker makes turns use the key.
-fn key_given(
-    values: &std::collections::BTreeMap<String, String>,
-    unsets: bool,
-) -> Result<Given, Error> {
-    let unset: &[&str] = match unsets {
-        true => &[claude::BASE_URL, claude::AUTH_TOKEN],
-        false => &[],
-    };
-    let mut given = anthropic::give(values, "Claude Code uses your Anthropic API key", unset)?;
+fn key_given(values: &std::collections::BTreeMap<String, String>) -> Result<Given, Error> {
+    let mut given = anthropic::give(
+        values,
+        "Claude Code uses your Anthropic API key",
+        &[claude::BASE_URL, claude::AUTH_TOKEN],
+    )?;
     if let Given::Done { env, .. } = &mut given {
         env.insert(KEY_MARKER.to_owned(), "1".to_owned());
     }
@@ -117,31 +110,28 @@ fn key_given(
 pub struct SignIns(Waiting);
 
 impl SignIns {
-    /// `needs/give`. `unsets` is whether the driver picked protocol 15 or newer, where a
-    /// `done` names the variables of another way that it outranks. A `done` forgets the last
-    /// answer of the sign-in probe: the next probe with no answer plans no need, not the
-    /// sign-in just made.
-    pub async fn give(&self, give: Give, unsets: bool) -> Result<Given, Error> {
-        let given = self.step(give, unsets).await?;
+    /// `needs/give`. A `done` forgets the last answer of the sign-in probe: the next probe
+    /// with no answer plans no need, not the sign-in just made.
+    pub async fn give(&self, give: Give) -> Result<Given, Error> {
+        let given = self.step(give).await?;
         if matches!(given, Given::Done { .. }) {
             crate::setup::SIGNED.forget();
         }
         Ok(given)
     }
 
-    async fn step(&self, give: Give, unsets: bool) -> Result<Given, Error> {
+    async fn step(&self, give: Give) -> Result<Given, Error> {
         if give.need != NEED {
             return Err(no_way(format!("Claude Code has no need {} here", give.need)));
         }
         match give.way.as_str() {
             anthropic::WAY => {
                 self.0.end();
-                key_given(&give.values, unsets)
+                key_given(&give.values)
             }
             gateway::WAY => {
                 self.0.end();
-                let unset: Option<&[&str]> = unsets.then_some(&[KEY_MARKER][..]);
-                claude::gateway_given(&give.values, "Claude Code", unset).await
+                claude::gateway_given(&give.values, "Claude Code", &[KEY_MARKER]).await
             }
             claude::PLAN_WAY => {
                 self.0.end();
@@ -151,7 +141,7 @@ impl SignIns {
             }
             claude::PLAN_RETURN => {
                 claude::returned(&self.0, &give.values).await?;
-                Ok(signed_in(unsets))
+                Ok(signed_in())
             }
             way => Err(no_way(format!("Claude Code has no sign-in way {way}"))),
         }
@@ -180,9 +170,9 @@ mod tests {
         }
     }
 
-    /// What a way's `done` unsets, given at protocol `unsets`.
-    async fn unset(way: &str, values: &[(&str, &str)], unsets: bool) -> Vec<String> {
-        match SignIns::default().step(asked(way, values), unsets).await {
+    /// What a way's `done` unsets.
+    async fn unset(way: &str, values: &[(&str, &str)]) -> Vec<String> {
+        match SignIns::default().step(asked(way, values)).await {
             Ok(Given::Done { unset, .. }) => unset,
             other => panic!("{other:?}"),
         }
@@ -190,10 +180,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_key_is_given_with_the_marker_and_signs_nothing_out() {
-        match SignIns::default()
-            .step(asked(anthropic::WAY, KEY), true)
-            .await
-        {
+        match SignIns::default().step(asked(anthropic::WAY, KEY)).await {
             Ok(Given::Done { env, .. }) => {
                 assert_eq!(env[anthropic::VARIABLE], "sk-ant-api03-abc");
                 assert_eq!(env[KEY_MARKER], "1");
@@ -206,7 +193,7 @@ mod tests {
     #[tokio::test]
     async fn a_wrong_key_is_refused() {
         let given = SignIns::default()
-            .step(asked(anthropic::WAY, &[("key", "oops")]), true)
+            .step(asked(anthropic::WAY, &[("key", "oops")]))
             .await;
         assert!(given.is_err());
     }
@@ -235,46 +222,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_api_key_unsets_the_gateway_from_protocol_15() {
+    async fn an_api_key_unsets_the_gateway() {
         assert_eq!(
-            unset(anthropic::WAY, KEY, true).await,
+            unset(anthropic::WAY, KEY).await,
             ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"]
         );
-        assert!(unset(anthropic::WAY, KEY, false).await.is_empty());
     }
 
     #[tokio::test]
-    async fn a_gateway_unsets_the_variable_of_the_other_header_from_protocol_15() {
+    async fn a_gateway_unsets_the_variable_of_the_other_header() {
         let url = gateway_taking_keys();
         let bearer = [("url", url.as_str()), ("key", "k")];
         assert_eq!(
-            unset(gateway::WAY, &bearer, true).await,
+            unset(gateway::WAY, &bearer).await,
             ["ANTHROPIC_API_KEY", KEY_MARKER]
         );
         let x_api_key = [&bearer[..], &[("header", "x-api-key")]].concat();
         assert_eq!(
-            unset(gateway::WAY, &x_api_key, true).await,
+            unset(gateway::WAY, &x_api_key).await,
             ["ANTHROPIC_AUTH_TOKEN", KEY_MARKER]
-        );
-        assert!(unset(gateway::WAY, &bearer, false).await.is_empty());
-        assert!(
-            unset(gateway::WAY, &x_api_key, false)
-                .await
-                .is_empty()
         );
     }
 
     #[test]
-    fn the_plan_sign_in_unsets_the_key_and_the_gateway_from_protocol_15() {
-        let unset = |unsets| match signed_in(unsets) {
-            Given::Done { unset, env, .. } => {
-                assert!(env.is_empty());
-                unset
-            }
-            other => panic!("{other:?}"),
+    fn the_plan_sign_in_unsets_the_key_and_the_gateway() {
+        let Given::Done { unset, env, .. } = signed_in() else {
+            panic!("expected Done");
         };
+        assert!(env.is_empty());
         assert_eq!(
-            unset(true),
+            unset,
             [
                 "ANTHROPIC_API_KEY",
                 "ANTHROPIC_AUTH_TOKEN",
@@ -282,7 +259,6 @@ mod tests {
                 KEY_MARKER
             ]
         );
-        assert!(unset(false).is_empty());
     }
 
     #[test]

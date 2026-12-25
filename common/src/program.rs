@@ -232,13 +232,6 @@ fn release_of(copy: &Path) -> Option<Release> {
     RELEASES.get_or_probe(stamp, || probe_release(copy))
 }
 
-/// The first protocol with needs: `setup/plan`'s `needs` and `needs/give`.
-pub const NEEDS: u32 = 5;
-
-/// The first protocol whose `call_ended` says `waited`: the earlier calls whose work a call
-/// waited on.
-pub const WAITED: u32 = 6;
-
 /// The oldest Steery runtime release these drivers require, from `runtime-minimum` at the
 /// repository root so release manifests and driver launch checks share one source of truth.
 const RUNTIME_MINIMUM: &str = include_str!("../../runtime-minimum");
@@ -268,52 +261,10 @@ pub fn runtime_mismatch(runtime: &str) -> Option<String> {
     })
 }
 
-/// Whether the protocol `picked` has `start`'s `bare`: 16 or newer. A driver says
-/// `bare: true` in `initialize` only then; the runtime sends an older one no `bare`.
-pub fn bare(picked: u32) -> bool {
-    picked >= steery_sdk::BARE
-}
-
-/// Whether the protocol `picked` has `bare.tools` and `harness.bare_tools`: 26 or newer.
-pub fn bare_tools(picked: u32) -> bool {
-    picked >= steery_sdk::BARE_TOOLS
-}
-
-/// Whether the protocol `picked` has Steery's words fitted to the harness: 17 or newer. A
-/// driver says none of 17's fields to an older one; the runtime sends it none.
-pub fn words(picked: u32) -> bool {
-    picked >= steery_sdk::WORDS
-}
-
-/// Whether the protocol `picked` has `models`' `signed_in_at`: 18 or newer. A driver says
-/// none to an older one, whose `Models` rejects the whole list for it.
-pub fn signed_in_at(picked: u32) -> bool {
-    picked >= steery_sdk::SIGNED_IN_AT
-}
-
-/// Whether the protocol `picked` has `call_ended`'s `error`: 19 or newer. A driver says
-/// none to an older one, whose `call_ended` rejects the field.
-pub fn call_error(picked: u32) -> bool {
-    picked >= steery_sdk::CALL_ERROR
-}
-
-/// Whether the protocol `picked` has `quota`: 22 or newer. A driver answers it to no older
-/// pick, and the runtime does not ask it.
-pub fn quota(picked: u32) -> bool {
-    picked >= steery_sdk::QUOTA
-}
-
 /// Whether the protocol `picked` has `capacity` in place of `models` and `quota`, outcomes,
 /// and the methods a driver declares: 27 or newer.
 pub fn capacity(picked: u32) -> bool {
     picked >= steery_sdk::CAPACITY
-}
-
-/// Whether the person asked to give the need `id` again: the protocol `picked` is 15 or
-/// newer, and `ask` of `setup/plan` names the need. The runtime sends no `ask` to an older
-/// protocol; a driver ignores one it was given.
-pub fn asks(picked: u32, ask: &[String], id: &str) -> bool {
-    picked >= steery_sdk::ASK && ask.iter().any(|asked| asked == id)
 }
 
 /// Why the programs `names` are not all on `PATH`, as a line a person reads (`["sh",
@@ -490,15 +441,6 @@ mod tests {
         assert_eq!(release_within("1.2 then 3.4.5"), Some((3, 4, 5)));
         assert_eq!(release_within("1.2.3.4"), None);
         assert_eq!(release_within("none"), None);
-    }
-
-    #[test]
-    fn an_ask_counts_only_from_protocol_15() {
-        let ask = ["sign-in".to_owned()];
-        assert!(asks(15, &ask, "sign-in"));
-        assert!(!asks(14, &ask, "sign-in"));
-        assert!(!asks(15, &ask, "other"));
-        assert!(!asks(15, &[], "sign-in"));
     }
 
     #[test]

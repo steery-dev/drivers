@@ -53,14 +53,14 @@ pub(crate) const EVENTS: [Event; 5] = [
     Event {
         name: "SessionStart",
         kind: HookKind::SessionStart,
-        says: &[Says::Context, Says::Notice],
+        says: &[Says::Context],
         waits: SAYS_WAITS,
         matched: false,
     },
     Event {
         name: "PreInvocation",
         kind: HookKind::Prompt,
-        says: &[Says::Context, Says::Notice],
+        says: &[Says::Context],
         waits: SAYS_WAITS,
         matched: false,
     },
@@ -89,21 +89,15 @@ pub(crate) const EVENTS: [Event; 5] = [
     },
 ];
 
-/// The hooks `initialize` declares, under the protocol `picked`.
-pub fn table(protocol: u32) -> Vec<Hook> {
-    let words = steery_driver_common::program::words(protocol);
+/// The hooks `initialize` declares.
+pub fn table() -> Vec<Hook> {
     EVENTS
         .iter()
         .map(|event| Hook {
             event: event.name.to_owned(),
             kind: event.kind,
             via: Via::Command,
-            says: event
-                .says
-                .iter()
-                .copied()
-                .filter(|say| !(words && *say == Says::Notice))
-                .collect(),
+            says: event.says.to_vec(),
             waits: Some(event.waits),
             // Antigravity hands a hook no file to export a lead into.
             env: Vec::new(),

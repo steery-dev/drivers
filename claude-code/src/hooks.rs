@@ -52,9 +52,6 @@ pub(crate) struct Event {
     pub(crate) name: &'static str,
     kind: HookKind,
     says: &'static [Says],
-    /// What a driver that picked a protocol older than 17 ([`steery_sdk::WORDS`]) declares
-    /// this event to say; none where the event is 17's.
-    before: Option<&'static [Says]>,
     /// The `timeout` setup writes on its hook, in seconds, as Claude Code reads it.
     pub(crate) waits: u32,
 }
@@ -69,14 +66,12 @@ pub(crate) const EVENTS: [Event; 14] = [
         name: "SessionStart",
         kind: HookKind::SessionStart,
         says: &[Says::Context],
-        before: Some(&[Says::Context, Says::Notice]),
         waits: SAYS_WAITS,
     },
     Event {
         name: "UserPromptSubmit",
         kind: HookKind::Prompt,
         says: &[Says::Context],
-        before: Some(&[Says::Context, Says::Notice]),
         waits: SAYS_WAITS,
     },
     // Both the moment a call is about to run and the moment Steery may put
@@ -85,7 +80,6 @@ pub(crate) const EVENTS: [Event; 14] = [
         name: "PreToolUse",
         kind: HookKind::BeforeCall,
         says: &[],
-        before: Some(&[]),
         waits: ASKS_WAITS,
     },
     // Words for a conversation Steery started reach it deep in a tool loop as a call comes back.
@@ -93,7 +87,6 @@ pub(crate) const EVENTS: [Event; 14] = [
         name: "PostToolUse",
         kind: HookKind::AfterCall,
         says: &[Says::Context, Says::Calls, Says::Working],
-        before: Some(&[Says::Notice, Says::Calls, Says::Working]),
         waits: SAYS_WAITS,
     },
     // Fires in place of `PostToolUse` when the call fails.
@@ -101,28 +94,24 @@ pub(crate) const EVENTS: [Event; 14] = [
         name: "PostToolUseFailure",
         kind: HookKind::AfterCall,
         says: &[Says::Context, Says::Working],
-        before: Some(&[Says::Notice, Says::Working]),
         waits: SAYS_WAITS,
     },
     Event {
         name: "PermissionRequest",
         kind: HookKind::Permission,
         says: &[],
-        before: Some(&[]),
         waits: ASKS_WAITS,
     },
     Event {
         name: "Notification",
         kind: HookKind::Notification,
         says: &[],
-        before: Some(&[]),
         waits: SAYS_WAITS,
     },
     Event {
         name: "Stop",
         kind: HookKind::TurnEnd,
         says: &[Says::Context],
-        before: Some(&[Says::Context]),
         waits: SAYS_WAITS,
     },
     // The turn ended in a failure; Claude Code reads nothing back from it.
@@ -130,14 +119,12 @@ pub(crate) const EVENTS: [Event; 14] = [
         name: "StopFailure",
         kind: HookKind::TurnEnd,
         says: &[],
-        before: Some(&[]),
         waits: SAYS_WAITS,
     },
     Event {
         name: "SessionEnd",
         kind: HookKind::SessionEnd,
         says: &[],
-        before: Some(&[]),
         waits: SAYS_WAITS,
     },
     // A Task sub-agent starting, fired in its lead's hooks with the lead's `session_id`
@@ -146,7 +133,6 @@ pub(crate) const EVENTS: [Event; 14] = [
         name: "SubagentStart",
         kind: HookKind::SubAgentStart,
         says: &[Says::Context],
-        before: Some(&[Says::Context]),
         waits: SAYS_WAITS,
     },
     // A sub-agent about to stop, under its lead's `session_id` beside its own `agent_id`:
@@ -155,7 +141,6 @@ pub(crate) const EVENTS: [Event; 14] = [
         name: "SubagentStop",
         kind: HookKind::SubAgentEnd,
         says: &[Says::Context],
-        before: None,
         waits: SAYS_WAITS,
     },
     // Claude Code is about to summarise the conversation, asked (`/compact`) or on its own.
@@ -163,7 +148,6 @@ pub(crate) const EVENTS: [Event; 14] = [
         name: "PreCompact",
         kind: HookKind::Compacting,
         says: &[Says::Context],
-        before: None,
         waits: SAYS_WAITS,
     },
     // The session's model changed: `/model`, an automatic fallback, a resume restoring it
@@ -173,29 +157,24 @@ pub(crate) const EVENTS: [Event; 14] = [
         name: "PostModelSwitch",
         kind: HookKind::Changed,
         says: &[],
-        before: Some(&[]),
         waits: SAYS_WAITS,
     },
 ];
 
-/// Every event Steery is hooked on under the protocol `picked`, with what it says there.
-pub(crate) fn declared(picked: u32) -> impl Iterator<Item = (&'static Event, &'static [Says])> {
-    let words = steery_driver_common::program::words(picked);
-    EVENTS.iter().filter_map(move |event| match words {
-        true => Some((event, event.says)),
-        false => event.before.map(|says| (event, says)),
-    })
+/// Every event Steery is hooked on.
+pub(crate) fn declared() -> impl Iterator<Item = &'static Event> {
+    EVENTS.iter()
 }
 
-/// The hooks `initialize` declares under the protocol `picked`.
-pub fn table(picked: u32) -> Vec<Hook> {
-    let words = steery_driver_common::program::words(picked);
-    declared(picked)
-        .map(|(event, says)| Hook {
+/// The hooks `initialize` declares.
+pub fn table() -> Vec<Hook> {
+    EVENTS
+        .iter()
+        .map(|event| Hook {
             event: event.name.to_owned(),
             kind: event.kind,
             via: Via::Command,
-            says: says.to_vec(),
+            says: event.says.to_vec(),
             waits: Some(event.waits),
             // Every hook is told whether Cursor runs it; only a start is handed the file a
             // lead is appended to.
@@ -205,19 +184,19 @@ pub fn table(picked: u32) -> Vec<Hook> {
                 .collect(),
             // Claude Code keeps both scopes (`updatedPermissions`): absent says both.
             keeps: None,
-            room: (words && says.contains(&Says::Context)).then_some(ROOM),
+            room: event.says.contains(&Says::Context).then_some(ROOM),
         })
         .collect()
 }
 
 /// The moment a hook's document says, or none for an event Steery is not hooked on, a
 /// document that names no conversation, a hook Cursor runs, or the end of an agent Claude
-/// Code runs for itself. `store` holds Claude Code's conversations; `picked` is the protocol.
-pub fn read(store: &Store, read: HookRead, picked: u32) -> Result<HookMoment, Error> {
+/// Code runs for itself. `store` holds Claude Code's conversations.
+pub fn read(store: &Store, read: HookRead) -> Result<HookMoment, Error> {
     let document = parse(&read.document)?;
     Ok(HookMoment {
         moment: (!cursors(&document, &read.env))
-            .then(|| moment(store, &read.event, &document, picked))
+            .then(|| moment(store, &read.event, &document))
             .flatten(),
     })
 }
@@ -227,15 +206,14 @@ fn cursors(document: &Value, env: &BTreeMap<String, String>) -> bool {
     document.get("cursor_version").is_some() || env.contains_key(CURSOR)
 }
 
-fn moment(store: &Store, name: &str, document: &Value, picked: u32) -> Option<Moment> {
-    let (event, _) = declared(picked).find(|(event, _)| event.name == name)?;
+fn moment(store: &Store, name: &str, document: &Value) -> Option<Moment> {
+    let event = EVENTS.iter().find(|event| event.name == name)?;
     // Claude Code ends its own agents through `SubagentStop` too (prompt suggestions,
     // `/btw`), with the session's own agent name or an empty `agent_type`: no sub-agent the
     // conversation started.
     if event.kind == HookKind::SubAgentEnd && text(document, "agent_type").is_none() {
         return None;
     }
-    let words = steery_driver_common::program::words(picked);
     let external_id = text(document, "session_id")?.to_owned();
     let tool_input = || document.get("tool_input").cloned().unwrap_or(Value::Null);
     let call = match (event.kind, text(document, "tool_name")) {
@@ -290,12 +268,11 @@ fn moment(store: &Store, name: &str, document: &Value, picked: u32) -> Option<Mo
         prompt: (event.kind == HookKind::Prompt)
             .then(|| document.get("prompt").and_then(Value::as_str))
             .flatten()
-            .filter(|prompt| !words || persons(document, prompt))
+            .filter(|prompt| persons(document, prompt))
             .map(str::to_owned),
         // Claude Code names no parent at a fork's start: the fork's own transcript, which
         // opens with its parent's records, does.
-        forked_from: (words
-            && event.kind == HookKind::SessionStart
+        forked_from: (event.kind == HookKind::SessionStart
             && text(document, "source") == Some("fork"))
         .then(|| store.session(&external_id).ok()?.parent)
         .flatten(),
@@ -649,10 +626,6 @@ mod tests {
     use steery_sdk::wire::harness::FailureKind;
 
     fn read_one(event: &str, document: Value, env: &[(&str, &str)]) -> Option<Moment> {
-        read_at(event, document, env, steery_sdk::WORDS)
-    }
-
-    fn read_at(event: &str, document: Value, env: &[(&str, &str)], picked: u32) -> Option<Moment> {
         read(
             &Store::new(PathBuf::from("/nowhere")),
             HookRead {
@@ -663,7 +636,6 @@ mod tests {
                     .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
                     .collect(),
             },
-            picked,
         )
         .expect("JSON")
         .moment
@@ -836,14 +808,13 @@ mod tests {
         assert_eq!(switched.outcome, None);
     }
 
-    /// From protocol 17 a sub-agent's end and a compaction are moments; Claude Code's own
-    /// agents' ends are not. A prompt that a background task's report or a wakeup posts is
-    /// nobody's instruction: it carries no words.
+    /// A sub-agent's end and a compaction are moments; Claude Code's own agents' ends are not.
+    /// A prompt that a background task's report or a wakeup posts is nobody's instruction: it
+    /// carries no words.
     #[test]
     fn a_document_that_is_no_moment_steery_carries_reads_as_none() {
         let compacting =
             json!({"session_id": "s1", "trigger": "auto", "custom_instructions": null});
-        assert!(read_at("PreCompact", compacting.clone(), &[], steery_sdk::BARE).is_none());
         assert_eq!(
             read_one("PreCompact", compacting, &[])
                 .expect("a moment")
@@ -864,33 +835,20 @@ mod tests {
             (Some("a7"), true)
         );
         assert!(ended("").is_none(), "an agent Claude Code runs for itself");
-        let prompt = |words: &str, source: Option<&str>, picked: u32| {
+        let prompt = |words: &str, source: Option<&str>| {
             let mut document = json!({"session_id": "s1", "prompt": words});
             if let Some(source) = source {
                 document["source"] = json!(source);
             }
-            read_at("UserPromptSubmit", document, &[], picked)
+            read_one("UserPromptSubmit", document, &[])
                 .expect("a prompt")
                 .prompt
         };
         let report = "<task-notification>\n<task-id>a77006</task-id>\n<status>completed</status>\n</task-notification>";
-        assert_eq!(prompt(report, None, steery_sdk::WORDS), None);
-        assert_eq!(
-            prompt("/loop tick", Some("loop_wakeup"), steery_sdk::WORDS),
-            None
-        );
-        assert_eq!(
-            prompt("Fix it", Some("user"), steery_sdk::WORDS).as_deref(),
-            Some("Fix it")
-        );
-        assert_eq!(
-            prompt("Fix it", None, steery_sdk::WORDS).as_deref(),
-            Some("Fix it")
-        );
-        assert_eq!(
-            prompt(report, None, steery_sdk::BARE).as_deref(),
-            Some(report)
-        );
+        assert_eq!(prompt(report, None), None);
+        assert_eq!(prompt("/loop tick", Some("loop_wakeup")), None);
+        assert_eq!(prompt("Fix it", Some("user")).as_deref(), Some("Fix it"));
+        assert_eq!(prompt("Fix it", None).as_deref(), Some("Fix it"));
         assert!(read_one("Stop", json!({"cwd": "/tmp"}), &[]).is_none());
         assert!(
             read(
@@ -900,7 +858,6 @@ mod tests {
                     document: "not json".into(),
                     env: BTreeMap::new(),
                 },
-                steery_sdk::WORDS,
             )
             .is_err()
         );
@@ -1173,12 +1130,11 @@ mod tests {
         assert!(lead("claude-code:s1'; rm -rf ~", &[(ENV_FILE, "/tmp/env")]).is_err());
     }
 
-    /// From protocol 17 every hook that says a paragraph says how much of it Claude Code
-    /// keeps whole, none says `notice`, and a sub-agent's end and a compaction are hooked;
-    /// a driver on 16 declares what it did.
+    /// Every hook that says a paragraph says how much of it Claude Code keeps whole, none says
+    /// `notice`, and a sub-agent's end and a compaction are hooked.
     #[test]
     fn every_hook_is_a_command_with_a_bound() {
-        let table = table(steery_sdk::WORDS);
+        let table = table();
         assert_eq!(table.len(), EVENTS.len());
         for hook in &table {
             assert_eq!(hook.via, Via::Command);
@@ -1199,23 +1155,5 @@ mod tests {
         };
         assert_eq!(kind("SubagentStop"), Some(HookKind::SubAgentEnd));
         assert_eq!(kind("PreCompact"), Some(HookKind::Compacting));
-        let old = super::table(steery_sdk::BARE);
-        assert_eq!(old.len(), EVENTS.len() - 2);
-        assert!(old.iter().all(|hook| hook.room.is_none()));
-        assert!(
-            old.iter()
-                .all(|hook| !matches!(hook.kind, HookKind::SubAgentEnd | HookKind::Compacting))
-        );
-        let said = |event: &str| {
-            old.iter()
-                .find(|hook| hook.event == event)
-                .unwrap()
-                .says
-                .clone()
-        };
-        assert_eq!(
-            said("PostToolUse"),
-            [Says::Notice, Says::Calls, Says::Working]
-        );
     }
 }
