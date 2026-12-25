@@ -22,15 +22,15 @@ use crate::Harness;
 use crate::events::text;
 use crate::transcripts::{Store, id_of};
 
-/// `hook/read`, under the protocol `picked`.
-pub fn read(store: &Store, read: HookRead, picked: u32) -> Result<HookMoment, Error> {
+/// `hook/read`.
+pub fn read(store: &Store, read: HookRead) -> Result<HookMoment, Error> {
     let moment = serde_json::from_str::<Value>(&read.document)
         .ok()
-        .and_then(|document| moment(store, &read.event, &document, picked));
+        .and_then(|document| moment(store, &read.event, &document));
     Ok(HookMoment { moment })
 }
 
-fn moment(store: &Store, event: &str, document: &Value, picked: u32) -> Option<Moment> {
+fn moment(store: &Store, event: &str, document: &Value) -> Option<Moment> {
     let harness = store.harness();
     if !matches!(
         event,
@@ -87,8 +87,7 @@ fn moment(store: &Store, event: &str, document: &Value, picked: u32) -> Option<M
             .then(|| text(document, "prompt").map(str::to_owned))
             .flatten(),
         // A fork's start, or omp's branch, names the transcript it came from.
-        forked_from: (steery_driver_common::program::words(picked)
-            && event == "SessionStart"
+        forked_from: (event == "SessionStart"
             && matches!(said("reason"), Some("fork" | "branch")))
         .then(|| said("previous_session_file"))
         .flatten()
@@ -146,7 +145,6 @@ mod tests {
                 document: document.to_string(),
                 env: Default::default(),
             },
-            steery_sdk::WORDS,
         )
         .expect("hook/read answers")
         .moment

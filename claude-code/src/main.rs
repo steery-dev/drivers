@@ -244,11 +244,6 @@ impl ClaudeCode {
         }
     }
 
-    /// Whether the protocol picked has needs.
-    fn needs(&self) -> Result<bool, Error> {
-        Ok(self.place()?.protocol >= steery_driver_common::program::NEEDS)
-    }
-
     /// Whether the protocol picked asks `capacity` in place of `models` and `quota`.
     fn capacity(&self) -> Result<bool, Error> {
         Ok(steery_driver_common::program::capacity(
@@ -289,14 +284,6 @@ pub(crate) async fn blocking<T: Send + 'static>(
 }
 
 impl Program for ClaudeCode {
-    /// 4 to 20; 22 (`quota`), 23 (`runs`), 24 (`access`), 25 (OSC 7501 statuses),
-    /// 26 (`bare.tools`), 27 (`capacity`).
-    fn protocols(&self) -> &[u32] {
-        &[
-            4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26, 27,
-        ]
-    }
-
     fn initialize(
         &self,
         params: &wire::InitializeParams,
@@ -334,7 +321,7 @@ impl Program for ClaudeCode {
                 tint: Some("#c96a4a".into()),
                 mark: Some(MARK.into()),
             },
-            harness: Some(Box::new(info(self.place()?.protocol))),
+            harness: Some(Box::new(info())),
             machine: None,
             settings: Vec::new(),
         })
@@ -350,22 +337,9 @@ impl Program for ClaudeCode {
                     .as_ref()
                     .map_err(|why| steery_driver_common::outcome::unclassified(why.clone()))?
                     .root();
-                result(
-                    setup::plan(
-                        &place.home,
-                        root,
-                        &place.config,
-                        given(params)?,
-                        place.protocol,
-                    )
-                    .await?,
-                )
+                result(setup::plan(&place.home, root, &place.config, given(params)?).await?)
             }
-            method::NEEDS_GIVE if self.needs()? => result(
-                self.sign_ins
-                    .give(given(params)?, self.place()?.protocol >= steery_sdk::ASK)
-                    .await?,
-            ),
+            method::NEEDS_GIVE => result(self.sign_ins.give(given(params)?).await?),
             method::SESSIONS_LIST => {
                 let asked: wire::harness::List = given(params)?;
                 let after = asked.after.clone();
@@ -378,21 +352,8 @@ impl Program for ClaudeCode {
                 self.store()?.locate(given(params)?)?,
             )),
             method::SESSIONS_READ => {
-                let mut read = self.store()?.read(given(params)?)?;
+                let read = self.store()?.read(given(params)?)?;
                 self.refusals.note(&read.events, quota::counts);
-                // A runtime on an older protocol rejects a field it does not know.
-                let protocol = self.place()?.protocol;
-                for event in &mut read.events {
-                    if let steery_sdk::wire::harness::Event::CallEnded { waited, error, .. } = event
-                    {
-                        if protocol < steery_driver_common::program::WAITED {
-                            waited.clear();
-                        }
-                        if !steery_driver_common::program::call_error(protocol) {
-                            *error = None;
-                        }
-                    }
-                }
                 result(read)
             }
             method::SESSIONS_FOLD => {
@@ -408,8 +369,7 @@ impl Program for ClaudeCode {
             method::HOOK_READ => {
                 let store = Arc::clone(self.shared()?);
                 let read = given(params)?;
-                let picked = self.place()?.protocol;
-                result(blocking(move || hooks::read(&store, read, picked)).await?)
+                result(blocking(move || hooks::read(&store, read)).await?)
             }
             method::HOOK_ANSWER => result(hooks::answer(given(params)?)?),
             method::HELD => result(drive::held(self.root()?, self.store()?, given(params)?)),
@@ -419,12 +379,9 @@ impl Program for ClaudeCode {
             method::MODELS if !self.capacity()? => {
                 let _: wire::Empty = given(params)?;
                 let place = self.place()?;
-                result(drive::models(&place.home, self.root()?, place.protocol).await)
+                result(drive::models(&place.home, self.root()?).await)
             }
-            method::QUOTA
-                if steery_driver_common::program::quota(self.place()?.protocol)
-                    && !self.capacity()? =>
-            {
+            method::QUOTA if !self.capacity()? => {
                 let _: wire::Empty = given(params)?;
                 result(quota::read(self.root()?, &self.refusals).await?)
             }
@@ -479,8 +436,8 @@ impl Program for ClaudeCode {
     }
 }
 
-/// Claude Code as Steery reads it, under the protocol picked.
-fn info(protocol: u32) -> wire::HarnessInfo {
+/// Claude Code as Steery reads it.
+fn info() -> wire::HarnessInfo {
     wire::HarnessInfo {
         levels: wire::Level::ALL.to_vec(),
         // The first release whose `claude --bg --resume <id>` goes on in conversation `<id>`
@@ -558,9 +515,9 @@ fn info(protocol: u32) -> wire::HarnessInfo {
                 harness::Act::New,
             ],
         },
-        hooks: hooks::table(protocol),
-        bare: steery_driver_common::program::bare(protocol),
-        bare_tools: steery_driver_common::program::bare_tools(protocol),
+        hooks: hooks::table(),
+        bare: true,
+        bare_tools: true,
         // `--bg` names its own session: Claude Code 2.1.334 says "--bg manages the session id;
         // ignoring --session-id", so `start`'s `session_key` goes to no harness.
         preset: false,
@@ -650,12 +607,7 @@ mod tests {
 
     #[test]
     fn claude_code_states_itself_as_the_protocol_checks() {
-        for protocol in [
-            steery_sdk::BARE,
-            steery_sdk::WORDS,
-            steery_sdk::BARE_TOOLS,
-            steery_sdk::CAPACITY,
-        ] {
+        for &protocol in steery_sdk::PROTOCOLS {
             let initialized = steery_sdk::wire::Initialized {
                 protocol,
                 program: steery_sdk::wire::ProgramInfo {
@@ -667,18 +619,21 @@ mod tests {
                     tint: Some("#c96a4a".into()),
                     mark: Some(super::MARK.into()),
                 },
-                harness: Some(Box::new(super::info(protocol))),
+                harness: Some(Box::new(super::info())),
                 machine: None,
                 settings: Vec::new(),
             };
             initialized.check().unwrap();
-            // A runtime on 16 reads `reads_skills`, one on 17 `skill`.
             let said = initialized.said().unwrap();
-            let setup = &said["harness"]["setup"];
-            match protocol >= steery_sdk::WORDS {
-                true => assert_eq!(setup["skill"], "listed"),
-                false => assert_eq!(setup["reads_skills"], true),
-            }
+            assert_eq!(said["harness"]["setup"]["skill"], "listed");
+            assert_eq!(
+                said["harness"].get("bare_tools").is_some(),
+                protocol >= steery_sdk::BARE_TOOLS
+            );
+            assert_eq!(
+                said["harness"].get("methods").is_some(),
+                protocol >= steery_sdk::METHODS
+            );
         }
     }
 
@@ -716,7 +671,7 @@ mod tests {
 
     #[test]
     fn info_requires_runtime_to_reassert_model_and_thinking_on_continue() {
-        let info = super::info(*steery_sdk::PROTOCOLS.last().unwrap());
+        let info = super::info();
         assert!(!info.facts.keeps.model);
         assert!(!info.facts.keeps.thinking);
     }

@@ -26,7 +26,6 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use serde_json::Value;
-use steery_driver_common::program::{NEEDS, WAITED};
 use steery_driver_common::signed::Known;
 use steery_sdk::wire;
 use steery_sdk::{Error, Program, method, result};
@@ -210,19 +209,6 @@ impl Driver {
             .map_err(|why| steery_driver_common::outcome::unclassified(why.clone()))
     }
 
-    /// A runtime on an older protocol rejects a field it does not know: `events` say no
-    /// `waited` before [`WAITED`] and no `error` before `CALL_ERROR`.
-    fn older(&self, events: &mut [wire::harness::Event]) -> Result<(), Error> {
-        let protocol = self.place()?.protocol;
-        if protocol < WAITED {
-            events::unwaited(events);
-        }
-        if !steery_driver_common::program::call_error(protocol) {
-            events::unerrored(events);
-        }
-        Ok(())
-    }
-
     /// Whether the protocol picked asks `capacity` in place of `models` and `quota`.
     fn capacity(&self) -> Result<bool, Error> {
         Ok(steery_driver_common::program::capacity(
@@ -232,15 +218,6 @@ impl Driver {
 }
 
 impl Program for Driver {
-    /// 4 to 17 (up to Steery's words), 19 (`call_ended`'s `error`), 20, 22
-    /// (`quota`); 23, whose models run themselves; 24 (`access`); 25 (OSC 7501 statuses); 26
-    /// (`bare.tools`); 27 (`capacity`).
-    fn protocols(&self) -> &[u32] {
-        &[
-            4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 22, 23, 24, 25, 26, 27,
-        ]
-    }
-
     fn initialize(
         &self,
         params: &wire::InitializeParams,
@@ -287,7 +264,7 @@ impl Program for Driver {
                 tint: Some(harness.tint().into()),
                 mark: None,
             },
-            harness: Some(Box::new(harness.info(self.place()?.protocol))),
+            harness: Some(Box::new(harness.info())),
             machine: None,
             settings: Vec::new(),
         })
@@ -299,9 +276,7 @@ impl Program for Driver {
             method::SETUP_PLAN => {
                 let place = self.place()?;
                 let asked: wire::harness::Setup = steery_sdk::params(params)?;
-                // The person asked to give the sign-in again, at protocol 15 or newer.
-                let asking =
-                    steery_driver_common::program::asks(place.protocol, &asked.ask, sign_in::NEED);
+                let asking = asked.ask.iter().any(|id| id == sign_in::NEED);
                 // The gateway's provider is in the harness's models file before it is asked what it lists.
                 let unsynced = match self.store() {
                     Ok(store) => match harness {
@@ -310,19 +285,18 @@ impl Program for Driver {
                     },
                     Err(_) => None,
                 };
-                // Whether the harness lists no model, asked beside the plan: only where the
-                // protocol has needs and the harness has a folder.
+                // Whether the harness lists no model, asked beside the plan.
                 let lacking = async {
-                    match (place.protocol >= NEEDS, self.store()) {
-                        (true, Ok(store)) => lacks(
+                    match self.store() {
+                        Ok(store) => lacks(
                             &self.listed_none,
                             self.catalog.none(harness, store.root()).await,
                         ),
-                        _ => false,
+                        Err(_) => false,
                     }
                 };
                 let (planned, lacking) = tokio::join!(
-                    setup::plan(harness, &place.home, &place.config, asked, place.protocol),
+                    setup::plan(harness, &place.home, &place.config, asked),
                     lacking,
                 );
                 let mut planned = planned?;
@@ -339,14 +313,10 @@ impl Program for Driver {
                 }
                 result(planned)
             }
-            method::NEEDS_GIVE if self.place()?.protocol >= NEEDS => {
+            method::NEEDS_GIVE => {
                 let given = self
                     .sign_ins
-                    .give(
-                        harness,
-                        steery_sdk::params(params)?,
-                        self.place()?.protocol >= steery_sdk::ASK,
-                    )
+                    .give(harness, steery_sdk::params(params)?)
                     .await?;
                 // The sign-in is done: the next ask with no answer plans no need again.
                 if matches!(given, wire::harness::Given::Done { .. }) {
@@ -366,24 +336,18 @@ impl Program for Driver {
                 self.store()?.locate(steery_sdk::params(params)?)?,
             )),
             method::SESSIONS_READ => {
-                let mut read = self.store()?.read(steery_sdk::params(params)?)?;
+                let read = self.store()?.read(steery_sdk::params(params)?)?;
                 self.refusals
                     .note(&read.events, steery_driver_common::quota::is_quota);
-                self.older(&mut read.events)?;
                 result(read)
             }
             method::SESSIONS_FOLD => {
-                let mut fold = self.store()?.fold(steery_sdk::params(params)?)?;
+                let fold = self.store()?.fold(steery_sdk::params(params)?)?;
                 self.refusals
                     .note(&fold.events, steery_driver_common::quota::is_quota);
-                self.older(&mut fold.events)?;
                 result(fold)
             }
-            method::HOOK_READ => result(hooks::read(
-                self.store()?,
-                steery_sdk::params(params)?,
-                self.place()?.protocol,
-            )?),
+            method::HOOK_READ => result(hooks::read(self.store()?, steery_sdk::params(params)?)?),
             method::MCP_LIST => result(mcp::list(
                 harness,
                 self.store()?.root(),
@@ -405,10 +369,7 @@ impl Program for Driver {
                 }
                 result(self.catalog.list(harness, &place.home, root).await?)
             }
-            method::QUOTA
-                if steery_driver_common::program::quota(self.place()?.protocol)
-                    && !self.capacity()? =>
-            {
+            method::QUOTA if !self.capacity()? => {
                 let _: wire::Empty = steery_sdk::params(params)?;
                 result(
                     quota::read(harness, self.store()?.root(), &self.catalog, &self.refusals)

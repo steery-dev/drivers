@@ -189,24 +189,6 @@ impl Conversations {
     }
 }
 
-/// What a protocol older than `WAITED` is told of a call's end: not what it waited on.
-pub fn unwaited(events: &mut [Event]) {
-    for event in events {
-        if let Event::CallEnded { waited, .. } = event {
-            waited.clear();
-        }
-    }
-}
-
-/// What a protocol older than `CALL_ERROR` is told of a call's end: not the failure's words.
-pub fn unerrored(events: &mut [Event]) {
-    for event in events {
-        if let Event::CallEnded { error, .. } = event {
-            *error = None;
-        }
-    }
-}
-
 /// omp's note after the results whose lines it cut.
 const CUT: &str = "[Some lines truncated to";
 
@@ -2109,7 +2091,7 @@ mod tests {
                 "content": [{"type": "text", "text": "fine"}]}}).to_string();
         home.write(FILED, &[SESSION, ASKED, fail.as_str(), fine.as_str()]);
         let store = home.store(Harness::Omp, None);
-        let mut said = read(&store, "f1", None, None).events;
+        let said = read(&store, "f1", None, None).events;
         let errors = |events: &[Event]| -> Vec<(bool, Option<String>)> {
             events
                 .iter()
@@ -2126,7 +2108,5 @@ mod tests {
                 (true, None)
             ]
         );
-        unerrored(&mut said);
-        assert_eq!(errors(&said), vec![(false, None), (true, None)]);
     }
 }

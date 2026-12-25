@@ -56,15 +56,6 @@ const HARNESS: string = "__STEERY_HARNESS__";
  */
 const SKILL: string = "__STEERY_SKILL__";
 
-/**
- * `yes` where the driver picked protocol 17 (`steery_sdk::WORDS`): a turn's `settle` says
- * how the turn ended and the runtime decides from its own record whether its end is told
- * anything; the words come back bare, for this copy to wrap as every other moment's. Else
- * `no`: the runtime reads the settle of 16 and wraps its words itself.
- */
-const PICKED: string = "__STEERY_WORDS__";
-const WORDS = PICKED === "yes";
-
 /** Steery's words as the agent reads every moment's: a reminder the harness gives, named Steery's. */
 function enveloped(line: string): string {
   return `<system-reminder reason="steery">\n${line}\n</system-reminder>`;
@@ -5113,14 +5104,12 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     const id = nextId();
     const said = awaited(id, SETTLE_MS);
     settling.add(id);
-    const frame = WORDS
-      ? { t: "settle", id, continued, outcome }
-      : { t: "settle", id, asked: false, parked: false, waiting: false, continued };
+    const frame = { t: "settle", id, continued, outcome };
     if (!send(frame)) moments().waiting.get(id)?.(undefined);
     const answered = await said;
     settling.delete(id);
     const words = sayOf(answered);
-    return words && WORDS ? enveloped(words) : words;
+    return words ? enveloped(words) : undefined;
   };
   // The turn is about to end: this copy says how, and the runtime's words, if any, keep it
   // going once.
@@ -5135,7 +5124,6 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       const last = event.last_assistant_message;
       const how = last && typeof last === "object" && "stopReason" in last ? last.stopReason : undefined;
       const outcome = how === "error" ? "failed" : how === "aborted" ? "interrupted" : "finished";
-      if (!WORDS && (outcome !== "finished" || led(ctx))) return undefined;
       const reminder = await settle(event.stop_hook_active === true, outcome);
       if (!reminder) return undefined;
       keptGoing = true;
@@ -5150,7 +5138,6 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       live = ctx;
       const outcome =
         event.outcome === "completed" ? "finished" : event.outcome === "aborted" ? "interrupted" : "failed";
-      if (!WORDS && (outcome !== "finished" || reminded || led(ctx))) return undefined;
       const reminder = await settle(reminded, outcome);
       if (!reminder) return undefined;
       keptGoing = true;

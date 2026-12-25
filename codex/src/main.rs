@@ -30,7 +30,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
-use steery_driver_common::program::{NEEDS, WAITED};
 use steery_sdk::wire::{self, harness};
 use steery_sdk::{Error, Notifier, Program, method, result};
 
@@ -248,11 +247,6 @@ impl Codex {
         }
     }
 
-    /// Whether the protocol picked has needs.
-    fn needs(&self) -> bool {
-        self.protocol.get().is_some_and(|picked| *picked >= NEEDS)
-    }
-
     /// Whether the protocol picked asks `capacity` in place of `models`.
     fn capacity(&self) -> bool {
         self.protocol
@@ -282,14 +276,6 @@ impl Codex {
 }
 
 impl Program for Codex {
-    /// 4 to 20; 22 and 23, whose `quota` Codex answers with no
-    /// group; 24 (`access`); 25 (OSC 7501 statuses); 26 (`bare.tools`); 27 (`capacity`).
-    fn protocols(&self) -> &[u32] {
-        &[
-            4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26, 27,
-        ]
-    }
-
     fn initialize(
         &self,
         params: &wire::InitializeParams,
@@ -324,7 +310,7 @@ impl Program for Codex {
                 tint: Some("#2f7d66".into()),
                 mark: Some(MARK.into()),
             },
-            harness: Some(Box::new(info(protocol))),
+            harness: Some(Box::new(info())),
             machine: None,
             settings: Vec::new(),
         })
@@ -335,15 +321,7 @@ impl Program for Codex {
             method::SETUP_PLAN => {
                 let setup: wire::harness::Setup = steery_sdk::params(params)?;
                 *self.hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(setup.hook.clone());
-                result(
-                    setup::plan(
-                        self.home()?,
-                        self.config()?,
-                        setup,
-                        self.protocol.get().copied().unwrap_or_default(),
-                    )
-                    .await?,
-                )
+                result(setup::plan(self.home()?, self.config()?, setup).await?)
             }
             method::SESSIONS_LIST => {
                 let asked: wire::harness::List = steery_sdk::params(params)?;
@@ -357,16 +335,7 @@ impl Program for Codex {
                 self.drive()?.store.locate(steery_sdk::params(params)?)?,
             )),
             method::SESSIONS_READ => {
-                let mut read = self.drive()?.store.read(steery_sdk::params(params)?)?;
-                // A runtime older than `waited` or `error` rejects a field it does not know.
-                let picked = self.protocol.get().copied();
-                if picked.is_none_or(|picked| picked < WAITED) {
-                    events::without_waited(&mut read.events);
-                }
-                if picked.is_none_or(|picked| !steery_driver_common::program::call_error(picked)) {
-                    events::without_error(&mut read.events);
-                }
-                result(read)
+                result(self.drive()?.store.read(steery_sdk::params(params)?)?)
             }
             method::SESSIONS_FOLD => {
                 let _: harness::Fold = steery_sdk::params(params)?;
@@ -375,10 +344,7 @@ impl Program for Codex {
                     "Codex has no plugin door that sends its records",
                 ))
             }
-            method::HOOK_READ => {
-                let picked = self.protocol.get().copied().unwrap_or_default();
-                result(hooks::read(steery_sdk::params(params)?, picked)?)
-            }
+            method::HOOK_READ => result(hooks::read(steery_sdk::params(params)?)?),
             method::HOOK_ANSWER => result(hooks::answer(steery_sdk::params(params)?)?),
             method::MCP_LIST => result(
                 mcp::list(
@@ -392,19 +358,13 @@ impl Program for Codex {
             method::IDLE => result(self.drive()?.idle(steery_sdk::params(params)?).await?),
             method::MODELS if !self.capacity() => {
                 let _: wire::Empty = steery_sdk::params(params)?;
-                let picked = self.protocol.get().copied().unwrap_or_default();
-                result(self.drive()?.models(picked).await?)
+                result(self.drive()?.models().await?)
             }
             method::CAPACITY if self.capacity() => {
                 let _: wire::Empty = steery_sdk::params(params)?;
-                let picked = self.protocol.get().copied().unwrap_or_default();
-                result(self.drive()?.capacity(picked).await?)
+                result(self.drive()?.capacity().await?)
             }
-            method::QUOTA
-                if steery_driver_common::program::quota(
-                    self.protocol.get().copied().unwrap_or_default(),
-                ) =>
-            {
+            method::QUOTA if !self.capacity() => {
                 let _: wire::Empty = steery_sdk::params(params)?;
                 result(harness::Quota { groups: Vec::new() })
             }
@@ -412,13 +372,10 @@ impl Program for Codex {
             method::TURN_READ => {
                 let read: harness::TurnRead = steery_sdk::params(params)?;
                 let raw = read.line.clone();
-                let mut line = drive::turn_line(read);
-                let picked = self.protocol.get().copied();
-                if picked.is_none_or(|picked| !steery_driver_common::program::call_error(picked)) {
-                    events::without_error(&mut line.events);
-                }
+                let line = drive::turn_line(read);
+                let picked = self.protocol.get().copied().unwrap_or_default();
                 result(steery_driver_common::outcome::turn_line(
-                    picked.unwrap_or_default(),
+                    picked,
                     &raw,
                     line,
                     None,
@@ -433,7 +390,7 @@ impl Program for Codex {
             method::TERMINAL => result(self.drive()?.terminal(steery_sdk::params(params)?)?),
             method::SAY => result(self.drive()?.say(steery_sdk::params(params)?).await?),
             method::PICK => result(self.drive()?.pick(steery_sdk::params(params)?).await?),
-            method::NEEDS_GIVE if self.needs() => {
+            method::NEEDS_GIVE => {
                 let give: wire::harness::Give = steery_sdk::params(params)?;
                 let root = self.drive()?.store.root();
                 if give.need == trust::NEED {
@@ -453,8 +410,8 @@ impl Program for Codex {
     }
 }
 
-/// Codex as Steery reads it, under the protocol picked.
-fn info(protocol: u32) -> wire::HarnessInfo {
+/// Codex as Steery reads it.
+fn info() -> wire::HarnessInfo {
     wire::HarnessInfo {
         levels: wire::Level::ALL.to_vec(),
         minimum: Some(wire::Minimum {
@@ -476,7 +433,7 @@ fn info(protocol: u32) -> wire::HarnessInfo {
             // `_meta.sessionId` (a sub-agent's lead, as `CODEX_SESSION_ID` does) and the
             // calling thread in `_meta.threadId`. A call made in code mode's `exec` runs no
             // hook (openai/codex#23411), so this is the only word of whose it is.
-            call_meta: (protocol >= steery_sdk::CALL_META).then(|| wire::CallMeta {
+            call_meta: Some(wire::CallMeta {
                 session: "sessionId".into(),
                 sub_agent: Some("threadId".into()),
             }),
@@ -521,9 +478,9 @@ fn info(protocol: u32) -> wire::HarnessInfo {
                 harness::Act::New,
             ],
         },
-        hooks: hooks::declared(protocol),
-        bare: steery_driver_common::program::bare(protocol),
-        bare_tools: steery_driver_common::program::bare_tools(protocol),
+        hooks: hooks::declared(),
+        bare: true,
+        bare_tools: true,
         // `thread/start` names its own thread: `start`'s `session_key` goes to no harness.
         preset: false,
         methods: steery_driver_common::capacity::methods(&[
@@ -580,7 +537,7 @@ mod tests {
 
     #[test]
     fn info_requires_runtime_to_reassert_model_and_thinking_on_continue() {
-        let info = super::info(*steery_sdk::PROTOCOLS.last().unwrap());
+        let info = super::info();
         assert!(!info.facts.keeps.model);
         assert!(!info.facts.keeps.thinking);
     }

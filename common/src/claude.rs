@@ -270,12 +270,12 @@ pub fn gateway_way(about: String) -> Way {
 
 /// What `values` give by [`gateway_way`]: the address and the key as Claude Code's variables,
 /// once the gateway has not refused the key, for `harness` (as its lines name it). `unset`
-/// is `None` where the driver picked protocol 14 or older; else the variables of the driver's
-/// own that the gateway outranks, unset beside the variable of the other header.
+/// lists any extra variables of the driver's own that the gateway outranks, unset beside the
+/// variable of the other header.
 pub async fn gateway_given(
     values: &BTreeMap<String, String>,
     harness: &str,
-    unset: Option<&[&str]>,
+    unset: &[&str],
 ) -> Result<Given, Error> {
     let asked = Asked::read(values, harness)?;
     let checked = asked.check().await;
@@ -420,7 +420,7 @@ impl Asked {
     }
 
     /// The `done` of Claude Code's variables where the gateway did not refuse the key.
-    fn done(&self, checked: &Checked, harness: &str, unset: Option<&[&str]>) -> Result<Given, Error> {
+    fn done(&self, checked: &Checked, harness: &str, unset: &[&str]) -> Result<Given, Error> {
         let line = self.line(checked, harness)?;
         let (variable, other) = self.variables();
         Ok(Given::Done {
@@ -429,13 +429,10 @@ impl Asked {
                 (BASE_URL.to_owned(), self.address.clone()),
                 (variable.to_owned(), self.key.clone()),
             ]),
-            unset: match unset {
-                Some(also) => std::iter::once(other)
-                    .chain(also.iter().copied())
-                    .map(str::to_owned)
-                    .collect(),
-                None => Vec::new(),
-            },
+            unset: std::iter::once(other)
+                .chain(unset.iter().copied())
+                .map(str::to_owned)
+                .collect(),
         })
     }
 }
@@ -628,7 +625,7 @@ mod tests {
 
     /// What the gateway's `checked` makes of the answer, with no request made.
     fn done(pairs: &[(&str, &str)], checked: &Checked) -> Result<Given, Error> {
-        Asked::read(&values(pairs), HARNESS)?.done(checked, HARNESS, Some(&[MARKER]))
+        Asked::read(&values(pairs), HARNESS)?.done(checked, HARNESS, &[MARKER])
     }
 
     /// What the answer keeps once the gateway took the key.
@@ -687,7 +684,7 @@ mod tests {
     }
 
     #[test]
-    fn the_other_header_s_variable_is_unset_only_from_protocol_15() {
+    fn the_other_header_s_variable_is_unset() {
         let asked = |header: &str| -> Asked {
             Asked::read(
                 &values(&[
@@ -699,7 +696,7 @@ mod tests {
             )
             .unwrap()
         };
-        let unset = |header: &str, unset: Option<&[&str]>| match asked(header).done(
+        let unset = |header: &str, unset: &[&str]| match asked(header).done(
             &Checked::Taken,
             HARNESS,
             unset,
@@ -707,14 +704,9 @@ mod tests {
             Ok(Given::Done { unset, .. }) => unset,
             other => panic!("{other:?}"),
         };
-        assert_eq!(
-            unset("", Some(&[MARKER])),
-            [anthropic::VARIABLE, MARKER]
-        );
-        assert_eq!(unset("x-api-key", Some(&[MARKER])), [AUTH_TOKEN, MARKER]);
-        assert_eq!(unset("", Some(&[])), [anthropic::VARIABLE]);
-        assert!(unset("", None).is_empty());
-        assert!(unset("x-api-key", None).is_empty());
+        assert_eq!(unset("", &[MARKER]), [anthropic::VARIABLE, MARKER]);
+        assert_eq!(unset("x-api-key", &[MARKER]), [AUTH_TOKEN, MARKER]);
+        assert_eq!(unset("", &[]), [anthropic::VARIABLE]);
     }
 
     #[test]
@@ -770,7 +762,7 @@ mod tests {
         );
         let asked = values(&[(GATEWAY_URL, address.as_str()), (GATEWAY_KEY, SECRET)]);
         let Err(Error::Refused(outcome)) =
-            gateway_given(&asked, HARNESS, Some(&[MARKER])).await
+            gateway_given(&asked, HARNESS, &[MARKER]).await
         else {
             panic!("a refused key was given");
         };
@@ -799,7 +791,7 @@ mod tests {
             (GATEWAY_HEADER, "x-api-key"),
         ]);
         let Ok(Given::Done { line, env, .. }) =
-            gateway_given(&asked, HARNESS, Some(&[MARKER])).await
+            gateway_given(&asked, HARNESS, &[MARKER]).await
         else {
             panic!("a key the gateway took was refused");
         };
@@ -822,7 +814,7 @@ mod tests {
         };
         let asked = values(&[(GATEWAY_URL, closed.as_str()), (GATEWAY_KEY, SECRET)]);
         let Ok(Given::Done { line, env, .. }) =
-            gateway_given(&asked, HARNESS, Some(&[MARKER])).await
+            gateway_given(&asked, HARNESS, &[MARKER]).await
         else {
             panic!("a gateway that was not there refused the key");
         };

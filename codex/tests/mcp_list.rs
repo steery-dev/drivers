@@ -49,7 +49,7 @@ async fn start(home: &Path, path: &str) -> Client {
     .await
     .unwrap();
     let offered = wire::InitializeParams {
-        protocol: vec![23, 24, 25, 26, 27],
+        protocol: steery_sdk::PROTOCOLS.to_vec(),
         runtime: wire::Runtime {
             release: "7.0.0".into(),
             os: std::env::consts::OS.into(),
@@ -60,7 +60,10 @@ async fn start(home: &Path, path: &str) -> Client {
         settings: Default::default(),
         methods: None,
     };
-    assert_eq!(client.initialize(&offered).await.unwrap().protocol, 27);
+    assert_eq!(
+        client.initialize(&offered).await.unwrap().protocol,
+        steery_sdk::LIVE_CALL_DETAILS
+    );
     client
 }
 
@@ -134,9 +137,9 @@ async fn codex_lists_the_servers_a_conversation_loads_and_no_secret() {
     )
     .await
     .unwrap();
-    v2_client
+    let v2_init = v2_client
         .initialize(&wire::InitializeParams {
-            protocol: vec![27],
+            protocol: steery_sdk::PROTOCOLS.to_vec(),
             runtime: wire::Runtime {
                 release: "7.1.0".into(),
                 os: std::env::consts::OS.into(),
@@ -149,6 +152,7 @@ async fn codex_lists_the_servers_a_conversation_loads_and_no_secret() {
         })
         .await
         .unwrap();
+    assert_eq!(v2_init.protocol, steery_sdk::LIVE_CALL_DETAILS);
     assert_eq!(
         v2_client.agreed(method::MCP_LIST),
         Some(method::MCP_LIST_AMBIENT)

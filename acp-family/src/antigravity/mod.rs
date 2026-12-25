@@ -191,7 +191,7 @@ impl Driver {
         }
     }
 
-    fn info(protocol: u32) -> wire::HarnessInfo {
+    fn info() -> wire::HarnessInfo {
         wire::HarnessInfo {
             levels: vec![wire::Level::Observe, wire::Level::Drive, wire::Level::Live],
             minimum: Some(wire::Minimum {
@@ -244,12 +244,12 @@ impl Driver {
                 touches: false,
             },
             // Antigravity's own hooks, and the moments of a turn this driver runs.
-            hooks: hooks::table(protocol)
+            hooks: hooks::table()
                 .into_iter()
-                .chain(crate::turn::hooks::table(protocol))
+                .chain(crate::turn::hooks::table())
                 .collect(),
-            bare: steery_driver_common::program::bare(protocol),
-            bare_tools: steery_driver_common::program::bare_tools(protocol),
+            bare: true,
+            bare_tools: true,
             // `agy acp` names its own session: `start`'s `session_key` goes to no harness.
             preset: false,
             methods: steery_driver_common::capacity::methods(&[
@@ -288,12 +288,6 @@ fn vendor(model: &str) -> Option<&'static str> {
 }
 
 impl Program for Driver {
-    /// 4 to 14; 20, 21 (taste), 22 (`quota`); 23 and 24, whose models
-    /// run themselves and say their road; 25 (OSC 7501 statuses); 26 (`bare.tools`); 27 (`capacity`).
-    fn protocols(&self) -> &[u32] {
-        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 20, 21, 22, 23, 24, 25, 26, 27]
-    }
-
     fn initialize(
         &self,
         params: &wire::InitializeParams,
@@ -315,7 +309,7 @@ impl Program for Driver {
         Ok(wire::Initialized {
             protocol,
             program: Harness::Antigravity.program()?,
-            harness: Some(Box::new(Self::info(protocol))),
+            harness: Some(Box::new(Self::info())),
             machine: None,
             settings: Vec::new(),
         })
@@ -377,10 +371,7 @@ impl Program for Driver {
                 let _: wire::Empty = steery_sdk::params(params)?;
                 result(self.list().await?)
             }
-            method::QUOTA
-                if steery_driver_common::program::quota(self.place()?.protocol)
-                    && !steery_driver_common::program::capacity(self.place()?.protocol) =>
-            {
+            method::QUOTA if !steery_driver_common::program::capacity(self.place()?.protocol) => {
                 let _: wire::Empty = steery_sdk::params(params)?;
                 let listed = self.listed().await;
                 result(quota::read(&self.place()?.home, &listed).await?)

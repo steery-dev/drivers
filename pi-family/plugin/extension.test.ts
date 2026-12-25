@@ -175,7 +175,6 @@ async function loadExtension(harness: "pi" | "omp"): Promise<{ mod: ExtensionMod
   const file = join(dir, `${harness}.ts`);
   const rendered = SOURCE.replaceAll("__STEERY_HARNESS__", harness)
     .replaceAll("__STEERY_SKILL__", "")
-    .replaceAll("__STEERY_WORDS__", "yes")
     .replaceAll("__STEERY_DOOR__", "ws://127.0.0.1:1/door")
     .replaceAll("__STEERY_MCP__", "{}");
   writeFileSync(file, rendered, "utf8");

@@ -299,7 +299,7 @@ async fn a_held_turn_takes_every_word_through_the_door() {
         .await
         .unwrap();
     let offered = wire::InitializeParams {
-        protocol: vec![13],
+        protocol: steery_sdk::PROTOCOLS.to_vec(),
         runtime: wire::Runtime {
             release: "7.0.0".into(),
             os: std::env::consts::OS.into(),
@@ -311,6 +311,7 @@ async fn a_held_turn_takes_every_word_through_the_door() {
         methods: None,
     };
     let initialized = driver.initialize(&offered).await.unwrap();
+    assert_eq!(initialized.protocol, steery_sdk::LIVE_CALL_DETAILS);
 
     // The runtime writes the plan's files; the door's address is one of them.
     let planned = driver

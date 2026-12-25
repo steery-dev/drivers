@@ -19,5 +19,9 @@ tokio = { version = "1", features = ["io-util", "net", "process", "rt", "sync", 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "macros"] }
 
+[[test]]
+name = "protocol_28"
+harness = false
+
 # Its own workspace, so it builds alone.
 [workspace]
