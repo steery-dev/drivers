@@ -1668,6 +1668,7 @@ pub async fn keep(turn: Turn) -> Result<(), String> {
             .and_then(|home| steery_driver_common::claude::root(&home).ok())
             .as_deref(),
     );
+    let steery_config = turn.steery_config.clone();
     let spec = ChildSpec {
         binary: turn.binary,
         cwd: cwd.clone(),
@@ -1704,6 +1705,7 @@ pub async fn keep(turn: Turn) -> Result<(), String> {
     copy.publish();
     let linked = tokio::spawn(link(
         url,
+        steery_config,
         Hello {
             session: session_id,
             cwd,
@@ -1762,6 +1764,7 @@ pub async fn keep(turn: Turn) -> Result<(), String> {
 
 async fn link(
     url: String,
+    steery_config: Option<PathBuf>,
     hello: Hello,
     mut state: watch::Receiver<LiveState>,
     mut outgoing: mpsc::UnboundedReceiver<String>,
@@ -1770,7 +1773,7 @@ async fn link(
 ) {
     let mut wait = REDIAL_FIRST;
     loop {
-        if let Some(socket) = dial(&url).await {
+        if let Some(socket) = dial(&url, steery_config.as_deref()).await {
             match talk(
                 socket,
                 &hello,
@@ -1807,9 +1810,17 @@ async fn link(
     }
 }
 
-async fn dial(url: &str) -> Option<WebSocketStream<TcpStream>> {
+async fn dial(url: &str, steery_config: Option<&Path>) -> Option<WebSocketStream<TcpStream>> {
     let authority = url.strip_prefix("ws://")?.split('/').next()?;
-    let request = url.into_client_request().ok()?;
+    let mut request = url.into_client_request().ok()?;
+    if !url.contains("/t/")
+        && let Some(bearer) = steery_driver_common::door::bearer_header(steery_config)
+        && let Ok(value) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&bearer)
+    {
+        request
+            .headers_mut()
+            .insert(tokio_tungstenite::tungstenite::http::header::AUTHORIZATION, value);
+    }
     let stream = tokio::time::timeout(DIAL_WITHIN, TcpStream::connect(authority))
         .await
         .ok()?

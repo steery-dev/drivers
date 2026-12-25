@@ -3748,6 +3748,38 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     }
   };
 
+  /** Read the `0600` `door-token` beside Steery's extension directory without placing it on argv or disk. */
+  const doorTarget = (): string => {
+    if (DOOR.includes("/t/")) return DOOR;
+    const candidates: string[] = [];
+    if (isAbsolute(SKILL)) {
+      candidates.push(join(dirname(dirname(SKILL)), "door-token"));
+    }
+    if (process.env.STEERY_CONFIG_DIR) {
+      candidates.push(join(process.env.STEERY_CONFIG_DIR, "door-token"));
+    }
+    if (process.env.XDG_CONFIG_HOME) {
+      candidates.push(join(process.env.XDG_CONFIG_HOME, "steery", "door-token"));
+    }
+    if (process.env.HOME) {
+      candidates.push(join(process.env.HOME, ".config", "steery", "door-token"));
+    }
+    for (const file of candidates) {
+      try {
+        const token = readFileSync(file, "utf8").trim();
+        if (token) {
+          const suffix = "/door";
+          return DOOR.endsWith(suffix)
+            ? `${DOOR.slice(0, -suffix.length)}/t/${token}${suffix}`
+            : DOOR;
+        }
+      } catch {
+        // Try next candidate.
+      }
+    }
+    return DOOR;
+  };
+
   /** Dial the door, where this copy holds the conversation and no door is open or opening. */
   const dial = () => {
     clearTimeout(redial);
@@ -3756,7 +3788,7 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     if (!wanted || unheard || door || !ctx || typeof WebSocket === "undefined") return;
     let socket: WebSocket;
     try {
-      socket = new WebSocket(DOOR);
+      socket = new WebSocket(doorTarget());
     } catch {
       dropped(undefined);
       return;

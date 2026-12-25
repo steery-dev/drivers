@@ -27,6 +27,7 @@ pub mod bundle_probe;
 pub mod capacity;
 pub mod claude;
 pub mod credentials;
+pub mod door;
 pub mod follow;
 pub mod gateway;
 pub mod isolation;
