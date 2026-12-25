@@ -93,10 +93,15 @@ pub async fn start(
 ) -> Result<Launch, Error> {
     let harness = store.harness();
     let binary = harness.need_binary()?;
-    // Workspace conversations resolve by id inside the mounted account. An
-    // existing local transcript stays at its original path across the move.
-    let named = |id: &str, file: PathBuf| match harness {
-        Harness::Omp if !file.starts_with(store.root()) => Ok(id.to_owned()),
+    // Workspace conversations resolve by id inside the mounted account (with `--session-rel`
+    // letting `exec_omp_launch` pick the exact winning transcript inside `PI_CODING_AGENT_DIR`).
+    // An existing local transcript stays at its original path across the move.
+    let mut session_rel: Option<String> = None;
+    let mut named = |id: &str, file: PathBuf| match harness {
+        Harness::Omp if !file.starts_with(store.root()) => {
+            session_rel = workspace_session_rel(&file);
+            Ok(id.to_owned())
+        }
         _ => file
             .into_os_string()
             .into_string()
@@ -225,18 +230,22 @@ pub async fn start(
             );
         }
     }
-    // A bare omp turn gets the private HOME the `launch` wrapper gives every other omp turn.
-    // omp moves each `--<home>-X--` session folder into `-X` as it starts, so one omp on the
-    // real HOME renamed the live transcripts of the others in the shared sessions folder.
+    // Every bare omp turn gets a private HOME matching the `launch` wrapper, even on hosts
+    // without `~/.agents`: omp migrates `--<home>-X--` session folders into `-X` when `cwd`
+    // lies under `$HOME`, which renames live transcripts of other turns in the shared folder.
     if harness == Harness::Omp
         && start.bare.is_some()
-        && let Some(projected_home) = steery_driver_common::isolation::project_home_without_agents(
-            home,
-            &start.folder.join("home"),
-        )
-        .map_err(|why| Error::refused(steery_sdk::refusal::Word::StartFailed, why))?
+        && let Some(projected_home) =
+            steery_driver_common::isolation::project_home_always_without_agents(
+                home,
+                &start.folder.join("home"),
+            )
+            .map_err(|why| Error::refused(steery_sdk::refusal::Word::StartFailed, why))?
     {
-        env.insert("HOME".to_owned(), projected_home.to_string_lossy().into_owned());
+        env.insert(
+            "HOME".to_owned(),
+            projected_home.to_string_lossy().into_owned(),
+        );
     }
     let extra = match &start.bare {
         Some(bare) => bared(harness, config, &start.folder, &bare.system, bare.tools)
@@ -284,6 +293,9 @@ pub async fn start(
             && let Some(id) = start.external_id.as_deref()
         {
             wrapped.extend(["--session-id".to_owned(), id.to_owned()]);
+        }
+        if let Some(rel) = session_rel {
+            wrapped.extend(["--session-rel".to_owned(), rel]);
         }
         wrapped.push("--".to_owned());
         wrapped.extend(inner_argv);
@@ -450,6 +462,7 @@ pub fn exec_omp_launch(mut args: impl Iterator<Item = String>) -> ! {
     let mut index: Option<PathBuf> = None;
     let mut fallback_mcp: Option<PathBuf> = None;
     let mut session_id: Option<String> = None;
+    let mut session_rel: Option<String> = None;
     let mut command: Vec<String> = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -457,6 +470,7 @@ pub fn exec_omp_launch(mut args: impl Iterator<Item = String>) -> ! {
             "--index" => index = Some(PathBuf::from(args.next().unwrap_or_default())),
             "--fallback-mcp" => fallback_mcp = Some(PathBuf::from(args.next().unwrap_or_default())),
             "--session-id" => session_id = Some(args.next().unwrap_or_default()),
+            "--session-rel" => session_rel = Some(args.next().unwrap_or_default()),
             "--" => {
                 command.extend(args);
                 break;
@@ -467,7 +481,7 @@ pub fn exec_omp_launch(mut args: impl Iterator<Item = String>) -> ! {
     let (Some(omp_pkg), Some(index), Some(fallback_mcp)) = (omp_pkg, index, fallback_mcp) else {
         fail("omp launch requires --omp-pkg, --index, and --fallback-mcp".into());
     };
-    let Some((binary, rest)) = command.split_first() else {
+    let Some((binary, rest)) = command.split_first_mut() else {
         fail("omp launch requires a command after --".into());
     };
     let isolated_env =
@@ -481,12 +495,14 @@ pub fn exec_omp_launch(mut args: impl Iterator<Item = String>) -> ! {
     ) {
         fail(why);
     }
-    let mut cmd = std::process::Command::new(binary);
-    cmd.args(rest);
+    let agent_dir = std::env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from);
+    resolve_overlay_session_arg(rest, session_rel.as_deref(), agent_dir.as_deref());
+    let mut cmd = std::process::Command::new(&*binary);
+    cmd.args(&*rest);
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
         && let Some(turn_dir) = omp_pkg.parent()
     {
-        match steery_driver_common::isolation::project_home_without_agents(
+        match steery_driver_common::isolation::project_home_always_without_agents(
             &home,
             &turn_dir.join("home"),
         ) {
@@ -509,6 +525,47 @@ pub fn exec_omp_launch(mut args: impl Iterator<Item = String>) -> ! {
             Ok(status) => std::process::exit(status.code().unwrap_or(1)),
             Err(err) => fail(format!("spawn {binary}: {err}")),
         }
+    }
+}
+
+/// For a workspace `omp` transcript (`.../sessions/<folder>/<file>.jsonl`) outside the
+/// host `store.root()`, return `<folder>/<file>.jsonl` so [`exec_omp_launch`] can resolve
+/// the exact winning file inside `PI_CODING_AGENT_DIR/sessions/` rather than letting
+/// `omp --resume <id>` scan folders and open a stale duplicate.
+fn workspace_session_rel(file: &Path) -> Option<String> {
+    let name = file.file_name()?.to_str()?;
+    let folder = file.parent()?.file_name()?.to_str()?;
+    let sessions = file.parent()?.parent()?.file_name()?.to_str()?;
+    if sessions != "sessions" || folder.is_empty() || name.is_empty() {
+        return None;
+    }
+    Some(format!("{folder}/{name}"))
+}
+
+/// When `PI_CODING_AGENT_DIR` holds `sessions/<session_rel>`, rewrite `--resume <id>` or
+/// `--fork <id>` in `args` to that exact file path so `omp` opens the winning transcript.
+fn resolve_overlay_session_arg(
+    args: &mut [String],
+    session_rel: Option<&str>,
+    agent_dir: Option<&Path>,
+) {
+    let (Some(rel), Some(dir)) = (session_rel, agent_dir) else {
+        return;
+    };
+    let candidate = dir.join("sessions").join(rel);
+    if !candidate.is_file() {
+        return;
+    }
+    let Some(path) = candidate.to_str() else {
+        return;
+    };
+    let mut i = 0;
+    while i + 1 < args.len() {
+        if matches!(args[i].as_str(), "--resume" | "--fork") {
+            args[i + 1] = path.to_owned();
+            return;
+        }
+        i += 1;
     }
 }
 
@@ -1822,6 +1879,45 @@ mod tests {
         assert!(isolated.join("auth.json").symlink_metadata().is_ok());
         assert!(isolated.join("extensions").symlink_metadata().is_err());
         assert!(isolated.join("settings.json").symlink_metadata().is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_session_rel_and_overlay_arg_pick_exact_winning_transcript() {
+        let dir = std::env::temp_dir().join(format!(
+            "steery-omp-overlay-resume-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let winner = dir
+            .join("agent/sessions/--Users-aram-Projects--/2026-12-24T15-00-00-000Z_s1.jsonl");
+        std::fs::create_dir_all(winner.parent().unwrap()).unwrap();
+        std::fs::write(&winner, "{}\n").unwrap();
+
+        let rel = workspace_session_rel(&winner).expect("relative path under sessions/");
+        assert_eq!(
+            rel,
+            "--Users-aram-Projects--/2026-12-24T15-00-00-000Z_s1.jsonl"
+        );
+
+        let mut argv = vec![
+            "--mode".into(),
+            "rpc".into(),
+            "--resume".into(),
+            "s1".into(),
+        ];
+        resolve_overlay_session_arg(&mut argv, Some(&rel), Some(&dir.join("agent")));
+        assert_eq!(argv[3], winner.to_str().unwrap());
+
+        // Missing file in overlay keeps the id fallback unchanged.
+        let mut fallback = vec!["--fork".into(), "s1".into()];
+        resolve_overlay_session_arg(
+            &mut fallback,
+            Some("--Users-aram-Projects--/missing.jsonl"),
+            Some(&dir.join("agent")),
+        );
+        assert_eq!(fallback[1], "s1");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
