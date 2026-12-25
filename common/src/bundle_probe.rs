@@ -317,8 +317,7 @@ pub async fn claude_usage(probe: &mut BundleProbe, token: &str) {
         ("Accept", "application/json"),
         ("Cache-Control", "no-cache"),
     ];
-    let missing_identity =
-        probe.account.is_none() || probe.org.is_none() || probe.plan.is_none();
+    let missing_identity = probe.account.is_none() || probe.org.is_none() || probe.plan.is_none();
     let (usage, profile) = tokio::join!(
         https_json("https://api.anthropic.com/api/oauth/usage", &headers),
         async {
@@ -606,7 +605,10 @@ async fn refresh_claude_credentials_at(credentials: &Value, url: &str) -> Refres
     }
     if let Some(oauth) = updated["claudeAiOauth"].as_object_mut() {
         oauth.insert("accessToken".into(), Value::String(access_token.to_owned()));
-        oauth.insert("refreshToken".into(), Value::String(next_refresh.to_owned()));
+        oauth.insert(
+            "refreshToken".into(),
+            Value::String(next_refresh.to_owned()),
+        );
         oauth.insert("expiresAt".into(), json!(expires_at_ms));
     }
     RefreshOutcome::Refreshed(updated)
@@ -687,7 +689,10 @@ async fn refresh_codex_auth_at(auth: &Value, url: &str) -> RefreshOutcome {
         updated["tokens"] = Value::Object(Map::new());
     }
     if let Some(tokens) = updated["tokens"].as_object_mut() {
-        tokens.insert("access_token".into(), Value::String(access_token.to_owned()));
+        tokens.insert(
+            "access_token".into(),
+            Value::String(access_token.to_owned()),
+        );
         tokens.insert(
             "refresh_token".into(),
             Value::String(next_refresh.to_owned()),
@@ -705,19 +710,48 @@ async fn refresh_codex_auth_at(auth: &Value, url: &str) -> RefreshOutcome {
 
 /// Atomically write refreshed credentials JSON to `path` with owner-only `0600` permissions.
 pub fn write_json_0600(path: &Path, value: &Value) -> std::io::Result<()> {
+    use std::io::Write as _;
     #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    if let Some(parent) = path.parent() {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        #[cfg(unix)]
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+        #[cfg(not(unix))]
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
     let bytes = serde_json::to_vec_pretty(value)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    std::fs::write(&tmp, &bytes)?;
-    #[cfg(unix)]
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    std::fs::rename(&tmp, path)
+
+    let write_res: std::io::Result<()> = (|| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut file = opts.open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn classify_oauth_http_error(
@@ -843,15 +877,22 @@ pub(crate) async fn https_post_status(
             .ok_or_else(|| "invalid OAuth request header".to_owned())?;
         config.push_str(&format!("header = {line}\n"));
     }
-    let quoted_body =
-        quote_curl(body).ok_or_else(|| "invalid OAuth request payload".to_owned())?;
+    let quoted_body = quote_curl(body).ok_or_else(|| "invalid OAuth request payload".to_owned())?;
     config.push_str(&format!("data-raw = {quoted_body}\n"));
 
     let proto = if allow_http { "=http,https" } else { "=https" };
     let ran = tokio::time::timeout(Duration::from_secs(22), async {
         let mut child = crate::program::helper(&curl)
             .args(["--disable", "--globoff", "--proto", proto, "--compressed"])
-            .args(["-sS", "--connect-timeout", "10", "--max-time", "20", "-K", "-"])
+            .args([
+                "-sS",
+                "--connect-timeout",
+                "10",
+                "--max-time",
+                "20",
+                "-K",
+                "-",
+            ])
             .args(["--write-out", "%{http_code}"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1194,7 +1235,10 @@ mod tests {
         );
     }
 
-    async fn mock_post_server(status: &str, body: &str) -> (String, tokio::task::JoinHandle<String>) {
+    async fn mock_post_server(
+        status: &str,
+        body: &str,
+    ) -> (String, tokio::task::JoinHandle<String>) {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1233,7 +1277,11 @@ mod tests {
         let outcome = refresh_claude_credentials_at(&input, &url).await;
         let req = req_task.await.unwrap();
         assert!(req.contains("POST /v1/oauth/token"), "{req}");
-        assert!(req.to_ascii_lowercase().contains("content-type: application/json"), "{req}");
+        assert!(
+            req.to_ascii_lowercase()
+                .contains("content-type: application/json"),
+            "{req}"
+        );
         assert!(req.contains(CLAUDE_CLIENT_ID), "{req}");
         assert!(req.contains("old-rt-secret"), "{req}");
         let RefreshOutcome::Refreshed(updated) = outcome else {
@@ -1242,7 +1290,10 @@ mod tests {
         assert_eq!(updated["claudeAiOauth"]["accessToken"], "new-at");
         assert_eq!(updated["claudeAiOauth"]["refreshToken"], "new-rt");
         assert_eq!(updated["claudeAiOauth"]["subscriptionType"], "max");
-        assert_eq!(updated["claudeAiOauth"]["rateLimitTier"], "default_claude_max_20x");
+        assert_eq!(
+            updated["claudeAiOauth"]["rateLimitTier"],
+            "default_claude_max_20x"
+        );
         assert!(updated["claudeAiOauth"]["expiresAt"].as_i64().unwrap() > 1700000000000i64);
     }
 
@@ -1261,7 +1312,8 @@ mod tests {
         assert!(!msg.contains("old-rt-secret"), "{msg}");
         assert!(msg.contains("invalid_grant"), "{msg}");
 
-        let (url_429, _) = mock_post_server("429 Too Many Requests", r#"{"error":"rate_limit"}"#).await;
+        let (url_429, _) =
+            mock_post_server("429 Too Many Requests", r#"{"error":"rate_limit"}"#).await;
         assert!(matches!(
             refresh_claude_credentials_at(&input, &url_429).await,
             RefreshOutcome::Transient(_)
@@ -1286,7 +1338,11 @@ mod tests {
         });
         let outcome = refresh_codex_auth_at(&input, &url).await;
         let req = req_task.await.unwrap();
-        assert!(req.to_ascii_lowercase().contains("application/x-www-form-urlencoded"), "{req}");
+        assert!(
+            req.to_ascii_lowercase()
+                .contains("application/x-www-form-urlencoded"),
+            "{req}"
+        );
         assert!(req.contains("refresh_token=old%2Brt%2Fsecret%3D"), "{req}");
         let RefreshOutcome::Refreshed(updated) = outcome else {
             panic!("expected Refreshed, got {outcome:?}");

@@ -71,35 +71,46 @@ uuid7() {
   printf '%s-%s-7%s-%x%s-%s\n' "${ms:0:8}" "${ms:8:4}" "${hex:0:3}" $((8 + (0x${hex:3:1} & 3))) "${hex:4:3}" "${hex:7:12}"
 }
 step=building
+publish_target_root=""
 if [[ $publish -eq 1 ]]; then
   [[ $pack -eq 1 ]] || { echo "release.sh: --publish needs the pack step" >&2; exit 2; }
+  [[ -z $(git status --porcelain) ]] || { echo "release.sh: working tree is dirty; commit or stash changes before --publish" >&2; exit 1; }
   # Releases run side by side: tag the commit this build came from, never the default
   # branch's tip, which another release may have moved.
   commit=$(git rev-parse HEAD)
   git fetch --quiet origin
-  [[ -n $(git branch -r --contains "$commit") ]] || { echo "release.sh: push $commit first" >&2; exit 1; }
-  commit_url=https://github.com/steery-dev/drivers/commit/$commit
-  record build "{\"version\":\"$tag\",\"commit\":\"$commit_url\"}"
+  git merge-base --is-ancestor "$commit" origin/main || { echo "release.sh: $commit is not an ancestor of origin/main; merge it first" >&2; exit 1; }
+  publish_target_root=$(mktemp -d "${TMPDIR:-/tmp}/steery-drivers-release.XXXXXX")
   published=0
-  trap 'code=$?; if [[ $code -ne 0 && $published -eq 0 ]]; then
+  trap 'code=$?; [[ -n "$publish_target_root" ]] && rm -rf "$publish_target_root"; if [[ $code -ne 0 && $published -eq 0 ]]; then
     record fail "{\"version\":\"$tag\",\"reason\":\"release.sh exited $code while $step\"}" || true
   fi' EXIT
+  export RUSTC_WRAPPER=""
+  export CARGO_BUILD_RUSTC_WRAPPER=""
+  export CARGO_INCREMENTAL=0
+  unset CARGO_TARGET_DIR
+  commit_url=https://github.com/steery-dev/drivers/commit/$commit
+  record build "{\"version\":\"$tag\",\"commit\":\"$commit_url\"}"
 fi
 
 # Each driver says this release in `initialize` (`program.release`, .cargo/config.toml).
 export STEERY_PROGRAM_RELEASE=$tag
-# Keep incremental builds active even under CI=true (agent shells) and share a warm target
-# directory per crate across worktrees so cross-target builds reuse compiled dependencies.
-export CARGO_INCREMENTAL=1
 profile=${STEERY_RELEASE_PROFILE:-ship}
-if [[ -z "${STEERY_CARGO_CACHE_DIR:-}" ]]; then
-  if [[ $(uname -s) == Darwin ]]; then
-    cache_root="$HOME/Library/Caches/steery/cargo/drivers"
-  else
-    cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/steery/cargo/drivers"
-  fi
+if [[ $publish -eq 1 ]]; then
+  cache_root=$publish_target_root
 else
-  cache_root=$STEERY_CARGO_CACHE_DIR
+  # Keep incremental builds active even under CI=true (agent shells) and share a warm target
+  # directory per crate across worktrees so cross-target builds reuse compiled dependencies.
+  export CARGO_INCREMENTAL=1
+  if [[ -z "${STEERY_CARGO_CACHE_DIR:-}" ]]; then
+    if [[ $(uname -s) == Darwin ]]; then
+      cache_root="$HOME/Library/Caches/steery/cargo/drivers"
+    else
+      cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/steery/cargo/drivers"
+    fi
+  else
+    cache_root=$STEERY_CARGO_CACHE_DIR
+  fi
 fi
 
 # Linux builds link glibc 2.30 at most, so they run in every current Linux image.
