@@ -376,15 +376,22 @@ fn render_html(heading: &str, body: &str) -> String {
     )
 }
 
+/// Open `url` with the program that `$BROWSER` names, where it names one, else in this
+/// computer's own browser. Steery names one that opens nothing where the person signs in on
+/// another device: that device opens the printed address.
 fn open_browser(url: &str) {
     if !url.starts_with("https://") || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return;
     }
-    #[cfg(target_os = "macos")]
-    let opener = Some(Path::new("/usr/bin/open").to_path_buf());
-    #[cfg(target_os = "linux")]
-    let opener = crate::program::on_path("xdg-open");
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let opener = std::env::var_os("BROWSER")
+        .and_then(|named| crate::program::executable(named.into()))
+        .or_else(|| {
+            if cfg!(target_os = "macos") {
+                Some(Path::new("/usr/bin/open").to_path_buf())
+            } else {
+                crate::program::on_path("xdg-open")
+            }
+        });
     if let Some(opener) = opener {
         // The launcher must outlive the handle we drop while we wait for the callback.
         let _ = crate::program::helper(&opener)
