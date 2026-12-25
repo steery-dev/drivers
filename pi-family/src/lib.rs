@@ -114,8 +114,8 @@ pub fn bundle_spec(harness: Harness) -> Value {
 /// Serve the driver for `harness` on standard input and output, or print its declarative
 /// encrypted AI bundle mount spec when invoked with `bundle-spec`.
 pub async fn serve(harness: Harness) -> std::io::Result<()> {
-    if harness == Harness::Omp && std::env::args().nth(1).as_deref() == Some(drive::LAUNCH_MODE) {
-        drive::exec_omp_launch(std::env::args().skip(2));
+    if std::env::args().nth(1).as_deref() == Some(drive::LAUNCH_MODE) {
+        drive::exec_launch(harness, std::env::args().skip(2));
     }
     if std::env::args().nth(1).as_deref() == Some("bundle-spec") {
         println!("{}", bundle_spec(harness));
@@ -232,7 +232,8 @@ impl Program for Driver {
                 let chosen = std::env::var_os("PI_CODING_AGENT_SESSION_DIR")
                     .filter(|dir| !dir.is_empty())
                     .map(PathBuf::from);
-                transcripts::Store::new(harness, &params.home, root, chosen).with_workspaces(&params.config)
+                transcripts::Store::new(harness, &params.home, root, chosen)
+                    .with_workspaces(&params.config)
             }),
         });
         self.changes.picked(self.place()?.protocol);
@@ -412,7 +413,9 @@ impl Program for Driver {
             method::RECEIPT_MARK => {
                 result(drive::mark(self.store()?, steery_sdk::params(params)?)?)
             }
-            method::RECEIPT_FIND => result(drive::find(self.store()?, steery_sdk::params(params)?)?),
+            method::RECEIPT_FIND => {
+                result(drive::find(self.store()?, steery_sdk::params(params)?)?)
+            }
             method::READER => result(drive::reader(harness, steery_sdk::params(params)?)?),
             method::TERMINAL => result(drive::terminal(
                 &self.place()?.home,
@@ -456,7 +459,10 @@ mod tests {
                 .iter()
                 .filter_map(Value::as_str)
                 .collect();
-            assert!(shields.contains(&".agents"), "{harness:?} missing .agents shield");
+            assert!(
+                shields.contains(&".agents"),
+                "{harness:?} missing .agents shield"
+            );
             if harness == Harness::Omp {
                 assert!(
                     shields.contains(&".omp/agent"),
@@ -481,8 +487,18 @@ mod tests {
                 .iter()
                 .filter_map(Value::as_str)
                 .collect();
-            for glob in ["skills/", "prompts/", "extensions/", "AGENTS.md", "mcp.json", ".mcp.json"] {
-                assert!(excludes.contains(&glob), "{harness:?} missing exclude {glob}");
+            for glob in [
+                "skills/",
+                "prompts/",
+                "extensions/",
+                "AGENTS.md",
+                "mcp.json",
+                ".mcp.json",
+            ] {
+                assert!(
+                    excludes.contains(&glob),
+                    "{harness:?} missing exclude {glob}"
+                );
             }
         }
     }
