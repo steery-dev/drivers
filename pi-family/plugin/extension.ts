@@ -3749,8 +3749,8 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
   };
 
   /** Read the `0600` `door-token` beside Steery's extension directory without placing it on argv or disk. */
-  const doorTarget = (): string => {
-    if (DOOR.includes("/t/")) return DOOR;
+  const doorToken = (): string | undefined => {
+    if (DOOR.includes("/t/")) return undefined;
     const candidates: string[] = [];
     if (isAbsolute(SKILL)) {
       candidates.push(join(dirname(dirname(SKILL)), "door-token"));
@@ -3767,17 +3767,12 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     for (const file of candidates) {
       try {
         const token = readFileSync(file, "utf8").trim();
-        if (token) {
-          const suffix = "/door";
-          return DOOR.endsWith(suffix)
-            ? `${DOOR.slice(0, -suffix.length)}/t/${token}${suffix}`
-            : DOOR;
-        }
+        if (token) return token;
       } catch {
         // Try next candidate.
       }
     }
-    return DOOR;
+    return undefined;
   };
 
   /** Dial the door, where this copy holds the conversation and no door is open or opening. */
@@ -3788,7 +3783,12 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     if (!wanted || unheard || door || !ctx || typeof WebSocket === "undefined") return;
     let socket: WebSocket;
     try {
-      socket = new WebSocket(doorTarget());
+      const token = doorToken();
+      // Pass Authorization in the WebSocket upgrade header (supported in Bun and Node 22+)
+      // so the clean `/door` path works seamlessly across both older and Wave 2 runtimes.
+      socket = token
+        ? new WebSocket(DOOR, { headers: { Authorization: `Bearer ${token}` } } as unknown as string[])
+        : new WebSocket(DOOR);
     } catch {
       dropped(undefined);
       return;
