@@ -826,12 +826,14 @@ impl Head {
                 continue;
             }
             let opening = self.records <= OPENING;
-            let may_deliver = !self.steery
-                && line
-                    .windows(DELIVERED.len())
-                    .any(|window| window == DELIVERED.as_bytes());
-            if !opening && self.cwd.is_some() && self.asked.is_some() && !may_deliver {
-                continue;
+            if !opening && self.cwd.is_some() && self.asked.is_some() {
+                let may_deliver = !self.steery
+                    && std::str::from_utf8(&line)
+                        .ok()
+                        .is_some_and(|s| s.contains(DELIVERED));
+                if !may_deliver {
+                    continue;
+                }
             }
             let Ok(record) = serde_json::from_slice::<Value>(&line) else {
                 continue;

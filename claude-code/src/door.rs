@@ -1443,6 +1443,8 @@ impl Copy {
                                     _ => {}
                                 },
                                 Err(why) => {
+                                    self.throws.retain(|_, say| say != &id);
+                                    self.aliases.retain(|_, say| say != &id);
                                     self.reply(&id, Err((refusal::START_FAILED, why)));
                                 }
                             }
