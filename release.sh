@@ -81,16 +81,16 @@ if [[ $publish -eq 1 ]]; then
   git fetch --quiet origin
   git merge-base --is-ancestor "$commit" origin/main || { echo "release.sh: $commit is not an ancestor of origin/main; merge it first" >&2; exit 1; }
   publish_target_root=$(mktemp -d "${TMPDIR:-/tmp}/steery-drivers-release.XXXXXX")
+  published=0
+  trap 'code=$?; [[ -n "$publish_target_root" ]] && rm -rf "$publish_target_root"; if [[ $code -ne 0 && $published -eq 0 ]]; then
+    record fail "{\"version\":\"$tag\",\"reason\":\"release.sh exited $code while $step\"}" || true
+  fi' EXIT
   export RUSTC_WRAPPER=""
   export CARGO_BUILD_RUSTC_WRAPPER=""
   export CARGO_INCREMENTAL=0
   unset CARGO_TARGET_DIR
   commit_url=https://github.com/steery-dev/drivers/commit/$commit
   record build "{\"version\":\"$tag\",\"commit\":\"$commit_url\"}"
-  published=0
-  trap 'code=$?; [[ -n "$publish_target_root" ]] && rm -rf "$publish_target_root"; if [[ $code -ne 0 && $published -eq 0 ]]; then
-    record fail "{\"version\":\"$tag\",\"reason\":\"release.sh exited $code while $step\"}" || true
-  fi' EXIT
 fi
 
 # Each driver says this release in `initialize` (`program.release`, .cargo/config.toml).
