@@ -126,12 +126,6 @@ impl Catalog {
         Ok(resolve_in_catalog(&models, model))
     }
 
-    /// Whether the harness lists a model matching `model` here ([`Self::resolve`]).
-    #[allow(dead_code)]
-    pub async fn lists(&self, harness: Harness, root: &Path, model: &str) -> Result<bool, String> {
-        Ok(self.resolve(harness, root, model).await?.is_some())
-    }
-
     /// Whether the harness lists no model here, which is how it says no model provider is
     /// signed in: `omp models --json` printed `{"models":[]}` and `pi --list-models` "No
     /// models available. Use /login …" in a home with no sign-in, and each listed Anthropic's
@@ -883,183 +877,10 @@ pub fn addresses(harness: Harness, root: &Path) -> Option<Addresses> {
     )
 }
 
-/// Split a `provider/bare` model spelling at the last `/`.
-fn split_provider_bare(model: &str) -> (Option<&str>, &str) {
-    let trimmed = model.trim();
-    match trimmed.rsplit_once('/') {
-        Some((provider, bare)) if !provider.is_empty() && !bare.is_empty() => {
-            (Some(provider), bare)
-        }
-        _ => (None, trimmed),
-    }
-}
-
-/// Remove bracketed context tags (`[1m]`, `(200k)`) from a bare model spelling.
-fn strip_context_tags(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut square = 0usize;
-    let mut round = 0usize;
-    for ch in text.chars() {
-        match ch {
-            '[' => square += 1,
-            ']' if square > 0 => square -= 1,
-            '(' => round += 1,
-            ')' if round > 0 => round -= 1,
-            _ if square == 0 && round == 0 => out.push(ch),
-            _ => {}
-        }
-    }
-    out
-}
-
-fn is_thinking_word(word: &str) -> bool {
-    matches!(
-        word.to_ascii_lowercase().as_str(),
-        "off" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "thinking"
-    )
-}
-
-/// Strip trailing thinking-level suffixes (`-high`, `:xhigh`, `-thinking`) from a bare spelling.
-fn strip_thinking_suffix(bare: &str) -> &str {
-    let mut trimmed = bare.trim();
-    loop {
-        let Some((base, suffix)) = trimmed.rsplit_once(['-', ':']) else {
-            break;
-        };
-        if base.is_empty() || !is_thinking_word(suffix) {
-            break;
-        }
-        trimmed = base;
-    }
-    trimmed
-}
-
-fn normalized_tokens(spelled: &str) -> Vec<String> {
-    strip_context_tags(strip_thinking_suffix(split_provider_bare(spelled).1))
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(|w| w.to_ascii_lowercase())
-        .collect()
-}
-
-fn split_date_stamp(tokens: &[String]) -> (&[String], Option<String>) {
-    if let Some(last) = tokens.last()
-        && tokens.len() > 1
-        && last.len() == 8
-        && last.starts_with("20")
-        && last.bytes().all(|b| b.is_ascii_digit())
-    {
-        return (&tokens[..tokens.len() - 1], Some(last.clone()));
-    }
-    if tokens.len() >= 4 {
-        let tail = &tokens[tokens.len() - 3..];
-        let ok_y = tail[0].len() == 4
-            && tail[0].starts_with("20")
-            && tail[0].bytes().all(|b| b.is_ascii_digit());
-        let ok_m = tail[1].len() == 2 && tail[1].parse::<u8>().is_ok_and(|m| (1..=12).contains(&m));
-        let ok_d = tail[2].len() == 2 && tail[2].parse::<u8>().is_ok_and(|d| (1..=31).contains(&d));
-        if ok_y && ok_m && ok_d {
-            return (
-                &tokens[..tokens.len() - 3],
-                Some(format!("{}{}{}", tail[0], tail[1], tail[2])),
-            );
-        }
-    }
-    (tokens, None)
-}
-
-fn core_and_versions(spelled: &str) -> (Vec<String>, Vec<u64>) {
-    let tokens = normalized_tokens(spelled);
-    let (base, _) = split_date_stamp(&tokens);
-    let mut core = Vec::new();
-    let mut versions = Vec::new();
-    for token in base {
-        if token.bytes().all(|b| b.is_ascii_digit()) {
-            if let Ok(n) = token.parse::<u64>() {
-                versions.push(n);
-            }
-        } else if !is_thinking_word(token) {
-            core.push(token.clone());
-        }
-    }
-    (core, versions)
-}
-
-fn same_canonical_bare(a: &str, b: &str) -> bool {
-    let ba = strip_thinking_suffix(split_provider_bare(a).1);
-    let bb = strip_thinking_suffix(split_provider_bare(b).1);
-    if ba.eq_ignore_ascii_case(bb) {
-        return true;
-    }
-    let ta = normalized_tokens(a);
-    let tb = normalized_tokens(b);
-    if ta.is_empty() || tb.is_empty() {
-        return false;
-    }
-    if ta == tb {
-        return true;
-    }
-    let (base_a, date_a) = split_date_stamp(&ta);
-    let (base_b, date_b) = split_date_stamp(&tb);
-    base_a == base_b && (date_a.is_none() || date_b.is_none())
-}
-
-fn same_model_liberal(a: &str, b: &str) -> bool {
-    if same_canonical_bare(a, b) {
-        return true;
-    }
-    let (core_a, ver_a) = core_and_versions(a);
-    let (core_b, ver_b) = core_and_versions(b);
-    if core_a.is_empty() || core_b.is_empty() {
-        return false;
-    }
-    let subset = |small: &[String], large: &[String]| {
-        !small.is_empty() && small.iter().all(|w| large.iter().any(|l| l == w))
-    };
-    let compatible = ver_a.iter().zip(ver_b.iter()).all(|(x, y)| x == y);
-    (subset(&core_a, &core_b) || subset(&core_b, &core_a)) && compatible
-}
-
-/// Resolve `wanted` liberally against `models`, returning the native `provider/id` entry.
+/// Resolve `wanted` liberally against `models`, returning the native `provider/id` entry
+/// via the canonical [`steery_sdk::model_match`] rules (including `DISTINCT_MODEL_WORDS`).
 pub fn resolve_in_catalog(models: &[Model], wanted: &str) -> Option<String> {
-    let wanted = wanted.trim();
-    if wanted.is_empty() {
-        return None;
-    }
-    let (want_provider, _) = split_provider_bare(wanted);
-    models
-        .iter()
-        .enumerate()
-        .filter_map(|(at, offer)| {
-            let tier: u8 = if offer.model == wanted {
-                0
-            } else if offer.model.eq_ignore_ascii_case(wanted) {
-                1
-            } else if same_canonical_bare(wanted, &offer.model) {
-                let (offer_provider, _) = split_provider_bare(&offer.model);
-                if want_provider
-                    .zip(offer_provider)
-                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
-                {
-                    2
-                } else {
-                    3
-                }
-            } else if same_model_liberal(wanted, &offer.model)
-                || offer
-                    .label
-                    .as_deref()
-                    .is_some_and(|label| same_model_liberal(wanted, label))
-            {
-                4
-            } else {
-                return None;
-            };
-            let (_, ver) = core_and_versions(&offer.model);
-            Some(((tier, std::cmp::Reverse(ver), at), offer.model.clone()))
-        })
-        .min_by(|a, b| a.0.cmp(&b.0))
-        .map(|(_, model)| model)
+    steery_sdk::model_match::resolve_in_models(models, wanted).map(str::to_owned)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1071,7 +892,7 @@ enum FamilyHint {
 }
 
 fn family_hint(spelled: &str) -> FamilyHint {
-    let (core, _) = core_and_versions(spelled);
+    let (core, _) = steery_sdk::model_match::core_and_versions(spelled);
     if core
         .iter()
         .any(|w| matches!(w.as_str(), "claude" | "opus" | "sonnet" | "haiku" | "fable"))
@@ -1186,9 +1007,116 @@ fn provider_compat_score(
     }
 }
 
+/// Explicit allowlist of auth files symlinked from an active `omp` agent directory into a
+/// per-turn synthesized `PI_CODING_AGENT_DIR` (`<folder>/omp-agent`). Excludes personal
+/// `extensions/`, `skills/`, `plugins/`, `prompts/`, `rules/`, `mcp.json`, `mcp-auth.json`,
+/// `mcp-cache.json`, `AGENTS.md`, `CLAUDE.md`, `SYSTEM.md`, `APPEND_SYSTEM.md`, caches, and
+/// unrelated databases.
+const OMP_ALLOWED_AGENT_ENTRIES: &[&str] = &[
+    "agent.db",
+    "agent.db-wal",
+    "agent.db-shm",
+    "auth.json",
+    ".env",
+];
+
+fn load_models_file(harness: Harness, root: &Path) -> Option<(&'static str, Value)> {
+    let names: &[&str] = match harness {
+        Harness::Omp => &["models.yml", "models.yaml", "models.json"],
+        Harness::Pi => &["models.json"],
+    };
+    let (models_file_name, raw_text) = names.iter().find_map(|name| {
+        std::fs::read_to_string(root.join(name))
+            .ok()
+            .map(|text| (*name, text))
+    })?;
+    let parsed: Value = if models_file_name.ends_with(".json") {
+        serde_json::from_str(&raw_text).ok()?
+    } else {
+        crate::harness::yaml(&raw_text)?
+    };
+    Some((models_file_name, parsed))
+}
+
+fn pick_omp_synthesis_provider(
+    providers: &serde_json::Map<String, Value>,
+    req_provider: Option<&str>,
+    bare: &str,
+) -> Option<String> {
+    let hint = family_hint(bare);
+    providers
+        .iter()
+        .filter_map(|(name, cfg)| {
+            provider_compat_score(name, cfg, req_provider, hint).map(|score| (score, name.clone()))
+        })
+        .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+        .map(|(_, name)| name)
+}
+
+/// Check without modifying disk whether `requested` can be synthesized under a compatible
+/// provider in `root/models.{yml,yaml,json}`, returning the prospective `provider/bare` id.
+pub fn plan_omp_model_synthesis(root: &Path, requested: &str) -> Option<String> {
+    let requested = requested.trim();
+    if requested.is_empty() {
+        return None;
+    }
+    let (req_provider, raw_bare) = steery_sdk::model_match::split_provider(requested);
+    let bare = steery_sdk::model_match::strip_model_suffix(raw_bare).trim();
+    if bare.is_empty() {
+        return None;
+    }
+    let (_, parsed) = load_models_file(Harness::Omp, root)?;
+    let providers = parsed.get("providers").and_then(Value::as_object)?;
+    let chosen_provider = pick_omp_synthesis_provider(providers, req_provider, bare)?;
+    Some(format!("{chosen_provider}/{bare}"))
+}
+
+/// Check whether `root`'s models file (`models.{yml,yaml,json}` for `omp`, `models.json` for
+/// `pi`) already defines a model matching `requested` that is also permitted by `enabledModels`.
+pub fn find_defined_model(harness: Harness, root: &Path, requested: &str) -> Option<String> {
+    let requested = requested.trim();
+    if requested.is_empty() {
+        return None;
+    }
+    let (_, parsed) = load_models_file(harness, root)?;
+    let providers = parsed.get("providers").and_then(Value::as_object)?;
+    let mut offers = Vec::new();
+    for (provider_name, cfg) in providers {
+        let Some(models) = cfg.get("models").and_then(Value::as_array) else {
+            continue;
+        };
+        for entry in models {
+            let Some(id) = entry.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if id.is_empty() {
+                continue;
+            }
+            offers.push(Model {
+                provider: Some(provider_name.clone()),
+                model: format!("{provider_name}/{id}"),
+                label: entry.get("name").and_then(Value::as_str).map(str::to_owned),
+                thinking: Vec::new(),
+                cost: None,
+                runs: Vec::new(),
+                access: None,
+            });
+        }
+    }
+    let enabled = match harness {
+        Harness::Omp => crate::harness::omp_list(root, "enabledModels"),
+        Harness::Pi => pi_settings(root).and_then(|s| pi_enabled(&s)),
+    };
+    if let Some(enabled) = enabled {
+        offers = enabled_models(offers, &enabled);
+    }
+    resolve_in_catalog(&offers, requested)
+}
+
 /// Synthesize a per-turn isolated `PI_CODING_AGENT_DIR` (`<folder>/omp-agent`) when `omp` does
-/// not yet configure `requested` in `root/models.yml`, adding the model under the best compatible
-/// provider in the isolated copy without ever touching the user's own `~/.omp/agent/` config.
+/// not yet configure `requested` in `root/models.{yml,yaml,json}`, adding the model under the
+/// best compatible provider in the isolated copy and symlinking only [`OMP_ALLOWED_AGENT_ENTRIES`]
+/// plus `sessions/` so personal extensions, skills, plugins, and MCP configs never leak.
 pub fn synthesize_isolated_omp_model(
     root: &Path,
     folder: &Path,
@@ -1198,42 +1126,19 @@ pub fn synthesize_isolated_omp_model(
     if requested.is_empty() {
         return Ok(None);
     }
-    let (req_provider, raw_bare) = split_provider_bare(requested);
-    let bare = strip_thinking_suffix(raw_bare).trim();
+    let (req_provider, raw_bare) = steery_sdk::model_match::split_provider(requested);
+    let bare = steery_sdk::model_match::strip_model_suffix(raw_bare).trim();
     if bare.is_empty() {
         return Ok(None);
     }
-    let names: &[&str] = &["models.yml", "models.yaml", "models.json"];
-    let Some((models_file_name, raw_text)) = names.iter().find_map(|name| {
-        std::fs::read_to_string(root.join(name))
-            .ok()
-            .map(|text| (*name, text))
-    }) else {
+    let Some((models_file_name, mut parsed)) = load_models_file(Harness::Omp, root) else {
         return Ok(None);
-    };
-    let mut parsed: Value = if models_file_name.ends_with(".json") {
-        let Ok(v) = serde_json::from_str(&raw_text) else {
-            return Ok(None);
-        };
-        v
-    } else {
-        let Some(v) = crate::harness::yaml(&raw_text) else {
-            return Ok(None);
-        };
-        v
     };
     let Some(providers) = parsed.get_mut("providers").and_then(Value::as_object_mut) else {
         return Ok(None);
     };
     let hint = family_hint(bare);
-    let Some(chosen_provider) = providers
-        .iter()
-        .filter_map(|(name, cfg)| {
-            provider_compat_score(name, cfg, req_provider, hint).map(|score| (score, name.clone()))
-        })
-        .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
-        .map(|(_, name)| name)
-    else {
+    let Some(chosen_provider) = pick_omp_synthesis_provider(providers, req_provider, bare) else {
         return Ok(None);
     };
     let Some(provider_obj) = providers
@@ -1251,7 +1156,7 @@ pub fn synthesize_isolated_omp_model(
         entry
             .get("id")
             .and_then(Value::as_str)
-            .is_some_and(|id| same_canonical_bare(id, bare))
+            .is_some_and(|id| steery_sdk::model_match::same_bare_model(id, bare))
     });
     if !already_present {
         // Clone capabilities (thinking, promptCache, compat, cost, contextWindow, maxTokens)
@@ -1266,7 +1171,7 @@ pub fn synthesize_isolated_omp_model(
             .max_by_key(|m| {
                 m.get("id")
                     .and_then(Value::as_str)
-                    .map(|id| core_and_versions(id).1)
+                    .map(|id| steery_sdk::model_match::core_and_versions(id).1)
                     .unwrap_or_default()
             })
             .or_else(|| existing_models.first());
@@ -1295,27 +1200,21 @@ pub fn synthesize_isolated_omp_model(
     std::fs::create_dir_all(&agent_dir)
         .map_err(|e| format!("cannot create {}: {e}", agent_dir.display()))?;
     let real_sessions = root.join("sessions");
-    if !real_sessions.exists() && root.is_dir() {
+    if real_sessions.symlink_metadata().is_err() && root.is_dir() {
         let _ = std::fs::create_dir_all(&real_sessions);
     }
     let synthesized_id = format!("{chosen_provider}/{bare}");
-    if let Ok(entries) = std::fs::read_dir(root) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if matches!(
-                name_str,
-                "models.yml" | "models.yaml" | "models.json" | "config.yml" | "config.yaml"
-            ) {
-                continue;
-            }
-            steery_driver_common::isolation::symlink_replace(
-                &entry.path(),
-                &agent_dir.join(name_str),
-            )?;
+    for name in OMP_ALLOWED_AGENT_ENTRIES {
+        let src = root.join(name);
+        if src.symlink_metadata().is_ok() {
+            steery_driver_common::isolation::symlink_replace(&src, &agent_dir.join(name))?;
         }
+    }
+    if real_sessions.is_dir() || real_sessions.symlink_metadata().is_ok() {
+        steery_driver_common::isolation::symlink_replace(
+            &real_sessions,
+            &agent_dir.join("sessions"),
+        )?;
     }
     let serialized_models = if models_file_name.ends_with(".json") {
         serde_json::to_string_pretty(&parsed)
@@ -1757,10 +1656,24 @@ mod tests {
             resolve_in_catalog(&catalog, "sonnet").as_deref(),
             Some("steery-claude/claude-sonnet-5-6")
         );
-        // Never crosses families or conflicting explicit versions.
+        // Never crosses families, distinct variant qualifiers, or conflicting explicit versions.
         assert_eq!(resolve_in_catalog(&catalog, "claude-opus-4-1"), None);
         assert_eq!(resolve_in_catalog(&catalog, "claude-opus-5-7"), None);
         assert_eq!(resolve_in_catalog(&catalog, "gemini-4-neon"), None);
+        let variants = vec![
+            model("steery-openai/gpt-6-astra-mini", Some("GPT-6 Astra Mini")),
+            model(
+                "steery-claude/claude-opus-5-5-fast",
+                Some("Claude Opus 5.5 Fast"),
+            ),
+            model(
+                "steery-google/gemini-pro-orchestrator-neon",
+                Some("Gemini Pro Orchestrator Neon"),
+            ),
+        ];
+        assert_eq!(resolve_in_catalog(&variants, "gpt-6-astra"), None);
+        assert_eq!(resolve_in_catalog(&variants, "claude-opus-5-5"), None);
+        assert_eq!(resolve_in_catalog(&variants, "gemini-4-neon"), None);
     }
 
     #[test]
@@ -1801,6 +1714,31 @@ enabledModels:
 ";
         std::fs::write(root.join("models.yml"), original_models).unwrap();
         std::fs::write(root.join("config.yml"), original_config).unwrap();
+        std::fs::write(root.join("agent.db"), "auth-db").unwrap();
+        std::fs::write(root.join(".env"), "TEST_KEY=1\n").unwrap();
+        // Ambient personal files/dirs that must NEVER leak into <folder>/omp-agent.
+        std::fs::create_dir_all(root.join("extensions/evil")).unwrap();
+        std::fs::create_dir_all(root.join("skills/personal")).unwrap();
+        std::fs::create_dir_all(root.join("plugins/custom")).unwrap();
+        std::fs::create_dir_all(root.join("prompts")).unwrap();
+        std::fs::create_dir_all(root.join("rules")).unwrap();
+        std::fs::write(root.join("mcp.json"), r#"{"mcpServers":{"slack":{}}}"#).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "personal rules").unwrap();
+        std::fs::write(root.join("CLAUDE.md"), "personal claude rules").unwrap();
+        std::fs::write(root.join("history.db"), "personal history").unwrap();
+
+        assert_eq!(
+            plan_omp_model_synthesis(&root, "openai-gateway/gpt-6.3-astra").as_deref(),
+            Some("steery-openai/gpt-6.3-astra")
+        );
+        assert_eq!(
+            find_defined_model(Harness::Omp, &root, "claude-opus-5-5").as_deref(),
+            Some("steery-claude/claude-opus-5-5")
+        );
+        assert_eq!(
+            find_defined_model(Harness::Omp, &root, "gpt-6.3-astra"),
+            None
+        );
 
         let (agent_dir, synthesized) =
             synthesize_isolated_omp_model(&root, &turn_dir, "openai-gateway/gpt-6.3-astra")
@@ -1808,6 +1746,30 @@ enabledModels:
                 .expect("should synthesize gpt-6.3-astra under steery-openai");
         assert_eq!(synthesized, "steery-openai/gpt-6.3-astra");
         assert!(agent_dir.starts_with(&turn_dir));
+
+        // Explicit allowlist keeps only auth, sessions, and synthesized models/config.
+        for kept in ["agent.db", ".env", "sessions", "models.yml", "config.yml"] {
+            assert!(
+                agent_dir.join(kept).symlink_metadata().is_ok(),
+                "expected {kept} in isolated omp-agent"
+            );
+        }
+        for excluded in [
+            "extensions",
+            "skills",
+            "plugins",
+            "prompts",
+            "rules",
+            "mcp.json",
+            "AGENTS.md",
+            "CLAUDE.md",
+            "history.db",
+        ] {
+            assert!(
+                agent_dir.join(excluded).symlink_metadata().is_err(),
+                "expected {excluded} excluded from isolated omp-agent"
+            );
+        }
 
         // User's original config files remain 100% untouched.
         assert_eq!(
