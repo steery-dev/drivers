@@ -62,6 +62,9 @@ struct ClaudeChild {
     stdin: Sender,
     out: Lines<BufReader<Receiver>>,
     err: Arc<Mutex<VecDeque<String>>>,
+    /// True once this child process has emitted at least one valid JSON frame on stdout,
+    /// proving it accepted its CLI flags and session ID rather than exiting on startup.
+    ready: bool,
 }
 
 struct ChildSpec {
@@ -300,6 +303,7 @@ impl ClaudeChild {
             stdin,
             out: BufReader::new(stdout).lines(),
             err,
+            ready: false,
         })
     }
 
@@ -387,10 +391,12 @@ struct ActiveTurn {
     live: LiveStream,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Said {
     Held(u64),
+    Starting(u64),
     Taken(u64, u64),
+    Failed(String),
     Dropped,
 }
 
@@ -597,6 +603,33 @@ impl Copy {
         Ok(self.child.as_mut().expect("child spawned"))
     }
 
+    fn confirm_starting(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            child.ready = true;
+        }
+        let at = now_ms();
+        let mut confirmed = false;
+        if let Some(turn) = self.turn.as_ref() {
+            for id in &turn.says {
+                if let Some(Said::Starting(queued)) = self.said.get(id) {
+                    self.said.insert(id.clone(), Said::Taken(*queued, at));
+                    confirmed = true;
+                }
+            }
+        }
+        if confirmed {
+            for (ask, say) in std::mem::take(&mut self.owed) {
+                match self.said.get(&say) {
+                    Some(Said::Taken(q, t)) => {
+                        let answer = Self::taken(*q, *t);
+                        self.reply(&ask, Ok(answer));
+                    }
+                    _ => self.owed.push((ask, say)),
+                }
+            }
+        }
+    }
+
     async fn start_turn(&mut self, says: Vec<(String, String)>) -> Result<(), String> {
         let words = says
             .iter()
@@ -615,23 +648,31 @@ impl Copy {
                 .send_user(&words)
                 .await?;
         }
+        let child_ready = self.child.as_ref().is_some_and(|child| child.ready);
         self.turn_seq += 1;
         let at = now_ms();
         let ids: Vec<String> = says.into_iter().map(|(id, _)| id).collect();
         for id in &ids {
             let queued = match self.said.get(id) {
-                Some(Said::Held(q)) => *q,
+                Some(Said::Held(q) | Said::Starting(q)) => *q,
                 _ => at,
             };
-            self.said.insert(id.clone(), Said::Taken(queued, at));
+            let next = if child_ready {
+                Said::Taken(queued, at)
+            } else {
+                Said::Starting(queued)
+            };
+            self.said.insert(id.clone(), next);
         }
-        for (ask, say) in std::mem::take(&mut self.owed) {
-            match self.said.get(&say) {
-                Some(Said::Taken(q, t)) => {
-                    let answer = Self::taken(*q, *t);
-                    self.reply(&ask, Ok(answer));
+        if child_ready {
+            for (ask, say) in std::mem::take(&mut self.owed) {
+                match self.said.get(&say) {
+                    Some(Said::Taken(q, t)) => {
+                        let answer = Self::taken(*q, *t);
+                        self.reply(&ask, Ok(answer));
+                    }
+                    _ => self.owed.push((ask, say)),
                 }
-                _ => self.owed.push((ask, say)),
             }
         }
         self.turn = Some(ActiveTurn {
@@ -702,8 +743,29 @@ impl Copy {
         let Some(mut turn) = self.turn.take() else {
             return false;
         };
+        let was_ready = self.child.as_ref().is_some_and(|child| child.ready);
         if let Some(child) = self.child.take() {
             child.kill().await;
+        }
+        let mut dropped_starting = false;
+        if !was_ready {
+            for id in &turn.says {
+                if matches!(self.said.get(id), Some(Said::Starting(_))) {
+                    self.said.insert(id.clone(), Said::Dropped);
+                    dropped_starting = true;
+                }
+            }
+            if dropped_starting {
+                let line = "the conversation let the words go before they went in".to_owned();
+                for (ask, say) in std::mem::take(&mut self.owed) {
+                    match self.said.get(&say) {
+                        Some(Said::Dropped) => {
+                            self.reply(&ask, Err((door::refusal::NOT_TAKEN, line.clone())));
+                        }
+                        _ => self.owed.push((ask, say)),
+                    }
+                }
+            }
         }
         let at = now_ms();
         if self.streams_live() {
@@ -714,15 +776,17 @@ impl Copy {
             ));
         }
         self.calls.clear();
-        self.settled.push_back(LiveSettled {
-            began_at: turn.began_at,
-            at,
-            says: turn.says,
-            failed: false,
-            error: None,
-        });
-        if self.settled.len() > SETTLED_KEPT {
-            self.settled.pop_front();
+        if !dropped_starting {
+            self.settled.push_back(LiveSettled {
+                began_at: turn.began_at,
+                at,
+                says: turn.says,
+                failed: false,
+                error: None,
+            });
+            if self.settled.len() > SETTLED_KEPT {
+                self.settled.pop_front();
+            }
         }
         self.publish();
         true
@@ -755,6 +819,7 @@ impl Copy {
         let Ok(frame) = serde_json::from_str::<Value>(&line) else {
             return Ok(());
         };
+        self.confirm_starting();
         match frame.get("type").and_then(Value::as_str) {
             Some("system") if frame.get("subtype").and_then(Value::as_str) == Some("api_retry") => {
                 if let Some(turn) = self.turn.as_mut() {
@@ -1238,29 +1303,59 @@ impl Copy {
     }
 
     async fn child_eof(&mut self) -> Result<(), String> {
-        let why = match self.child.take() {
-            Some(child) => child.exit_words().await,
-            None => "Claude Code closed its output".into(),
+        let (was_ready, why) = match self.child.take() {
+            Some(child) => (child.ready, child.exit_words().await),
+            None => (true, "Claude Code closed its output".into()),
         };
         if let Some(mut turn) = self.turn.take() {
-            let at = now_ms();
-            if self.streams_live() {
-                self.send_frames(turn.live.finish_all(
-                    LiveStop::Error,
-                    at,
-                    std::time::Instant::now(),
-                ));
+            let error = format!("Claude Code exited: {why}");
+            let mut failed_starts: Vec<String> = Vec::new();
+            if !was_ready {
+                for id in &turn.says {
+                    if matches!(self.said.get(id), Some(Said::Starting(_))) {
+                        self.said.insert(id.clone(), Said::Failed(error.clone()));
+                        failed_starts.push(id.clone());
+                    }
+                }
             }
-            self.calls.clear();
-            self.settled.push_back(LiveSettled {
-                began_at: turn.began_at,
-                at,
-                says: turn.says,
-                failed: true,
-                error: Some(format!("Claude Code exited: {why}")),
+            if !failed_starts.is_empty() {
+                self.throws.retain(|_, say| !failed_starts.contains(say));
+                self.aliases.retain(|_, say| !failed_starts.contains(say));
+                for (ask, say) in std::mem::take(&mut self.owed) {
+                    if failed_starts.contains(&say) {
+                        self.reply(&ask, Err((refusal::START_FAILED, error.clone())));
+                    } else {
+                        self.owed.push((ask, say));
+                    }
+                }
+                self.calls.clear();
+            } else {
+                let at = now_ms();
+                if self.streams_live() {
+                    self.send_frames(turn.live.finish_all(
+                        LiveStop::Error,
+                        at,
+                        std::time::Instant::now(),
+                    ));
+                }
+                self.calls.clear();
+                self.settled.push_back(LiveSettled {
+                    began_at: turn.began_at,
+                    at,
+                    says: turn.says,
+                    failed: true,
+                    error: Some(error),
+                });
+                if self.settled.len() > SETTLED_KEPT {
+                    self.settled.pop_front();
+                }
+            }
+            let stopped_reply = json!(DoorStopped {
+                stopped: true,
+                running: Vec::new(),
             });
-            if self.settled.len() > SETTLED_KEPT {
-                self.settled.pop_front();
+            for (ask, _) in std::mem::take(&mut self.stops) {
+                self.reply(&ask, Ok(stopped_reply.clone()));
             }
             if !self.parked && !self.ending && !self.held.is_empty() {
                 let held = std::mem::take(&mut self.held);
@@ -1308,9 +1403,12 @@ impl Copy {
                     self.aliases.insert(id.clone(), first.clone());
                 }
                 let say = self.say(&id).to_owned();
-                match self.said.get(&say).copied() {
+                match self.said.get(&say).cloned() {
                     Some(Said::Taken(q, t)) => self.reply(&id, Ok(Self::taken(q, t))),
-                    Some(Said::Held(_)) => self.owed.push((id, say)),
+                    Some(Said::Held(_) | Said::Starting(_)) => self.owed.push((id, say)),
+                    Some(Said::Failed(why)) if words.is_empty() => {
+                        self.reply(&id, Err((refusal::START_FAILED, why)));
+                    }
                     Some(Said::Dropped) => self.reply(
                         &id,
                         Err((
@@ -1322,25 +1420,31 @@ impl Copy {
                         &id,
                         Err((refusal::REFUSED, "the copy remembers no say of this id".into())),
                     ),
-                    None if idle && !self.idle() => self.reply(
+                    None | Some(Said::Failed(_)) if idle && !self.idle() => self.reply(
                         &id,
                         Err((
                             refusal::HARNESS_BUSY,
                             "Claude Code runs a turn of the conversation".into(),
                         )),
                     ),
-                    None => {
+                    None | Some(Said::Failed(_)) => {
                         if let Some(throw) = throw {
                             self.throws.insert(throw, id.clone());
                         }
                         if self.turn.is_none() {
                             match self.start_turn(vec![(id.clone(), words)]).await {
-                                Ok(()) => {
-                                    if let Some(Said::Taken(q, t)) = self.said.get(&id).copied() {
-                                        self.reply(&id, Ok(Self::taken(q, t)));
+                                Ok(()) => match self.said.get(&id) {
+                                    Some(Said::Taken(q, t)) => {
+                                        self.reply(&id, Ok(Self::taken(*q, *t)));
                                     }
-                                }
+                                    Some(Said::Starting(_)) => {
+                                        self.owed.push((id.clone(), id));
+                                    }
+                                    _ => {}
+                                },
                                 Err(why) => {
+                                    self.throws.retain(|_, say| say != &id);
+                                    self.aliases.retain(|_, say| say != &id);
                                     self.reply(&id, Err((refusal::START_FAILED, why)));
                                 }
                             }
@@ -1441,7 +1545,7 @@ impl Copy {
                 let say = self.say(&say).to_owned();
                 let Some(at) = self.held.iter().position(|(held, _)| *held == say) else {
                     let answer = match self.said.get(&say) {
-                        Some(Said::Taken(..)) => Ok(json!(DoorStopped {
+                        Some(Said::Taken(..) | Said::Starting(..)) => Ok(json!(DoorStopped {
                             stopped: false,
                             running: Vec::new(),
                         })),
@@ -2600,5 +2704,158 @@ for raw in sys.stdin:
         // Act::New does not read transcript.
         let (model, thinking) = recover_continue_selection(Act::New, sid, None, None, Some(&root));
         assert_eq!((model, thinking), (None, None));
+    }
+
+    /// When a freshly spawned Claude Code child exits on startup before emitting any stdout
+    /// frame (for example `Error: Session ID ... is already in use`), the door must refuse
+    /// `Ask::Say` with `start-failed` instead of falsely confirming `Taken` / delivered.
+    /// A subsequent `Ask::Say` once the child boots cleanly confirms `Taken` and settles.
+    #[tokio::test]
+    async fn startup_exit_refuses_say_with_start_failed_instead_of_taken() {
+        let dir = crate::registry::tests::Scratch::new("door-startup-exit");
+        let binary = dir.path().join("claude");
+        let marker = dir.path().join("failed-once");
+        crate::tests::stand_in(
+            &binary,
+            &format!(
+                r#"#!/bin/sh
+if [ ! -f {marker:?} ]; then
+  touch {marker:?}
+  IFS= read -r _
+  echo 'Error: Session ID 0baac31b-662b-47e7-beff-0b6a142405a4 is already in use.' >&2
+  exit 1
+fi
+while IFS= read -r line; do
+  printf '%s\n' '{{"type":"system","subtype":"init","session_id":"recovered"}}'
+  printf '%s\n' '{{"type":"stream_event","event":{{"type":"message_start","message":{{"id":"msg_ok"}}}}}}'
+  printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"ok"}}}}}}'
+  printf '%s\n' '{{"type":"result","is_error":false,"subtype":"success"}}'
+done
+"#
+            ),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://{addr}/door");
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _hello = ws.next().await.unwrap().unwrap();
+            let welcome = RuntimeFrame::Welcome {
+                door: door::DOOR,
+                entries: None,
+                live: true,
+                program_status: false,
+                dialog: false,
+                call_details: true,
+            };
+            ws.send(Message::text(serde_json::to_string(&welcome).unwrap()))
+                .await
+                .unwrap();
+
+            let first = RuntimeFrame::Ask(Ask::Say {
+                id: "s1".into(),
+                words: "first try".into(),
+                mode: DoorSayMode::Steer,
+                idle: false,
+                throw: Some("t1".into()),
+            });
+            ws.send(Message::text(serde_json::to_string(&first).unwrap()))
+                .await
+                .unwrap();
+
+            let mut first_refused = None;
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let frame: PluginFrame = serde_json::from_str(text.as_str()).unwrap();
+                if let PluginFrame::Answer {
+                    id,
+                    ok,
+                    refused,
+                    error,
+                } = frame
+                    && id == "s1"
+                {
+                    assert!(ok.is_none(), "startup exit must not reply Taken: {ok:?}");
+                    first_refused = Some((refused, error));
+                    break;
+                }
+            }
+            let (refused, error) = first_refused.expect("expected refusal for s1");
+            assert_eq!(refused.as_deref(), Some(refusal::START_FAILED));
+            let err_line = error.unwrap_or_default();
+            assert!(
+                err_line.contains("Session ID") && err_line.contains("already in use"),
+                "expected stderr detail in refusal error, got: {err_line}"
+            );
+
+            // Second try boots cleanly and replies Taken + settles.
+            let second = RuntimeFrame::Ask(Ask::Say {
+                id: "s2".into(),
+                words: "second try".into(),
+                mode: DoorSayMode::Steer,
+                idle: false,
+                throw: Some("t2".into()),
+            });
+            ws.send(Message::text(serde_json::to_string(&second).unwrap()))
+                .await
+                .unwrap();
+
+            let mut second_taken = false;
+            let mut second_settled = false;
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let frame: PluginFrame = serde_json::from_str(text.as_str()).unwrap();
+                match frame {
+                    PluginFrame::Answer {
+                        id,
+                        ok,
+                        refused,
+                        error,
+                    } if id == "s2" => {
+                        assert!(refused.is_none(), "unexpected refusal: {refused:?} {error:?}");
+                        let said: DoorSaid = serde_json::from_value(ok.unwrap()).unwrap();
+                        assert!(said.taken_at.is_some());
+                        second_taken = true;
+                    }
+                    PluginFrame::State { state }
+                        if state.settled.iter().any(|s| s.says.iter().any(|x| x == "s2")) =>
+                    {
+                        let s2 = state
+                            .settled
+                            .iter()
+                            .find(|s| s.says.iter().any(|x| x == "s2"))
+                            .unwrap();
+                        assert!(!s2.failed);
+                        second_settled = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(second_taken && second_settled);
+            let close = CloseFrame {
+                code: CloseCode::from(4410),
+                reason: "done".into(),
+            };
+            let _ = ws.send(Message::Close(Some(close))).await;
+        });
+
+        let turn = Turn {
+            binary,
+            act: Act::New,
+            id: None,
+            worktree: false,
+            model: Some("sonnet".into()),
+            thinking: None,
+            reads: Vec::new(),
+            bare: None,
+            bare_file: None,
+            bare_tools: steery_sdk::wire::harness::BareTools::Shell,
+            door: Some(url),
+            steery_config: None,
+            folder: Some(dir.path().to_path_buf()),
+        };
+        let _ = keep(turn).await;
+        server.await.unwrap();
     }
 }
