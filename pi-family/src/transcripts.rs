@@ -24,10 +24,10 @@ use steery_driver_common::follow::Followed;
 use steery_driver_common::lines::{BATCH, Line, RECORD, capped};
 use steery_driver_common::quiet::{Quiet, Stamp};
 use steery_driver_common::tree::{Cursor, Trees};
+use steery_sdk::Error;
 use steery_sdk::wire::harness::{
     self, Events, Fold, Folded, List, Listed, Locate, Located, Read, Session, SubAgent,
 };
-use steery_sdk::Error;
 
 use crate::Harness;
 use crate::events::{self, Reading, millis, text};
@@ -181,7 +181,10 @@ impl Store {
         let session = self
             .session(&locate.external_id, &file, None, &mut stats)
             .ok_or_else(|| {
-                steery_driver_common::outcome::unclassified(format!("the driver cannot read {}", file.display()))
+                steery_driver_common::outcome::unclassified(format!(
+                    "the driver cannot read {}",
+                    file.display()
+                ))
             })?;
         Ok(Located { session })
     }
@@ -350,7 +353,10 @@ impl Store {
                         found.external_id == *agent || found.name.as_deref() == Some(agent)
                     })
                     .ok_or_else(|| {
-                        Error::refused(steery_sdk::refusal::Word::Gone, format!("{} has no sub-agent {agent} in {id}", self.harness.id(),))
+                        Error::refused(
+                            steery_sdk::refusal::Word::Gone,
+                            format!("{} has no sub-agent {agent} in {id}", self.harness.id(),),
+                        )
                     })?;
                 found.transcripts.into_iter().next().unwrap_or(lead.clone())
             }
@@ -376,14 +382,19 @@ impl Store {
     pub fn find(&self, id: &str) -> Result<PathBuf, Error> {
         let mut files = self.transcripts(id);
         match files.len() {
-            0 => Err(Error::refused(steery_sdk::refusal::Word::Gone, format!("{} has no conversation {id} here", self.harness.id()))),
+            0 => Err(Error::refused(
+                steery_sdk::refusal::Word::Gone,
+                format!("{} has no conversation {id} here", self.harness.id()),
+            )),
             1 => Ok(files.remove(0)),
-            _ => resolve_duplicate(self.harness, &files).cloned().ok_or_else(|| {
-                steery_driver_common::outcome::unclassified(format!(
-                    "more than one {} transcript has the id {id}",
-                    self.harness.id()
-                ))
-            }),
+            _ => resolve_duplicate(self.harness, &files)
+                .cloned()
+                .ok_or_else(|| {
+                    steery_driver_common::outcome::unclassified(format!(
+                        "more than one {} transcript has the id {id}",
+                        self.harness.id()
+                    ))
+                }),
         }
     }
 
@@ -465,14 +476,17 @@ impl Store {
         let mut managed = Vec::new();
         if let Some(base) = &self.workspaces {
             for workspace in directories(base, &mut complete) {
-                if !workspace.file_name().is_some_and(|name| {
-                    uuid::Uuid::parse_str(&name.to_string_lossy()).is_ok()
-                }) {
+                if !workspace
+                    .file_name()
+                    .is_some_and(|name| uuid::Uuid::parse_str(&name.to_string_lossy()).is_ok())
+                {
                     continue;
                 }
                 let sessions = self.harness.default_root(&workspace).join("sessions");
                 // Never follow a link out of a workspace, including at a parent.
-                if sessions.ancestors().take_while(|dir| *dir != workspace)
+                if sessions
+                    .ancestors()
+                    .take_while(|dir| *dir != workspace)
                     .all(|dir| dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()))
                 {
                     for folder in directories(&sessions, &mut complete) {
@@ -1647,8 +1661,7 @@ pub(crate) mod tests {
     #[test]
     fn omp_cwd_folder_alias_splits_resolve_in_find_and_list() {
         let home = Home::new("omp-alias-split");
-        let sessions =
-            "session-state/00000000-0000-4000-8000-000000000001/.omp/agent/sessions";
+        let sessions = "session-state/00000000-0000-4000-8000-000000000001/.omp/agent/sessions";
         let header = r#"{"type":"session","version":3,"id":"s1","cwd":"/Users/aram/Projects","timestamp":"2026-12-24T14:00:00Z"}"#;
         let stale = home.write(
             &format!("{sessions}/-Projects/2026-12-24T14-00-00-000Z_s1.jsonl"),
@@ -1669,7 +1682,10 @@ pub(crate) mod tests {
         );
         let omp = home.store(Harness::Omp, None).with_workspaces(&home.0);
         let list = listed(&omp, &[]);
-        assert!(list.complete, "resolved omp alias split keeps listing complete");
+        assert!(
+            list.complete,
+            "resolved omp alias split keeps listing complete"
+        );
         assert_eq!(ids(&list), ["s1"]);
         assert_eq!(
             list.sessions[0].transcripts[0].canonicalize().unwrap(),
@@ -2438,8 +2454,14 @@ pub(crate) mod tests {
             "managed",
         );
         let restart = || home.store(Harness::Omp, None).with_workspaces(&home.0);
-        assert_eq!(ids(&listed(&restart(), std::slice::from_ref(&managed))), ["managed"]);
-        assert_eq!(restart().find("managed").unwrap(), managed.canonicalize().unwrap());
+        assert_eq!(
+            ids(&listed(&restart(), std::slice::from_ref(&managed))),
+            ["managed"]
+        );
+        assert_eq!(
+            restart().find("managed").unwrap(),
+            managed.canonicalize().unwrap()
+        );
         let pi = home.store(Harness::Pi, None).with_workspaces(&home.0);
 
         settings("~/elsewhere");

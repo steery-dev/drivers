@@ -79,9 +79,7 @@ pub async fn capacity(
         Err(_) if !listed.models.is_empty() => None,
         Err(err) => return Err(err),
     };
-    let endpoint_of = |model: &Model| {
-        endpoint(models::address(addresses.as_ref()?, model)?)
-    };
+    let endpoint_of = |model: &Model| endpoint(models::address(addresses.as_ref()?, model)?);
     let reaches =
         steery_driver_common::reach::of(listed.models.iter().filter_map(&endpoint_of), &proxies)
             .await;
@@ -95,7 +93,8 @@ pub async fn capacity(
                 let id = provider
                     .as_deref()
                     .and_then(|provider| vendor_model(provider, &model.model));
-                let reach = endpoint_of(&model).and_then(|endpoint| reaches.get(&endpoint).cloned());
+                let reach =
+                    endpoint_of(&model).and_then(|endpoint| reaches.get(&endpoint).cloned());
                 steery_driver_common::capacity::model(model, provider, id, reach)
             })
             .collect(),
@@ -223,7 +222,9 @@ fn bucket(provider: &str, group: QuotaGroup) -> Option<Bucket> {
         .into_iter()
         .map(steery_driver_common::capacity::window)
         .collect();
-    Some(steery_driver_common::capacity::bucket(name, models, windows))
+    Some(steery_driver_common::capacity::bucket(
+        name, models, windows,
+    ))
 }
 
 /// What `omp usage --json` printed; none for pi, which has no such command.
