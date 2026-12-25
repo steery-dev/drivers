@@ -428,6 +428,8 @@ pub struct Asked {
     /// The address of Steery's plugin door: a turn kept past its words, whose every word
     /// comes through that door ([`door`]).
     pub door: Option<String>,
+    /// Steery's config folder holding the `0600` `door-token` file for authenticating `/door`.
+    pub steery_config: Option<PathBuf>,
     /// Path to a JSON file holding Steery's ACP `mcpServers` entry, passed on non-bare turns.
     pub mcp: Option<PathBuf>,
     /// Per-turn isolated `--gemini-dir` folder prepared at turn launch time (Antigravity).
@@ -469,6 +471,10 @@ impl Asked {
                 args.push(flag.into());
                 args.push(value.clone());
             }
+        }
+        if let Some(config) = &self.steery_config {
+            args.push("--steery-config".into());
+            args.push(config.to_string_lossy().into_owned());
         }
         if let Some(mcp) = &self.mcp {
             args.push("--mcp".into());
@@ -512,6 +518,9 @@ impl Asked {
                 "--inbox" => asked.inbox = Some(PathBuf::from(value("--inbox")?)),
                 "--hook" => asked.hook = Some(value("--hook")?),
                 "--door" => asked.door = Some(value("--door")?),
+                "--steery-config" => {
+                    asked.steery_config = Some(PathBuf::from(value("--steery-config")?))
+                }
                 "--mcp" => asked.mcp = Some(PathBuf::from(value("--mcp")?)),
                 "--gemini-dir" => asked.gemini_dir = Some(PathBuf::from(value("--gemini-dir")?)),
                 "--folder" => asked.folder = Some(PathBuf::from(value("--folder")?)),
@@ -1664,6 +1673,7 @@ mod tests {
             inbox: Some("/tmp/t/inbox".into()),
             hook: Some("'/opt/steery/bin/steery' hook antigravity".into()),
             door: Some("ws://127.0.0.1:7777/door".into()),
+            steery_config: Some("/tmp/steery".into()),
             mcp: Some("/tmp/steery/antigravity/mcp.json".into()),
             gemini_dir: Some("/tmp/t/gemini".into()),
             folder: Some("/tmp/t".into()),

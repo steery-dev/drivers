@@ -305,12 +305,13 @@ impl Drive {
         })?;
         let door = std::fs::read_to_string(crate::setup::door_file(&self.config))
             .ok()
-            .map(|s| s.trim().to_owned())
+            .map(|s| steery_driver_common::door::strip_url_token(s.trim()))
             .filter(|s| !s.is_empty())
             .or_else(|| {
                 std::env::var("STEERY_DOOR")
                     .ok()
-                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| steery_driver_common::door::strip_url_token(s.trim()))
+                    .filter(|s| !s.is_empty())
             });
         let (bare, bare_file, bare_tools) = match start.bare {
             Some(bare) => {

@@ -996,7 +996,7 @@ pub fn start(store: &Store, config: &Path, start: Start) -> Result<Launch, Error
         .ok()
         .filter(|v| !v.trim().is_empty())
         .or_else(|| std::fs::read_to_string(crate::setup::door_file(config)).ok())
-        .map(|v| v.trim().to_owned())
+        .map(|v| steery_driver_common::door::strip_url_token(v.trim()))
         .filter(|v| !v.is_empty());
     let (bare, bare_file, door, stdin) = match (start.bare, door_url) {
         (Some(bare), Some(url)) => {

@@ -318,6 +318,7 @@ pub fn start(
         |id| place.store.folder(id),
         hook,
         door,
+        Some(place.steery_config.clone()),
         mcp,
         gemini_dir,
         hooks_file,
