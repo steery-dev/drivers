@@ -98,6 +98,20 @@ fn main() -> std::process::ExitCode {
                 }
             };
         }
+        Some("bundle-gather") => {
+            let gathered = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|err| format!("starting gather runtime: {err}"))
+                .and_then(|rt| rt.block_on(drive::bundle_gather()));
+            return match gathered {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(why) => {
+                    eprintln!("{why}");
+                    std::process::ExitCode::FAILURE
+                }
+            };
+        }
         _ => {}
     }
     // Many threads: most calls read files without yielding, and on one thread a slow one
@@ -124,6 +138,10 @@ fn bundle_spec() -> Value {
         "provider_setup_url": "https://code.claude.com/docs/en/setup",
         "supports_bundle_login": true,
         "supports_refresh": true,
+        "refresh_secrets": [
+            {"path": "claude/.credentials.json", "json_path": "claudeAiOauth.refreshToken"}
+        ],
+        "gathers_sign_in": cfg!(target_os = "macos"),
         "description": "Private Claude Code account in CLAUDE_CONFIG_DIR.",
         "recommended_tier": "member",
         "recommended_lease_mode": "exclusive",
@@ -712,6 +730,13 @@ mod tests {
         ] {
             assert!(excludes.contains(&glob), "missing exclude {glob}");
         }
+        assert_eq!(
+            spec["refresh_secrets"],
+            serde_json::json!([
+                {"path": "claude/.credentials.json", "json_path": "claudeAiOauth.refreshToken"}
+            ])
+        );
+        assert_eq!(spec["gathers_sign_in"], cfg!(target_os = "macos"));
     }
 
     #[test]

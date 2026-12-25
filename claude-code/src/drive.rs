@@ -897,6 +897,36 @@ pub(crate) async fn bundle_refresh() -> Result<(), (u8, String)> {
     }
 }
 
+/// Bring the login that Claude Code moved into the macOS keychain back into this bundle's
+/// `.credentials.json`, and delete the item. Claude Code (2.1.353) deletes the file as it writes
+/// the item, and reads the item first: while the item stands, a session that runs never sees a
+/// file written later. With the item gone, its next request reads the file.
+pub(crate) async fn bundle_gather() -> Result<(), String> {
+    use steery_driver_common::{bundle_probe::write_json_0600, credentials};
+
+    // Only a bundle's own folder names an item to delete: the item of a person's own login has
+    // no folder in its name.
+    let root = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .filter(|root| in_bundle() && root.is_absolute())
+        .ok_or("bundle-gather needs the CLAUDE_CONFIG_DIR of a bundle")?;
+    let service = service_for(root.as_os_str());
+    // A wiped bundle has no folder, and keeps no login.
+    if !root.is_dir() {
+        return credentials::keychain_forget(&service).await;
+    }
+    let Some(held) = credentials::keychain_json(&service).await? else {
+        return Ok(());
+    };
+    let ends = |login: &Value| login["claudeAiOauth"]["expiresAt"].as_i64();
+    let newer = bundle_credentials_json().is_none_or(|(_, file)| ends(&held) > ends(&file));
+    if newer {
+        write_json_0600(&root.join(".credentials.json"), &held)
+            .map_err(|err| format!("writing the gathered credentials: {err}"))?;
+    }
+    credentials::keychain_forget(&service).await
+}
+
 /// The ids of the models [`models`] lists, in the configuration folder `root`: each one
 /// spends the account that Claude Code is signed in to.
 pub(crate) fn model_ids(root: &Path) -> Vec<String> {
