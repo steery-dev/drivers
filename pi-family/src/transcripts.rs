@@ -456,7 +456,16 @@ impl Store {
             .chain(self.setting())
             .filter(|dir| dir.is_absolute())
             .filter_map(|dir| dir.canonicalize().ok());
-        let named = self.named.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // A named folder that is gone holds nothing. Kept, it left every filing incomplete,
+        // so each `held` and `idle` walked every folder again: 10,241 walks in 32 s, 0.95 of
+        // a core (2026-12-24, omp had renamed one folder).
+        let named = {
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            named.retain(|folder| {
+                !matches!(folder.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+            });
+            named.clone()
+        };
         let mut managed = Vec::new();
         if let Some(base) = &self.workspaces {
             for workspace in directories(base, &mut complete) {
@@ -2291,5 +2300,9 @@ pub(crate) mod tests {
         found.sort_unstable();
         assert_eq!(found, ["o1", "o2"]);
         assert_eq!(ids(&listed(&omp, &[])).len(), 2, "remembered");
+        std::fs::rename(outside.parent().unwrap(), home.0.join("renamed")).unwrap();
+        let gone = listed(&omp, &[]);
+        assert_eq!(ids(&gone), ["o1"]);
+        assert!(gone.complete, "a folder that is gone hides nothing");
     }
 }
