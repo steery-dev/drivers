@@ -530,7 +530,19 @@ impl Store {
         let mut complete = true;
         let mut files = Vec::new();
         let mut folders = Some(Vec::new());
-        let sessions = self.root.join("sessions");
+        let raw_sessions = self.root.join("sessions");
+        // An isolated turn overlay symlinks `sessions` to its workspace's shared
+        // `session-state/<ws>/.codex/sessions`. Resolve a symlinked root so rollouts keep
+        // their lasting path and never duplicate the workspace walk below.
+        let sessions = if raw_sessions
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            raw_sessions.canonicalize().unwrap_or(raw_sessions)
+        } else {
+            raw_sessions
+        };
+        let mut seen_roots: BTreeSet<PathBuf> = sessions.canonicalize().into_iter().collect();
         walk(&sessions, 3, &mut files, &mut folders, &mut complete);
         if let Some(base) = &self.workspaces {
             match (folders.as_mut(), Stamp::at(base)) {
@@ -554,7 +566,14 @@ impl Store {
                         if root.symlink_metadata().is_ok_and(|m| m.is_dir())
                             && dir.symlink_metadata().is_ok_and(|m| m.is_dir())
                         {
-                            walk(&dir, 3, &mut files, &mut folders, &mut complete);
+                            match dir.canonicalize() {
+                                Ok(canon) => {
+                                    if seen_roots.insert(canon) {
+                                        walk(&dir, 3, &mut files, &mut folders, &mut complete);
+                                    }
+                                }
+                                Err(_) => complete = false,
+                            }
                         } else if let (Some(stood), Some(stamp)) = (folders.as_mut(), Stamp::at(&entry.path())) {
                             stood.push((entry.path(), stamp));
                         }
@@ -1311,6 +1330,48 @@ mod tests {
         assert_eq!(session.transcripts, vec![original, latest.clone()]);
         assert_eq!(store.current(native).unwrap(), latest);
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    /// A turn overlay whose `sessions` symlinks to `session-state/<ws>/.codex/sessions`
+    /// indexes each rollout once instead of rejecting it as equally current with itself.
+    #[test]
+    fn symlinked_overlay_sessions_do_not_duplicate_workspace_rollouts() {
+        let base = home();
+        let workspace = "11111111-1111-4111-8111-111111111111";
+        let thread = "44444444-4444-4444-8444-444444444444";
+        let shared_sessions = base
+            .join("config/session-state")
+            .join(workspace)
+            .join(".codex/sessions");
+        let rollout = shared_sessions
+            .join("2026/12/26")
+            .join(format!("rollout-2026-12-26T15-00-00-{thread}.jsonl"));
+        write(
+            &rollout,
+            &[meta(thread, thread, "2026-12-26T15:00:00Z", json!({"cwd": "/tmp"}))],
+            ago(30),
+        );
+        let overlay = base.join("overlay");
+        std::fs::create_dir_all(&overlay).unwrap();
+        std::os::unix::fs::symlink(&shared_sessions, overlay.join("sessions")).unwrap();
+
+        let store = Store::new(overlay).with_workspaces(&base.join("config"));
+        let canonical = rollout.canonicalize().unwrap();
+        assert_eq!(store.current(thread).unwrap(), canonical);
+        let located = store
+            .locate(Locate {
+                external_id: thread.into(),
+            })
+            .unwrap();
+        assert_eq!(located.session.transcripts, vec![canonical.clone()]);
+        let listed = store.list(List::default());
+        assert!(listed.complete);
+        let [session] = listed.sessions.as_slice() else {
+            panic!("{listed:#?}")
+        };
+        assert_eq!(session.external_id, thread);
+        assert_eq!(session.transcripts, vec![canonical]);
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     /// Two equally current shards name the conversation ambiguously; others stand.
