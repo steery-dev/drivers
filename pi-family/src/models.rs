@@ -1670,6 +1670,18 @@ mod tests {
                 "steery-google/gemini-pro-orchestrator-neon",
                 Some("Gemini Pro Orchestrator Neon"),
             ),
+            model(
+                "steery-google/gemini-4-neon-router",
+                Some("Gemini 4 Neon Router"),
+            ),
+            model(
+                "steery-openai/gpt-6-astra-small",
+                Some("GPT-6 Astra Small"),
+            ),
+            model(
+                "steery-claude/claude-opus-5-5-vision",
+                Some("Claude Opus 5.5 Vision"),
+            ),
         ];
         assert_eq!(resolve_in_catalog(&variants, "gpt-6-astra"), None);
         assert_eq!(resolve_in_catalog(&variants, "claude-opus-5-5"), None);
