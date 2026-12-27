@@ -97,9 +97,11 @@ pub async fn start(
     // letting `exec_launch` pick the exact winning transcript inside `PI_CODING_AGENT_DIR`).
     // An existing local transcript stays at its original path across the move.
     let mut session_rel: Option<String> = None;
+    let mut session_file: Option<PathBuf> = None;
     let mut named = |id: &str, file: PathBuf| match harness {
         Harness::Omp if !file.starts_with(store.root()) => {
             session_rel = workspace_session_rel(&file);
+            session_file = Some(file);
             Ok(id.to_owned())
         }
         _ => file
@@ -245,6 +247,9 @@ pub async fn start(
     }
     if let Some(rel) = session_rel {
         argv.extend(["--session-rel".to_owned(), rel]);
+    }
+    if let Some(file) = session_file {
+        argv.extend(["--session-file".to_owned(), to_utf8(file)?]);
     }
     if let Some(model) = synthesize_model {
         argv.extend(["--synthesize-model".to_owned(), model]);
@@ -406,6 +411,7 @@ struct LaunchSpec {
     fallback_mcp: Option<PathBuf>,
     session_id: Option<String>,
     session_rel: Option<String>,
+    session_file: Option<PathBuf>,
     synthesize_model: Option<String>,
     requested_model: Option<String>,
 }
@@ -471,7 +477,12 @@ fn prepare_launch(
                 )
                 .map_err(fail_start)?;
             }
-            resolve_overlay_session_arg(rest, spec.session_rel.as_deref(), env_agent_dir);
+            resolve_overlay_session_arg(
+                rest,
+                spec.session_rel.as_deref(),
+                spec.session_file.as_deref(),
+                env_agent_dir,
+            );
             if let Some(requested) = spec.synthesize_model.as_deref() {
                 let root = active_root()?;
                 if let Some(defined) =
@@ -570,6 +581,9 @@ pub fn exec_launch(harness: Harness, mut args: impl Iterator<Item = String>) -> 
             }
             "--session-id" => spec.session_id = Some(args.next().unwrap_or_default()),
             "--session-rel" => spec.session_rel = Some(args.next().unwrap_or_default()),
+            "--session-file" => {
+                spec.session_file = Some(PathBuf::from(args.next().unwrap_or_default()))
+            }
             "--synthesize-model" => spec.synthesize_model = Some(args.next().unwrap_or_default()),
             "--requested-model" => spec.requested_model = Some(args.next().unwrap_or_default()),
             "--" => {
@@ -674,19 +688,24 @@ fn workspace_session_rel(file: &Path) -> Option<String> {
 }
 
 /// When `PI_CODING_AGENT_DIR` holds `sessions/<session_rel>`, rewrite `--resume <id>` or
-/// `--fork <id>` in `args` to that exact file path so `omp` opens the winning transcript.
+/// `--fork <id>` in `args` to that exact file path so `omp` opens the winning transcript inside
+/// the active overlay. If `PI_CODING_AGENT_DIR` is unset or does not mount that workspace's
+/// `sessions/` directory, fall back to the durable canonical `session_file` discovered by the
+/// driver so `omp --resume` never fails with `Session "<id>" not found`.
 fn resolve_overlay_session_arg(
     args: &mut [String],
     session_rel: Option<&str>,
+    session_file: Option<&Path>,
     agent_dir: Option<&Path>,
 ) {
-    let (Some(rel), Some(dir)) = (session_rel, agent_dir) else {
+    let resolved = session_rel
+        .zip(agent_dir)
+        .map(|(rel, dir)| dir.join("sessions").join(rel))
+        .filter(|candidate| candidate.is_file())
+        .or_else(|| session_file.filter(|f| f.is_file()).map(Path::to_path_buf));
+    let Some(candidate) = resolved else {
         return;
     };
-    let candidate = dir.join("sessions").join(rel);
-    if !candidate.is_file() {
-        return;
-    }
     let Some(path) = candidate.to_str() else {
         return;
     };
@@ -2037,14 +2056,15 @@ mod tests {
             "--resume".into(),
             "s1".into(),
         ];
-        resolve_overlay_session_arg(&mut argv, Some(&rel), Some(&dir.join("agent")));
+        resolve_overlay_session_arg(&mut argv, Some(&rel), None, Some(&dir.join("agent")));
         assert_eq!(argv[3], winner.to_str().unwrap());
 
-        // Missing file in overlay keeps the id fallback unchanged.
+        // Missing file in overlay with no session_file keeps the id fallback unchanged.
         let mut fallback = vec!["--fork".into(), "s1".into()];
         resolve_overlay_session_arg(
             &mut fallback,
             Some("--Users-aram-Projects--/missing.jsonl"),
+            None,
             Some(&dir.join("agent")),
         );
         assert_eq!(fallback[1], "s1");
@@ -2169,6 +2189,72 @@ mod tests {
         .unwrap_or_else(|e| panic!("omp defined launch failed: {}", e.why));
         assert!(defined_prep.agent_dir.is_none());
         assert_eq!(defined_rest[3], "bundle-openai/gpt-6-luna");
+
+        // 4. Resuming a workspace session-state omp transcript falls back to the canonical
+        //    --session-file path when PI_CODING_AGENT_DIR is unset or lacks that sessions/ mount,
+        //    preventing `Error: Session "<uuid>" not found`, while still preferring the overlay
+        //    path when mounted.
+        let ws_session = base.join(
+            "session-state/00000000-0000-4000-8000-000000000001/.omp/agent/sessions/--tmp--/2026-12-27T10-00-00-000Z_s1.jsonl",
+        );
+        std::fs::create_dir_all(ws_session.parent().unwrap()).unwrap();
+        std::fs::write(&ws_session, "{}\n").unwrap();
+        let rel = workspace_session_rel(&ws_session).expect("workspace_session_rel");
+        let mut no_overlay_rest = vec!["--mode".into(), "rpc".into(), "--resume".into(), "s1".into()];
+        prepare_launch(
+            Harness::Omp,
+            &LaunchSpec {
+                turn_dir: Some(turn_dir.clone()),
+                session_rel: Some(rel.clone()),
+                session_file: Some(ws_session.clone()),
+                ..Default::default()
+            },
+            None,
+            Some(&host_home),
+            None,
+            &mut no_overlay_rest,
+        )
+        .unwrap_or_else(|e| panic!("omp no-overlay resume failed: {}", e.why));
+        assert_eq!(no_overlay_rest[3], ws_session.to_str().unwrap());
+
+        let mut unmounted_overlay_rest =
+            vec!["--mode".into(), "rpc".into(), "--resume".into(), "s1".into()];
+        prepare_launch(
+            Harness::Omp,
+            &LaunchSpec {
+                turn_dir: Some(turn_dir.clone()),
+                session_rel: Some(rel.clone()),
+                session_file: Some(ws_session.clone()),
+                ..Default::default()
+            },
+            Some(&bundle_omp),
+            Some(&host_home),
+            None,
+            &mut unmounted_overlay_rest,
+        )
+        .unwrap_or_else(|e| panic!("omp unmounted-overlay resume failed: {}", e.why));
+        assert_eq!(unmounted_overlay_rest[3], ws_session.to_str().unwrap());
+
+        let overlay_file = bundle_omp.join("sessions").join(&rel);
+        std::fs::create_dir_all(overlay_file.parent().unwrap()).unwrap();
+        std::fs::write(&overlay_file, "{}\n").unwrap();
+        let mut mounted_overlay_rest =
+            vec!["--mode".into(), "rpc".into(), "--resume".into(), "s1".into()];
+        prepare_launch(
+            Harness::Omp,
+            &LaunchSpec {
+                turn_dir: Some(turn_dir.clone()),
+                session_rel: Some(rel),
+                session_file: Some(ws_session),
+                ..Default::default()
+            },
+            Some(&bundle_omp),
+            Some(&host_home),
+            None,
+            &mut mounted_overlay_rest,
+        )
+        .unwrap_or_else(|e| panic!("omp mounted-overlay resume failed: {}", e.why));
+        assert_eq!(mounted_overlay_rest[3], overlay_file.to_str().unwrap());
 
         let _ = std::fs::remove_dir_all(&base);
     }
