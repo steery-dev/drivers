@@ -34,6 +34,58 @@ fi
 root=$(cd "$(dirname "$0")" && pwd)
 cd "$root"
 
+# Linux builds link glibc 2.30 at most, so they run in every current Linux image.
+targets=(aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu.2.30 aarch64-unknown-linux-gnu.2.30)
+
+# Resolve the rust-toolchain.toml compiler through rustup and put its toolchain bin first
+# on PATH so a Homebrew rustc/cargo earlier in PATH never shadows rustup's targets.
+rustup_bin=""
+if [[ ${RUSTUP+x} ]]; then
+  if [[ -n "$RUSTUP" ]]; then
+    rustup_bin=$(command -v "$RUSTUP" 2>/dev/null || true)
+  fi
+elif ! rustup_bin=$(command -v rustup 2>/dev/null); then
+  for candidate in "${CARGO_HOME:-$HOME/.cargo}/bin/rustup" /opt/homebrew/opt/rustup/bin/rustup /usr/local/opt/rustup/bin/rustup; do
+    if [[ -x "$candidate" ]]; then
+      rustup_bin=$candidate
+      break
+    fi
+  done
+fi
+if [[ -z "$rustup_bin" ]]; then
+  echo "release.sh: rustup is missing; install rustup (https://rustup.rs) so release.sh can use rust-toolchain.toml" >&2
+  exit 1
+fi
+unset RUSTUP_TOOLCHAIN CARGO RUSTC
+if ! cargo_bin=$("$rustup_bin" which cargo) || [[ -z "$cargo_bin" ]]; then
+  echo "release.sh: rustup could not resolve cargo for rust-toolchain.toml" >&2
+  exit 1
+fi
+toolchain_bin=$(cd "$(dirname "$cargo_bin")" && pwd)
+cargo_home_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+case ":$PATH:" in
+  *":$cargo_home_bin:"*) ;;
+  *)
+    if [[ -d "$cargo_home_bin" ]]; then
+      PATH="$PATH:$cargo_home_bin"
+    fi
+    ;;
+esac
+export PATH="$toolchain_bin:$PATH"
+
+installed_targets=$("$rustup_bin" target list --installed)
+missing_targets=()
+for zig_target in "${targets[@]}"; do
+  target=${zig_target%.2.30}
+  case $'\n'"$installed_targets"$'\n' in
+    *$'\n'"$target"$'\n'*) ;;
+    *) missing_targets+=("$target") ;;
+  esac
+done
+if [[ ${#missing_targets[@]} -gt 0 ]]; then
+  "$rustup_bin" target add "${missing_targets[@]}"
+fi
+
 # A published release is recorded on Steery's drivers-releases train (weave
 # `package-release`): `build` as this script starts, then `shipped`, or `fail` if it stops
 # first. Each takes the release as `version`, and the commit's URL as `commit` (`fail`: the
@@ -88,8 +140,9 @@ if [[ $publish -eq 1 ]]; then
   git fetch --quiet origin
   git merge-base --is-ancestor "$commit" origin/main || { echo "release.sh: $commit is not an ancestor of origin/main; merge it first" >&2; exit 1; }
   publish_target_root=$(mktemp -d "${TMPDIR:-/tmp}/steery-drivers-release.XXXXXX")
+  build_recorded=0
   published=0
-  trap 'code=$?; [[ -n "$publish_target_root" ]] && rm -rf "$publish_target_root"; if [[ $code -ne 0 && $published -eq 0 ]]; then
+  trap 'code=$?; [[ -n "$publish_target_root" ]] && rm -rf "$publish_target_root"; if [[ $code -ne 0 && $build_recorded -eq 1 && $published -eq 0 ]]; then
     record fail "{\"version\":\"$tag\",\"reason\":\"release.sh exited $code while $step\"}" || true
   fi' EXIT
   export RUSTC_WRAPPER=""
@@ -98,6 +151,7 @@ if [[ $publish -eq 1 ]]; then
   unset CARGO_TARGET_DIR
   commit_url=https://github.com/steery-dev/drivers/commit/$commit
   record build "{\"version\":\"$tag\",\"commit\":\"$commit_url\"}"
+  build_recorded=1
 fi
 
 # Each driver says this release in `initialize` (`program.release`, .cargo/config.toml).
@@ -120,8 +174,6 @@ else
   fi
 fi
 
-# Linux builds link glibc 2.30 at most, so they run in every current Linux image.
-targets=(aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu.2.30 aarch64-unknown-linux-gnu.2.30)
 # Each crate and the executables it builds.
 crates=(pi-family:steery-driver-omp,steery-driver-pi claude-code:steery-driver-claude-code codex:steery-driver-codex acp-family:steery-driver-gemini,steery-driver-antigravity canvas:steery-driver-canvas)
 
