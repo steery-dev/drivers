@@ -77,6 +77,8 @@ pub fn bundle_spec(harness: Harness) -> Value {
             }
         }),
         Harness::Pi => serde_json::json!({
+            "workspace_state": true,
+            "history_dirs": ["pi/agent/sessions"],
             "description": "Isolated pi coding agent account & auth overlay via PI_CODING_AGENT_DIR.",
             "recommended_tier": "member",
             "recommended_lease_mode": "exclusive",
@@ -462,6 +464,25 @@ mod tests {
             assert!(
                 shields.contains(&".agents"),
                 "{harness:?} missing .agents shield"
+            );
+            assert_eq!(
+                spec["workspace_state"].as_bool(),
+                Some(true),
+                "{harness:?} must enable workspace_state"
+            );
+            let history_dirs: Vec<&str> = spec["history_dirs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            let expected_history = match harness {
+                Harness::Omp => "omp/agent/sessions",
+                Harness::Pi => "pi/agent/sessions",
+            };
+            assert!(
+                history_dirs.contains(&expected_history),
+                "{harness:?} missing history_dirs entry {expected_history}: {history_dirs:?}"
             );
             if harness == Harness::Omp {
                 assert!(

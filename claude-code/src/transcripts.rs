@@ -613,7 +613,17 @@ impl Store {
     /// `projects` folder kept in `listed`. A folder that is a link is never read: it could
     /// name one anywhere.
     fn folders(&self, listed: &mut Vec<PathBuf>) -> (Vec<PathBuf>, bool) {
-        let own = self.root.join("projects");
+        let raw_own = self.root.join("projects");
+        // An isolated turn overlay symlinks `projects` to durable host/workspace state.
+        // Canonicalize a symlinked root so transcripts keep their lasting path.
+        let own = if raw_own
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            raw_own.canonicalize().unwrap_or(raw_own)
+        } else {
+            raw_own
+        };
         let mut seen: BTreeSet<PathBuf> = own.canonicalize().into_iter().collect();
         let named: Vec<PathBuf> = lock(&self.named)
             .iter()
@@ -2143,6 +2153,18 @@ mod tests {
         }
         assert!(reads > 1, "more than one batch");
         assert_eq!(responses, ["kept", "m0", "m1", "m2", "m3", "m4", "m5"]);
+        #[cfg(unix)]
+        {
+            let overlay = root.join("overlay-claude");
+            std::fs::create_dir_all(&overlay).unwrap();
+            std::os::unix::fs::symlink(root.join("projects"), overlay.join("projects")).unwrap();
+            let overlay_store = Store::new(overlay);
+            assert_eq!(
+                overlay_store.find(id).unwrap().0,
+                file.canonicalize().unwrap(),
+                "symlinked overlay projects root must canonicalize to durable path"
+            );
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }

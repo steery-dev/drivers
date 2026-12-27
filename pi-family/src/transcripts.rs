@@ -111,9 +111,7 @@ impl Store {
     }
 
     pub fn with_workspaces(mut self, config: &Path) -> Self {
-        if self.harness == Harness::Omp {
-            self.workspaces = Some(config.join("session-state"));
-        }
+        self.workspaces = Some(config.join("session-state"));
         self
     }
 
@@ -439,7 +437,18 @@ impl Store {
     /// and those the harness's moments named, each once, none a sub-agent's.
     fn folders(&self) -> (Vec<PathBuf>, bool) {
         let mut complete = true;
-        let sessions = self.root.join("sessions");
+        let raw_sessions = self.root.join("sessions");
+        // An isolated turn overlay symlinks `sessions` to its workspace's shared
+        // `session-state/<ws>/.{omp,pi}/agent/sessions`. Canonicalize a symlinked root so
+        // transcripts keep their lasting path and never duplicate the workspace walk below.
+        let sessions = if raw_sessions
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            raw_sessions.canonicalize().unwrap_or(raw_sessions)
+        } else {
+            raw_sessions
+        };
         let mut folders = directories(&sessions, &mut complete);
         let own = sessions.canonicalize().ok();
         // Each of the harness's own folders is a directory (never a link) right in
@@ -2440,7 +2449,36 @@ pub(crate) mod tests {
         let restart = || home.store(Harness::Omp, None).with_workspaces(&home.0);
         assert_eq!(ids(&listed(&restart(), std::slice::from_ref(&managed))), ["managed"]);
         assert_eq!(restart().find("managed").unwrap(), managed.canonicalize().unwrap());
+
+        // Harness::Pi also reads workspace session-state and both omp/pi canonicalize a symlinked
+        // overlay `sessions` dir so transcripts keep their lasting canonical path without duplicates.
+        let pi_managed = transcript(
+            "session-state/00000000-0000-4000-8000-000000000001/.pi/agent/sessions/--tmp--",
+            "pi-managed",
+        );
         let pi = home.store(Harness::Pi, None).with_workspaces(&home.0);
+        assert_eq!(
+            pi.find("pi-managed").unwrap(),
+            pi_managed.canonicalize().unwrap()
+        );
+        std::fs::remove_file(&pi_managed).unwrap();
+        #[cfg(unix)]
+        {
+            let overlay_omp = home.0.join("overlay-omp");
+            std::fs::create_dir_all(&overlay_omp).unwrap();
+            std::os::unix::fs::symlink(
+                home.0.join("session-state/00000000-0000-4000-8000-000000000001/.omp/agent/sessions"),
+                overlay_omp.join("sessions"),
+            )
+            .unwrap();
+            let overlay_store = Store::new(Harness::Omp, &home.0, overlay_omp, None)
+                .with_workspaces(&home.0);
+            assert_eq!(
+                overlay_store.find("managed").unwrap(),
+                managed.canonicalize().unwrap(),
+                "symlinked overlay sessions root must canonicalize and deduplicate against workspace state"
+            );
+        }
 
         settings("~/elsewhere");
         let file = transcript("elsewhere", "p1");
