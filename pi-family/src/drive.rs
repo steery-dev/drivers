@@ -817,6 +817,18 @@ fn omp_flags(config: &Path, folder: &Path, bare: Option<BareTools>) -> Result<Ve
         folder.join("omp-pkg")
     };
     let package = if bare.is_some() { "omp-plugins, " } else { "" };
+    let bare_overlay = if matches!(bare, Some(BareTools::None)) {
+        "\
+dev:
+  autoqa: false
+lsp:
+  enabled: false
+memory:
+  backend: \"off\"
+"
+    } else {
+        ""
+    };
     let settings = format!(
         "\
 disabledProviders: [native, claude, codex, gemini, opencode, github, agents, agents-md, \
@@ -827,7 +839,7 @@ mcp:
   enableProjectConfig: false
 autolearn:
   enabled: false
-"
+{bare_overlay}"
     );
     let overlay = folder.join("omp.yml");
     std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
@@ -843,7 +855,11 @@ autolearn:
     .to_vec();
     match bare {
         Some(BareTools::Shell) => flags.push("--tools=bash".into()),
-        Some(BareTools::None) => flags.push("--no-tools".into()),
+        // `omp` rejects `--no-tools` combined with `-e` (exit 2: "--no-tools cannot be
+        // combined with --extension, -e, --hook, or --trusted-extension"), so strip tools
+        // via `--no-lsp --tools=` plus the bare `omp.yml` overlay (`dev.autoqa: false`,
+        // `lsp.enabled: false`, `memory.backend: "off"`) while still loading Steery's `-e`.
+        Some(BareTools::None) => flags.extend(["--no-lsp", "--tools="].map(String::from)),
         None => flags.extend(["--only-mcp=steery", "--append-system-prompt", ""].map(String::from)),
     }
     flags.extend([
@@ -1560,8 +1576,28 @@ mod tests {
             BareTools::None,
         )
         .unwrap();
-        assert!(toolless_omp.iter().any(|arg| arg == "--no-tools"));
+        assert!(toolless_omp.iter().any(|arg| arg == "--tools="));
+        assert!(toolless_omp.iter().any(|arg| arg == "--no-lsp"));
+        assert!(toolless_omp.iter().any(|arg| arg == "-e"));
+        assert!(
+            !toolless_omp.iter().any(|arg| arg == "--no-tools"),
+            "omp refuses --no-tools combined with -e: {toolless_omp:?}"
+        );
         assert!(!toolless_omp.iter().any(|arg| arg == "--tools=bash"));
+        let overlay = std::fs::read_to_string(folder.join("omp.yml")).unwrap();
+        assert!(overlay.contains("autoqa: false"), "{overlay}");
+        assert!(overlay.contains("backend: \"off\""), "{overlay}");
+        // Invariant: omp_flags never pairs `--no-tools` with `-e` / `--extension`.
+        for mode in [None, Some(BareTools::Shell), Some(BareTools::None)] {
+            let flags = omp_flags(&config, &folder, mode).unwrap();
+            let has_ext = flags
+                .iter()
+                .any(|arg| arg == "-e" || arg == "--extension" || arg.starts_with("--extension="));
+            assert!(
+                !(has_ext && flags.iter().any(|arg| arg == "--no-tools")),
+                "omp_flags({mode:?}) must not combine --no-tools with -e: {flags:?}"
+            );
+        }
 
         // Even when global `~/.pi/agent/extensions/steery.ts` exists, managed pi turns
         // always pass `-e pi-loader.ts` because user `extensions/` is excluded.
