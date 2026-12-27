@@ -10,7 +10,7 @@ trap 'rm -rf "$tmp"' EXIT
 
 setup_fixture() {
   local dir=$1
-  mkdir -p "$dir/origin.git" "$dir/work" "$dir/bin"
+  mkdir -p "$dir/origin.git" "$dir/work" "$dir/bin" "$dir/toolchain/bin"
   git init --bare --quiet "$dir/origin.git"
   git init --quiet "$dir/work"
   git -C "$dir/work" config user.email "test@example.com"
@@ -26,8 +26,40 @@ setup_fixture() {
   git -C "$dir/work" remote add origin "$dir/origin.git"
   git -C "$dir/work" push --quiet -u origin HEAD:main
 
-  # Stub cargo: records invocation and materializes expected release binaries.
-  cat >"$dir/bin/cargo" <<'EOF'
+  # Stub rustup: resolves toolchain cargo and tracks installed/added targets.
+  cat >"$dir/bin/rustup" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+echo "rustup \$*" >>"\$TEST_LOG"
+case "\${1:-}" in
+  which)
+    if [[ "\${2:-}" == "cargo" ]]; then
+      echo "$dir/toolchain/bin/cargo"
+      exit 0
+    fi
+    ;;
+  target)
+    case "\${2:-}" in
+      list)
+        printf '%s\n' "\${RUSTUP_INSTALLED_TARGETS:-aarch64-apple-darwin
+x86_64-apple-darwin
+x86_64-unknown-linux-gnu
+aarch64-unknown-linux-gnu}"
+        exit 0
+        ;;
+      add)
+        exit 0
+        ;;
+    esac
+    ;;
+esac
+echo "unexpected rustup invocation: \$*" >&2
+exit 1
+EOF
+  chmod +x "$dir/bin/rustup"
+
+  # Stub rustup toolchain cargo: records invocation and materializes expected release binaries.
+  cat >"$dir/toolchain/bin/cargo" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 echo "cargo $*" >>"$TEST_LOG"
@@ -57,7 +89,14 @@ case "$crate" in
   canvas) touch "$out_dir/steery-driver-canvas" ;;
 esac
 EOF
-  chmod +x "$dir/bin/cargo"
+  chmod +x "$dir/toolchain/bin/cargo"
+
+  # Stub release signer for --publish runs.
+  cat >"$dir/bin/release-sign.py" <<'EOF'
+import os, sys
+with open(os.environ["TEST_LOG"], "a") as f:
+    f.write("sign " + " ".join(sys.argv[1:]) + "\n")
+EOF
 
   # Stub gh: records release create and succeeds.
   cat >"$dir/bin/gh" <<'EOF'
@@ -140,7 +179,7 @@ assert_not_contains() {
 case1="$tmp/case1"
 setup_fixture "$case1"
 set +e
-err1=$(PATH="$case1/bin:$PATH" STEERY="$case1/bin/steery" TEST_LOG="$case1/log" \
+err1=$(PATH="$case1/bin:$PATH" STEERY="$case1/bin/steery" STEERY_RELEASE_SIGN="$case1/bin/release-sign.py" TEST_LOG="$case1/log" \
   BUILD_RESPONSE='{"state":"refused","why":"v3.98.28 is published already or older than v3.98.28. Take the next version after v3.98.28, then build again"}' \
   /bin/bash "$case1/work/release.sh" v3.98.28 --publish 2>&1)
 code1=$?
@@ -157,7 +196,7 @@ assert_not_contains "$log1" "--action fail" "case1 does not call fail when build
 case2="$tmp/case2"
 setup_fixture "$case2"
 set +e
-err2=$(PATH="$case2/bin:$PATH" STEERY="$case2/bin/steery" TEST_LOG="$case2/log" \
+err2=$(PATH="$case2/bin:$PATH" STEERY="$case2/bin/steery" STEERY_RELEASE_SIGN="$case2/bin/release-sign.py" TEST_LOG="$case2/log" \
   BUILD_RESPONSE='{"state":"queued","place":2}' \
   /bin/bash "$case2/work/release.sh" v3.98.29 --publish 2>&1)
 code2=$?
@@ -167,14 +206,15 @@ log2=$(cat "$case2/log" 2>/dev/null || true)
 assert_contains "$err2" "queued" "case2 prints queued state"
 assert_not_contains "$log2" "cargo " "case2 skips cargo builds"
 
-# 3. Happy path: awaits build, builds all targets with fast ship profile + shared warm cache, packs, creates GitHub release, awaits shipped.
+# 3. Happy path: awaits build, builds all targets with fast ship profile, packs, signs, creates GitHub release, awaits shipped.
 case3="$tmp/case3"
 setup_fixture "$case3"
-PATH="$case3/bin:$PATH" STEERY="$case3/bin/steery" STEERY_CARGO_CACHE_DIR="$case3/warm-cache" TEST_LOG="$case3/log" \
+PATH="$case3/bin:$PATH" STEERY="$case3/bin/steery" STEERY_RELEASE_SIGN="$case3/bin/release-sign.py" STEERY_CARGO_CACHE_DIR="$case3/warm-cache" TEST_LOG="$case3/log" \
   /bin/bash "$case3/work/release.sh" v3.98.29 --publish
 log3=$(cat "$case3/log")
 assert_contains "$log3" "--action build" "case3 records build"
 assert_contains "$log3" "--profile ship" "case3 builds with fast incremental ship profile"
+assert_contains "$log3" "sign sign-release" "case3 signs release manifest"
 assert_contains "$log3" "gh release create v3.98.29" "case3 publishes GitHub release"
 assert_contains "$log3" "--action shipped" "case3 records shipped"
 assert_not_contains "$log3" "--action fail" "case3 does not call fail"
@@ -183,7 +223,7 @@ assert_not_contains "$log3" "--action fail" "case3 does not call fail"
 case4="$tmp/case4"
 setup_fixture "$case4"
 set +e
-err4=$(PATH="$case4/bin:$PATH" STEERY="$case4/bin/steery" TEST_LOG="$case4/log" \
+err4=$(PATH="$case4/bin:$PATH" STEERY="$case4/bin/steery" STEERY_RELEASE_SIGN="$case4/bin/release-sign.py" TEST_LOG="$case4/log" \
   SHIPPED_RESPONSE='{"state":"failed","why":"shipped flow failed"}' \
   /bin/bash "$case4/work/release.sh" v3.98.29 --publish 2>&1)
 code4=$?
@@ -198,7 +238,7 @@ assert_not_contains "$log4" "--action fail" "case4 does not call fail after GitH
 case5="$tmp/case5"
 setup_fixture "$case5"
 set +e
-PATH="$case5/bin:$PATH" STEERY="$case5/bin/steery" TEST_LOG="$case5/log" \
+PATH="$case5/bin:$PATH" STEERY="$case5/bin/steery" STEERY_RELEASE_SIGN="$case5/bin/release-sign.py" TEST_LOG="$case5/log" \
   CARGO_FAIL=1 \
   /bin/bash "$case5/work/release.sh" v3.98.29 --publish >/dev/null 2>&1
 code5=$?
@@ -208,4 +248,39 @@ log5=$(cat "$case5/log")
 assert_contains "$log5" "--action fail" "case5 records fail on build error"
 assert_not_contains "$log5" "gh release create" "case5 does not publish after build error"
 
-echo "PASS: all 5 release.sh end-to-end scenarios passed"
+# 6. Homebrew cargo shadowing PATH: rustup toolchain bin goes first so Homebrew cargo is never called, and missing targets are added before building.
+case6="$tmp/case6"
+setup_fixture "$case6"
+mkdir -p "$case6/homebrew/bin"
+cat >"$case6/homebrew/bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+echo "homebrew-cargo $*" >>"$TEST_LOG"
+echo "error[E0463]: can't find crate for core (x86_64-apple-darwin)" >&2
+exit 101
+EOF
+chmod +x "$case6/homebrew/bin/cargo"
+PATH="$case6/homebrew/bin:$case6/bin:$PATH" CARGO="$case6/homebrew/bin/cargo" RUSTC="$case6/homebrew/bin/rustc" \
+  STEERY="$case6/bin/steery" STEERY_CARGO_CACHE_DIR="$case6/warm-cache" TEST_LOG="$case6/log" \
+  RUSTUP_INSTALLED_TARGETS="aarch64-apple-darwin" \
+  /bin/bash "$case6/work/release.sh" v3.98.29 --no-pack
+log6=$(cat "$case6/log")
+assert_contains "$log6" "rustup which cargo" "case6 resolves toolchain via rustup which cargo"
+assert_contains "$log6" "rustup target add x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu" "case6 installs missing targets"
+assert_contains "$log6" "cargo build --profile ship --locked --target x86_64-apple-darwin" "case6 builds Intel Mac target with rustup cargo"
+assert_not_contains "$log6" "homebrew-cargo" "case6 never invokes shadowing Homebrew cargo"
+
+# 7. Missing rustup: exits 1 with one clear line before recording build or running cargo.
+case7="$tmp/case7"
+setup_fixture "$case7"
+set +e
+err7=$(PATH="$case7/bin:$PATH" RUSTUP="" STEERY="$case7/bin/steery" STEERY_RELEASE_SIGN="$case7/bin/release-sign.py" TEST_LOG="$case7/log" \
+  /bin/bash "$case7/work/release.sh" v3.98.29 --publish 2>&1)
+code7=$?
+set -e
+log7=$(cat "$case7/log" 2>/dev/null || true)
+[[ $code7 -ne 0 ]] || { echo "FAIL (case7): expected non-zero exit when rustup is missing, got 0" >&2; exit 1; }
+assert_contains "$err7" "release.sh: rustup is missing" "case7 prints clear missing-rustup message"
+assert_not_contains "$log7" "--action build" "case7 stops before recording build"
+assert_not_contains "$log7" "cargo " "case7 stops before building"
+
+echo "PASS: all 7 release.sh end-to-end scenarios passed"
