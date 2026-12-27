@@ -1201,7 +1201,7 @@ for line in sys.stdin:
             .await
             .unwrap();
         let init = wire::InitializeParams {
-            protocol: vec![steery_sdk::METHODS],
+            protocol: steery_sdk::PROTOCOLS.to_vec(),
             runtime: wire::Runtime {
                 release: "7.1.798".into(),
                 os: std::env::consts::OS.into(),
@@ -1212,7 +1212,10 @@ for line in sys.stdin:
             settings: Default::default(),
             methods: None,
         };
-        driver.initialize(&init).await.unwrap();
+        assert_eq!(
+            driver.initialize(&init).await.unwrap().protocol,
+            steery_sdk::LIVE_CALL_DETAILS
+        );
         let raw = driver
             .call(
                 method::TURN_READ,

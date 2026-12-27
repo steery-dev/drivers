@@ -79,7 +79,8 @@ async fn hook_read_uses_disk_model_cache_without_spawning_agy() {
     };
 
     // 1. Cold config (no models.json): moment returned with model=None, `agy` never spawned.
-    let cold = spawn(vec![steery_sdk::PROTOCOLS[0]]).await;
+    let cold = spawn(steery_sdk::PROTOCOLS.to_vec()).await;
+    assert_eq!(cold.protocol(), Some(steery_sdk::LIVE_CALL_DETAILS));
     let cold_out: wire::harness::HookMoment = serde_json::from_value(
         cold.call(method::HOOK_READ, hook_params(), Duration::from_secs(5))
             .await
@@ -114,7 +115,8 @@ async fn hook_read_uses_disk_model_cache_without_spawning_agy() {
     )
     .unwrap();
 
-    let warm = spawn(vec![steery_sdk::PROTOCOLS[0]]).await;
+    let warm = spawn(steery_sdk::PROTOCOLS.to_vec()).await;
+    assert_eq!(warm.protocol(), Some(steery_sdk::LIVE_CALL_DETAILS));
     let warm_out: wire::harness::HookMoment = serde_json::from_value(
         warm.call(method::HOOK_READ, hook_params(), Duration::from_secs(5))
             .await
@@ -190,7 +192,7 @@ async fn hook_read_uses_disk_model_cache_without_spawning_agy() {
         ),
     )
     .unwrap();
-    let lister = spawn(vec![steery_sdk::MODEL_ACCESS]).await;
+    let lister = spawn(vec![steery_sdk::PROTOCOLS[0]]).await;
     let listed = lister
         .call(method::MODELS, json!({}), Duration::from_secs(30))
         .await
@@ -617,5 +619,69 @@ for raw in sys.stdin:
 
     let _ = child.kill().await;
     let _ = child.wait().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Both ACP driver binaries inherit `steery_sdk::PROTOCOLS`, negotiate protocol 28
+/// (`LIVE_CALL_DETAILS`), and refuse retired pre-v25 offers with `NoCommonProtocol`.
+#[tokio::test]
+async fn acp_drivers_negotiate_protocol_28_and_refuse_pre_v25() {
+    use steery_sdk::client::CallError;
+
+    let dir = std::env::temp_dir().join(format!(
+        "steery-acp-protocol-28-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let home = dir.join("home");
+    let cfg = dir.join("config");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&cfg).unwrap();
+
+    for bin in [
+        env!("CARGO_BIN_EXE_steery-driver-antigravity"),
+        env!("CARGO_BIN_EXE_steery-driver-gemini"),
+    ] {
+        let spawn = || {
+            let args = vec![
+                "-i".to_owned(),
+                format!("HOME={}", home.display()),
+                "PATH=/usr/bin:/bin".to_owned(),
+                bin.to_owned(),
+            ];
+            async move { Client::spawn(Path::new("/usr/bin/env"), &args, None).await.unwrap() }
+        };
+        let offer = |protocol: Vec<u32>| wire::InitializeParams {
+            protocol,
+            runtime: wire::Runtime {
+                release: "7.1.870".into(),
+                os: std::env::consts::OS.into(),
+                arch: std::env::consts::ARCH.into(),
+            },
+            home: home.clone(),
+            config: cfg.clone(),
+            settings: Default::default(),
+            methods: Some(method::spoken()),
+        };
+
+        let driver = spawn().await;
+        let initialized = driver
+            .initialize(&offer(steery_sdk::PROTOCOLS.to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(initialized.protocol, steery_sdk::LIVE_CALL_DETAILS, "{bin}");
+        driver.shutdown().await.unwrap();
+
+        let old = spawn().await;
+        let refused = old.initialize(&offer(vec![24])).await;
+        match refused {
+            Err(CallError::NoCommonProtocol(speaks)) => {
+                assert_eq!(speaks.protocols, steery_sdk::PROTOCOLS, "{bin}");
+            }
+            other => panic!("{bin}: expected NoCommonProtocol, got {other:?}"),
+        }
+        old.shutdown().await.unwrap();
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

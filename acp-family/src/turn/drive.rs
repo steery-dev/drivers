@@ -112,6 +112,7 @@ pub fn launch(
     directory: impl FnOnce(&str) -> Result<Option<PathBuf>, Error>,
     hook: Option<String>,
     door: Option<String>,
+    steery_config: Option<PathBuf>,
     mcp: Option<PathBuf>,
     gemini_dir: Option<PathBuf>,
     hooks_file: Option<PathBuf>,
@@ -184,6 +185,9 @@ pub fn launch(
         }
         None => (None, BareTools::Shell),
     };
+    let door = door
+        .map(|url| steery_driver_common::door::strip_url_token(url.trim()))
+        .filter(|url| !url.is_empty());
     let held = door.is_some();
     let asked = Asked {
         binary: binary.to_path_buf(),
@@ -194,6 +198,7 @@ pub fn launch(
         inbox: (!held).then(|| start.folder.join("inbox")),
         hook: (bare_tools != BareTools::None).then_some(hook).flatten(),
         door,
+        steery_config,
         mcp: bare.is_none().then_some(mcp).flatten(),
         gemini_dir,
         folder: Some(start.folder),

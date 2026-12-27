@@ -46,20 +46,10 @@ pub const ASKING: u32 = (i32::MAX / 1000) as u32;
 /// fit. A part past them the runtime says as the command that prints it.
 const ROOM: u32 = 2_500;
 
-/// Every moment of Codex's Steery reads, its kind, and what it can say there under a protocol
-/// older than 17 ([`steery_sdk::WORDS`]); from 17 none says `notice`, which the runtime no
-/// longer gives.
+/// Every moment of Codex's Steery reads, its kind, and what it can say there.
 const EVENTS: [(&str, HookKind, &[Says]); 8] = [
-    (
-        "SessionStart",
-        HookKind::SessionStart,
-        &[Says::Context, Says::Notice],
-    ),
-    (
-        "UserPromptSubmit",
-        HookKind::Prompt,
-        &[Says::Context, Says::Notice],
-    ),
+    ("SessionStart", HookKind::SessionStart, &[Says::Context]),
+    ("UserPromptSubmit", HookKind::Prompt, &[Says::Context]),
     ("PreToolUse", HookKind::BeforeCall, &[]),
     ("PostToolUse", HookKind::AfterCall, &[]),
     ("PermissionRequest", HookKind::Permission, &[]),
@@ -79,26 +69,21 @@ pub fn timeout(event: &str) -> u32 {
     }
 }
 
-/// The hooks as `initialize` declares them under the `protocol` picked.
-pub fn declared(protocol: u32) -> Vec<Hook> {
-    let words = steery_driver_common::program::words(protocol);
+/// The hooks as `initialize` declares them.
+pub fn declared() -> Vec<Hook> {
     EVENTS
         .iter()
         .map(|(event, kind, says)| Hook {
             event: (*event).into(),
             kind: *kind,
             via: Via::Command,
-            says: says
-                .iter()
-                .copied()
-                .filter(|say| !(words && *say == Says::Notice))
-                .collect(),
+            says: says.to_vec(),
             waits: (timeout(event) == ASKING).then_some(ASKING),
             env: Vec::new(),
-            room: (words && says.contains(&Says::Context)).then_some(ROOM),
+            room: says.contains(&Says::Context).then_some(ROOM),
             // Codex fails closed on a `PermissionRequest` answer with `updatedPermissions`
             // (0.166.0), so a yes covers its one call: Codex keeps neither scope.
-            keeps: (*kind == HookKind::Permission && protocol >= steery_sdk::KEEPS).then(Vec::new),
+            keeps: (*kind == HookKind::Permission).then(Vec::new),
         })
         .collect()
 }
@@ -123,9 +108,8 @@ fn text<'a>(document: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|value| !value.is_empty())
 }
 
-/// `hook/read`: the moment a document is, or none where it is no moment Steery carries, under
-/// the protocol `picked`.
-pub fn read(read: HookRead, picked: u32) -> Result<HookMoment, Error> {
+/// `hook/read`: the moment a document is, or none where it is no moment Steery carries.
+pub fn read(read: HookRead) -> Result<HookMoment, Error> {
     let Some(kind) = kind_of(&read.event) else {
         return Ok(HookMoment { moment: None });
     };
@@ -154,9 +138,7 @@ pub fn read(read: HookRead, picked: u32) -> Result<HookMoment, Error> {
     })
     .flatten();
     let agent = text(&document, "agent_id");
-    let fork = steery_driver_common::program::words(picked)
-        && kind == HookKind::SessionStart
-        && text(&document, "source") == Some("fork");
+    let fork = kind == HookKind::SessionStart && text(&document, "source") == Some("fork");
     // Only a document that names no agent, or a fork's start, needs its rollout's first record.
     let head = (agent.is_none() || fork)
         .then(|| rollout::meta_of(&absolute("transcript_path")?))
@@ -281,14 +263,11 @@ mod tests {
     use steery_sdk::wire::harness::Always;
 
     fn moment(event: &str, document: Value) -> Option<Moment> {
-        read(
-            HookRead {
-                event: event.into(),
-                document: document.to_string(),
-                env: BTreeMap::new(),
-            },
-            steery_sdk::SIGNED_IN_AT,
-        )
+        read(HookRead {
+            event: event.into(),
+            document: document.to_string(),
+            env: BTreeMap::new(),
+        })
         .unwrap()
         .moment
     }
@@ -468,7 +447,7 @@ mod tests {
         assert_eq!(timeout("SessionEnd"), 3);
         assert_eq!(timeout("Interrupt"), 3);
         assert_eq!(timeout("Stop"), 5);
-        let waits: Vec<(String, Option<u32>)> = declared(steery_sdk::KEEPS)
+        let waits: Vec<(String, Option<u32>)> = declared()
             .into_iter()
             .map(|hook| (hook.event, hook.waits))
             .filter(|(_, w)| w.is_some())

@@ -1,6 +1,6 @@
 # Steery Drivers
 
-[![Protocol](https://img.shields.io/badge/protocol-v20-2563eb?style=flat-square)](https://github.com/steery-dev/sdk)
+[![Protocol](https://img.shields.io/badge/protocol-v28-2563eb?style=flat-square)](https://github.com/steery-dev/sdk)
 [![Drivers](https://img.shields.io/badge/drivers-7-0f766e?style=flat-square)](#supported-drivers)
 [![Rust](https://img.shields.io/badge/rust-edition%202024-ea580c?style=flat-square)](rust-toolchain.toml)
 [![License](https://img.shields.io/badge/license-MIT-64748b?style=flat-square)](LICENSE)
@@ -36,13 +36,13 @@ All seven first-class drivers support **Observe**, **Drive**, and **Live** contr
 
 | Driver | Harness | Crate | Binary | Min Release | Live Door | Bare Turns | Protocol |
 |---|---|---|---|---|---|---|---|
-| `omp` | omp | [`pi-family`](pi-family/) | `steery-driver-omp` | `19.8.4` | `plugin` | Yes | v20 |
-| `pi` | pi | [`pi-family`](pi-family/) | `steery-driver-pi` | `1.0.4` | `plugin` | Yes | v20 |
-| `claude-code` | Claude Code | [`claude-code`](claude-code/) | `steery-driver-claude-code` | `2.1.257` | `keeps` | Yes | v20 |
-| `codex` | Codex | [`codex`](codex/) | `steery-driver-codex` | `0.179.0` | `picks` | Yes | v20 |
-| `gemini` | Gemini CLI | [`acp-family`](acp-family/) | `steery-driver-gemini` | `0.67.0` | `plugin` | No | v20 |
-| `antigravity` | Antigravity | [`acp-family`](acp-family/) | `steery-driver-antigravity` | `1.5.5` | `keeps` | No | v20 |
-| `canvas` | Canvas | [`canvas`](canvas/) | `steery-driver-canvas` | built-in | `plugin` | No | v19 |
+| `omp` | omp | [`pi-family`](pi-family/) | `steery-driver-omp` | `19.8.4` | `plugin` | Yes | v28 |
+| `pi` | pi | [`pi-family`](pi-family/) | `steery-driver-pi` | `1.0.4` | `plugin` | Yes | v28 |
+| `claude-code` | Claude Code | [`claude-code`](claude-code/) | `steery-driver-claude-code` | `2.1.257` | `keeps` | Yes | v28 |
+| `codex` | Codex | [`codex`](codex/) | `steery-driver-codex` | `0.179.0` | `picks` | Yes | v28 |
+| `gemini` | Gemini CLI | [`acp-family`](acp-family/) | `steery-driver-gemini` | `0.67.0` | `plugin` | Yes | v28 |
+| `antigravity` | Antigravity | [`acp-family`](acp-family/) | `steery-driver-antigravity` | `1.5.5` | `keeps` | Yes | v28 |
+| `canvas` | Canvas | [`canvas`](canvas/) | `steery-driver-canvas` | built-in | `plugin` | No | v28 |
 
 **Live door modes:**
 - **`plugin`** — Steery's plugin (`omp`, `pi`) or the driver's kept turn process (`gemini`, `canvas`) dials the runtime's WebSocket plugin door (v1) directly.
@@ -53,7 +53,7 @@ All seven first-class drivers support **Observe**, **Drive**, and **Live** contr
 
 ## Architecture
 
-Each driver speaks the highest protocol version offered by the runtime that it supports (`common/src/program.rs`), and reports its own label, short code, tint, capabilities, and hooks during `initialize`.
+Each driver inherits `steery_sdk::PROTOCOLS` (v25–v28), speaks the highest protocol version offered by the runtime, and reports its own label, short code, tint, capabilities, and hooks during `initialize`.
 
 ```mermaid
 flowchart LR
@@ -69,7 +69,7 @@ flowchart LR
         PROC["Turn Process or Server<br/>RPC · ACP · app-server · --bg"]
     end
 
-    RT <-->|"Program Protocol (v4–v20)"| RPC
+    RT <-->|"Program Protocol (v25–v28)"| RPC
     RPC -->|"sessions/* · mcp/list"| TRANS
     RPC -->|"setup/plan · hook/*"| HOOKS
     RPC -->|"start · turn/read · say · stop"| PROC

@@ -134,6 +134,7 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
         };
         let linked = tokio::spawn(link(
             url,
+            asked.steery_config.clone(),
             hello,
             watched,
             outgoing,
@@ -365,6 +366,9 @@ struct PendingPick {
     option: PickOption,
     value: String,
     then_thinking: Option<String>,
+    /// Thinking level active before a model-only switch, restored if the new model resets
+    /// `thought_level` to a different default (such as `low`) while still supporting it.
+    preserve_thinking: Option<String>,
 }
 
 /// What became of a say's words.
@@ -1024,12 +1028,45 @@ impl<'h, H: Host> Copy<'h, H> {
                 self.reply(&pending.ask, Err((word(error), said(error))));
                 return Ok(false);
             }
-            if let Some(options) = message.pointer("/result/configOptions") {
+            let returned_options = message.pointer("/result/configOptions");
+            if let Some(options) = returned_options {
                 self.apply_config_options(options);
             } else {
                 match pending.option {
-                    PickOption::Model => self.model = Some(pending.value),
-                    PickOption::Thinking => self.thinking = Some(pending.value),
+                    PickOption::Model => self.model = Some(pending.value.clone()),
+                    PickOption::Thinking => self.thinking = Some(pending.value.clone()),
+                }
+            }
+            if returned_options.is_some() {
+                let label = self.host.harness().label();
+                match pending.option {
+                    PickOption::Model => {
+                        if let Some(actual) = self.model.as_deref()
+                            && actual != pending.value.as_str()
+                        {
+                            let line = format!(
+                                "{label} kept model at {actual} instead of {}",
+                                pending.value
+                            );
+                            self.publish();
+                            self.reply(&pending.ask, Err((refusal::MODEL_MISSING, line)));
+                            return Ok(false);
+                        }
+                    }
+                    PickOption::Thinking => {
+                        if let Some(actual) = self.thinking.as_deref()
+                            && actual != pending.value.as_str()
+                        {
+                            let line = format!(
+                                "{label} kept {} at {actual} instead of {}",
+                                self.host.thinking(),
+                                pending.value
+                            );
+                            self.publish();
+                            self.reply(&pending.ask, Err((refusal::SELECTION_UNSUPPORTED, line)));
+                            return Ok(false);
+                        }
+                    }
                 }
             }
             if let Some(level) = pending.then_thinking {
@@ -1050,6 +1087,26 @@ impl<'h, H: Host> Copy<'h, H> {
                         option: PickOption::Thinking,
                         value: level,
                         then_thinking: None,
+                        preserve_thinking: None,
+                    },
+                );
+                return Ok(false);
+            }
+            if matches!(pending.option, PickOption::Model)
+                && let Some(prev) = pending.preserve_thinking
+                && self.thinking.as_deref() != Some(prev.as_str())
+                && self.thinking_options.contains(&prev)
+            {
+                let (method, params) = self.host.pick(&self.session, self.host.thinking(), &prev);
+                let request = acp.request(method, params).await?;
+                self.picks.insert(
+                    request,
+                    PendingPick {
+                        ask: pending.ask,
+                        option: PickOption::Thinking,
+                        value: prev,
+                        then_thinking: None,
+                        preserve_thinking: None,
                     },
                 );
                 return Ok(false);
@@ -1081,7 +1138,9 @@ impl<'h, H: Host> Copy<'h, H> {
             return Ok(());
         };
         let label = self.host.harness().label();
-        let (failed, error, stop) =
+        let (failed, error, stop) = if turn.cancelled {
+            (false, None, LiveStop::Aborted)
+        } else {
             match (answer.get("error"), answer.pointer("/result/stopReason")) {
                 (Some(error), _) => (true, Some(said(error)), LiveStop::Error),
                 (None, Some(Value::String(reason))) if reason == "end_turn" => {
@@ -1104,7 +1163,8 @@ impl<'h, H: Host> Copy<'h, H> {
                     )),
                     LiveStop::Error,
                 ),
-            };
+            }
+        };
         let now_ms = super::drive::now();
         if self.streams_live() {
             self.send_frames(turn.live.finish_all(
@@ -1488,6 +1548,8 @@ impl<'h, H: Host> Copy<'h, H> {
                             self.reply(&id, Err((refusal::MODEL_MISSING, line)));
                             return Ok(false);
                         }
+                        let preserve_thinking =
+                            thinking.is_none().then(|| self.thinking.clone()).flatten();
                         let (method, params) = self.host.pick(&self.session, "model", &model);
                         let request = acp.request(method, params).await?;
                         self.picks.insert(
@@ -1497,6 +1559,7 @@ impl<'h, H: Host> Copy<'h, H> {
                                 option: PickOption::Model,
                                 value: model,
                                 then_thinking: thinking,
+                                preserve_thinking,
                             },
                         );
                         Ok(false)
@@ -1520,6 +1583,7 @@ impl<'h, H: Host> Copy<'h, H> {
                                 option: PickOption::Thinking,
                                 value: level,
                                 then_thinking: None,
+                                preserve_thinking: None,
                             },
                         );
                         Ok(false)
@@ -1679,6 +1743,7 @@ enum Closed {
 /// `outgoing`.
 async fn link(
     url: String,
+    steery_config: Option<PathBuf>,
     hello: Hello,
     mut state: watch::Receiver<LiveState>,
     mut outgoing: mpsc::UnboundedReceiver<String>,
@@ -1687,7 +1752,7 @@ async fn link(
 ) {
     let mut wait = REDIAL_FIRST;
     loop {
-        if let Some(socket) = dial(&url).await {
+        if let Some(socket) = dial(&url, steery_config.as_deref()).await {
             match talk(
                 socket,
                 &hello,
@@ -1728,9 +1793,17 @@ async fn link(
 }
 
 /// A connection to the door at `url`, a `ws://` address on the loopback.
-async fn dial(url: &str) -> Option<WebSocketStream<TcpStream>> {
+async fn dial(url: &str, steery_config: Option<&Path>) -> Option<WebSocketStream<TcpStream>> {
     let authority = url.strip_prefix("ws://")?.split('/').next()?;
-    let request = url.into_client_request().ok()?;
+    let mut request = url.into_client_request().ok()?;
+    if !url.contains("/t/")
+        && let Some(bearer) = steery_driver_common::door::bearer_header(steery_config)
+        && let Ok(value) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&bearer)
+    {
+        request
+            .headers_mut()
+            .insert(tokio_tungstenite::tungstenite::http::header::AUTHORIZATION, value);
+    }
     let stream = tokio::time::timeout(DIAL_WITHIN, TcpStream::connect(authority))
         .await
         .ok()?
@@ -2047,5 +2120,135 @@ mod tests {
         );
         copy.clear_dialogs();
         assert!(state_rx.borrow().dialog.is_none());
+    }
+
+    #[tokio::test]
+    async fn model_pick_preserves_thinking_level_and_refuses_silent_clamp() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("acp-door-pick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-acp-door");
+        // Model switch resets thought_level to `low` in its response; subsequent set_config_option
+        // restores `xhigh`, while setting `max` is silently clamped to `low`.
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             while IFS= read -r line; do\n\
+               id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n\
+               case \"$line\" in\n\
+                 *'\"initialize\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":1}}\\n' \"$id\"\n\
+                   ;;\n\
+                 *'\"value\":\"model-b\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"configOptions\":[{\"id\":\"model\",\"currentValue\":\"model-b\",\"options\":[{\"value\":\"model-a\"},{\"value\":\"model-b\"}]},{\"id\":\"thought_level\",\"currentValue\":\"low\",\"options\":[{\"value\":\"low\"},{\"value\":\"high\"},{\"value\":\"xhigh\"}]}]}}\\n' \"$id\"\n\
+                   ;;\n\
+                 *'\"value\":\"xhigh\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"configOptions\":[{\"id\":\"model\",\"currentValue\":\"model-b\",\"options\":[{\"value\":\"model-a\"},{\"value\":\"model-b\"}]},{\"id\":\"thought_level\",\"currentValue\":\"xhigh\",\"options\":[{\"value\":\"low\"},{\"value\":\"high\"},{\"value\":\"xhigh\"}]}]}}\\n' \"$id\"\n\
+                   ;;\n\
+                 *'\"value\":\"high\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"configOptions\":[{\"id\":\"model\",\"currentValue\":\"model-b\",\"options\":[{\"value\":\"model-a\"},{\"value\":\"model-b\"}]},{\"id\":\"thought_level\",\"currentValue\":\"low\",\"options\":[{\"value\":\"low\"},{\"value\":\"high\"},{\"value\":\"xhigh\"}]}]}}\\n' \"$id\"\n\
+                   ;;\n\
+               esac\n\
+             done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        struct AgyTestHost;
+        impl Host for AgyTestHost {
+            fn harness(&self) -> crate::Harness {
+                crate::Harness::Antigravity
+            }
+            fn told(&self) -> Told {
+                Told::Prompt
+            }
+            fn thinking(&self) -> &'static str {
+                "thought_level"
+            }
+        }
+
+        let host = AgyTestHost;
+        let asked = Asked {
+            binary: script,
+            act: "new".into(),
+            ..Asked::default()
+        };
+        let mut acp = Acp::open(&host, &asked, None).await.unwrap();
+        let opened = json!({
+            "configOptions": [
+                {"id": "model", "currentValue": "model-a", "options": [{"value": "model-a"}, {"value": "model-b"}]},
+                {"id": "thought_level", "currentValue": "xhigh", "options": [{"value": "low"}, {"value": "high"}, {"value": "xhigh"}]}
+            ]
+        });
+        let (out, mut outgoing) = mpsc::unbounded_channel();
+        let (state_tx, _state_rx) = watch::channel(LiveState::default());
+        let mut copy = Copy::new(
+            &host,
+            "ses-1".into(),
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            false,
+            &opened,
+            1_000,
+            out,
+            state_tx,
+        );
+
+        // 1. Switch model with thinking=None: ACP resets thought_level to low, door restores xhigh.
+        copy.ask(
+            &mut acp,
+            Ask::Pick {
+                id: "p1".into(),
+                model: Some("model-b".into()),
+                thinking: None,
+            },
+        )
+        .await
+        .unwrap();
+        let msg1 = acp.next().await.unwrap().unwrap();
+        copy.message(&mut acp, msg1).await.unwrap();
+        let msg2 = acp.next().await.unwrap().unwrap();
+        copy.message(&mut acp, msg2).await.unwrap();
+        let reply1: PluginFrame = serde_json::from_str(&outgoing.recv().await.unwrap()).unwrap();
+        match reply1 {
+            PluginFrame::Answer { id, ok: Some(ok), .. } => {
+                assert_eq!(id, "p1");
+                assert_eq!(ok["model"], "model-b");
+                assert_eq!(ok["thinking"], "xhigh");
+            }
+            other => panic!("expected restored xhigh answer, got {other:?}"),
+        }
+
+        // 2. Ask for `high` when fake ACP silently clamps back to `low`: door refuses.
+        copy.ask(
+            &mut acp,
+            Ask::Pick {
+                id: "p2".into(),
+                model: None,
+                thinking: Some("high".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let msg3 = acp.next().await.unwrap().unwrap();
+        copy.message(&mut acp, msg3).await.unwrap();
+        let reply2: PluginFrame = serde_json::from_str(&outgoing.recv().await.unwrap()).unwrap();
+        match reply2 {
+            PluginFrame::Answer {
+                id,
+                refused: Some(word),
+                ..
+            } => {
+                assert_eq!(id, "p2");
+                assert_eq!(word, refusal::SELECTION_UNSUPPORTED);
+            }
+            other => panic!("expected refusal on silent clamp, got {other:?}"),
+        }
+
+        acp.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

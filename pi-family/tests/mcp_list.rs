@@ -15,8 +15,8 @@ fn write(path: &Path, value: Value) {
     std::fs::write(path, value.to_string()).unwrap();
 }
 
-/// The driver `binary`, in an environment holding only `HOME`, and started with protocols
-/// 23 to 27 offered, of which it picks 27.
+/// The driver `binary`, in an environment holding only `HOME`, and started with
+/// `steery_sdk::PROTOCOLS` offered, of which it picks 28 (`LIVE_CALL_DETAILS`).
 async fn start(binary: &str, home: &Path) -> Client {
     start_with(binary, home, &[]).await
 }
@@ -30,7 +30,7 @@ async fn start_with(binary: &str, home: &Path, env: &[&str]) -> Client {
         .await
         .unwrap();
     let offered = wire::InitializeParams {
-        protocol: vec![23, 24, 25, 26, 27],
+        protocol: steery_sdk::PROTOCOLS.to_vec(),
         runtime: wire::Runtime {
             release: "7.0.0".into(),
             os: std::env::consts::OS.into(),
@@ -41,7 +41,10 @@ async fn start_with(binary: &str, home: &Path, env: &[&str]) -> Client {
         settings: Default::default(),
         methods: None,
     };
-    assert_eq!(client.initialize(&offered).await.unwrap().protocol, 27);
+    assert_eq!(
+        client.initialize(&offered).await.unwrap().protocol,
+        steery_sdk::LIVE_CALL_DETAILS
+    );
     client
 }
 
@@ -202,20 +205,22 @@ async fn omp_and_pi_list_the_servers_a_conversation_loads_and_no_secret() {
         )
         .await
         .unwrap();
-        v2.initialize(&wire::InitializeParams {
-            protocol: vec![27],
-            runtime: wire::Runtime {
-                release: "7.1.0".into(),
-                os: std::env::consts::OS.into(),
-                arch: std::env::consts::ARCH.into(),
-            },
-            home: home.to_owned(),
-            config: home.join(".config/steery"),
-            settings: Default::default(),
-            methods: Some(method::spoken()),
-        })
-        .await
-        .unwrap();
+        let v2_init = v2
+            .initialize(&wire::InitializeParams {
+                protocol: steery_sdk::PROTOCOLS.to_vec(),
+                runtime: wire::Runtime {
+                    release: "7.1.0".into(),
+                    os: std::env::consts::OS.into(),
+                    arch: std::env::consts::ARCH.into(),
+                },
+                home: home.to_owned(),
+                config: home.join(".config/steery"),
+                settings: Default::default(),
+                methods: Some(method::spoken()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(v2_init.protocol, steery_sdk::LIVE_CALL_DETAILS);
         assert_eq!(v2.agreed(method::MCP_LIST), Some(method::MCP_LIST_AMBIENT));
         let listed = v2
             .call(method::MCP_LIST, json!({}), Duration::from_secs(30))

@@ -470,7 +470,17 @@ fn dial(shared: &Shared, io: &mut Io) -> Result<Conn, String> {
         .set_read_timeout(Some(WELCOMED_WITHIN))
         .map_err(|e| e.to_string())?;
     let _ = stream.set_nodelay(true);
-    let (mut socket, _) = tungstenite::client(shared.url.as_str(), stream)
+    let mut request = tungstenite::client::IntoClientRequest::into_client_request(shared.url.as_str())
+        .map_err(|e| format!("door request: {e}"))?;
+    if !shared.url.contains("/t/")
+        && let Some(bearer) = steery_driver_common::door::bearer_header(None)
+        && let Ok(value) = tungstenite::http::HeaderValue::from_str(&bearer)
+    {
+        request
+            .headers_mut()
+            .insert(tungstenite::http::header::AUTHORIZATION, value);
+    }
+    let (mut socket, _) = tungstenite::client(request, stream)
         .map_err(|e| format!("door handshake: {e}"))?;
     let hello = PluginFrame::Hello {
         door: DOOR,

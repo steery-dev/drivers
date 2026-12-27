@@ -103,12 +103,6 @@ impl Canvas {
 }
 
 impl Program for Canvas {
-    /// 4 to 19 (up to `call_ended`'s `error`); 23 and 24, whose plotter model runs itself and
-    /// says no road; 25 (OSC 7501 statuses); 26 (`bare.tools`); 27 (`capacity`).
-    fn protocols(&self) -> &[u32] {
-        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 23, 24, 25, 26, 27]
-    }
-
     fn initialize(
         &self,
         params: &wire::InitializeParams,
@@ -136,25 +130,13 @@ impl Program for Canvas {
     async fn call(&self, method: &str, params: Value) -> Result<Value, Error> {
         match method {
             method::SETUP_PLAN => result(
-                setup::plan(
-                    self.home()?,
-                    &self.root()?,
-                    steery_sdk::params(params)?,
-                    self.protocol()?,
-                )
-                .await,
+                setup::plan(self.home()?, &self.root()?, steery_sdk::params(params)?).await,
             ),
-            method::NEEDS_GIVE if self.protocol()? >= steery_driver_common::program::NEEDS => {
-                result(
-                    self.sign_ins
-                        .give(
-                            self.home()?,
-                            steery_sdk::params(params)?,
-                            self.protocol()? >= steery_sdk::ASK,
-                        )
-                        .await?,
-                )
-            }
+            method::NEEDS_GIVE => result(
+                self.sign_ins
+                    .give(self.home()?, steery_sdk::params(params)?)
+                    .await?,
+            ),
             method::SESSIONS_LIST => {
                 result(steery_driver_common::wire::sanitize_listed(sessions::list(&self.root()?, steery_sdk::params(params)?)))
             }

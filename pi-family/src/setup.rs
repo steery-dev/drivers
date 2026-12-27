@@ -43,14 +43,13 @@ pub(crate) fn launch_extension(harness: Harness, config: &Path, bare: bool) -> P
     }
 }
 
-/// The plan for this machine, under the protocol `picked`. Whether the release found is one
-/// Steery speaks to is the runtime's to say, from `initialize`'s minimum.
+/// The plan for this machine. Whether the release found is one Steery speaks to is the
+/// runtime's to say, from `initialize`'s minimum.
 pub async fn plan(
     harness: Harness,
     home: &Path,
     config: &Path,
     setup: Setup,
-    picked: u32,
 ) -> Result<Planned, Error> {
     let refused = |why: String| Planned {
         found: None,
@@ -115,7 +114,7 @@ pub async fn plan(
     let skill = config
         .join("extension")
         .join(format!("{}-SKILL.md", harness.id()));
-    let extension = extension(harness, &setup, &skill, picked)?;
+    let extension = extension(harness, &setup, &skill)?;
     let digest = Sha256::digest(extension.as_bytes());
     let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     let copy = config
@@ -233,10 +232,8 @@ fn pi_entry(setup: &Setup) -> Value {
 
 /// Steery's extension for the harness, its placeholders filled: the harness; the door's
 /// address; the MCP entry the extension registers, none in omp, which reads Steery's
-/// from its own `mcp.json`; the skill's file, which goes into every turn's system prompt;
-/// and whether the protocol `picked` has Steery's words fitted to the harness (17), which
-/// shapes the turn's end the plugin says.
-fn extension(harness: Harness, setup: &Setup, skill: &Path, picked: u32) -> Result<String, Error> {
+/// from its own `mcp.json`; and the skill's file, which goes into every turn's system prompt.
+fn extension(harness: Harness, setup: &Setup, skill: &Path) -> Result<String, Error> {
     let door = setup.door.as_str();
     if door.is_empty() || door.contains(['"', '\\', '\n', '\r']) {
         return Err(Error::invalid(format!(
@@ -249,16 +246,11 @@ fn extension(harness: Harness, setup: &Setup, skill: &Path, picked: u32) -> Resu
     };
     // Written into a "…" literal: the JSON's own quotes and escapes are escaped once more.
     let mcp = mcp.replace('\\', "\\\\").replace('"', "\\\"");
-    let words = match steery_driver_common::program::words(picked) {
-        true => "yes",
-        false => "no",
-    };
     Ok(EXTENSION
         .replace("__STEERY_HARNESS__", harness.id())
         .replace("__STEERY_DOOR__", door)
         .replace("__STEERY_MCP__", &mcp)
-        .replace("__STEERY_SKILL__", literal(skill)?)
-        .replace("__STEERY_WORDS__", words))
+        .replace("__STEERY_SKILL__", literal(skill)?))
 }
 
 /// The `mcp.json` files pi reads that hold a `steery` server of a person's own, which
@@ -390,13 +382,7 @@ pub(crate) mod tests {
         }
         for harness in [Harness::Omp, Harness::Pi] {
             let planned = runtime
-                .block_on(plan(
-                    harness,
-                    &dir,
-                    &dir.join("config"),
-                    given(),
-                    steery_sdk::WORDS,
-                ))
+                .block_on(plan(harness, &dir, &dir.join("config"), given()))
                 .unwrap();
             let why = planned.refused.expect("refused with a reason");
             assert!(why.contains(&shared.display().to_string()), "{why}");
@@ -406,13 +392,7 @@ pub(crate) mod tests {
         // skills folder, beside the plugin's copy that puts it into the prompt.
         std::fs::remove_file(bin.join("pi")).unwrap();
         let planned = runtime
-            .block_on(plan(
-                Harness::Omp,
-                &dir,
-                &dir.join("config"),
-                given(),
-                steery_sdk::WORDS,
-            ))
+            .block_on(plan(Harness::Omp, &dir, &dir.join("config"), given()))
             .unwrap();
         assert_eq!(planned.refused, None);
         let skill = planned
@@ -439,16 +419,9 @@ pub(crate) mod tests {
             "const SKILL: string = \"{}\";",
             skill.path.display()
         )));
-        assert!(source.contains("const PICKED: string = \"yes\";"));
         // Setup writes zero files under the harness root; everything stays under Steery's config.
         let isolated = runtime
-            .block_on(plan(
-                Harness::Omp,
-                &dir,
-                &dir.join("config"),
-                given(),
-                steery_sdk::PROTOCOLS[0],
-            ))
+            .block_on(plan(Harness::Omp, &dir, &dir.join("config"), given()))
             .unwrap();
         assert!(
             isolated
@@ -506,13 +479,7 @@ pub(crate) mod tests {
             std::env::remove_var("PI_INSTALL_DIR");
         }
         let missing = runtime
-            .block_on(plan(
-                Harness::Omp,
-                &home,
-                &home.join("config"),
-                given(),
-                steery_sdk::WORDS,
-            ))
+            .block_on(plan(Harness::Omp, &home, &home.join("config"), given()))
             .unwrap();
         assert!(missing.found.is_none());
         let install = missing.install.expect("omp's installer is offered");
@@ -527,13 +494,7 @@ pub(crate) mod tests {
         std::fs::write(&omp, "#!/bin/sh\necho 99.0.0\n").unwrap();
         std::fs::set_permissions(&omp, std::fs::Permissions::from_mode(0o755)).unwrap();
         let found = runtime
-            .block_on(plan(
-                Harness::Omp,
-                &home,
-                &home.join("config"),
-                given(),
-                steery_sdk::WORDS,
-            ))
+            .block_on(plan(Harness::Omp, &home, &home.join("config"), given()))
             .unwrap();
         assert_eq!(found.found.map(|found| found.binary), Some(omp));
         assert_eq!(found.install, None);
@@ -586,13 +547,7 @@ pub(crate) mod tests {
         }
         let offered = || {
             runtime
-                .block_on(plan(
-                    Harness::Pi,
-                    &home,
-                    &home.join("config"),
-                    given(),
-                    steery_sdk::WORDS,
-                ))
+                .block_on(plan(Harness::Pi, &home, &home.join("config"), given()))
                 .unwrap()
                 .install
                 .is_some()
@@ -613,14 +568,7 @@ pub(crate) mod tests {
                 std::time::Instant::now()
             };
             let planned = async {
-                let planned = plan(
-                    Harness::Pi,
-                    &home,
-                    &home.join("config"),
-                    given(),
-                    steery_sdk::WORDS,
-                )
-                .await;
+                let planned = plan(Harness::Pi, &home, &home.join("config"), given()).await;
                 (planned, std::time::Instant::now())
             };
             let ((planned, at), ticked) = tokio::join!(planned, ticked);

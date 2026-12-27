@@ -147,10 +147,10 @@ async fn claude_code_lists_the_servers_a_conversation_loads_and_no_secret() {
 
     let driver = start(&home).await;
     let initialized = driver
-        .initialize(&offer(vec![23, 24, 25, 26, 27], &home))
+        .initialize(&offer(steery_sdk::PROTOCOLS.to_vec(), &home))
         .await
         .unwrap();
-    assert_eq!(initialized.protocol, 27);
+    assert_eq!(initialized.protocol, steery_sdk::LIVE_CALL_DETAILS);
     let methods = &initialized.harness.as_ref().unwrap().methods;
     assert_eq!(methods.get(method::CAPACITY), Some(&1), "{methods:?}");
     assert_eq!(
@@ -314,22 +314,23 @@ async fn claude_code_lists_the_servers_a_conversation_loads_and_no_secret() {
         json!({"enabledPlugins": {"tools@market": true}}),
     );
     let old = start(&home).await;
-    let refused = old.initialize(&offer(vec![3], &home)).await;
+    let refused = old.initialize(&offer(vec![24], &home)).await;
     let Err(steery_sdk::client::CallError::NoCommonProtocol(speaks)) = refused else {
         panic!("{refused:?}");
     };
-    assert_eq!(speaks.protocols.first(), Some(&4));
-    assert_eq!(speaks.protocols.last(), Some(&27));
+    assert_eq!(speaks.protocols, steery_sdk::PROTOCOLS);
     old.shutdown().await.unwrap();
     let plugged = start(&home).await;
-    plugged.initialize(&offer(vec![23], &home)).await.unwrap();
+    plugged
+        .initialize(&offer(vec![steery_sdk::PROTOCOLS[0]], &home))
+        .await
+        .unwrap();
     assert_eq!(list(&plugged, json!({})).await["complete"], false);
     plugged.shutdown().await.unwrap();
     for (offered, env, road) in [
-        (vec![23], json!({}), Value::Null),
-        (vec![23, 24], json!({}), json!("maker")),
+        (vec![25], json!({}), json!("maker")),
         (
-            vec![23, 24],
+            vec![25, 26],
             json!({"ANTHROPIC_BASE_URL": "https://gateway.example.com"}),
             json!("configured"),
         ),

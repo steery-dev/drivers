@@ -56,15 +56,6 @@ const HARNESS: string = "__STEERY_HARNESS__";
  */
 const SKILL: string = "__STEERY_SKILL__";
 
-/**
- * `yes` where the driver picked protocol 17 (`steery_sdk::WORDS`): a turn's `settle` says
- * how the turn ended and the runtime decides from its own record whether its end is told
- * anything; the words come back bare, for this copy to wrap as every other moment's. Else
- * `no`: the runtime reads the settle of 16 and wraps its words itself.
- */
-const PICKED: string = "__STEERY_WORDS__";
-const WORDS = PICKED === "yes";
-
 /** Steery's words as the agent reads every moment's: a reminder the harness gives, named Steery's. */
 function enveloped(line: string): string {
   return `<system-reminder reason="steery">\n${line}\n</system-reminder>`;
@@ -3748,6 +3739,33 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     }
   };
 
+  /** Read the `0600` `door-token` beside Steery's extension directory without placing it on argv or disk. */
+  const doorToken = (): string | undefined => {
+    if (DOOR.includes("/t/")) return undefined;
+    const candidates: string[] = [];
+    if (isAbsolute(SKILL)) {
+      candidates.push(join(dirname(dirname(SKILL)), "door-token"));
+    }
+    if (process.env.STEERY_CONFIG_DIR) {
+      candidates.push(join(process.env.STEERY_CONFIG_DIR, "door-token"));
+    }
+    if (process.env.XDG_CONFIG_HOME) {
+      candidates.push(join(process.env.XDG_CONFIG_HOME, "steery", "door-token"));
+    }
+    if (process.env.HOME) {
+      candidates.push(join(process.env.HOME, ".config", "steery", "door-token"));
+    }
+    for (const file of candidates) {
+      try {
+        const token = readFileSync(file, "utf8").trim();
+        if (token) return token;
+      } catch {
+        // Try next candidate.
+      }
+    }
+    return undefined;
+  };
+
   /** Dial the door, where this copy holds the conversation and no door is open or opening. */
   const dial = () => {
     clearTimeout(redial);
@@ -3756,7 +3774,12 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     if (!wanted || unheard || door || !ctx || typeof WebSocket === "undefined") return;
     let socket: WebSocket;
     try {
-      socket = new WebSocket(DOOR);
+      const token = doorToken();
+      // Pass Authorization in the WebSocket upgrade header (supported in Bun and Node 22+)
+      // so the clean `/door` path works seamlessly across both older and Wave 2 runtimes.
+      socket = token
+        ? new WebSocket(DOOR, { headers: { Authorization: `Bearer ${token}` } } as unknown as string[])
+        : new WebSocket(DOOR);
     } catch {
       dropped(undefined);
       return;
@@ -5113,14 +5136,12 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     const id = nextId();
     const said = awaited(id, SETTLE_MS);
     settling.add(id);
-    const frame = WORDS
-      ? { t: "settle", id, continued, outcome }
-      : { t: "settle", id, asked: false, parked: false, waiting: false, continued };
+    const frame = { t: "settle", id, continued, outcome };
     if (!send(frame)) moments().waiting.get(id)?.(undefined);
     const answered = await said;
     settling.delete(id);
     const words = sayOf(answered);
-    return words && WORDS ? enveloped(words) : words;
+    return words ? enveloped(words) : undefined;
   };
   // The turn is about to end: this copy says how, and the runtime's words, if any, keep it
   // going once.
@@ -5135,7 +5156,6 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       const last = event.last_assistant_message;
       const how = last && typeof last === "object" && "stopReason" in last ? last.stopReason : undefined;
       const outcome = how === "error" ? "failed" : how === "aborted" ? "interrupted" : "finished";
-      if (!WORDS && (outcome !== "finished" || led(ctx))) return undefined;
       const reminder = await settle(event.stop_hook_active === true, outcome);
       if (!reminder) return undefined;
       keptGoing = true;
@@ -5150,7 +5170,6 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
       live = ctx;
       const outcome =
         event.outcome === "completed" ? "finished" : event.outcome === "aborted" ? "interrupted" : "failed";
-      if (!WORDS && (outcome !== "finished" || reminded || led(ctx))) return undefined;
       const reminder = await settle(reminded, outcome);
       if (!reminder) return undefined;
       keptGoing = true;

@@ -1069,24 +1069,6 @@ pub fn mcp_item_failed(item: &Value) -> Option<Option<String>> {
     failed.then(|| mcp_error(message, result.and_then(|result| result.get("content"))))
 }
 
-/// Events as a protocol older than `call_ended`'s `error` reads them: no failure's words.
-pub fn without_error(events: &mut [Event]) {
-    for event in events {
-        if let Event::CallEnded { error, .. } = event {
-            *error = None;
-        }
-    }
-}
-
-/// Events as a protocol older than `waited` reads them: no call waited on any.
-pub fn without_waited(events: &mut [Event]) {
-    for event in events {
-        if let Event::CallEnded { waited, .. } = event {
-            waited.clear();
-        }
-    }
-}
-
 /// The last 8 lines of a result.
 pub fn tail(text: &str) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
@@ -1872,16 +1854,5 @@ mod tests {
             output("ok"),
         ]);
         assert_eq!(ends(&read(&fine)), [("m1".to_owned(), true, None)]);
-    }
-
-    #[test]
-    fn an_older_protocol_is_told_no_error() {
-        let mut events = read(&[
-            mcp_call()[0].clone(),
-            ended(json!({"type":"mcp_tool_call_end","call_id":"m1","result":{"Err":"no"}})),
-            output("no"),
-        ]);
-        without_error(&mut events);
-        assert_eq!(ends(&events), [("m1".to_owned(), false, None)]);
     }
 }

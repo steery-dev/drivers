@@ -827,7 +827,13 @@ impl Head {
             }
             let opening = self.records <= OPENING;
             if !opening && self.cwd.is_some() && self.asked.is_some() {
-                continue;
+                let may_deliver = !self.steery
+                    && std::str::from_utf8(&line)
+                        .ok()
+                        .is_some_and(|s| s.contains(DELIVERED));
+                if !may_deliver {
+                    continue;
+                }
             }
             let Ok(record) = serde_json::from_slice::<Value>(&line) else {
                 continue;
@@ -1538,6 +1544,80 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// A compacted or forked Steery `sdk-cli` transcript can have > `OPENING` preamble records
+    /// and a first `user` record without `steery-delivery:` (setting `asked` first), followed
+    /// later by a `steery-delivery:` user turn and > `ENTRYPOINT_TAIL` of assistant/tool output.
+    /// `Head::read` must still detect `steery-delivery:` so `sessions/locate` and `fork` find it.
+    #[test]
+    fn a_compacted_steery_sdk_cli_session_past_tail_is_not_headless() {
+        let root = scratch();
+        let id = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+        let file = root.join(format!("projects/-private-tmp/{id}.jsonl"));
+        let mut records: Vec<Value> = Vec::new();
+        // 18 opening records (> OPENING = 16) with cwd + entrypoint = sdk-cli.
+        records.push(json!({"type": "mode", "mode": "normal", "sessionId": id}));
+        records.push(json!({
+            "type": "system",
+            "entrypoint": "sdk-cli",
+            "cwd": "/private/tmp",
+            "isSidechain": false,
+            "uuid": "sys-1"
+        }));
+        for i in 0..16 {
+            records.push(json!({
+                "type": "attachment",
+                "entrypoint": "sdk-cli",
+                "cwd": "/private/tmp",
+                "isSidechain": false,
+                "uuid": format!("att-{i}")
+            }));
+        }
+        // Record 19: first user record has no steery-delivery: (sets `asked` while `steery` is false).
+        records.push(json!({
+            "type": "user",
+            "uuid": "u1",
+            "entrypoint": "sdk-cli",
+            "cwd": "/private/tmp",
+            "isSidechain": false,
+            "message": {"role": "user", "content": "Compaction summary without delivery tag"}
+        }));
+        // Record 20: real Steery user turn with steery-delivery:.
+        records.push(json!({
+            "type": "user",
+            "uuid": "u2",
+            "entrypoint": "sdk-cli",
+            "cwd": "/private/tmp",
+            "isSidechain": false,
+            "message": {
+                "role": "user",
+                "content": "Continue the branch\n\nDelivery reference: steery-delivery:landing.xyz"
+            }
+        }));
+        // > ENTRYPOINT_TAIL (256 KiB) of trailing sdk-cli assistant output so the delivery record
+        // falls outside the tail scan.
+        let filler = "x".repeat(4096);
+        for i in 0..80 {
+            records.push(json!({
+                "type": "assistant",
+                "uuid": format!("a-{i}"),
+                "entrypoint": "sdk-cli",
+                "cwd": "/private/tmp",
+                "isSidechain": false,
+                "message": {"role": "assistant", "content": [{"type": "text", "text": filler}]}
+            }));
+        }
+        write(&file, &records);
+
+        let store = Store::new(root.clone());
+        let listed = listed(&store);
+        assert_eq!(listed.sessions.len(), 1);
+        assert_eq!(listed.sessions[0].external_id, id);
+        assert!(listed.excluded.is_empty());
+        assert_eq!(store.session(id).unwrap().external_id, id);
+        assert_eq!(store.transcript(id).unwrap(), file);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// An id is data a caller supplied: anything not exactly a conversation's own name
     /// selects nothing, and a sub-agent's name is no conversation's (the runtime's
     /// `an_identifier_that_names_no_conversation_finds_nothing`).
@@ -1744,8 +1824,8 @@ mod tests {
         assert_eq!(parent(fork), Some(Some(lead.to_owned())));
         assert_eq!(parent(lead), Some(None));
         assert_eq!(store.session(fork).unwrap().parent.as_deref(), Some(lead));
-        // Its start names its parent, at protocol 17 alone; a start that forks nothing, none.
-        let started = |id: &str, source: &str, picked: u32| {
+        // Its start names its parent; a start that forks nothing, none.
+        let started = |id: &str, source: &str| {
             crate::hooks::read(
                 &store,
                 steery_sdk::wire::harness::HookRead {
@@ -1753,19 +1833,14 @@ mod tests {
                     document: json!({"session_id": id, "source": source}).to_string(),
                     env: Default::default(),
                 },
-                picked,
             )
             .unwrap()
             .moment
             .expect("a start")
             .forked_from
         };
-        assert_eq!(
-            started(fork, "fork", steery_sdk::WORDS).as_deref(),
-            Some(lead)
-        );
-        assert_eq!(started(fork, "fork", steery_sdk::BARE), None);
-        assert_eq!(started(lead, "startup", steery_sdk::WORDS), None);
+        assert_eq!(started(fork, "fork").as_deref(), Some(lead));
+        assert_eq!(started(lead, "startup"), None);
         let events = reading(&store, fork, None, None).events;
         let at = |wanted: &dyn Fn(&Event) -> bool| events.iter().position(wanted);
         let said =

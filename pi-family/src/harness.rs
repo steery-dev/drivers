@@ -95,8 +95,8 @@ impl Harness {
         }
     }
 
-    /// The harness as Steery reads it, under the protocol picked.
-    pub fn info(self, protocol: u32) -> wire::HarnessInfo {
+    /// The harness as Steery reads it.
+    pub fn info(self) -> wire::HarnessInfo {
         wire::HarnessInfo {
             levels: wire::Level::ALL.to_vec(),
             minimum: Some(wire::Minimum {
@@ -173,9 +173,9 @@ impl Harness {
                     harness::Act::New,
                 ],
             },
-            hooks: self.hooks(protocol),
-            bare: steery_driver_common::program::bare(protocol),
-            bare_tools: steery_driver_common::program::bare_tools(protocol),
+            hooks: self.hooks(),
+            bare: true,
+            bare_tools: true,
             // Neither harness takes a conversation id it is given: `start`'s `session_key`
             // goes to no harness.
             preset: false,
@@ -213,15 +213,11 @@ impl Harness {
     /// result (`PreToolUse`, `Says::Calls`), and a paragraph for a sub-agent's own copy at a
     /// call's result (`PostToolUse`, `Says::Working`). A turn's end is kept going through the
     /// door's `settle`, not a moment. Neither harness cuts a paragraph: no hook says `room`.
-    fn hooks(self, picked: u32) -> Vec<harness::Hook> {
+    fn hooks(self) -> Vec<harness::Hook> {
         use harness::{HookKind as Kind, Says};
-        let prompt = match steery_driver_common::program::words(picked) {
-            true => vec![Says::Context],
-            false => vec![Says::Context, Says::Notice],
-        };
         [
             ("SessionStart", Kind::SessionStart, Vec::new()),
-            ("UserPromptSubmit", Kind::Prompt, prompt),
+            ("UserPromptSubmit", Kind::Prompt, vec![Says::Context]),
             ("PreToolUse", Kind::BeforeCall, vec![Says::Calls]),
             ("PostToolUse", Kind::AfterCall, vec![Says::Working]),
             ("Stop", Kind::TurnEnd, Vec::new()),

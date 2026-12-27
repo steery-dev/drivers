@@ -129,16 +129,13 @@ async fn google_given(values: &BTreeMap<String, String>) -> Result<Given, Error>
 
 /// The `done` of the plan's own sign-in: the key and the gateway are unset, since the
 /// canvas uses them before a plan.
-fn signed_in(unsets: bool) -> Given {
+fn signed_in() -> Given {
     Given::Done {
         line: "The canvas runs on your Claude plan on this host".into(),
         env: BTreeMap::new(),
-        unset: match unsets {
-            true => [anthropic::VARIABLE, claude::AUTH_TOKEN, claude::BASE_URL]
-                .map(str::to_owned)
-                .into(),
-            false => Vec::new(),
-        },
+        unset: [anthropic::VARIABLE, claude::AUTH_TOKEN, claude::BASE_URL]
+            .map(str::to_owned)
+            .into(),
     }
 }
 
@@ -147,25 +144,23 @@ fn signed_in(unsets: bool) -> Given {
 pub struct SignIns(Waiting);
 
 impl SignIns {
-    /// `needs/give`. `unsets` is whether the driver picked protocol 15 or newer. A `done`
-    /// forgets the last answer of the sign-in probe.
-    pub async fn give(&self, home: &Path, give: Give, unsets: bool) -> Result<Given, Error> {
+    /// `needs/give`. A `done` forgets the last answer of the sign-in probe.
+    pub async fn give(&self, home: &Path, give: Give) -> Result<Given, Error> {
         if give.need != NEED {
             return Err(no_way(format!("the canvas has no need {} here", give.need)));
         }
         let given = match give.way.as_str() {
             anthropic::WAY => {
                 self.0.end();
-                let outranked: &[&str] = match unsets {
-                    true => &[claude::BASE_URL, claude::AUTH_TOKEN],
-                    false => &[],
-                };
-                anthropic::give(&give.values, "The canvas uses your Anthropic API key", outranked)?
+                anthropic::give(
+                    &give.values,
+                    "The canvas uses your Anthropic API key",
+                    &[claude::BASE_URL, claude::AUTH_TOKEN],
+                )?
             }
             gateway::WAY => {
                 self.0.end();
-                let unset: Option<&[&str]> = unsets.then_some(&[][..]);
-                claude::gateway_given(&give.values, CANVAS, unset).await?
+                claude::gateway_given(&give.values, CANVAS, &[]).await?
             }
             GOOGLE_WAY => {
                 self.0.end();
@@ -179,7 +174,7 @@ impl SignIns {
             }
             claude::PLAN_RETURN => {
                 claude::returned(&self.0, &give.values).await?;
-                signed_in(unsets)
+                signed_in()
             }
             way => return Err(no_way(format!("the canvas has no sign-in way {way}"))),
         };

@@ -46,15 +46,9 @@ pub(crate) fn door_file(config: &Path) -> PathBuf {
     config.join("codex/door")
 }
 
-/// The plan for this machine; where `needs` (protocol 5) and `codex login status` says Codex
-/// is not logged in, its sign-in ([`crate::sign_in::need`]).
-pub async fn plan(
-    home: &Path,
-    steery_config: &Path,
-    setup: Setup,
-    protocol: u32,
-) -> Result<Planned, Error> {
-    let needs = protocol >= steery_driver_common::program::NEEDS;
+/// The plan for this machine; where `codex login status` says Codex is not logged in, its
+/// sign-in ([`crate::sign_in::need`]).
+pub async fn plan(home: &Path, steery_config: &Path, setup: Setup) -> Result<Planned, Error> {
     let root = match crate::home::root(home) {
         Ok(root) => root,
         Err(why) => {
@@ -96,13 +90,10 @@ pub async fn plan(
     notes.extend(crate::home::others_note(&binary));
     let config = root.join("config.toml");
     let mut entries = static_entries(&root, steery_config, &setup);
-    let lacks = async { needs && lacks(&SIGNED, crate::drive::signed_in(&binary, &root).await) };
+    let lacks = async { lacks(&SIGNED, crate::drive::signed_in(&binary, &root).await) };
     let (hooks, lacks) = tokio::join!(steery_hooks(&binary, &root, &setup.hook), lacks);
     let mut asked = Vec::new();
-    asked.extend(match needs {
-        true => sign_in_need(lacks, asking(protocol, &setup)),
-        false => None,
-    });
+    asked.extend(sign_in_need(lacks, asking(&setup)));
     match hooks {
         Ok(hooks) => {
             entries.extend(hooks.carried.into_iter().map(|(key, hash)| Entry {
@@ -112,15 +103,8 @@ pub async fn plan(
                 value: json!(hash),
                 carries: vec![Part::Hooks],
             }));
-            match (hooks.untrusted.is_empty(), needs) {
-                (true, _) => {}
-                (false, true) => asked.push(crate::trust::need()),
-                (false, false) => notes.push(
-                    "Codex runs no hook that a person has not trusted. Open `/hooks` inside \
-                     Codex once and trust the Steery entries. Until then, Codex hands nothing \
-                     over, and a Steery turn cannot ask its person for more permissions."
-                        .into(),
-                ),
+            if !hooks.untrusted.is_empty() {
+                asked.push(crate::trust::need());
             }
         }
         Err(why) => notes.push(format!(
@@ -206,10 +190,9 @@ fn lacks(known: &Known, now: Option<bool>) -> bool {
     known.steady(now) == Some(false)
 }
 
-/// Whether the person asked to give the sign-in again: the protocol picked is 15 or newer
-/// and `setup.ask` names it.
-fn asking(protocol: u32, setup: &Setup) -> bool {
-    steery_driver_common::program::asks(protocol, &setup.ask, crate::sign_in::NEED)
+/// Whether the person asked to give the sign-in again.
+fn asking(setup: &Setup) -> bool {
+    setup.ask.iter().any(|id| id == crate::sign_in::NEED)
 }
 
 /// The sign-in need of the plan: the one that lacks where `lacks`; else, where the person
@@ -484,12 +467,12 @@ mod tests {
         );
     }
 
-    /// A signed-in Codex plans the sign-in only where the person asked to give it again, at
-    /// protocol 15 or newer, and then as a change.
+    /// A signed-in Codex plans the sign-in only where the person asked to give it again, and
+    /// then as a change.
     #[test]
     fn a_signed_in_codex_plans_the_sign_in_only_where_asked() {
-        let planned = |protocol, ask: &[&str]| sign_in_need(false, asking(protocol, &setup(ask)));
-        let need = planned(15, &["sign-in"]).expect("asked");
+        let planned = |ask: &[&str]| sign_in_need(false, asking(&setup(ask)));
+        let need = planned(&["sign-in"]).expect("asked");
         assert_eq!(need.id, "sign-in");
         assert_eq!(need.title, "Change how Codex signs in?");
         assert_eq!(
@@ -497,10 +480,8 @@ mod tests {
             "Codex is signed in on this host. Pick a new way to sign in."
         );
         assert_eq!(need.ways, crate::sign_in::need().ways);
-        assert!(planned(15, &[]).is_none());
-        assert!(planned(15, &["other"]).is_none());
-        // Protocol 14 ignores `ask`.
-        assert!(planned(14, &["sign-in"]).is_none());
+        assert!(planned(&[]).is_none());
+        assert!(planned(&["other"]).is_none());
     }
 
     #[test]

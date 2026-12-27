@@ -676,14 +676,13 @@ pub(crate) async fn signed_in(key: bool) -> Option<bool> {
 /// Each alias also says the families it runs ([`ALIASES`]), so the server reads `opusplan` as
 /// no Opus and `opus[1m]` as the same Opus as `opus`, and each model whose road Claude Code
 /// reaches it by ([`claude::Road::access`]); `serve` drops either from a pick that lacks it.
-pub async fn models(home: &Path, root: &Path, picked: u32) -> Models {
+pub async fn models(home: &Path, root: &Path) -> Models {
     let (models, watch, _) = catalog(home, root);
     let signed_in = signed_in(true).await;
-    let signed_in_at =
-        match signed_in == Some(true) && steery_driver_common::program::signed_in_at(picked) {
-            true => signed_in_at(root).await,
-            false => None,
-        };
+    let signed_in_at = match signed_in == Some(true) {
+        true => signed_in_at(root).await,
+        false => None,
+    };
     Models {
         models,
         unlisted: Some(Unlisted {
@@ -997,7 +996,7 @@ pub fn start(store: &Store, config: &Path, start: Start) -> Result<Launch, Error
         .ok()
         .filter(|v| !v.trim().is_empty())
         .or_else(|| std::fs::read_to_string(crate::setup::door_file(config)).ok())
-        .map(|v| v.trim().to_owned())
+        .map(|v| steery_driver_common::door::strip_url_token(v.trim()))
         .filter(|v| !v.is_empty());
     let (bare, bare_file, door, stdin) = match (start.bare, door_url) {
         (Some(bare), Some(url)) => {

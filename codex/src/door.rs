@@ -857,7 +857,8 @@ pub async fn keep(asked: Asked) -> Result<(), String> {
         bare,
         extra_config,
     )?;
-    let thread = asked.open_thread(&mut server, method, params).await?;
+    let (thread, opened_model, opened_effort) =
+        asked.open_thread_state(&mut server, method, params).await?;
     let began = now_ms();
     let (out, outgoing) = mpsc::unbounded_channel();
     let (state, watched) = watch::channel(LiveState::default());
@@ -865,8 +866,8 @@ pub async fn keep(asked: Asked) -> Result<(), String> {
     let live_welcomed = Arc::new(AtomicBool::new(false));
     let mut copy = Copy::new(
         thread.clone(),
-        asked.model,
-        asked.thinking,
+        asked.model.or(opened_model),
+        asked.thinking.or(opened_effort),
         began,
         Arc::clone(&live_welcomed),
         out,
@@ -875,6 +876,7 @@ pub async fn keep(asked: Asked) -> Result<(), String> {
     copy.publish();
     let linked = tokio::spawn(link(
         url,
+        asked.steery_config.clone(),
         Hello {
             session: thread,
             cwd: place.to_path_buf(),
@@ -950,6 +952,7 @@ pub async fn keep(asked: Asked) -> Result<(), String> {
 
 async fn link(
     url: String,
+    steery_config: Option<PathBuf>,
     hello: Hello,
     mut state: watch::Receiver<LiveState>,
     mut outgoing: mpsc::UnboundedReceiver<String>,
@@ -958,7 +961,7 @@ async fn link(
 ) {
     let mut wait = REDIAL_FIRST;
     loop {
-        if let Some(socket) = dial(&url).await {
+        if let Some(socket) = dial(&url, steery_config.as_deref()).await {
             match talk(
                 socket,
                 &hello,
@@ -995,9 +998,17 @@ async fn link(
     }
 }
 
-async fn dial(url: &str) -> Option<WebSocketStream<TcpStream>> {
+async fn dial(url: &str, steery_config: Option<&std::path::Path>) -> Option<WebSocketStream<TcpStream>> {
     let authority = url.strip_prefix("ws://")?.split('/').next()?;
-    let request = url.into_client_request().ok()?;
+    let mut request = url.into_client_request().ok()?;
+    if !url.contains("/t/")
+        && let Some(bearer) = steery_driver_common::door::bearer_header(steery_config)
+        && let Ok(value) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&bearer)
+    {
+        request
+            .headers_mut()
+            .insert(tokio_tungstenite::tungstenite::http::header::AUTHORIZATION, value);
+    }
     let stream = tokio::time::timeout(DIAL_WITHIN, TcpStream::connect(authority))
         .await
         .ok()?

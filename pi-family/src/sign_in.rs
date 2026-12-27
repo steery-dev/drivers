@@ -314,8 +314,8 @@ fn parse_login_output(
 pub struct SignIns(Waiting);
 
 impl SignIns {
-    /// `needs/give`. `unsets` is whether the driver picked protocol 15 or newer.
-    pub async fn give(&self, harness: Harness, give: Give, unsets: bool) -> Result<Given, Error> {
+    /// `needs/give`.
+    pub async fn give(&self, harness: Harness, give: Give) -> Result<Given, Error> {
         let label = harness.label();
         if give.need != NEED {
             return Err(no_way(format!("{label} has no need {} here", give.need)));
@@ -325,10 +325,9 @@ impl SignIns {
             let line = format!("{label} runs Claude with your Anthropic API key");
             // The gateway is its own provider, which the key does not outrank: the person
             // changed how the harness signs in, so the gateway goes.
-            let outranked: &[&str] = match (harness, unsets) {
-                (Harness::Omp, true) => &omp_gateway::VARIABLES,
-                (Harness::Pi, true) => &pi_gateway::VARIABLES,
-                (_, false) => &[],
+            let outranked: &[&str] = match harness {
+                Harness::Omp => &omp_gateway::VARIABLES,
+                Harness::Pi => &pi_gateway::VARIABLES,
             };
             return anthropic::give(&give.values, &line, outranked);
         }
@@ -344,10 +343,7 @@ impl SignIns {
                 env,
                 // The key that the gateway replaces, which would list Anthropic's models
                 // beside the gateway's.
-                unset: match unsets {
-                    true => vec![anthropic::VARIABLE.to_owned()],
-                    false => Vec::new(),
-                },
+                unset: vec![anthropic::VARIABLE.to_owned()],
             });
         }
         if let Some(provider) = providers(harness)
@@ -614,7 +610,7 @@ mod tests {
                     gateway::WAY,
                     &[("url", &address), ("key", SECRET), ("header", header)],
                 );
-                let given = SignIns::default().give(harness, give, true).await.unwrap();
+                let given = SignIns::default().give(harness, give).await.unwrap();
                 let Given::Done { line, env, unset } = given else {
                     panic!("a next step");
                 };
@@ -637,11 +633,6 @@ mod tests {
                 let head = seen.recv().unwrap().to_ascii_lowercase();
                 assert!(head.starts_with("get /v1/models http/1.1"), "{head}");
                 assert!(head.contains(&format!("{expected}{SECRET}")), "{head}");
-                // Protocol 14 and older name no `unset`.
-                let (address, _seen) = serving(TAKEN);
-                let give = give_of(gateway::WAY, &[("url", &address), ("key", SECRET)]);
-                let given = SignIns::default().give(harness, give, false).await.unwrap();
-                assert!(matches!(given, Given::Done { unset, .. } if unset.is_empty()));
             }
         }
     }
@@ -654,7 +645,7 @@ mod tests {
                 "HTTP/1.1 401 Unauthorized\r\nconnection: close\r\n\r\n{\"error\":\"Invalid API key\"}",
             );
             let give = give_of(gateway::WAY, &[("url", &address), ("key", SECRET)]);
-            let Err(Error::Refused(outcome)) = SignIns::default().give(harness, give, true).await
+            let Err(Error::Refused(outcome)) = SignIns::default().give(harness, give).await
             else {
                 panic!("a refused key was given");
             };
@@ -668,17 +659,15 @@ mod tests {
         }
     }
 
-    /// The API key sets its variable, and from protocol 15 unsets the gateway it replaces.
+    /// The API key sets its variable and unsets the gateway it replaces.
     #[tokio::test]
     async fn the_api_key_sets_its_variable_and_unsets_the_gateway() {
-        for (harness, unsets, unset) in [
-            (Harness::Omp, true, omp_gateway::VARIABLES.to_vec()),
-            (Harness::Omp, false, Vec::new()),
-            (Harness::Pi, true, pi_gateway::VARIABLES.to_vec()),
-            (Harness::Pi, false, Vec::new()),
+        for (harness, unset) in [
+            (Harness::Omp, omp_gateway::VARIABLES.to_vec()),
+            (Harness::Pi, pi_gateway::VARIABLES.to_vec()),
         ] {
             let given = SignIns::default()
-                .give(harness, give_of(anthropic::WAY, KEY), unsets)
+                .give(harness, give_of(anthropic::WAY, KEY))
                 .await
                 .unwrap();
             let Given::Done {
@@ -688,7 +677,7 @@ mod tests {
                 panic!("a next step");
             };
             assert_eq!(env[anthropic::VARIABLE], "sk-ant-api03-abc");
-            assert_eq!(gone, unset, "{} {unsets}", harness.label());
+            assert_eq!(gone, unset, "{}", harness.label());
         }
     }
 
@@ -715,16 +704,6 @@ mod tests {
                 assert_eq!(lacking.title, need(harness).title);
             }
         }
-    }
-
-    /// Protocol 14 ignores `ask`; protocol 15 reads it.
-    #[test]
-    fn only_protocol_15_reads_the_ask() {
-        let ask = [NEED.to_owned()];
-        let asks = steery_driver_common::program::asks;
-        assert!(asks(15, &ask, NEED));
-        assert!(!asks(14, &ask, NEED));
-        assert!(!asks(15, &[], NEED));
     }
 
     #[test]

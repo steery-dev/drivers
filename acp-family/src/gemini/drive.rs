@@ -270,6 +270,7 @@ pub fn start(
         |id| store.files(id).map(|(_, cwd)| cwd),
         hook,
         Some(door),
+        Some(config.to_path_buf()),
         None,
         None,
         None,

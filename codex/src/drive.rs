@@ -305,12 +305,13 @@ impl Drive {
         })?;
         let door = std::fs::read_to_string(crate::setup::door_file(&self.config))
             .ok()
-            .map(|s| s.trim().to_owned())
+            .map(|s| steery_driver_common::door::strip_url_token(s.trim()))
             .filter(|s| !s.is_empty())
             .or_else(|| {
                 std::env::var("STEERY_DOOR")
                     .ok()
-                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| steery_driver_common::door::strip_url_token(s.trim()))
+                    .filter(|s| !s.is_empty())
             });
         let (bare, bare_file, bare_tools) = match start.bare {
             Some(bare) => {
@@ -921,23 +922,22 @@ impl Drive {
     }
 
     /// `models`: what Codex's own app server lists (`model/list`), the default first, and
-    /// whether Codex is signed in ([`signed_in`]); signed in, under the protocol `picked` 18
-    /// or newer, also when ([`signed_in_at`]). Each model also says whose road Codex reaches
-    /// it by ([`Road::access`]), which `serve` drops from a pick older than 24.
-    pub async fn models(&self, picked: u32) -> Result<Models, Error> {
+    /// whether Codex is signed in ([`signed_in`]) and when ([`signed_in_at`]). Each model
+    /// also says whose road Codex reaches it by ([`Road::access`]).
+    pub async fn models(&self) -> Result<Models, Error> {
         let road = road(self.store.root());
-        let (models, ()) = self.listed(picked, &road, |_| std::future::ready(())).await?;
+        let (models, ()) = self.listed(&road, |_| std::future::ready(())).await?;
         Ok(models)
     }
 
-    /// `capacity` (protocol 26): the models of [`Self::models`], each by OpenAI's own id, and
+    /// `capacity`: the models of [`Self::models`], each by OpenAI's own id, and
     /// whether Codex reaches the endpoint of its road ([`Road::endpoint`]), probed once
     /// `codex login status` has said its sign-in, while the app server lists. Codex names no
     /// account here.
-    pub async fn capacity(&self, picked: u32) -> Result<Capacity, Error> {
+    pub async fn capacity(&self) -> Result<Capacity, Error> {
         let road = road(self.store.root());
         let (models, reach) = self
-            .listed(picked, &road, |login| {
+            .listed(&road, |login| {
                 steery_driver_common::reach::at(road.endpoint(login), &[])
             })
             .await?;
@@ -954,7 +954,6 @@ impl Drive {
     /// Codex's sign-in, while the app server lists.
     async fn listed<T, F: Future<Output = T>>(
         &self,
-        picked: u32,
         road: &Road,
         then: impl FnOnce(Option<Login>) -> F,
     ) -> Result<(Models, T), Error> {
@@ -974,11 +973,10 @@ impl Drive {
             let login = login(&codex, root).await;
             (login.map(|login| login != Login::Out), then(login).await)
         });
-        let signed_in_at =
-            match signed_in == Some(true) && steery_driver_common::program::signed_in_at(picked) {
-                true => signed_in_at(root).await,
-                false => None,
-            };
+        let signed_in_at = match signed_in == Some(true) {
+            true => signed_in_at(root).await,
+            false => None,
+        };
         let mut listed = listed
             .map_err(|_| {
                 Error::refused(steery_sdk::refusal::Word::NoAnswer, "Codex did not list its models in time")

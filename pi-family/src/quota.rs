@@ -70,7 +70,15 @@ pub async fn capacity(
         usage(harness, &binary),
         catalog.list_at(harness, home, root, addresses.as_ref()),
     );
-    let (usage, listed) = (usage?, listed?);
+    // Custom proxy-only bundles (e.g. `models.yml` without OAuth credentials) may have no
+    // `omp usage` data or fail usage polling while still listing valid models; keep the model
+    // catalog instead of discarding capacity outright.
+    let listed = listed?;
+    let usage = match usage {
+        Ok(value) => value,
+        Err(_) if !listed.models.is_empty() => None,
+        Err(err) => return Err(err),
+    };
     let endpoint_of = |model: &Model| {
         endpoint(models::address(addresses.as_ref()?, model)?)
     };

@@ -45,9 +45,9 @@ async fn spawn_driver(home: &Path, path_dir: &Path) -> Client {
     let driver = Client::spawn(Path::new("/usr/bin/env"), &argv, None)
         .await
         .unwrap();
-    driver
+    let initialized = driver
         .initialize(&wire::InitializeParams {
-            protocol: vec![27],
+            protocol: steery_sdk::PROTOCOLS.to_vec(),
             runtime: wire::Runtime {
                 release: "7.0.0".into(),
                 os: std::env::consts::OS.into(),
@@ -60,6 +60,7 @@ async fn spawn_driver(home: &Path, path_dir: &Path) -> Client {
         })
         .await
         .unwrap();
+    assert_eq!(initialized.protocol, steery_sdk::LIVE_CALL_DETAILS);
     driver
 }
 

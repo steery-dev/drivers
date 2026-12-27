@@ -9,7 +9,6 @@ use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
 use serde_json::json;
-use steery_driver_common::program;
 use steery_driver_common::signed::{Known, sure};
 use steery_sdk::wire::harness::{Entry, Format, Found, Part, Planned, Setup};
 
@@ -20,8 +19,8 @@ use crate::{home, sign_in};
 /// The last answer of the sign-in probe in this process. A probe with no answer uses it.
 pub(crate) static SIGNED: Known = Known::new();
 
-/// The plan for this host, under the protocol picked.
-pub async fn plan(home: &Path, root: &Path, setup: Setup, protocol: u32) -> Planned {
+/// The plan for this host.
+pub async fn plan(home: &Path, root: &Path, setup: Setup) -> Planned {
     let binary = match std::env::current_exe() {
         Ok(binary) => binary,
         Err(e) => {
@@ -36,26 +35,24 @@ pub async fn plan(home: &Path, root: &Path, setup: Setup, protocol: u32) -> Plan
         }
     };
     let mut needs = Vec::new();
-    if protocol >= program::NEEDS {
-        let why = Mutex::new(None);
-        let now = sure(|| async {
-            let access = Access::read();
-            let notice = access.check(&PLOTTER.model(&access)).await;
-            let signed_in = notice.is_none();
-            *why.lock().unwrap_or_else(PoisonError::into_inner) = notice;
-            Some(signed_in)
-        })
-        .await;
-        let claude = home::claude(home).is_some();
-        let asked = program::asks(protocol, &setup.ask, sign_in::NEED);
-        match (SIGNED.steady(now) == Some(false), asked) {
-            (true, _) => needs.push(sign_in::need(
-                why.into_inner().unwrap_or_else(PoisonError::into_inner),
-                claude,
-            )),
-            (false, true) => needs.push(sign_in::change(claude)),
-            (false, false) => {}
-        }
+    let why = Mutex::new(None);
+    let now = sure(|| async {
+        let access = Access::read();
+        let notice = access.check(&PLOTTER.model(&access)).await;
+        let signed_in = notice.is_none();
+        *why.lock().unwrap_or_else(PoisonError::into_inner) = notice;
+        Some(signed_in)
+    })
+    .await;
+    let claude = home::claude(home).is_some();
+    let asked = setup.ask.iter().any(|id| id == sign_in::NEED);
+    match (SIGNED.steady(now) == Some(false), asked) {
+        (true, _) => needs.push(sign_in::need(
+            why.into_inner().unwrap_or_else(PoisonError::into_inner),
+            claude,
+        )),
+        (false, true) => needs.push(sign_in::change(claude)),
+        (false, false) => {}
     }
     Planned {
         found: Some(Found {

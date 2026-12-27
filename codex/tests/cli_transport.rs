@@ -105,7 +105,7 @@ async fn spawn_driver(home: &Path, config: &Path, path: &str, release: &str) -> 
     .await
     .unwrap();
     let offered = wire::InitializeParams {
-        protocol: vec![23, 24, 25, 26, 27],
+        protocol: steery_sdk::PROTOCOLS.to_vec(),
         runtime: wire::Runtime {
             release: release.into(),
             os: std::env::consts::OS.into(),
@@ -116,7 +116,10 @@ async fn spawn_driver(home: &Path, config: &Path, path: &str, release: &str) -> 
         settings: Default::default(),
         methods: None,
     };
-    assert_eq!(client.initialize(&offered).await.unwrap().protocol, 27);
+    assert_eq!(
+        client.initialize(&offered).await.unwrap().protocol,
+        steery_sdk::LIVE_CALL_DETAILS
+    );
     client
 }
 

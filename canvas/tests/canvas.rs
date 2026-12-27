@@ -57,7 +57,7 @@ async fn start(home: &Path, claude: &[(String, String)]) -> Client {
         .await
         .unwrap();
     let offered = wire::InitializeParams {
-        protocol: vec![23, 24, 25, 26, 27],
+        protocol: steery_sdk::PROTOCOLS.to_vec(),
         runtime: wire::Runtime {
             release: "7.0.0".into(),
             os: std::env::consts::OS.into(),
@@ -69,7 +69,7 @@ async fn start(home: &Path, claude: &[(String, String)]) -> Client {
         methods: None,
     };
     let initialized = client.initialize(&offered).await.unwrap();
-    assert_eq!(initialized.protocol, 27);
+    assert_eq!(initialized.protocol, steery_sdk::LIVE_CALL_DETAILS);
     let harness = initialized.harness.unwrap();
     assert_eq!(harness.levels.last(), Some(&wire::Level::Live));
     assert_eq!(harness.facts.door, Some(wire::harness::LiveDoor::Plugin));
