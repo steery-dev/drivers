@@ -809,4 +809,45 @@ mod tests {
         assert!(events::read(&file, cursor.as_deref(), None).unwrap().reset);
         std::fs::remove_dir_all(&root).unwrap();
     }
+
+    #[test]
+    fn failed_tool_calls_populate_call_ended_error() {
+        let dir =
+            std::env::temp_dir().join(format!("steery-gemini-call-error-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("session-2026-12-25-abcd1234.jsonl");
+        let lines = [
+            r#"{"sessionId":"s1","projectHash":"p1","startTime":"2026-12-25T12:00:00Z","lastUpdated":"2026-12-25T12:00:10Z"}"#,
+            r#"{"id":"u1","timestamp":"2026-12-25T12:00:01Z","type":"user","content":"run"}"#,
+            r#"{"id":"g1","timestamp":"2026-12-25T12:00:02Z","type":"gemini","content":"","toolCalls":[{"id":"c-ok","name":"read_file","args":{},"status":"success","timestamp":"2026-12-25T12:00:03Z","result":[{"functionResponse":{"response":{"output":"file ok"}}}]},{"id":"c-err","name":"read_file","args":{},"status":"error","timestamp":"2026-12-25T12:00:04Z","result":[{"functionResponse":{"response":{"error":"ENOENT: no such file\nstack line 2"}}}]},{"id":"c-cancel","name":"run_shell_command","args":{},"status":"cancelled","timestamp":"2026-12-25T12:00:05Z","resultDisplay":"Command cancelled by user"},{"id":"c-empty","name":"run_shell_command","args":{},"status":"error","timestamp":"2026-12-25T12:00:06Z","result":[]}]}"#,
+        ];
+        std::fs::write(&file, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let read = events::read(&file, None, None).unwrap();
+        let ended: Vec<(&str, bool, Option<&str>)> = read
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::CallEnded { id, ok, error, .. } => {
+                    Some((id.as_str(), *ok, error.as_deref()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ended,
+            vec![
+                ("c-ok", true, None),
+                ("c-err", false, Some("ENOENT: no such file")),
+                ("c-cancel", false, Some("Command cancelled by user")),
+                ("c-empty", false, None),
+            ]
+        );
+
+        let v1_cursor = read.cursor.replace(r#""v":2"#, r#""v":1"#);
+        assert!(events::read(&file, Some(&v1_cursor), None).is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -30,6 +30,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use steery_driver_common::lines::{self, BATCH, Line, RECORD};
+use steery_driver_common::wire;
 use steery_sdk::wire::harness::{
     Call, Clip, Compactor, Count, Event, Events, Execution, Group, TurnState, Voice,
 };
@@ -53,6 +54,10 @@ const INVOKE_AGENT: &str = "invoke_agent";
 /// How many messages that say nothing a cursor keeps.
 const QUIET: usize = 4;
 
+/// Cursor format version. Bump when cursor state or emitted event semantics change
+/// (`PROTOCOL.md` §4.1 `sessions/read`).
+const CURSOR_VERSION: u8 = 2;
+
 /// Where a read stands: the file it was, by device and inode, the offset after the last
 /// whole line read, and what the lines so far carry on.
 #[derive(Serialize, Deserialize)]
@@ -69,7 +74,7 @@ impl Cursor {
     fn parse(cursor: &str) -> Result<Self, Error> {
         serde_json::from_str::<Self>(cursor)
             .ok()
-            .filter(|cursor| cursor.v == 1)
+            .filter(|cursor| cursor.v == CURSOR_VERSION)
             .ok_or_else(|| {
                 Error::invalid(format!("this driver did not give the cursor `{cursor}`"))
             })
@@ -232,7 +237,7 @@ pub fn read(path: &Path, cursor: Option<&str>, tail: Option<u64>) -> Result<Even
     }
     Ok(Events {
         cursor: Cursor {
-            v: 1,
+            v: CURSOR_VERSION,
             dev,
             ino,
             off: at,
@@ -518,14 +523,18 @@ impl Fold {
         began.id = id.to_owned();
         self.events.push(Event::CallBegan { at, call: began });
         let output = output(recorded);
+        let ok = status == "success";
+        let error = (!ok)
+            .then(|| wire::first_line(&output, wire::TURN_ERROR))
+            .flatten();
         self.events.push(Event::CallEnded {
             at: ended,
             id: id.to_owned(),
-            ok: status == "success",
+            ok,
             chars: output.chars().count() as u64,
             tail: tail(&output),
             waited: Vec::new(),
-            error: None,
+            error,
         });
         if !output.trim().is_empty() {
             self.events.push(Event::Words {

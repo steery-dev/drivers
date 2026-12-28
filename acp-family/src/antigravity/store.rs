@@ -1991,4 +1991,147 @@ mod tests {
             .collect();
         assert_eq!(tokens, vec![(19983, 0, 849), (30381, 19984, 363)]);
     }
+
+    #[test]
+    fn tool_call_timings_canceled_responses_and_errors_are_accurate() {
+        let tmp = TempRoot::new("call-timing-and-errors");
+        let id = "timing-1";
+        let ms = |ts: &str| events::millis(ts).unwrap();
+
+        // Write prompt + PLANNER_RESPONSE (18s thinking before tools start).
+        let path = tmp.write_transcript(
+            id,
+            &[
+                r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-25T12:00:00Z","content":"<USER_REQUEST>run checks</USER_REQUEST>"}"#,
+                r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-25T12:00:01Z","thinking":"planning","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo ok"}},{"name":"read_file","args":{"Path":"/missing"}},{"name":"run_command","args":{"CommandLine":"sleep 60"}},{"name":"read_file","args":{"Path":"/canceled"}}]}"#,
+            ],
+        );
+
+        // Before GENERIC steps land, no premature CallBegan is emitted (prevents orphan calls
+        // and wrong thinking-time timestamps).
+        let poll1 = events::read(&path, None, None, None, events::Settle::Hold).unwrap();
+        assert!(
+            !poll1
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::CallBegan { .. } | Event::CallEnded { .. })),
+            "expected no calls before GENERIC steps: {:?}",
+            poll1.events
+        );
+
+        // Old v1 cursors are rejected so the runtime re-reads with v2 semantics.
+        let v1_cursor = poll1.cursor.replace(r#""v":2"#, r#""v":1"#);
+        assert!(events::read(&path, None, Some(&v1_cursor), None, events::Settle::Hold).is_err());
+
+        // Append GENERIC results:
+        // - step 2: DONE with Created At (+01:00 offset) and Completed At (1s actual runtime,
+        //   after 18s of model thinking from 12:00:01Z -> 12:00:19Z).
+        // - step 3: ERROR with body text -> ok=false, error=first line.
+        // - step 4: RUNNING (background task: Created At only, no Completed At) -> falls back
+        //   to GENERIC.created_at (0s launch).
+        // - step 5: CANCELED with no headers -> falls back to GENERIC.created_at, ok=false,
+        //   error="Step was canceled".
+        tmp.append_transcript(
+            id,
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-25T12:00:19Z","content":"Created At: 2026-12-25T13:00:19+01:00\nCompleted At: 2026-12-25T13:00:20+01:00\nok\nsecond line"}"#,
+        );
+        tmp.append_transcript(
+            id,
+            r#"{"step_index":3,"source":"MODEL","type":"GENERIC","status":"ERROR","created_at":"2026-12-25T12:00:19Z","error":"file does not exist","content":"Created At: 2026-12-25T13:00:19+01:00\nCompleted At: 2026-12-25T13:00:21+01:00\nEncountered error in step execution: file does not exist\ndetails"}"#,
+        );
+        tmp.append_transcript(
+            id,
+            r#"{"step_index":4,"source":"MODEL","type":"GENERIC","status":"RUNNING","created_at":"2026-12-25T12:00:19Z","content":"Created At: 2026-12-25T13:00:19+01:00\nTool is running as a background task"}"#,
+        );
+        tmp.append_transcript(
+            id,
+            r#"{"step_index":5,"source":"MODEL","type":"GENERIC","status":"CANCELED","created_at":"2026-12-25T12:00:22Z","content":"Step was canceled"}"#,
+        );
+        // CANCELED PLANNER_RESPONSE with aborted tool_calls must still record tokens/thinking,
+        // emit zero CallBegan, and settle as Interrupted (not Finished) on next USER_INPUT.
+        tmp.append_transcript(
+            id,
+            r#"{"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","status":"CANCELED","created_at":"2026-12-25T12:00:25Z","thinking":"aborted thought","input_tokens":100,"cache_read_tokens":50,"output_tokens":10,"tool_calls":[{"name":"run_command","args":{"CommandLine":"never-ran"}}]}"#,
+        );
+        tmp.append_transcript(
+            id,
+            r#"{"step_index":7,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-25T12:00:30Z","content":"<USER_REQUEST>retry</USER_REQUEST>"}"#,
+        );
+        // CANCELED PLANNER_RESPONSE with empty tool_calls must also settle Interrupted.
+        tmp.append_transcript(
+            id,
+            r#"{"step_index":8,"source":"MODEL","type":"PLANNER_RESPONSE","status":"CANCELED","created_at":"2026-12-25T12:00:31Z","thinking":"stopped early"}"#,
+        );
+
+        let poll2 = events::read(
+            &path,
+            None,
+            Some(&poll1.cursor),
+            None,
+            events::Settle::Ended,
+        )
+        .unwrap();
+
+        let began: Vec<(&str, u64)> = poll2
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::CallBegan { at, call } => Some((call.id.as_str(), *at)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            began,
+            vec![
+                ("2", ms("2026-12-25T12:00:19Z")),
+                ("3", ms("2026-12-25T12:00:19Z")),
+                ("4", ms("2026-12-25T12:00:19Z")),
+                ("5", ms("2026-12-25T12:00:22Z")),
+            ],
+            "CallBegan uses Created At (falling back to GENERIC.created_at) and skips CANCELED responses"
+        );
+
+        let ended: Vec<(&str, u64, bool, Option<&str>)> = poll2
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::CallEnded {
+                    at, id, ok, error, ..
+                } => Some((id.as_str(), *at, *ok, error.as_deref())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ended,
+            vec![
+                ("2", ms("2026-12-25T12:00:20Z"), true, None),
+                (
+                    "3",
+                    ms("2026-12-25T12:00:21Z"),
+                    false,
+                    Some("Encountered error in step execution: file does not exist")
+                ),
+                ("4", ms("2026-12-25T12:00:19Z"), true, None),
+                (
+                    "5",
+                    ms("2026-12-25T12:00:22Z"),
+                    false,
+                    Some("Step was canceled")
+                ),
+            ]
+        );
+
+        // Tokens from CANCELED PLANNER_RESPONSE are preserved.
+        assert!(poll2.events.iter().any(|e| matches!(
+            e,
+            Event::Tokens {
+                input: 150,
+                cached: 50,
+                output: 10,
+                ..
+            }
+        )));
+        // Both turns ending on CANCELED PLANNER_RESPONSE settle as Interrupted, never Finished.
+        assert_eq!(ends(&poll2.events), ["Interrupted", "Interrupted"]);
+    }
 }
