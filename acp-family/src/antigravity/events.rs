@@ -27,6 +27,7 @@
 //! and where its newest step is an answer or an error and the file stood still for
 //! [`SETTLE`] since.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::Path;
@@ -174,6 +175,7 @@ pub fn read(
         events: Vec::new(),
         steps,
         errors: None,
+        timings: None,
     };
     let mut at = start;
     let mut more = false;
@@ -261,9 +263,26 @@ struct Fold<'a> {
     /// read so transcripts with many step-index gaps do not reopen the step database on
     /// every gap.
     errors: Option<(u64, Vec<super::steps::Errored>)>,
+    /// Execution timestamps from `<root>/conversations/<id>.db` for steps at or after the
+    /// given index, loaded lazily at most once per read batch.
+    timings: Option<(u64, HashMap<u64, super::steps::Timing>)>,
 }
 
 impl Fold<'_> {
+    fn step_timing(&mut self, index: u64) -> Option<super::steps::Timing> {
+        let steps = self.steps?;
+        let reload = match &self.timings {
+            Some((loaded_from, _)) => index < *loaded_from,
+            None => true,
+        };
+        if reload {
+            self.timings = Some((index, super::steps::timings(steps, index)));
+        }
+        self.timings
+            .as_ref()
+            .and_then(|(_, loaded)| loaded.get(&index).copied())
+    }
+
     fn step_errors(&mut self, after: u64, before: Option<u64>) -> Vec<super::steps::Errored> {
         let Some(steps) = self.steps else {
             return Vec::new();
@@ -436,8 +455,9 @@ impl Fold<'_> {
                 tool,
                 recorded.get("args").cloned().unwrap_or(Value::Null),
             );
-            // Defer `CallBegan` until the `GENERIC` result step carries the tool's
-            // `Created At:` header so preceding LLM thinking time is never billed to tools.
+            // Defer `CallBegan` until the `GENERIC` result step so tool timings come from
+            // step execution timestamps (step DB 5.32/5.6 -> 5.8, else `Created At:`/`Completed At:`)
+            // rather than `PLANNER_RESPONSE.created_at`.
             self.state.calls.push(call);
         }
         self.state.last = if calls.is_empty() {
@@ -449,7 +469,8 @@ impl Fold<'_> {
 
     /// A call's result: its own step, whose index is the call's id.
     fn result(&mut self, at: u64, step: &Value) {
-        let id = step["step_index"].as_u64().unwrap_or_default().to_string();
+        let index = step["step_index"].as_u64().unwrap_or_default();
+        let id = index.to_string();
         let Some(place) = self.state.calls.iter().position(|call| call.id == id) else {
             return;
         };
@@ -457,8 +478,21 @@ impl Fold<'_> {
         let call_id = call.id.clone();
         let is_subagent = call.tool == INVOKE_SUBAGENT;
         let parsed = result(step);
-        let began = parsed.created_at.unwrap_or(at);
-        let ended = parsed.completed_at.unwrap_or(at).max(began);
+        let timing = self.step_timing(index);
+        // Background commands write `status: "RUNNING"` when handed off, then later
+        // overwrite metadata 5.8 once the background task exits; ignore 5.8 for `RUNNING`
+        // steps so replaying never shifts `CallEnded` into later turns.
+        let running = step["status"] == "RUNNING";
+        let began = timing
+            .and_then(|timing| timing.started)
+            .or(parsed.created_at)
+            .unwrap_or(at);
+        let ended = (!running)
+            .then(|| timing.and_then(|timing| timing.completed))
+            .flatten()
+            .or(parsed.completed_at)
+            .unwrap_or(at)
+            .max(began);
         self.state.at = self.state.at.max(ended);
         let ok = !matches!(step["status"].as_str(), Some("ERROR" | "CANCELED"));
         let error = (!ok)
