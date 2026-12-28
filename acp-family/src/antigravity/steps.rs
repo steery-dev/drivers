@@ -5,10 +5,12 @@
 //! error the harness got past, `API error (attempt 1)`, is in both.
 //!
 //! The payload of an `ERROR_MESSAGE` step, as read: field 5 the step's metadata (5.1 its
-//! time: seconds, nanos), field 24 the error (24.3: 1 the line the person reads, 2 the whole
+//! created time: seconds, nanos; 5.6 queued/viewable time; 5.8 completed time; 5.32 tool
+//! execution start time), field 24 the error (24.3: 1 the line the person reads, 2 the whole
 //! line, 7 the HTTP status, 10 a detail each, JSON: `google.rpc.RetryInfo` `retryDelay`,
 //! `google.rpc.ErrorInfo` `metadata.model`).
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -126,6 +128,66 @@ pub(super) fn errors(db: &Path, after: Option<u64>, before: Option<u64>) -> Vec<
     read().unwrap_or_default()
 }
 
+/// Execution timestamps of one step from its protobuf metadata (field 5) in
+/// `<root>/conversations/<id>.db`, in milliseconds since 1970.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Timing {
+    /// When the step began executing (field 5.32, falling back to field 5.6 when
+    /// the step entered the run queue without starting execution).
+    pub started: Option<u64>,
+    /// When the step finished executing (field 5.8).
+    pub completed: Option<u64>,
+}
+
+/// Execution timestamps for every step of `db` at or after step `from`; empty where
+/// the database is not there or does not read.
+pub(super) fn timings(db: &Path, from: u64) -> HashMap<u64, Timing> {
+    if !db.is_file() {
+        return HashMap::new();
+    }
+    let read = || -> rusqlite::Result<HashMap<u64, Timing>> {
+        let db = Connection::open_with_flags(
+            db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        db.busy_timeout(Duration::from_secs(2))?;
+        let mut statement =
+            db.prepare("select idx, step_payload from steps where idx >= ?1 order by idx")?;
+        let from = i64::try_from(from).unwrap_or(i64::MAX);
+        let rows = statement.query_map([from], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
+        })?;
+        let mut out = HashMap::new();
+        for (index, payload) in rows.flatten() {
+            if let (Ok(index), Some(payload)) = (u64::try_from(index), payload)
+                && let Some(timing) = timing(&payload)
+            {
+                out.insert(index, timing);
+            }
+        }
+        Ok(out)
+    };
+    read().unwrap_or_default()
+}
+
+/// Execution timestamps from one step's protobuf payload (metadata field 5).
+fn timing(payload: &[u8]) -> Option<Timing> {
+    let step = fields(payload);
+    let metadata = fields(bytes(&step, 5)?);
+    let started = timestamp_ms(&metadata, 32).or_else(|| timestamp_ms(&metadata, 6));
+    let completed = timestamp_ms(&metadata, 8);
+    (started.is_some() || completed.is_some()).then_some(Timing { started, completed })
+}
+
+/// One `google.protobuf.Timestamp` subfield of step metadata, in milliseconds since 1970.
+fn timestamp_ms(metadata: &[(u64, Field<'_>)], number: u64) -> Option<u64> {
+    let time = fields(bytes(metadata, number)?);
+    let secs = int(&time, 1)?;
+    let nanos = int(&time, 2).unwrap_or(0);
+    secs.checked_mul(1000)
+        .and_then(|ms| ms.checked_add(nanos / 1_000_000))
+}
+
 /// The error of one `ERROR_MESSAGE` step's payload; none where it names no line.
 fn errored(index: u64, payload: &[u8]) -> Option<Errored> {
     let step = fields(payload);
@@ -135,8 +197,7 @@ fn errored(index: u64, payload: &[u8]) -> Option<Errored> {
         .map(|text| first_line(&text))?;
     let at = bytes(&step, 5)
         .map(fields)
-        .and_then(|metadata| bytes(&metadata, 1).map(fields))
-        .and_then(|time| Some(int(&time, 1)? * 1000 + int(&time, 2).unwrap_or(0) / 1_000_000))
+        .and_then(|metadata| timestamp_ms(&metadata, 1))
         .unwrap_or(0);
     let http_status = int(&error, 7)
         .and_then(|status| u16::try_from(status).ok())
@@ -476,6 +537,173 @@ mod tests {
         let failure = moment.failure.unwrap();
         assert_eq!(failure.kind, FailureKind::RateLimit);
         assert_eq!(failure.retry_at, Some(1_796_199_402_930 + 11_424_214));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn timestamp_proto(secs: u64, nanos: u64) -> Vec<u8> {
+        message(&[(1, Put::Int(secs)), (2, Put::Int(nanos))])
+    }
+
+    fn timed_step(
+        created: (u64, u64),
+        queued: Option<(u64, u64)>,
+        started: Option<(u64, u64)>,
+        completed: Option<(u64, u64)>,
+    ) -> Vec<u8> {
+        let c = timestamp_proto(created.0, created.1);
+        let q = queued.map(|(s, n)| timestamp_proto(s, n));
+        let st = started.map(|(s, n)| timestamp_proto(s, n));
+        let co = completed.map(|(s, n)| timestamp_proto(s, n));
+        let mut meta = vec![(1, Put::Bytes(&c))];
+        if let Some(ref q) = q {
+            meta.push((6, Put::Bytes(q)));
+        }
+        if let Some(ref co) = co {
+            meta.push((8, Put::Bytes(co)));
+        }
+        if let Some(ref st) = st {
+            meta.push((32, Put::Bytes(st)));
+        }
+        let metadata = message(&meta);
+        message(&[(5, Put::Bytes(&metadata))])
+    }
+
+    #[test]
+    fn step_db_timings_measure_execution_not_stream_or_queue_wait() {
+        use steery_sdk::wire::harness::{Event, TurnState};
+
+        let root =
+            std::env::temp_dir().join(format!("steery-agy-step-timings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let id = "2a4e8c90-1234-4567-89ab-cdef01234567";
+        let store = super::super::store::Store::new(&root);
+        let transcript = store.transcript(id);
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+
+        // Base epoch: 2026-12-25T12:00:00Z = 1_798_199_999 + 1 = 1_798_200_000
+        let base = super::super::events::millis("2026-12-25T12:00:00Z").unwrap() / 1000;
+        assert_eq!(base, 1_798_200_000);
+
+        let lines = [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-25T12:00:00Z","content":"<USER_REQUEST>inspect and edit</USER_REQUEST>"}"#,
+            // PLANNER_RESPONSE streams for 30s emitting 4 tool calls.
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-25T12:00:00Z","tool_calls":[{"name":"read_file","args":{"Path":"/a"}},{"name":"edit_file","args":{"Path":"/a"}},{"name":"call_mcp_tool","args":{"ServerName":"\"steery\"","ToolName":"\"instances_get\""}},{"name":"run_command","args":{"CommandLine":"cargo build"}}]}"#,
+            // Step 2 (read_file): Created At during stream (+10s), actually runs +30.050s..+30.160s (110ms).
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-25T12:00:10Z","content":"Created At: 2026-12-25T12:00:10Z\nCompleted At: 2026-12-25T12:00:30Z\nfile contents"}"#,
+            // Step 3 (edit_file): Created At during stream (+15s), queued +30.012s, runs sequentially +30.180s..+30.285s (105ms).
+            r#"{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-25T12:00:15Z","content":"Created At: 2026-12-25T12:00:15Z\nCompleted At: 2026-12-25T12:00:30Z\nedited"}"#,
+            // Step 4 (INVALID): no 5.32 execution start, falls back to 5.6 queued start -> 5.8 completed (25ms).
+            r#"{"step_index":4,"source":"MODEL","type":"GENERIC","status":"INVALID","created_at":"2026-12-25T12:00:20Z","content":"Created At: 2026-12-25T12:00:20Z\nCompleted At: 2026-12-25T12:00:30Z\ninvalid args"}"#,
+            // Step 5 (RUNNING background command): DB later updates 5.8 to +270s; driver must ignore 5.8 for RUNNING.
+            r#"{"step_index":5,"source":"MODEL","type":"GENERIC","status":"RUNNING","created_at":"2026-12-25T12:00:25Z","content":"Created At: 2026-12-25T12:00:25Z\nTool is running as a background task"}"#,
+            // Follow-up answer at +32s proves step 5's +270s DB completion did not corrupt self.state.at.
+            r#"{"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-25T12:00:32Z","content":"All done."}"#,
+        ];
+        std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
+
+        let db = store.steps(id);
+        database(
+            &db,
+            &[
+                (
+                    2,
+                    132,
+                    timed_step(
+                        (base + 10, 0),
+                        Some((base + 30, 10_000_000)),
+                        Some((base + 30, 50_000_000)),
+                        Some((base + 30, 160_000_000)),
+                    ),
+                ),
+                (
+                    3,
+                    132,
+                    timed_step(
+                        (base + 15, 0),
+                        Some((base + 30, 12_000_000)),
+                        Some((base + 30, 180_000_000)),
+                        Some((base + 30, 285_000_000)),
+                    ),
+                ),
+                (
+                    4,
+                    132,
+                    timed_step(
+                        (base + 20, 0),
+                        Some((base + 30, 300_000_000)),
+                        None,
+                        Some((base + 30, 325_000_000)),
+                    ),
+                ),
+                (
+                    5,
+                    132,
+                    timed_step(
+                        (base + 25, 0),
+                        Some((base + 30, 330_000_000)),
+                        Some((base + 30, 350_000_000)),
+                        Some((base + 270, 0)),
+                    ),
+                ),
+            ],
+        );
+
+        let read = super::super::events::read(
+            &transcript,
+            Some(&db),
+            None,
+            None,
+            super::super::events::Settle::Ended,
+        )
+        .unwrap();
+
+        let began: Vec<(&str, u64)> = read
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::CallBegan { at, call } => Some((call.id.as_str(), *at)),
+                _ => None,
+            })
+            .collect();
+        let ended: Vec<(&str, u64)> = read
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::CallEnded { at, id, .. } => Some((id.as_str(), *at)),
+                _ => None,
+            })
+            .collect();
+
+        let ms = |secs: u64, sub_ms: u64| (base + secs) * 1000 + sub_ms;
+        assert_eq!(
+            began,
+            vec![
+                ("2", ms(30, 50)),
+                ("3", ms(30, 180)),
+                ("4", ms(30, 300)),
+                ("5", ms(30, 350)),
+            ]
+        );
+        assert_eq!(
+            ended,
+            vec![
+                ("2", ms(30, 160)),
+                ("3", ms(30, 285)),
+                ("4", ms(30, 325)),
+                ("5", ms(30, 350)),
+            ]
+        );
+
+        let turn_end = read
+            .events
+            .iter()
+            .find_map(|e| match e {
+                Event::TurnEnded { at, state, .. } => Some((*at, *state)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(turn_end, (ms(32, 0), TurnState::Finished));
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
