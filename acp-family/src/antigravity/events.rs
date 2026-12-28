@@ -35,6 +35,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use steery_driver_common::lines::{self, BATCH, Line, RECORD};
+use steery_driver_common::wire;
 use steery_sdk::wire::harness::{
     Call, Count, Event, Events, Failure, FailureKind, Group, TurnState, Voice,
 };
@@ -48,6 +49,10 @@ pub const SETTLE: Duration = Duration::from_secs(60);
 pub(super) const INVOKE_SUBAGENT: &str = "invoke_subagent";
 /// The tool that calls an MCP server's tool that was not loaded up front.
 const CALL_MCP_TOOL: &str = "call_mcp_tool";
+
+/// Cursor format version. Bump when cursor state or emitted event semantics change
+/// (`PROTOCOL.md` §4.1 `sessions/read`).
+const CURSOR_VERSION: u8 = 2;
 
 /// Where a read stands: the file it was, by device and inode, the offset after the last
 /// whole line read, and what the lines so far carry on.
@@ -65,7 +70,7 @@ impl Cursor {
     fn parse(cursor: &str) -> Result<Self, Error> {
         serde_json::from_str::<Self>(cursor)
             .ok()
-            .filter(|cursor| cursor.v == 1)
+            .filter(|cursor| cursor.v == CURSOR_VERSION)
             .ok_or_else(|| {
                 Error::invalid(format!("this driver did not give the cursor `{cursor}`"))
             })
@@ -84,7 +89,7 @@ struct State {
     open: Option<String>,
     /// The calls of the newest response whose results have not come, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    calls: Vec<Pending>,
+    calls: Vec<Call>,
     /// What the newest step that matters to a turn's end was.
     #[serde(default)]
     last: Last,
@@ -94,13 +99,6 @@ struct State {
     /// The index of the newest step read, from the transcript or the step database.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     step: Option<u64>,
-}
-
-/// A call waiting for its result.
-#[derive(Clone, Serialize, Deserialize)]
-struct Pending {
-    id: String,
-    tool: String,
 }
 
 /// The newest step, as a turn would end with it.
@@ -228,7 +226,7 @@ pub fn read(
     }
     Ok(Events {
         cursor: Cursor {
-            v: 1,
+            v: CURSOR_VERSION,
             dev,
             ino,
             off: at,
@@ -310,7 +308,8 @@ impl Fold<'_> {
             "ERROR_MESSAGE" => {
                 self.begin(&id, at);
                 let error = step["error"].as_str().unwrap_or_default();
-                self.state.last = Last::Error(first_line(error).to_owned());
+                self.state.last =
+                    Last::Error(wire::first_line(error, wire::TURN_ERROR).unwrap_or_default());
             }
             // What a hook or Antigravity put in the context, and a sub-agent's task.
             _ => {}
@@ -421,6 +420,10 @@ impl Fold<'_> {
                 context_left: None,
             });
         }
+        if step["status"] == "CANCELED" {
+            self.state.last = Last::Other;
+            return;
+        }
         let calls = step["tool_calls"]
             .as_array()
             .map(Vec::as_slice)
@@ -433,11 +436,9 @@ impl Fold<'_> {
                 tool,
                 recorded.get("args").cloned().unwrap_or(Value::Null),
             );
-            self.state.calls.push(Pending {
-                id: call.id.clone(),
-                tool: tool.to_owned(),
-            });
-            self.events.push(Event::CallBegan { at, call });
+            // Defer `CallBegan` until the `GENERIC` result step carries the tool's
+            // `Created At:` header so preceding LLM thinking time is never billed to tools.
+            self.state.calls.push(call);
         }
         self.state.last = if calls.is_empty() {
             Last::Answer
@@ -452,40 +453,47 @@ impl Fold<'_> {
         let Some(place) = self.state.calls.iter().position(|call| call.id == id) else {
             return;
         };
-        let pending = self.state.calls.remove(place);
-        let ok = step["status"] != "ERROR";
-        let text = result(step);
-        if pending.tool == INVOKE_SUBAGENT
-            && let Some(child) = spawned(&text)
-        {
+        let call = self.state.calls.remove(place);
+        let call_id = call.id.clone();
+        let is_subagent = call.tool == INVOKE_SUBAGENT;
+        let parsed = result(step);
+        let began = parsed.created_at.unwrap_or(at);
+        let ended = parsed.completed_at.unwrap_or(at).max(began);
+        self.state.at = self.state.at.max(ended);
+        let ok = !matches!(step["status"].as_str(), Some("ERROR" | "CANCELED"));
+        let error = (!ok)
+            .then(|| wire::first_line(&parsed.text, wire::TURN_ERROR))
+            .flatten();
+        self.events.push(Event::CallBegan { at: began, call });
+        self.events.push(Event::CallEnded {
+            at: ended,
+            id: call_id.clone(),
+            ok,
+            chars: parsed.text.chars().count() as u64,
+            tail: tail(&parsed.text),
+            waited: Vec::new(),
+            error,
+        });
+        if !parsed.text.is_empty() {
+            self.events.push(Event::Words {
+                at: ended,
+                id: format!("{call_id}.result"),
+                voice: Voice::Tool,
+                text: parsed.text.clone(),
+                message: None,
+                call: Some(call_id.clone()),
+                clips: Vec::new(),
+            });
+        }
+        if is_subagent && let Some(child) = spawned(&parsed.text) {
             self.events.push(Event::SubAgent {
-                at,
+                at: ended,
                 external_id: child.to_owned(),
-                call: Some(pending.id.clone()),
+                call: Some(call_id),
                 state: None,
                 error: None,
             });
         }
-        if !text.is_empty() {
-            self.events.push(Event::Words {
-                at,
-                id: format!("{}.result", pending.id),
-                voice: Voice::Tool,
-                text: text.clone(),
-                message: None,
-                call: Some(pending.id.clone()),
-                clips: Vec::new(),
-            });
-        }
-        self.events.push(Event::CallEnded {
-            at,
-            id: pending.id,
-            ok,
-            chars: text.chars().count() as u64,
-            tail: tail(&text),
-            waited: Vec::new(),
-            error: None,
-        });
         self.state.last = Last::Other;
     }
 
@@ -530,19 +538,42 @@ pub(super) fn title(content: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The text of a call's result, without the `Created At:` and `Completed At:` lines that
-/// Antigravity writes before it.
-fn result(step: &Value) -> String {
+/// Parsed timing headers and body text from a `GENERIC` call result step.
+struct StepResult {
+    created_at: Option<u64>,
+    completed_at: Option<u64>,
+    text: String,
+}
+
+/// Parse and strip the leading `Created At:` and `Completed At:` headers that Antigravity
+/// writes at the top of a `GENERIC` call result's `content`.
+fn result(step: &Value) -> StepResult {
     let content = step["content"].as_str().unwrap_or_default();
-    let text: Vec<&str> = content
-        .lines()
-        .skip_while(|line| line.starts_with("Created At: ") || line.starts_with("Completed At: "))
-        .collect();
-    let text = text.join("\n");
-    if text.trim().is_empty() {
+    let mut created_at = None;
+    let mut completed_at = None;
+    let mut lines = content.lines().peekable();
+    while let Some(&line) = lines.peek() {
+        if let Some(ts) = line.strip_prefix("Created At: ") {
+            created_at = created_at.or_else(|| millis(ts.trim()));
+            lines.next();
+        } else if let Some(ts) = line.strip_prefix("Completed At: ") {
+            completed_at = completed_at.or_else(|| millis(ts.trim()));
+            lines.next();
+        } else {
+            break;
+        }
+    }
+    let body: Vec<&str> = lines.collect();
+    let body = body.join("\n");
+    let text = if body.trim().is_empty() {
         step["error"].as_str().unwrap_or_default().to_owned()
     } else {
-        text
+        body
+    };
+    StepResult {
+        created_at,
+        completed_at,
+        text,
     }
 }
 
@@ -593,10 +624,6 @@ pub(super) fn kind(http_status: Option<u16>, code: Option<&str>) -> FailureKind 
         }
         _ => FailureKind::Other,
     }
-}
-
-fn first_line(text: &str) -> &str {
-    text.lines().next().unwrap_or_default().trim()
 }
 
 /// Unwrap a string field from `call_mcp_tool` arguments: `PreToolUse` hook documents pass plain
