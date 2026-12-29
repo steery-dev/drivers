@@ -1008,4 +1008,249 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn cold_store_workspace_state_supports_held_idle_mark_find_failure_and_hooks() {
+        use std::io::Write as _;
+        use steery_sdk::wire::harness::{Execution, FailureKind, HookRead};
+
+        let base = std::env::temp_dir().join(format!("agy-cold-ws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let host_root = super::super::root(&home);
+        let config = base.join("config");
+        let ws = "0199e2a0-1111-7000-8000-000000000011";
+        let ws_root = config
+            .join("session-state")
+            .join(ws)
+            .join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&ws_root).unwrap();
+
+        let id = "0199e2a0-2222-7000-8000-000000000012";
+        let pruned_id = "0199e2a0-2222-7000-8000-000000000013";
+        super::store::drove(&ws_root, id).unwrap();
+
+        let transcript = ws_root
+            .join("brain")
+            .join(id)
+            .join(".system_generated/logs/transcript_full.jsonl");
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(
+            &transcript,
+            concat!(
+                r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-28T12:00:00Z","content":"<USER_REQUEST>hello ws</USER_REQUEST>"}"#,
+                "\n",
+                r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-28T12:00:05Z","content":"done ws"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let db = rusqlite::Connection::open(ws_root.join("conversation_summaries.db")).unwrap();
+        db.execute(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, last_modified_time TEXT, workspace_uris TEXT, parent_conversation_id TEXT, agent_name TEXT)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'ws', '2026-12-28 12:00:10.000000+00:00', '[]', '', '')",
+            [id],
+        )
+        .unwrap();
+        drop(db);
+
+        // Step-DB-only pruned session in workspace state (no conversation_summaries.db row,
+        // no brain/<pruned_id>/ dir) with an ERROR_MESSAGE step.
+        let pruned_db_path = ws_root.join("conversations").join(format!("{pruned_id}.db"));
+        std::fs::create_dir_all(pruned_db_path.parent().unwrap()).unwrap();
+        let pruned_db = rusqlite::Connection::open(&pruned_db_path).unwrap();
+        pruned_db
+            .execute(
+                "create table steps (idx integer primary key, step_type integer, step_payload blob)",
+                [],
+            )
+            .unwrap();
+        pruned_db
+            .execute(
+                "insert into steps (idx, step_type, step_payload) values (?1, ?2, ?3)",
+                (
+                    10_i64,
+                    super::super::steps::USER_INPUT,
+                    b"first\nDelivery reference: steery-delivery:landing.ws-old".as_slice(),
+                ),
+            )
+            .unwrap();
+
+        // Also add a transcript + step DB error for `failure()` on a cold store.
+        let err_id = "0199e2a0-2222-7000-8000-000000000014";
+        let err_transcript = ws_root
+            .join("brain")
+            .join(err_id)
+            .join(".system_generated/logs/transcript_full.jsonl");
+        std::fs::create_dir_all(err_transcript.parent().unwrap()).unwrap();
+        std::fs::write(
+            &err_transcript,
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-28T12:00:00Z","content":"<USER_REQUEST>fail</USER_REQUEST>"}"#.to_owned() + "\n",
+        )
+        .unwrap();
+        let err_db_path = ws_root.join("conversations").join(format!("{err_id}.db"));
+        let err_db = rusqlite::Connection::open(&err_db_path).unwrap();
+        err_db
+            .execute(
+                "create table steps (idx integer primary key, step_type integer, step_payload blob)",
+                [],
+            )
+            .unwrap();
+        // Minimal ERROR_MESSAGE protobuf: field 24 -> field 3 -> field 1 = "rate limited", field 7 = 429.
+        let msg = b"rate limited";
+        let mut inner = vec![(1 << 3) | 2, msg.len() as u8];
+        inner.extend_from_slice(msg);
+        inner.extend_from_slice(&[7 << 3, 0xad, 0x03]);
+        let mut step24 = vec![(3 << 3) | 2, inner.len() as u8];
+        step24.extend_from_slice(&inner);
+        let mut payload = vec![0xc2, 0x01, step24.len() as u8];
+        payload.extend_from_slice(&step24);
+        err_db
+            .execute("insert into steps values (1, 17, ?1)", [&payload])
+            .unwrap();
+        drop(err_db);
+
+        let cold_place = || Place {
+            protocol: steery_sdk::PROTOCOLS[0],
+            home: home.clone(),
+            steery_config: config.clone(),
+            root: host_root.clone(),
+            store: Store::new(&host_root).with_workspaces(&config),
+        };
+
+        // 1. Cold `held` sees active driven lock in workspace state and unheld conversation after release.
+        let lock_file = super::store::hold(&ws_root, id).unwrap();
+        let held_active = held(
+            &cold_place(),
+            &Held {
+                external_id: id.into(),
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                held_active,
+                HeldBy::Look(Looked { ref look })
+                    if look.transcripts == vec![ws_root.canonicalize().unwrap().join("steery/running").join(format!("{id}.lock"))]
+            ),
+            "cold held must locate workspace-state lock, got: {held_active:?}"
+        );
+        drop(lock_file);
+        let held_idle = held(
+            &cold_place(),
+            &Held {
+                external_id: id.into(),
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                held_idle,
+                HeldBy::Holder(Holder::Nobody { ref proof })
+                    if proof == "no process holds the conversation's presence or turn lock"
+            ),
+            "cold held on unheld workspace session must not report absent, got: {held_idle:?}"
+        );
+
+        // 2. Cold `idle` reads workspace-state transcript and settles Finished.
+        let sampled = idle(
+            &cold_place(),
+            &Held {
+                external_id: id.into(),
+            },
+        );
+        assert_eq!(
+            sampled.sample.as_ref().map(|s| s.state),
+            Some(Execution::Finished),
+            "cold idle must read workspace-state session"
+        );
+
+        // 3. Cold `mark` and `find` work for both transcript-backed and step-DB-only workspace sessions.
+        let marked = mark(
+            &cold_place(),
+            &ReceiptMark {
+                external_id: id.into(),
+            },
+        )
+        .expect("cold mark on workspace-state transcript");
+        assert_eq!(marked.mark, "1");
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap()
+            .write_all(
+                b"{\"step_index\":2,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-12-28T12:00:20Z\",\"content\":\"<USER_REQUEST>next\\nDelivery reference: steery-delivery:landing.ws-1</USER_REQUEST>\"}\n",
+            )
+            .unwrap();
+        let found = find(
+            &cold_place(),
+            &ReceiptFind {
+                external_id: id.into(),
+                mark: marked.mark,
+                delivery: "landing.ws-1".into(),
+            },
+        )
+        .expect("cold find on workspace-state transcript");
+        assert!(found.found);
+
+        let pruned_mark = mark(
+            &cold_place(),
+            &ReceiptMark {
+                external_id: pruned_id.into(),
+            },
+        )
+        .expect("cold mark on step-DB-only workspace session");
+        assert_eq!(pruned_mark.mark, "steps:10");
+        pruned_db
+            .execute(
+                "insert into steps (idx, step_type, step_payload) values (?1, ?2, ?3)",
+                (
+                    12_i64,
+                    super::super::steps::USER_INPUT,
+                    b"second\nDelivery reference: steery-delivery:landing.ws-2".as_slice(),
+                ),
+            )
+            .unwrap();
+        let pruned_found = find(
+            &cold_place(),
+            &ReceiptFind {
+                external_id: pruned_id.into(),
+                mark: pruned_mark.mark,
+                delivery: "landing.ws-2".into(),
+            },
+        )
+        .expect("cold find on step-DB-only workspace session");
+        assert!(pruned_found.found);
+
+        // 4. Cold `store::failure` and `hooks::read` (`PreInvocation` prompted) resolve workspace state.
+        let failure = cold_place()
+            .store
+            .failure(err_id)
+            .expect("cold failure must read workspace-state step DB");
+        assert_eq!(failure.kind, FailureKind::RateLimit);
+
+        let hook_moment = super::super::hooks::read(
+            &cold_place().store,
+            &[],
+            HookRead {
+                event: "PreInvocation".into(),
+                document: format!(
+                    r#"{{"conversationId":"{id}","invocationNum":0,"initialNumSteps":1,"lastUserInput":"hello ws"}}"#
+                ),
+                env: Default::default(),
+            },
+        )
+        .unwrap()
+        .moment
+        .expect("cold PreInvocation hook on workspace-state session must emit prompt moment");
+        assert_eq!(hook_moment.prompt.as_deref(), Some("hello ws"));
+
+        drop(pruned_db);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
