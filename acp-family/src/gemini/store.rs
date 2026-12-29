@@ -47,6 +47,7 @@ pub(crate) fn started(root: &Path) -> PathBuf {
 pub struct Store {
     tmp: PathBuf,
     started: PathBuf,
+    workspaces: Option<PathBuf>,
     scans: Mutex<HashMap<PathBuf, Scan>>,
     logs: Mutex<HashMap<PathBuf, Logged>>,
 }
@@ -120,9 +121,16 @@ impl Store {
         Self {
             tmp: root.join("tmp"),
             started: started(root),
+            workspaces: None,
             scans: Mutex::default(),
             logs: Mutex::default(),
         }
+    }
+
+    /// Include per-workspace managed session-state directories under `<config>/session-state`.
+    pub fn with_workspaces(mut self, config: &Path) -> Self {
+        self.workspaces = Some(config.to_path_buf());
+        self
     }
 
     fn index(&self) -> Index {
@@ -134,73 +142,89 @@ impl Store {
         };
         // A file that is gone is forgotten.
         lock(&self.scans).retain(|file, _| file.exists());
-        let folders = std::fs::read_dir(&self.tmp).into_iter().flatten().flatten();
-        for folder in folders
-            .map(|entry| entry.path())
-            .filter(|path| path.is_dir())
-        {
-            let chats = folder.join(CHATS);
-            let Ok(entries) = std::fs::read_dir(&chats) else {
-                continue;
-            };
-            let typed = self.typed(&folder.join(LOGS));
-            index.complete &= typed.is_some();
-            index.projects.push(Project {
-                cwd: std::fs::read_to_string(folder.join(PROJECT_ROOT))
-                    .ok()
-                    .map(|root| PathBuf::from(root.trim()))
-                    .filter(|root| root.is_absolute()),
-                typed,
-                chats,
-            });
-            let project = index.projects.len() - 1;
-            let mut files: Vec<PathBuf> = entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| chat_file(path))
-                .collect();
-            // Oldest first: a `.json` before the `.jsonl` that Gemini moved it into.
-            files.sort();
-            for file in files {
-                let Some(head) = self.head(&file) else {
-                    index.complete = false;
-                    continue;
-                };
-                let Some(id) = head.id.clone() else {
-                    continue;
-                };
-                let changed = events::changed(&file);
-                let conversation = index
-                    .by_id
-                    .entry(id.clone())
-                    .or_insert_with(|| Conversation {
-                        id,
-                        files: Vec::new(),
-                        head: Head::default(),
-                        changed: None,
-                        project,
-                    });
-                if conversation.project != project {
-                    // One id in two project folders: the listing is unsure which it is.
-                    index.complete = false;
-                }
-                conversation.files.push(file);
-                if changed >= conversation.changed {
-                    conversation.changed = changed;
-                    let person = conversation.head.person;
-                    conversation.head = head;
-                    conversation.head.person |= person;
+        let mut roots = vec![(self.tmp.clone(), self.started.clone())];
+        if let Some(config) = &self.workspaces {
+            let (ws_roots, whole) =
+                steery_driver_common::isolation::workspace_state_dirs(config, ".gemini");
+            index.complete &= whole;
+            for ws_root in ws_roots {
+                let pair = (ws_root.join("tmp"), started(&ws_root));
+                if !roots.contains(&pair) {
+                    roots.push(pair);
                 }
             }
         }
-        self.marks(&mut index);
+        for (tmp_dir, _) in &roots {
+            let folders = std::fs::read_dir(tmp_dir).into_iter().flatten().flatten();
+            for folder in folders
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+            {
+                let chats = folder.join(CHATS);
+                let Ok(entries) = std::fs::read_dir(&chats) else {
+                    continue;
+                };
+                let typed = self.typed(&folder.join(LOGS));
+                index.complete &= typed.is_some();
+                index.projects.push(Project {
+                    cwd: std::fs::read_to_string(folder.join(PROJECT_ROOT))
+                        .ok()
+                        .map(|root| PathBuf::from(root.trim()))
+                        .filter(|root| root.is_absolute()),
+                    typed,
+                    chats,
+                });
+                let project = index.projects.len() - 1;
+                let mut files: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| chat_file(path))
+                    .collect();
+                // Oldest first: a `.json` before the `.jsonl` that Gemini moved it into.
+                files.sort();
+                for file in files {
+                    let Some(head) = self.head(&file) else {
+                        index.complete = false;
+                        continue;
+                    };
+                    let Some(id) = head.id.clone() else {
+                        continue;
+                    };
+                    let changed = events::changed(&file);
+                    let conversation = index
+                        .by_id
+                        .entry(id.clone())
+                        .or_insert_with(|| Conversation {
+                            id,
+                            files: Vec::new(),
+                            head: Head::default(),
+                            changed: None,
+                            project,
+                        });
+                    if conversation.project != project {
+                        // One id in two project folders: the listing is unsure which it is.
+                        index.complete = false;
+                    }
+                    conversation.files.push(file);
+                    if changed >= conversation.changed {
+                        conversation.changed = changed;
+                        let person = conversation.head.person;
+                        conversation.head = head;
+                        conversation.head.person |= person;
+                    }
+                }
+            }
+        }
+        for (_, started_dir) in &roots {
+            self.marks_in(started_dir, &mut index);
+        }
         index
     }
 
     /// The marks of the turns Steery ran, into `index`. A mark whose conversation is gone
     /// from a complete index is removed once it is [`MARK_STAYS`] old.
-    fn marks(&self, index: &mut Index) {
-        let entries = std::fs::read_dir(&self.started)
+    fn marks_in(&self, started_dir: &Path, index: &mut Index) {
+        let entries = std::fs::read_dir(started_dir)
             .into_iter()
             .flatten()
             .flatten();
@@ -849,5 +873,41 @@ mod tests {
         assert!(events::read(&file, Some(&v1_cursor), None).is_err());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn with_workspaces_lists_session_state_chats() {
+        let base = std::env::temp_dir().join(format!("steery-gemini-ws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("host/.gemini");
+        let config = base.join("config");
+        let ws = "0199e2a0-1111-7000-8000-000000000001";
+        let id = "0199e2a0-2222-7000-8000-000000000009";
+        let ws_root = config.join("session-state").join(ws).join(".gemini");
+        let chats = ws_root.join("tmp/proj/chats");
+        std::fs::create_dir_all(&chats).unwrap();
+        std::fs::create_dir_all(ws_root.join("steery/started")).unwrap();
+        std::fs::write(ws_root.join("steery/started").join(id), b"").unwrap();
+        std::fs::write(
+            chats.join("session-2026-12-28-0199e2a0.jsonl"),
+            format!(
+                "{{\"sessionId\":\"{id}\",\"projectHash\":\"p1\",\"startTime\":\"2026-12-28T12:00:00Z\",\"lastUpdated\":\"2026-12-28T12:00:10Z\"}}\n\
+                 {{\"id\":\"u1\",\"timestamp\":\"2026-12-28T12:00:01Z\",\"type\":\"user\",\"content\":\"hello gemini workspace\"}}\n"
+            ),
+        )
+        .unwrap();
+
+        let store = Store::new(&root).with_workspaces(&config);
+        let listed = store.list(List::default());
+        assert!(listed.complete);
+        assert!(listed.sessions.iter().any(|s| s.external_id == id));
+        assert!(
+            store
+                .locate(Locate {
+                    external_id: id.to_owned(),
+                })
+                .is_ok()
+        );
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

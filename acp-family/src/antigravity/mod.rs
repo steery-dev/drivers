@@ -302,7 +302,7 @@ impl Program for Driver {
             protocol,
             home: params.home.clone(),
             steery_config: params.config.clone(),
-            store: store::Store::new(&root),
+            store: store::Store::new(&root).with_workspaces(&params.config),
             root,
         });
         self.changes.picked(protocol);

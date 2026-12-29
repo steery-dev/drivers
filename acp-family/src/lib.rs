@@ -22,10 +22,16 @@ pub fn bundle_spec(harness: Harness) -> serde_json::Value {
             "description": "Isolated Gemini CLI account overlay via projected HOME shielding ~/.gemini.",
             "recommended_tier": "member",
             "recommended_lease_mode": "exclusive",
+            "workspace_state": true,
+            "history_dirs": ["home/.gemini/tmp", "home/.gemini/steery"],
             "mount": {
                 "project_home": true,
                 "home_overlays": [".gemini"],
                 "shield_home_paths": shield_home_paths(&[".gemini"]),
+                "session_state_globs": [
+                    "tmp/",
+                    "steery/"
+                ],
                 "exclude_globs": exclude_globs(&[
                     "antigravity-cli/",
                     "commands/",
@@ -50,6 +56,12 @@ pub fn bundle_spec(harness: Harness) -> serde_json::Value {
             "description": "Isolated Antigravity CLI account overlay via projected HOME with portable file token storage.",
             "recommended_tier": "member",
             "recommended_lease_mode": "exclusive",
+            "workspace_state": true,
+            "history_dirs": [
+                "home/.gemini/antigravity-cli/brain",
+                "home/.gemini/antigravity-cli/conversations",
+                "home/.gemini/antigravity-cli/steery"
+            ],
             "mount": {
                 "project_home": true,
                 "home_overlays": [".gemini/antigravity-cli"],
@@ -58,6 +70,16 @@ pub fn bundle_spec(harness: Harness) -> serde_json::Value {
                     ".gemini/antigravity-unified-session",
                     ".gemini/config"
                 ]),
+                "session_state_globs": [
+                    "brain/",
+                    "conversations/",
+                    "presence/",
+                    "steery/",
+                    "history.jsonl",
+                    "conversation_summaries.db",
+                    "conversation_summaries.db-wal",
+                    "conversation_summaries.db-shm"
+                ],
                 "exclude_globs": exclude_globs(&[
                     "annotations/",
                     "bin/",
@@ -242,7 +264,33 @@ mod tests {
             "exclude_globs should stick to dir/ and suffix globs"
         );
 
+        assert_eq!(spec["workspace_state"].as_bool(), Some(true));
+        let agy_state: Vec<&str> = mount["session_state_globs"]
+            .as_array()
+            .expect("session_state_globs array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(agy_state.contains(&"brain/"));
+        assert!(agy_state.contains(&"conversations/"));
+        assert!(agy_state.contains(&"steery/"));
+        for ambient in ["skills/", "AGENTS.md", "mcp.json", "settings.json"] {
+            assert!(!agy_state.contains(&ambient));
+        }
+
         let gemini_spec = bundle_spec(Harness::Gemini);
+        assert_eq!(gemini_spec["workspace_state"].as_bool(), Some(true));
+        let gemini_state: Vec<&str> = gemini_spec["mount"]["session_state_globs"]
+            .as_array()
+            .expect("gemini session_state_globs array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(gemini_state.contains(&"tmp/"));
+        assert!(gemini_state.contains(&"steery/"));
+        for ambient in ["skills/", "hooks/", "GEMINI.md", "mcp.json", "settings.json"] {
+            assert!(!gemini_state.contains(&ambient));
+        }
         let gemini_shields: Vec<&str> = gemini_spec["mount"]["shield_home_paths"]
             .as_array()
             .unwrap()

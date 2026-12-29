@@ -158,6 +158,67 @@ pub fn symlink_replace(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Return whether `name` is a canonical 36-char hyphenated UUID (`8-4-4-4-12` hex digits).
+fn is_uuid_dir_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+}
+
+/// Discover every per-workspace managed session-state directory `<config>/session-state/<uuid>/<rel>`
+/// whose workspace folder is a valid UUID and whose path segments below `<config>/session-state`
+/// are real directories (never symlinks). Returns `(canonical_dirs, complete)`.
+pub fn workspace_state_dirs(config: &Path, rel: &str) -> (Vec<PathBuf>, bool) {
+    let base = config.join("session-state");
+    let mut dirs = Vec::new();
+    let mut complete = true;
+    match std::fs::read_dir(&base) {
+        Ok(entries) => {
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    complete = false;
+                    continue;
+                };
+                let Ok(kind) = entry.file_type() else {
+                    complete = false;
+                    continue;
+                };
+                if !kind.is_dir() {
+                    continue;
+                }
+                let workspace = entry.path();
+                if !workspace
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(is_uuid_dir_name)
+                {
+                    continue;
+                }
+                let target = workspace.join(rel);
+                if target
+                    .ancestors()
+                    .take_while(|dir| *dir != workspace)
+                    .all(|dir| dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()))
+                    && let Ok(canon) = target.canonicalize()
+                {
+                    dirs.push(canon);
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => complete = false,
+    }
+    dirs.sort();
+    dirs.dedup();
+    (dirs, complete)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
