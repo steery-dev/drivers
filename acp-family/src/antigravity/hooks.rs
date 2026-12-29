@@ -16,9 +16,9 @@
 
 use std::fs::File;
 use std::io::{BufRead as _, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use super::store::{BRAIN, Store, TRANSCRIPT};
+use super::store::Store;
 use crate::turn::hooks as turn_hooks;
 use serde_json::{Value, json};
 use steery_sdk::Error;
@@ -120,14 +120,13 @@ pub fn read(store: &Store, listed: &[Model], read: HookRead) -> Result<HookMomen
 }
 
 fn moment(store: &Store, listed: &[Model], name: &str, document: &Value) -> Option<Moment> {
-    let root = store.root();
     let event = event(name)?;
     let id = text(document, "conversationId")?;
     let (external_id, sub_agent) = match store.lead(id) {
         Some(lead) => (lead, Some(id.to_owned())),
         None => (id.to_owned(), None),
     };
-    let is_prompt = event.kind == HookKind::Prompt && prompted(root, id, document);
+    let is_prompt = event.kind == HookKind::Prompt && prompted(store, id, document);
     match event.kind {
         HookKind::Prompt if !is_prompt => {
             // A lead's later model call inside a running turn (`invocationNum > 0`) is passed
@@ -201,7 +200,7 @@ fn moment(store: &Store, listed: &[Model], name: &str, document: &Value) -> Opti
 /// is 0, and the step before it is a `USER_INPUT`. A lead that its sub-agent's result
 /// wakes starts again at 0 after its own answer, and a sub-agent's first call has no step
 /// before it: its task is a message from its lead.
-fn prompted(root: &Path, id: &str, document: &Value) -> bool {
+fn prompted(store: &Store, id: &str, document: &Value) -> bool {
     if document["invocationNum"].as_u64() != Some(0) {
         return false;
     }
@@ -211,7 +210,7 @@ fn prompted(root: &Path, id: &str, document: &Value) -> bool {
     else {
         return false;
     };
-    let Ok(file) = File::open(root.join(BRAIN).join(id).join(TRANSCRIPT)) else {
+    let Ok(file) = File::open(store.transcript(id)) else {
         return false;
     };
     BufReader::new(file)
@@ -337,6 +336,8 @@ pub fn turn(store: &Store, read: HookRead) -> Result<HookMoment, Error> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use steery_sdk::wire::harness::FailureKind;
 

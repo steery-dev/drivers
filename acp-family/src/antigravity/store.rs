@@ -44,8 +44,8 @@ use super::events;
 const DATABASE: &str = "conversation_summaries.db";
 const HISTORY: &str = "history.jsonl";
 const PRESENCE: &str = "presence";
-pub(super) const BRAIN: &str = "brain";
-pub(super) const TRANSCRIPT: &str = ".system_generated/logs/transcript_full.jsonl";
+const BRAIN: &str = "brain";
+const TRANSCRIPT: &str = ".system_generated/logs/transcript_full.jsonl";
 const SUBAGENTS: &str = ".system_generated/subagents";
 /// The folder of the conversations' step databases.
 const STEPS: &str = "conversations";
@@ -337,15 +337,29 @@ impl Store {
         }
     }
 
-    pub(super) fn root(&self) -> &Path {
-        &self.inner.root
-    }
-
     fn root_for(&self, id: &str) -> PathBuf {
-        lock(&self.inner.roots)
-            .get(id)
-            .cloned()
-            .unwrap_or_else(|| self.inner.root.clone())
+        if let Some(root) = lock(&self.inner.roots).get(id).cloned()
+            && root.is_dir()
+        {
+            return root;
+        }
+        if self.inner.workspaces.is_none() {
+            return self.inner.root.clone();
+        }
+        let _ = self.index();
+        if let Some(root) = lock(&self.inner.roots).get(id).cloned()
+            && root.is_dir()
+        {
+            return root;
+        }
+        let (all_roots, _) = self.all_roots();
+        if all_roots.len() > 1
+            && let Some(found) = find_artifact_root(&all_roots, id)
+        {
+            lock(&self.inner.roots).insert(id.to_owned(), found.clone());
+            return found;
+        }
+        self.inner.root.clone()
     }
 
     /// `sessions/list`.
@@ -604,15 +618,20 @@ impl Store {
         if steps >= DEPTH {
             return found;
         }
-        let brain = self.root_for(&child).join(BRAIN);
-        let candidates: Vec<String> = if index.rows.is_empty() {
-            let Ok(entries) = std::fs::read_dir(&brain) else {
-                return found;
-            };
-            entries
-                .flatten()
-                .filter_map(|entry| entry.file_name().into_string().ok())
-                .collect()
+        let candidates: Vec<(PathBuf, String)> = if index.rows.is_empty() {
+            let (all_roots, _) = self.all_roots();
+            let mut out = Vec::new();
+            for root in all_roots {
+                let Ok(entries) = std::fs::read_dir(root.join(BRAIN)) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    if let Ok(name) = entry.file_name().into_string() {
+                        out.push((root.clone(), name));
+                    }
+                }
+            }
+            out
         } else {
             let cutoff = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -632,14 +651,19 @@ impl Store {
                     set.insert(row.id.as_str());
                 }
             }
-            set.into_iter().map(str::to_owned).collect()
+            set.into_iter()
+                .map(|lead| (self.root_for(lead), lead.to_owned()))
+                .collect()
         };
         for _ in steps..DEPTH {
             let file = format!("{child}.json");
-            let Some(lead) = candidates
-                .iter()
-                .find(|lead| brain.join(lead).join(SUBAGENTS).join(&file).is_file())
-            else {
+            let Some((_, lead)) = candidates.iter().find(|(root, lead)| {
+                root.join(BRAIN)
+                    .join(lead)
+                    .join(SUBAGENTS)
+                    .join(&file)
+                    .is_file()
+            }) else {
                 break;
             };
             child = lead.clone();
@@ -889,8 +913,9 @@ impl Store {
         })
     }
 
-    fn try_index(&self) -> rusqlite::Result<Arc<Index>> {
-        let mut all_roots = vec![self.inner.root.clone()];
+    fn all_roots(&self) -> (Vec<PathBuf>, bool) {
+        let host = canonical_or_self(&self.inner.root);
+        let mut all_roots = vec![host];
         let mut ws_complete = true;
         if let Some(config) = &self.inner.workspaces {
             let (ws_roots, whole) = steery_driver_common::isolation::workspace_state_dirs(
@@ -904,29 +929,42 @@ impl Store {
                 }
             }
         }
+        (all_roots, ws_complete)
+    }
+
+    fn try_index(&self) -> rusqlite::Result<Arc<Index>> {
+        let (all_roots, ws_complete) = self.all_roots();
+        if ws_complete {
+            lock(&self.inner.indexes).retain(|root, _| all_roots.contains(root));
+        }
         if all_roots.len() == 1 && ws_complete {
             let single = self.try_index_root(&all_roots[0])?;
-            let mut roots_map = lock(&self.inner.roots);
-            roots_map.clear();
+            lock(&self.inner.roots).clear();
             return Ok(single);
         }
-        let mut rows = BTreeMap::new();
+        let mut rows: BTreeMap<String, Row> = BTreeMap::new();
         let mut children: HashMap<String, Vec<String>> = HashMap::new();
         let mut typed = HashSet::new();
         let mut complete = ws_complete;
         let mut max_raw_modified: Option<String> = None;
         let mut id_roots = HashMap::new();
-        for root in &all_roots {
+        for (idx, root) in all_roots.iter().enumerate() {
             match self.try_index_root(root) {
                 Ok(part) => {
                     complete &= part.complete;
                     for (id, row) in &part.rows {
+                        if rows
+                            .get(id)
+                            .is_some_and(|existing| !row_is_newer(row, existing))
+                        {
+                            continue;
+                        }
                         id_roots.insert(id.clone(), root.clone());
                         upsert_row(&mut rows, &mut children, &mut max_raw_modified, row.clone());
                     }
                     typed.extend(part.typed.iter().cloned());
                 }
-                Err(_) if *root != self.inner.root => {
+                Err(_) if idx > 0 => {
                     complete = false;
                 }
                 Err(err) => return Err(err),
@@ -1139,6 +1177,53 @@ impl Store {
         }
         (typed, true)
     }
+}
+
+fn canonical_or_self(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn row_is_newer(incoming: &Row, existing: &Row) -> bool {
+    match (incoming.modified, existing.modified) {
+        (Some(a), Some(b)) if a != b => a > b,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        _ => incoming.raw_modified > existing.raw_modified,
+    }
+}
+
+fn conversation_artifact_mtime(root: &Path, id: &str) -> Option<SystemTime> {
+    let files = [
+        root.join(BRAIN).join(id).join(TRANSCRIPT),
+        root.join(STEPS).join(format!("{id}.db")),
+        root.join(PRESENCE).join(format!("{id}.lock")),
+        root.join(RUNNING).join(format!("{id}.lock")),
+    ];
+    let mut newest: Option<SystemTime> = None;
+    for path in &files {
+        if let Ok(meta) = std::fs::metadata(path)
+            && meta.is_file()
+        {
+            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+            newest = Some(newest.map_or(mtime, |prev| prev.max(mtime)));
+        }
+    }
+    if newest.is_some() {
+        return newest;
+    }
+    let brain_dir = root.join(BRAIN).join(id);
+    std::fs::metadata(&brain_dir)
+        .ok()
+        .filter(|meta| meta.is_dir())
+        .map(|meta| meta.modified().unwrap_or(UNIX_EPOCH))
+}
+
+fn find_artifact_root(roots: &[PathBuf], id: &str) -> Option<PathBuf> {
+    roots
+        .iter()
+        .filter_map(|root| Some((conversation_artifact_mtime(root, id)?, root)))
+        .max_by_key(|(mtime, _)| *mtime)
+        .map(|(_, root)| root.clone())
 }
 
 fn open_ro(path: &Path) -> rusqlite::Result<Connection> {
@@ -2268,6 +2353,88 @@ mod tests {
             located.session.transcripts,
             vec![transcript.canonicalize().unwrap()]
         );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn workspace_state_keeps_newest_row_dedups_host_root_evicts_removed_and_finds_subagent_lead() {
+        let base = std::env::temp_dir().join(format!("steery-agy-ws-dedup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let config = base.join("config");
+        let ws_a = "0199e2a0-1111-7000-8000-00000000000a";
+        let ws_b = "0199e2a0-1111-7000-8000-00000000000b";
+        let root_a = config
+            .join("session-state")
+            .join(ws_a)
+            .join(".gemini/antigravity-cli");
+        let root_b = config
+            .join("session-state")
+            .join(ws_b)
+            .join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+
+        let shared_id = "0199e2a0-3333-7000-8000-000000000001";
+        let child_id = "0199e2a0-3333-7000-8000-000000000002";
+        drove(&root_a, shared_id).unwrap();
+        drove(&root_b, shared_id).unwrap();
+
+        let write_db = |root: &Path, title: &str, modified: &str| {
+            let db = Connection::open(root.join(DATABASE)).unwrap();
+            db.execute(
+                "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, last_modified_time TEXT, workspace_uris TEXT, parent_conversation_id TEXT, agent_name TEXT)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, '[]', '', '')",
+                rusqlite::params![shared_id, title, modified],
+            )
+            .unwrap();
+        };
+        // `root_a` sorts before `root_b` but has the NEWER row; `root_b` must not overwrite it.
+        write_db(&root_a, "newer in a", "2026-12-29 12:00:00.000000+00:00");
+        write_db(&root_b, "older in b", "2026-12-28 12:00:00.000000+00:00");
+
+        // Sub-agent metadata exists under `root_a`'s lead brain dir before `child_id` is in DB.
+        let sub_meta = root_a
+            .join(BRAIN)
+            .join(shared_id)
+            .join(SUBAGENTS)
+            .join(format!("{child_id}.json"));
+        std::fs::create_dir_all(sub_meta.parent().unwrap()).unwrap();
+        std::fs::write(&sub_meta, r#"{"state":"SUBAGENT_STATE_ALIVE"}"#).unwrap();
+
+        // Point host root at `root_a` through a symlink so canonicalization dedups it cleanly.
+        let host_link = base.join("host-symlink");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&root_a, &host_link).unwrap();
+
+        let store = Store::new(&host_link).with_workspaces(&config);
+        let (all_roots, whole) = store.all_roots();
+        assert!(whole);
+        assert_eq!(
+            all_roots.len(),
+            2,
+            "canonicalized host symlink must deduplicate against root_a: {all_roots:?}"
+        );
+
+        let listed = store.list(List::default());
+        assert_eq!(listed.sessions.len(), 1);
+        assert_eq!(listed.sessions[0].title.as_deref(), Some("newer in a"));
+        assert_eq!(store.root_for(shared_id), root_a.canonicalize().unwrap());
+        assert_eq!(store.lead(child_id).as_deref(), Some(shared_id));
+        assert_eq!(lock(&store.inner.indexes).len(), 2);
+
+        // Removing `ws_b` evicts its cached index from `self.inner.indexes`.
+        std::fs::remove_dir_all(config.join("session-state").join(ws_b)).unwrap();
+        let _ = store.list(List::default());
+        assert_eq!(
+            lock(&store.inner.indexes).len(),
+            1,
+            "removed workspace root must be evicted from indexes cache"
+        );
+
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

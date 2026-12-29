@@ -55,6 +55,18 @@ const CALL_MCP_TOOL: &str = "call_mcp_tool";
 /// (`PROTOCOL.md` §4.1 `sessions/read`).
 const CURSOR_VERSION: u8 = 2;
 
+/// Maximum UTF-8 bytes kept for any single string value inside a pending `Call.input`
+/// serialized into `Cursor.st.calls`.
+const CURSOR_CALL_STR_MAX: usize = 512;
+/// Maximum entries kept per JSON array or object inside a pending `Call.input`.
+const CURSOR_CALL_COLLECTION_MAX: usize = 16;
+/// Maximum nesting depth kept inside a pending `Call.input`.
+const CURSOR_CALL_DEPTH_MAX: usize = 4;
+/// Maximum serialized JSON bytes kept for a single pending `Call.input` in `Cursor.st.calls`.
+const CURSOR_CALL_INPUT_MAX: usize = 2048;
+/// Maximum total serialized JSON bytes across all pending `Call.input` payloads in one cursor.
+const CURSOR_CALLS_INPUT_TOTAL: usize = 8192;
+
 /// Where a read stands: the file it was, by device and inode, the offset after the last
 /// whole line read, and what the lines so far carry on.
 #[derive(Serialize, Deserialize)]
@@ -143,6 +155,34 @@ pub fn read(
     tail: Option<u64>,
     settle: Settle,
 ) -> Result<Events, Error> {
+    read_inner(path, steps, cursor, tail, settle, BATCH).map(|(events, _)| events)
+}
+
+enum BatchStep {
+    Step(Value),
+    Other { index: u64, at: u64 },
+}
+
+#[cfg(test)]
+pub(super) fn read_with_batch(
+    path: &Path,
+    steps: Option<&Path>,
+    cursor: Option<&str>,
+    tail: Option<u64>,
+    settle: Settle,
+    batch_limit: u64,
+) -> Result<(Events, usize), Error> {
+    read_inner(path, steps, cursor, tail, settle, batch_limit)
+}
+
+fn read_inner(
+    path: &Path,
+    steps: Option<&Path>,
+    cursor: Option<&str>,
+    tail: Option<u64>,
+    settle: Settle,
+    batch_limit: u64,
+) -> Result<(Events, usize), Error> {
     let unreadable = |e: std::io::Error| {
         steery_driver_common::outcome::unclassified(format!("cannot read {}: {e}", path.display()))
     };
@@ -153,7 +193,7 @@ pub fn read(
     let mut reset = false;
     let (start, state) = match (tail, cursor) {
         (Some(tail), _) => {
-            let from = length.saturating_sub(tail.min(BATCH));
+            let from = length.saturating_sub(tail.min(batch_limit));
             (
                 lines::first_whole(&open, from, length).map_err(unreadable)?,
                 State::default(),
@@ -170,21 +210,17 @@ pub fn read(
         }
         (None, None) => (0, State::default()),
     };
-    let mut fold = Fold {
-        state,
-        events: Vec::new(),
-        steps,
-        errors: None,
-        timings: None,
-    };
     let mut at = start;
     let mut more = false;
     (&open).seek(SeekFrom::Start(start)).map_err(unreadable)?;
     let total = length - start;
     let mut reader = BufReader::new((&open).take(total));
     let mut line = Vec::new();
+    let mut batch = Vec::new();
+    let mut timing_indices = Vec::new();
+    let mut max_step: Option<u64> = None;
     loop {
-        if at - start >= BATCH {
+        if at - start >= batch_limit {
             more = true;
             break;
         }
@@ -194,14 +230,43 @@ pub fn read(
             Line::Partial => break,
             Line::Long => {}
             Line::Whole => {
-                if let Ok(step) = serde_json::from_slice::<Value>(&line) {
-                    fold.step(&step);
+                if let Ok(step) = serde_json::from_slice::<Value>(&line)
+                    && let Some(index) = step["step_index"].as_u64()
+                {
+                    max_step = Some(max_step.map_or(index, |max| max.max(index)));
+                    match step["type"].as_str().unwrap_or_default() {
+                        "GENERIC" if step["source"] == "MODEL" => {
+                            timing_indices.push(index);
+                            batch.push(BatchStep::Step(step));
+                        }
+                        "USER_INPUT" | "PLANNER_RESPONSE" | "ERROR_MESSAGE" => {
+                            batch.push(BatchStep::Step(step));
+                        }
+                        _ => {
+                            let step_at = step["created_at"].as_str().and_then(millis).unwrap_or(0);
+                            batch.push(BatchStep::Other { index, at: step_at });
+                        }
+                    }
                 }
             }
         }
         at = end;
     }
+    timing_indices.sort_unstable();
+    timing_indices.dedup();
     let ended = !more && at == length;
+    let mut fold = Fold {
+        state,
+        events: Vec::new(),
+        steps: super::steps::Reader::new(steps),
+        errors: None,
+        timings: None,
+        timing_indices,
+        errors_before: (!ended).then(|| max_step.map_or(0, |max| max.saturating_add(1))),
+    };
+    for step in &batch {
+        fold.batch_step(step);
+    }
     if ended && fold.state.open.is_some() && matches!(fold.state.last, Last::Other) {
         fold.errors_after();
     }
@@ -226,21 +291,29 @@ pub fn read(
             fold.settle();
         }
     }
-    Ok(Events {
-        cursor: Cursor {
-            v: CURSOR_VERSION,
-            dev,
-            ino,
-            off: at,
-            st: fold.state,
-        }
-        .said(),
-        events: fold.events,
-        more,
-        reset,
-        whole: start == 0,
-        after: None,
-    })
+    bound_cursor_calls(&mut fold.state.calls);
+    #[cfg(test)]
+    let opens = fold.steps.open_count();
+    #[cfg(not(test))]
+    let opens = 0;
+    Ok((
+        Events {
+            cursor: Cursor {
+                v: CURSOR_VERSION,
+                dev,
+                ino,
+                off: at,
+                st: fold.state,
+            }
+            .said(),
+            events: fold.events,
+            more,
+            reset,
+            whole: start == 0,
+            after: None,
+        },
+        opens,
+    ))
 }
 
 #[cfg(unix)]
@@ -258,43 +331,51 @@ fn identity(_: &std::fs::Metadata) -> (u64, u64) {
 struct Fold<'a> {
     state: State,
     events: Vec<Event>,
-    steps: Option<&'a Path>,
-    /// All `ERROR_MESSAGE` steps after the given `after` index, loaded at most once per
-    /// read so transcripts with many step-index gaps do not reopen the step database on
-    /// every gap.
-    errors: Option<(u64, Vec<super::steps::Errored>)>,
-    /// Execution timestamps from `<root>/conversations/<id>.db` for steps at or after the
-    /// given index, loaded lazily at most once per read batch.
-    timings: Option<(u64, HashMap<u64, super::steps::Timing>)>,
+    steps: super::steps::Reader<'a>,
+    /// Cached `ERROR_MESSAGE` steps for `(loaded_after, loaded_before)` in this batch.
+    errors: Option<(u64, Option<u64>, Vec<super::steps::Errored>)>,
+    /// Execution timestamps from `<root>/conversations/<id>.db` for `timing_indices`, loaded
+    /// lazily at most once per read batch over the shared `steps` SQLite connection.
+    timings: Option<HashMap<u64, super::steps::Timing>>,
+    /// Exact `GENERIC` step indices present in this read batch.
+    timing_indices: Vec<u64>,
+    /// Exclusive upper bound for step-DB error queries on non-final pages (`None` at EOF).
+    errors_before: Option<u64>,
 }
 
 impl Fold<'_> {
     fn step_timing(&mut self, index: u64) -> Option<super::steps::Timing> {
-        let steps = self.steps?;
-        let reload = match &self.timings {
-            Some((loaded_from, _)) => index < *loaded_from,
-            None => true,
-        };
-        if reload {
-            self.timings = Some((index, super::steps::timings(steps, index)));
-        }
-        self.timings
-            .as_ref()
-            .and_then(|(_, loaded)| loaded.get(&index).copied())
+        let timings = self
+            .timings
+            .get_or_insert_with(|| self.steps.timings(&self.timing_indices));
+        timings.get(&index).copied()
     }
 
     fn step_errors(&mut self, after: u64, before: Option<u64>) -> Vec<super::steps::Errored> {
-        let Some(steps) = self.steps else {
-            return Vec::new();
+        let load_before = match (self.errors_before, before) {
+            (Some(limit), Some(b)) => Some(limit.max(b)),
+            (Some(limit), None) => Some(limit),
+            (None, _) => None,
         };
         let reload = match &self.errors {
-            Some((loaded_after, _)) => after < *loaded_after,
+            Some((loaded_after, loaded_before, _)) => {
+                after < *loaded_after
+                    || match (loaded_before, before) {
+                        (Some(lb), Some(b)) => b > *lb,
+                        (Some(_), None) => true,
+                        (None, _) => false,
+                    }
+            }
             None => true,
         };
         if reload {
-            self.errors = Some((after, super::steps::errors(steps, Some(after), None)));
+            self.errors = Some((
+                after,
+                load_before,
+                self.steps.errors(Some(after), load_before),
+            ));
         }
-        let Some((_, loaded)) = &self.errors else {
+        let Some((_, _, loaded)) = &self.errors else {
             return Vec::new();
         };
         let from = loaded.partition_point(|errored| errored.index <= after);
@@ -305,10 +386,7 @@ impl Fold<'_> {
         loaded[from..to].to_vec()
     }
 
-    fn step(&mut self, step: &Value) {
-        let Some(index) = step["step_index"].as_u64() else {
-            return;
-        };
+    fn advance_index(&mut self, index: u64, at: u64) {
         if let Some(newest) = self.state.step
             && index > newest + 1
         {
@@ -317,9 +395,23 @@ impl Fold<'_> {
             }
         }
         self.state.step = Some(index);
+        self.state.at = at;
+    }
+
+    fn batch_step(&mut self, step: &BatchStep) {
+        match step {
+            BatchStep::Other { index, at } => self.advance_index(*index, *at),
+            BatchStep::Step(step) => self.step(step),
+        }
+    }
+
+    fn step(&mut self, step: &Value) {
+        let Some(index) = step["step_index"].as_u64() else {
+            return;
+        };
         let id = index.to_string();
         let at = step["created_at"].as_str().and_then(millis).unwrap_or(0);
-        self.state.at = at;
+        self.advance_index(index, at);
         match step["type"].as_str().unwrap_or_default() {
             "USER_INPUT" => self.prompt(id, at, step),
             "PLANNER_RESPONSE" => self.response(id, at, step),
@@ -788,6 +880,118 @@ fn tail(text: &str) -> Option<String> {
 pub fn millis(at: &str) -> Option<u64> {
     let at = chrono::DateTime::parse_from_rfc3339(at).ok()?;
     u64::try_from(at.timestamp_millis()).ok()
+}
+
+/// Cap pending `Call.input` payloads before serializing `Cursor.st.calls` so incremental
+/// cursors stay bounded across batches even when `write_file` or `edit_file` calls carry
+/// multi-kilobyte arguments.
+fn bound_cursor_calls(calls: &mut [Call]) {
+    let mut remaining = CURSOR_CALLS_INPUT_TOTAL;
+    for call in calls {
+        if remaining == 0 {
+            call.input = Value::Null;
+            continue;
+        }
+        let limit = remaining.min(CURSOR_CALL_INPUT_MAX);
+        let raw_len = serde_json::to_vec(&call.input).map_or(usize::MAX, |v| v.len());
+        if raw_len <= limit {
+            remaining = remaining.saturating_sub(raw_len);
+            continue;
+        }
+        let trimmed = trim_json_value(&call.input, CURSOR_CALL_DEPTH_MAX);
+        let trimmed_len = serde_json::to_vec(&trimmed).map_or(usize::MAX, |v| v.len());
+        if trimmed_len <= limit {
+            call.input = trimmed;
+            remaining = remaining.saturating_sub(trimmed_len);
+            continue;
+        }
+        let compact = compact_object_fields(&trimmed, limit);
+        let compact_len = serde_json::to_vec(&compact).map_or(usize::MAX, |v| v.len());
+        if compact_len <= limit {
+            call.input = compact;
+            remaining = remaining.saturating_sub(compact_len);
+        } else {
+            call.input = Value::Null;
+        }
+    }
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let ellipsis = '…';
+    let budget = max_bytes.saturating_sub(ellipsis.len_utf8());
+    let mut end = budget.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + ellipsis.len_utf8());
+    out.push_str(&s[..end]);
+    out.push(ellipsis);
+    out
+}
+
+fn trim_json_value(value: &Value, depth: usize) -> Value {
+    match value {
+        Value::String(s) => Value::String(truncate_utf8(s, CURSOR_CALL_STR_MAX)),
+        Value::Array(items) => {
+            if depth == 0 {
+                return Value::Array(Vec::new());
+            }
+            Value::Array(
+                items
+                    .iter()
+                    .take(CURSOR_CALL_COLLECTION_MAX)
+                    .map(|item| trim_json_value(item, depth - 1))
+                    .collect(),
+            )
+        }
+        Value::Object(map) => {
+            if depth == 0 {
+                return Value::Object(serde_json::Map::new());
+            }
+            let mut out = serde_json::Map::new();
+            for (k, v) in map.iter().take(CURSOR_CALL_COLLECTION_MAX) {
+                out.insert(k.clone(), trim_json_value(v, depth - 1));
+            }
+            Value::Object(out)
+        }
+        scalar => scalar.clone(),
+    }
+}
+
+fn compact_object_fields(value: &Value, limit: usize) -> Value {
+    let Some(map) = value.as_object() else {
+        return Value::Null;
+    };
+    let mut entries: Vec<(&String, &Value, usize)> = map
+        .iter()
+        .filter(|(_, v)| {
+            matches!(
+                v,
+                Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)
+            )
+        })
+        .map(|(k, v)| {
+            let size = k.len() + serde_json::to_vec(v).map_or(usize::MAX, |b| b.len());
+            (k, v, size)
+        })
+        .collect();
+    entries.sort_by_key(|(_, _, size)| *size);
+    let mut out = serde_json::Map::new();
+    for (k, v, _) in entries {
+        out.insert(k.clone(), v.clone());
+        if serde_json::to_vec(&out).map_or(usize::MAX, |b| b.len()) > limit {
+            out.remove(k);
+            break;
+        }
+    }
+    if out.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(out)
+    }
 }
 
 /// Milliseconds since 1970 of a file's last change.

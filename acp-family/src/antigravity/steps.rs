@@ -24,18 +24,25 @@ pub(super) const USER_INPUT: i64 = 14;
 /// The `step_type` of an `ERROR_MESSAGE` step.
 const ERROR_MESSAGE: i64 = 17;
 
+/// Maximum number of step indices bound in a single `WHERE idx IN (...)` timing query.
+const TIMING_CHUNK: usize = 500;
+
+fn open_ro(db: &Path) -> rusqlite::Result<Connection> {
+    let open = Connection::open_with_flags(
+        db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    open.busy_timeout(Duration::from_secs(2))?;
+    Ok(open)
+}
+
 /// The newest `USER_INPUT` step index recorded in `db`, or `None` when `db` holds none.
 /// Used by `receipt/mark` when Antigravity pruned `brain/<id>/.system_generated/logs/transcript_full.jsonl`
 /// while keeping the live conversation step database `<root>/conversations/<id>.db`.
 pub(super) fn last_user_input_idx(db: &Path) -> Result<Option<u64>, Error> {
-    let open = Connection::open_with_flags(
-        db,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|e| {
+    let open = open_ro(db).map_err(|e| {
         steery_driver_common::outcome::unclassified(format!("cannot read {}: {e}", db.display()))
     })?;
-    let _ = open.busy_timeout(Duration::from_secs(2));
     let max: Option<i64> = open
         .query_row(
             "select max(idx) from steps where step_type = ?1",
@@ -55,14 +62,9 @@ pub(super) fn last_user_input_idx(db: &Path) -> Result<Option<u64>, Error> {
 /// lossily decoded to UTF-8 so delivery markers (`steery-delivery:landing.<id>`) can be matched
 /// even when the conversation's `brain/<id>/` transcript folder was pruned.
 pub(super) fn user_inputs_after(db: &Path, after: Option<u64>) -> Result<Vec<String>, Error> {
-    let open = Connection::open_with_flags(
-        db,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|e| {
+    let open = open_ro(db).map_err(|e| {
         steery_driver_common::outcome::unclassified(format!("cannot read {}: {e}", db.display()))
     })?;
-    let _ = open.busy_timeout(Duration::from_secs(2));
     let mut statement = open
         .prepare("select step_payload from steps where step_type = ?1 and idx > ?2 order by idx")
         .map_err(|e| {
@@ -97,37 +99,6 @@ pub(super) struct Errored {
     pub failure: Failure,
 }
 
-/// The `ERROR_MESSAGE` steps of `db` after step `after` and before step `before`, in order;
-/// none where the database is not there or does not read.
-pub(super) fn errors(db: &Path, after: Option<u64>, before: Option<u64>) -> Vec<Errored> {
-    if !db.is_file() {
-        return Vec::new();
-    }
-    let read = || -> rusqlite::Result<Vec<Errored>> {
-        let db = Connection::open_with_flags(
-            db,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        db.busy_timeout(Duration::from_secs(2))?;
-        let mut statement = db.prepare(
-            "select idx, step_payload from steps where step_type = ?1 and idx > ?2 and idx < ?3 \
-             order by idx",
-        )?;
-        let after = after.map_or(-1, |after| i64::try_from(after).unwrap_or(i64::MAX));
-        let before = before.map_or(i64::MAX, |before| i64::try_from(before).unwrap_or(i64::MAX));
-        let rows = statement.query_map((ERROR_MESSAGE, after, before), |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
-        })?;
-        Ok(rows
-            .flatten()
-            .filter_map(|(index, payload)| {
-                errored(u64::try_from(index).ok()?, &payload.unwrap_or_default())
-            })
-            .collect())
-    };
-    read().unwrap_or_default()
-}
-
 /// Execution timestamps of one step from its protobuf metadata (field 5) in
 /// `<root>/conversations/<id>.db`, in milliseconds since 1970.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,25 +110,123 @@ pub(super) struct Timing {
     pub completed: Option<u64>,
 }
 
-/// Execution timestamps for every step of `db` at or after step `from`; empty where
-/// the database is not there or does not read.
-pub(super) fn timings(db: &Path, from: u64) -> HashMap<u64, Timing> {
-    if !db.is_file() {
-        return HashMap::new();
+/// Lazily opened read-only SQLite connection shared across `errors` and `timings` queries
+/// within a single `events::read` batch.
+pub(super) struct Reader<'a> {
+    path: Option<&'a Path>,
+    conn: Option<Connection>,
+    failed: bool,
+    #[cfg(test)]
+    opens: usize,
+}
+
+impl<'a> Reader<'a> {
+    pub(super) fn new(path: Option<&'a Path>) -> Self {
+        Self {
+            path,
+            conn: None,
+            failed: false,
+            #[cfg(test)]
+            opens: 0,
+        }
     }
-    let read = || -> rusqlite::Result<HashMap<u64, Timing>> {
-        let db = Connection::open_with_flags(
-            db,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        db.busy_timeout(Duration::from_secs(2))?;
-        let mut statement =
-            db.prepare("select idx, step_payload from steps where idx >= ?1 order by idx")?;
-        let from = i64::try_from(from).unwrap_or(i64::MAX);
-        let rows = statement.query_map([from], |row| {
+
+    #[cfg(test)]
+    pub(super) fn open_count(&self) -> usize {
+        self.opens
+    }
+
+    fn connection(&mut self) -> Option<&Connection> {
+        if self.conn.is_some() {
+            return self.conn.as_ref();
+        }
+        if self.failed {
+            return None;
+        }
+        let Some(path) = self.path.filter(|p| p.is_file()) else {
+            self.failed = true;
+            return None;
+        };
+        match open_ro(path) {
+            Ok(conn) => {
+                #[cfg(test)]
+                {
+                    self.opens += 1;
+                }
+                self.conn = Some(conn);
+                self.conn.as_ref()
+            }
+            Err(_) => {
+                self.failed = true;
+                None
+            }
+        }
+    }
+
+    /// The `ERROR_MESSAGE` steps of `db` after step `after` and before step `before`, in order;
+    /// none where the database is not there or does not read.
+    pub(super) fn errors(&mut self, after: Option<u64>, before: Option<u64>) -> Vec<Errored> {
+        let Some(db) = self.connection() else {
+            return Vec::new();
+        };
+        query_errors(db, after, before).unwrap_or_default()
+    }
+
+    /// Execution timestamps for the exact step `indices` in this batch; empty where the
+    /// database is not there, `indices` is empty, or the query does not read.
+    pub(super) fn timings(&mut self, indices: &[u64]) -> HashMap<u64, Timing> {
+        if indices.is_empty() {
+            return HashMap::new();
+        }
+        let Some(db) = self.connection() else {
+            return HashMap::new();
+        };
+        query_timings(db, indices).unwrap_or_default()
+    }
+}
+
+fn query_errors(
+    db: &Connection,
+    after: Option<u64>,
+    before: Option<u64>,
+) -> rusqlite::Result<Vec<Errored>> {
+    let mut statement = db.prepare(
+        "select idx, step_payload from steps where step_type = ?1 and idx > ?2 and idx < ?3 \
+         order by idx",
+    )?;
+    let after = after.map_or(-1, |after| i64::try_from(after).unwrap_or(i64::MAX));
+    let before = before.map_or(i64::MAX, |before| i64::try_from(before).unwrap_or(i64::MAX));
+    let rows = statement.query_map((ERROR_MESSAGE, after, before), |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
+    })?;
+    Ok(rows
+        .flatten()
+        .filter_map(|(index, payload)| {
+            errored(u64::try_from(index).ok()?, &payload.unwrap_or_default())
+        })
+        .collect())
+}
+
+fn query_timings(db: &Connection, indices: &[u64]) -> rusqlite::Result<HashMap<u64, Timing>> {
+    let mut out = HashMap::with_capacity(indices.len());
+    for chunk in indices.chunks(TIMING_CHUNK) {
+        let mut sql = String::from("select idx, step_payload from steps where idx in (");
+        for i in 0..chunk.len() {
+            if i > 0 {
+                sql.push(',');
+            }
+            sql.push('?');
+        }
+        sql.push(')');
+        let mut statement = db.prepare(&sql)?;
+        let params = rusqlite::params_from_iter(
+            chunk
+                .iter()
+                .map(|&idx| i64::try_from(idx).unwrap_or(i64::MAX)),
+        );
+        let rows = statement.query_map(params, |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
         })?;
-        let mut out = HashMap::new();
         for (index, payload) in rows.flatten() {
             if let (Ok(index), Some(payload)) = (u64::try_from(index), payload)
                 && let Some(timing) = timing(&payload)
@@ -165,9 +234,8 @@ pub(super) fn timings(db: &Path, from: u64) -> HashMap<u64, Timing> {
                 out.insert(index, timing);
             }
         }
-        Ok(out)
-    };
-    read().unwrap_or_default()
+    }
+    Ok(out)
 }
 
 /// Execution timestamps from one step's protobuf payload (metadata field 5).
@@ -703,6 +771,192 @@ mod tests {
             })
             .unwrap();
         assert_eq!(turn_end, (ms(32, 0), TurnState::Finished));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_batch_step_db_bounds_timings_shares_connection_and_caps_cursor_calls() {
+        use steery_sdk::wire::harness::{Event, TurnState};
+
+        let root = std::env::temp_dir().join(format!(
+            "steery-agy-multi-batch-steps-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let id = "3b5f9d01-1234-4567-89ab-cdef01234567";
+        let store = super::super::store::Store::new(&root);
+        let transcript = store.transcript(id);
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+
+        let base = super::super::events::millis("2026-12-25T12:00:00Z").unwrap() / 1000;
+        let big_content = "x".repeat(40_000);
+        let planner_1 = serde_json::json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-25T12:00:00Z",
+            "tool_calls": [
+                {"name": "write_file", "args": {"Path": "/repo/src/lib.rs", "Content": big_content, "Overwrite": true}},
+                {"name": "read_file", "args": {"Path": "/repo/Cargo.toml"}}
+            ]
+        })
+        .to_string();
+
+        let lines = [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-25T12:00:00Z","content":"<USER_REQUEST>write and read</USER_REQUEST>"}"#.to_owned(),
+            planner_1,
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-25T12:00:05Z","content":"wrote file"}"#.to_owned(),
+            r#"{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-25T12:00:06Z","content":"cargo toml"}"#.to_owned(),
+            // Gap at step 4 (ERROR_MESSAGE only in step DB) before next USER_INPUT at step 5.
+            r#"{"step_index":5,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-25T12:00:15Z","content":"<USER_REQUEST>second</USER_REQUEST>"}"#.to_owned(),
+            r#"{"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-25T12:00:16Z","tool_calls":[{"name":"read_file","args":{"Path":"/repo/README.md"}}]}"#.to_owned(),
+            r#"{"step_index":7,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-25T12:00:17Z","content":"readme"}"#.to_owned(),
+            r#"{"step_index":8,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-25T12:00:18Z","content":"finished"}"#.to_owned(),
+        ];
+        std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
+
+        let db = store.steps(id);
+        database(
+            &db,
+            &[
+                (
+                    2,
+                    132,
+                    timed_step(
+                        (base + 1, 0),
+                        None,
+                        Some((base + 5, 100_000_000)),
+                        Some((base + 5, 250_000_000)),
+                    ),
+                ),
+                (
+                    3,
+                    132,
+                    timed_step(
+                        (base + 2, 0),
+                        None,
+                        Some((base + 6, 10_000_000)),
+                        Some((base + 6, 90_000_000)),
+                    ),
+                ),
+                (4, ERROR_MESSAGE, quota(base + 10)),
+                (
+                    7,
+                    132,
+                    timed_step(
+                        (base + 16, 0),
+                        None,
+                        Some((base + 17, 20_000_000)),
+                        Some((base + 17, 80_000_000)),
+                    ),
+                ),
+                // Future step outside batch 1..2 that must never be returned by bounded timings.
+                (
+                    99,
+                    132,
+                    timed_step(
+                        (base + 90, 0),
+                        None,
+                        Some((base + 90, 0)),
+                        Some((base + 91, 0)),
+                    ),
+                ),
+            ],
+        );
+
+        // 1. Direct Reader check: timings() fetches ONLY the requested indices and shares one
+        //    SQLite connection with errors().
+        let mut reader = Reader::new(Some(&db));
+        let only_two = reader.timings(&[2]);
+        assert_eq!(only_two.len(), 1);
+        assert!(only_two.contains_key(&2));
+        assert!(!only_two.contains_key(&99));
+        let errs = reader.errors(Some(3), Some(5));
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].index, 4);
+        assert_eq!(
+            reader.open_count(),
+            1,
+            "timings and errors must share a single SQLite connection"
+        );
+
+        // 2. Multi-batch read with a small batch limit that cuts right after `planner_1`:
+        //    - Page 1 holds pending `write_file` + `read_file` in `Cursor.st.calls`, with
+        //      40 KiB `Content` capped so cursor stays small while preserving `Path`.
+        //    - Page 2 reads `GENERIC` steps 2 & 3 AND the gap error at step 4 using <= 1 open.
+        let (page1, opens1) = super::super::events::read_with_batch(
+            &transcript,
+            Some(&db),
+            None,
+            None,
+            super::super::events::Settle::Ended,
+            1024,
+        )
+        .unwrap();
+        assert!(page1.more);
+        assert_eq!(opens1, 0, "page 1 has no GENERIC steps or gaps so SQLite stays unopened");
+        assert!(
+            page1.cursor.len() < 3000,
+            "serialized cursor must cap large Call.input payloads, got {} bytes",
+            page1.cursor.len()
+        );
+        assert!(
+            page1.cursor.contains("/repo/src/lib.rs"),
+            "capped cursor must preserve Path metadata: {}",
+            page1.cursor
+        );
+
+        let mut cursor = Some(page1.cursor);
+        let mut all_events = page1.events;
+        let mut pages = 1;
+        while let Some(c) = cursor {
+            let (page, opens) = super::super::events::read_with_batch(
+                &transcript,
+                Some(&db),
+                Some(&c),
+                None,
+                super::super::events::Settle::Ended,
+                600,
+            )
+            .unwrap();
+            assert!(
+                opens <= 1,
+                "each read batch must open step DB at most once, opened {opens} times"
+            );
+            pages += 1;
+            all_events.extend(page.events);
+            cursor = page.more.then_some(page.cursor);
+        }
+        assert!(pages >= 3, "expected multi-batch pagination, got {pages} pages");
+
+        let ms = |secs: u64, sub_ms: u64| (base + secs) * 1000 + sub_ms;
+        let began: Vec<(&str, u64, Option<&str>)> = all_events
+            .iter()
+            .filter_map(|e| match e {
+                Event::CallBegan { at, call } => {
+                    Some((call.id.as_str(), *at, call.input["Path"].as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            began,
+            vec![
+                ("2", ms(5, 100), Some("/repo/src/lib.rs")),
+                ("3", ms(6, 10), Some("/repo/Cargo.toml")),
+                ("7", ms(17, 20), Some("/repo/README.md")),
+            ]
+        );
+        let turns: Vec<TurnState> = all_events
+            .iter()
+            .filter_map(|e| match e {
+                Event::TurnEnded { state, .. } => Some(*state),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(turns, vec![TurnState::Failed, TurnState::Finished]);
 
         let _ = std::fs::remove_dir_all(&root);
     }
