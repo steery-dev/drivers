@@ -32,9 +32,30 @@ use steery_sdk::{Error, Program, method, result};
 
 pub use harness::Harness;
 
+/// Harness-specific profile, config, session, and model-override env vars scrubbed on bundled
+/// or isolated `omp` and `pi` turns. Never includes `PI_CODING_AGENT_DIR`, which points at the
+/// mounted bundle overlay itself.
+const PI_FAMILY_SCRUB_ENV: &[&str] = &[
+    "OMP_PROFILE",
+    "PI_PROFILE",
+    "PI_CONFIG_DIR",
+    "PI_CODING_AGENT_SESSION_DIR",
+    "PI_SMOL_MODEL",
+    "PI_SLOW_MODEL",
+    "PI_PLAN_MODEL",
+];
+
+/// Canonical list of host AI-provider keys, base-URL overrides, and pi-family config/profile env
+/// vars scrubbed on bundled/isolated turns. Shared by `bundle_spec`, `exec_launch`,
+/// `resolve_live_model`, and `bundle-probe` so overlay and runtime scrubbing never drift.
+pub fn bundle_scrub_env() -> Vec<String> {
+    steery_driver_common::isolation::multi_provider_scrub_env(PI_FAMILY_SCRUB_ENV)
+}
+
 /// Declarative encrypted AI bundle mount spec emitted by `<driver> bundle-spec`.
 pub fn bundle_spec(harness: Harness) -> Value {
     use steery_driver_common::isolation::{exclude_globs, shield_home_paths};
+    let scrub_env = bundle_scrub_env();
 
     match harness {
         Harness::Omp => serde_json::json!({
@@ -68,15 +89,7 @@ pub fn bundle_spec(harness: Harness) -> Value {
                     "*.db-wal",
                     "*.db-shm"
                 ]),
-                "scrub_env": [
-                    "ANTHROPIC_API_KEY",
-                    "OPENAI_API_KEY",
-                    "GEMINI_API_KEY",
-                    "OPENROUTER_API_KEY",
-                    "OMP_PROFILE",
-                    "PI_CODING_AGENT_SESSION_DIR",
-                    "PI_PROFILE"
-                ],
+                "scrub_env": scrub_env,
                 "login_command": ["omp", "login"]
             }
         }),
@@ -108,13 +121,7 @@ pub fn bundle_spec(harness: Harness) -> Value {
                     "*.db-wal",
                     "*.db-shm"
                 ]),
-                "scrub_env": [
-                    "ANTHROPIC_API_KEY",
-                    "OPENAI_API_KEY",
-                    "GEMINI_API_KEY",
-                    "OPENROUTER_API_KEY",
-                    "PI_PROFILE"
-                ],
+                "scrub_env": scrub_env,
                 "login_command": ["pi"]
             }
         }),
@@ -141,6 +148,11 @@ pub async fn serve(harness: Harness) -> std::io::Result<()> {
             Harness::Omp => match harness.binary() {
                 Some(binary) => {
                     let mut command = helper(&binary);
+                    if std::env::var_os("PI_CODING_AGENT_DIR").is_some_and(|v| !v.is_empty()) {
+                        for var in bundle_scrub_env() {
+                            command.env_remove(&var);
+                        }
+                    }
                     command.args(["usage", "--json"]);
                     match ask_within(command, PROBE_WITHIN).await {
                         Ok(answer) if answer.code == Some(0) => {
@@ -545,6 +557,47 @@ mod tests {
                     "{harness:?} missing exclude {glob}"
                 );
             }
+            let scrubbed: Vec<&str> = spec["mount"]["scrub_env"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            let canonical = bundle_scrub_env();
+            assert_eq!(
+                scrubbed,
+                canonical.iter().map(String::as_str).collect::<Vec<_>>(),
+                "{harness:?} scrub_env must match canonical bundle_scrub_env()"
+            );
+            for required in [
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "ANTHROPIC_OAUTH_TOKEN",
+                "ANTHROPIC_BASE_URL",
+                "OPENAI_API_KEY",
+                "OPENAI_BASE_URL",
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
+                "OPENROUTER_API_KEY",
+                "XAI_API_KEY",
+                "AZURE_OPENAI_API_KEY",
+                "GROQ_API_KEY",
+                "CEREBRAS_API_KEY",
+                "MISTRAL_API_KEY",
+                "PI_CONFIG_DIR",
+                "PI_CODING_AGENT_SESSION_DIR",
+                "OMP_PROFILE",
+                "PI_PROFILE",
+            ] {
+                assert!(
+                    scrubbed.contains(&required),
+                    "{harness:?} missing scrub_env entry {required}"
+                );
+            }
+            assert!(
+                !scrubbed.contains(&"PI_CODING_AGENT_DIR"),
+                "{harness:?} must not scrub PI_CODING_AGENT_DIR"
+            );
         }
     }
 }

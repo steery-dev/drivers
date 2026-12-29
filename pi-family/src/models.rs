@@ -33,6 +33,17 @@ const PI_THINKING: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhig
 /// own tools reaches a model there.
 pub const PI_SETTINGS: &str =
     r#"{"extensions":["-builtin:mcp","-builtin:codemode","-builtin:tool-search"]}"#;
+/// Confinement flags passed to `pi --list-models` so probing never auto-approves or loads
+/// project skills, context files, prompt templates, themes, or sessions.
+const PI_LIST_MODELS_ARGS: &[&str] = &[
+    "--no-approve",
+    "--no-skills",
+    "--no-context-files",
+    "--no-prompt-templates",
+    "--no-themes",
+    "--no-session",
+    "--list-models",
+];
 
 /// The catalog as the harness listed it last, and the ask of it in flight: one per driver,
 /// shared by every call.
@@ -205,7 +216,17 @@ async fn ask(harness: Harness, root: &Path) -> Result<Vec<Model>, String> {
         Harness::Pi => {
             let (rows, defined) = tokio::join!(
                 async {
-                    let printed = said(&binary, &["--list-models"], LISTED_WITHIN).await?;
+                    let folder = Private::new()?;
+                    let printed = said_in(
+                        &binary,
+                        PI_LIST_MODELS_ARGS,
+                        None,
+                        None,
+                        Some(&folder.0),
+                        &[],
+                        LISTED_WITHIN,
+                    )
+                    .await?;
                     Ok::<_, String>(pi_rows(&String::from_utf8_lossy(&printed)))
                 },
                 pi_catalog(&binary, LISTED_WITHIN),
@@ -267,16 +288,18 @@ async fn omp_models(binary: &Path, gateway_configured: bool) -> Result<Vec<Model
 /// What the harness prints on standard output for `args`, within `within`; an error
 /// where it did not exit well.
 async fn said(binary: &Path, args: &[&str], within: Duration) -> Result<Vec<u8>, String> {
-    said_in(binary, args, None, None, within).await
+    said_in(binary, args, None, None, None, &[], within).await
 }
 
-/// Like [`said`], optionally overriding `PI_CODING_AGENT_DIR` and `HOME` for isolated
-/// per-turn / bundle model resolution.
+/// Like [`said`], optionally overriding `PI_CODING_AGENT_DIR`, `HOME`, and working directory,
+/// and scrubbing host provider env vars for isolated per-turn / bundle model resolution.
 async fn said_in(
     binary: &Path,
     args: &[&str],
     agent_dir: Option<&Path>,
     home: Option<&Path>,
+    cwd: Option<&Path>,
+    scrub_env: &[String],
     within: Duration,
 ) -> Result<Vec<u8>, String> {
     let name = binary
@@ -284,11 +307,17 @@ async fn said_in(
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     let mut cmd = helper(binary);
     cmd.args(args).stdout(steery_sdk::start::Stdio::piped());
+    for var in scrub_env {
+        cmd.env_remove(var);
+    }
     if let Some(dir) = agent_dir {
         cmd.env("PI_CODING_AGENT_DIR", dir);
     }
     if let Some(dir) = home {
         cmd.env("HOME", dir);
+    }
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
     }
     let output = tokio::time::timeout(within, cmd.output_async())
         .await
@@ -1095,10 +1124,11 @@ fn pi_auth_providers(root: &Path) -> BTreeSet<String> {
         .collect()
 }
 
-/// Whether `provider` is authenticated for `pi` in `root/auth.json` or via a standard API key env var.
-pub fn pi_has_authenticated_provider(root: &Path, provider: &str) -> bool {
+/// Whether `provider` is authenticated for `pi` in `root/auth.json` (or via a standard API key
+/// env var when `allow_env_auth` is true, i.e. unbundled host turns).
+pub fn pi_has_authenticated_provider(root: &Path, provider: &str, allow_env_auth: bool) -> bool {
     pi_auth_providers(root).contains(&provider.to_ascii_lowercase())
-        || pi_provider_env_authenticated(provider)
+        || (allow_env_auth && pi_provider_env_authenticated(provider))
 }
 
 /// Check whether `root`'s on-disk model definitions already define a model matching `requested`
@@ -1106,8 +1136,13 @@ pub fn pi_has_authenticated_provider(root: &Path, provider: &str) -> bool {
 ///
 /// For `omp`, reads `models.{yml,yaml,json}`. For `pi`, reads custom providers in `models.json`
 /// plus authenticated built-in providers cached in `models-store.json` (matching `auth.json`,
-/// `models.json`, or standard provider API key env vars).
-pub fn find_defined_model(harness: Harness, root: &Path, requested: &str) -> Option<String> {
+/// `models.json`, or — only when `allow_env_auth` is true — standard provider API key env vars).
+pub fn find_defined_model(
+    harness: Harness,
+    root: &Path,
+    requested: &str,
+    allow_env_auth: bool,
+) -> Option<String> {
     let requested = requested.trim();
     if requested.is_empty() {
         return None;
@@ -1155,7 +1190,7 @@ pub fn find_defined_model(harness: Harness, root: &Path, requested: &str) -> Opt
             let lower = provider_name.to_ascii_lowercase();
             let active = authed.contains(&lower)
                 || configured_providers.contains(&lower)
-                || pi_provider_env_authenticated(&provider_name);
+                || (allow_env_auth && pi_provider_env_authenticated(&provider_name));
             if !active {
                 continue;
             }
@@ -1200,17 +1235,23 @@ pub fn find_defined_model(harness: Harness, root: &Path, requested: &str) -> Opt
 
 /// Resolve `requested` against the harness's live model catalog inside `agent_dir` (including
 /// built-in OAuth/API-key providers not listed in `models.json` or `models.yml`).
+///
+/// Always runs inside the clean probe working directory `cwd` (never the untrusted repository
+/// cwd), scrubs all canonical host AI-provider/base-URL/profile env vars, and passes confinement
+/// flags for `pi`.
 pub async fn resolve_live_model(
     harness: Harness,
     binary: &Path,
     agent_dir: &Path,
     home: Option<&Path>,
+    cwd: &Path,
     requested: &str,
 ) -> Result<Option<String>, String> {
     let requested = requested.trim();
     if requested.is_empty() {
         return Ok(None);
     }
+    let scrub_env = crate::bundle_scrub_env();
     let models = match harness {
         Harness::Omp => {
             let stdout = said_in(
@@ -1218,6 +1259,8 @@ pub async fn resolve_live_model(
                 &["models", "--json", "--no-extensions"],
                 Some(agent_dir),
                 home,
+                Some(cwd),
+                &scrub_env,
                 A_TURN_WAITS,
             )
             .await?;
@@ -1230,9 +1273,11 @@ pub async fn resolve_live_model(
         Harness::Pi => {
             let stdout = said_in(
                 binary,
-                &["--list-models"],
+                PI_LIST_MODELS_ARGS,
                 Some(agent_dir),
                 home,
+                Some(cwd),
+                &scrub_env,
                 A_TURN_WAITS,
             )
             .await?;
@@ -1889,11 +1934,11 @@ enabledModels:
         std::fs::write(root.join("history.db"), "personal history").unwrap();
 
         assert_eq!(
-            find_defined_model(Harness::Omp, &root, "claude-opus-5-5").as_deref(),
+            find_defined_model(Harness::Omp, &root, "claude-opus-5-5", true).as_deref(),
             Some("steery-claude/claude-opus-5-5")
         );
         assert_eq!(
-            find_defined_model(Harness::Omp, &root, "gpt-6.3-astra"),
+            find_defined_model(Harness::Omp, &root, "gpt-6.3-astra", true),
             None
         );
 
@@ -1997,16 +2042,85 @@ enabledModels:
 
         // Authenticated built-in provider resolves both bare and cross-provider requests.
         assert_eq!(
-            find_defined_model(Harness::Pi, &root, "gpt-6-luna").as_deref(),
+            find_defined_model(Harness::Pi, &root, "gpt-6-luna", false).as_deref(),
             Some("openai-codex/gpt-6-luna")
         );
         assert_eq!(
-            find_defined_model(Harness::Pi, &root, "personal-openai/gpt-6.3-astra").as_deref(),
+            find_defined_model(Harness::Pi, &root, "personal-openai/gpt-6.3-astra", false)
+                .as_deref(),
             Some("openai-codex/gpt-6.3-astra")
         );
         // Unauthenticated providers in models-store.json are ignored.
-        assert_eq!(find_defined_model(Harness::Pi, &root, "secret-model"), None);
+        assert_eq!(
+            find_defined_model(Harness::Pi, &root, "secret-model", false),
+            None
+        );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pi_bundled_model_lookup_ignores_ambient_host_api_key_env_vars() {
+        let _held = crate::setup::tests::ENVIRONMENT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let saved_google = std::env::var_os("GOOGLE_API_KEY");
+        let saved_xai = std::env::var_os("XAI_API_KEY");
+        unsafe {
+            std::env::set_var("GOOGLE_API_KEY", "host-google-secret");
+            std::env::set_var("XAI_API_KEY", "host-xai-secret");
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "pi-bundled-ignore-host-env-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("auth.json"), "{}").unwrap();
+        std::fs::write(
+            root.join("models-store.json"),
+            r#"{
+                "google": { "models": [{"id": "gemini-4-neon", "name": "Gemini 4 Neon"}] },
+                "xai": { "models": [{"id": "grok-4", "name": "Grok 4"}] }
+            }"#,
+        )
+        .unwrap();
+
+        // Bundled turns (`allow_env_auth = false`) must never treat ambient host keys as auth.
+        assert!(!pi_has_authenticated_provider(&root, "google", false));
+        assert!(!pi_has_authenticated_provider(&root, "xai", false));
+        assert_eq!(
+            find_defined_model(Harness::Pi, &root, "google/gemini-4-neon", false),
+            None
+        );
+        assert_eq!(
+            find_defined_model(Harness::Pi, &root, "xai/grok-4", false),
+            None
+        );
+
+        // Unbundled host turns (`allow_env_auth = true`) still honor host keys.
+        assert!(pi_has_authenticated_provider(&root, "google", true));
+        assert!(pi_has_authenticated_provider(&root, "xai", true));
+        assert_eq!(
+            find_defined_model(Harness::Pi, &root, "google/gemini-4-neon", true).as_deref(),
+            Some("google/gemini-4-neon")
+        );
+        assert_eq!(
+            find_defined_model(Harness::Pi, &root, "xai/grok-4", true).as_deref(),
+            Some("xai/grok-4")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        unsafe {
+            match saved_google {
+                Some(v) => std::env::set_var("GOOGLE_API_KEY", v),
+                None => std::env::remove_var("GOOGLE_API_KEY"),
+            }
+            match saved_xai {
+                Some(v) => std::env::set_var("XAI_API_KEY", v),
+                None => std::env::remove_var("XAI_API_KEY"),
+            }
+        }
     }
 }
