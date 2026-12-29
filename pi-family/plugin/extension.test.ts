@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -170,11 +170,14 @@ class FakeWebSocket {
   }
 }
 
-async function loadExtension(harness: "pi" | "omp"): Promise<{ mod: ExtensionModule; cleanup: () => void }> {
+async function loadExtension(
+  harness: "pi" | "omp",
+  opts: { skill?: string } = {},
+): Promise<{ mod: ExtensionModule; cleanup: () => void }> {
   const dir = mkdtempSync(join(tmpdir(), `steery-ext-${harness}-`));
   const file = join(dir, `${harness}.ts`);
   const rendered = SOURCE.replaceAll("__STEERY_HARNESS__", harness)
-    .replaceAll("__STEERY_SKILL__", "")
+    .replaceAll("__STEERY_SKILL__", opts.skill ?? "")
     .replaceAll("__STEERY_DOOR__", "ws://127.0.0.1:1/door")
     .replaceAll("__STEERY_MCP__", "{}");
   writeFileSync(file, rendered, "utf8");
@@ -649,4 +652,162 @@ test("omp immediate steer aborts active turn before sending so tools stop instea
       cleanup();
     }
   });
+});
+
+test("handed confines image attachments to Steery's non-symlink blobs root and rejects symlinks, traversal, and outside paths", async () => {
+  const prevConfig = process.env.STEERY_CONFIG_DIR;
+  const prevXdg = process.env.XDG_CONFIG_HOME;
+  const prevHome = process.env.HOME;
+  const sandbox = mkdtempSync(join(tmpdir(), "steery-handed-sec-"));
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01, 0x02, 0x03]);
+  const hexA = "a".repeat(64);
+  const hexB = "b".repeat(64);
+  const hexC = "c".repeat(64);
+
+  const sendWords = async (
+    tag: string,
+    skill: string,
+    wordsList: string[],
+  ): Promise<unknown[]> => {
+    const sent: unknown[] = [];
+    await withFakeWebSocket(async () => {
+      const { mod, cleanup } = await loadExtension("pi", { skill });
+      try {
+        const pi = makeApi();
+        let onSent: ((content: unknown) => void) | undefined;
+        pi.sendUserMessage = (content) => {
+          sent.push(content);
+          onSent?.(content);
+        };
+        const ctx = makeCtx(`pi-handed-sec-${tag}`, { idle: true, pending: false });
+        ctx.mode = "rpc";
+        const running = mod.default(pi);
+        await pi.emit("session_start", { reason: "startup" }, ctx);
+        const ws = FakeWebSocket.instances.at(-1);
+        assert.ok(ws);
+        ws.open();
+        ws.receive({ t: "welcome", door: 1 });
+        for (let i = 0; i < wordsList.length; i += 1) {
+          const delivered = new Promise<void>((resolve, reject) => {
+            const t = setTimeout(() => reject(new Error(`say ${tag}-${i} timed out; ws.sent=${JSON.stringify(ws.sent)}`)), 1000);
+            onSent = () => {
+              clearTimeout(t);
+              onSent = undefined;
+              resolve();
+            };
+          });
+          ws.receive({ t: "ask", id: `img-${tag}-${i}`, op: "say", words: wordsList[i], mode: "queue", idle: false });
+          await delivered;
+        }
+        await running.stop();
+      } finally {
+        cleanup();
+      }
+    });
+    return sent;
+  };
+
+  try {
+    const configDir = join(sandbox, "steery-config");
+    const skillPath = join(configDir, "extension", "pi-SKILL.md");
+    const blobDir = join(configDir, "blobs", hexA);
+    const outsideDir = join(sandbox, "outside");
+    const outsideBlobs = join(outsideDir, "blobs", hexA);
+    mkdirSync(dirname(skillPath), { recursive: true });
+    mkdirSync(blobDir, { recursive: true });
+    mkdirSync(outsideBlobs, { recursive: true });
+
+    const validPng = join(blobDir, "photo.png");
+    const spacedPng = join(blobDir, "photo (1).png");
+    const dotfilePng = join(blobDir, ".tmp.png");
+    const secretPng = join(outsideDir, "secret.png");
+    const outsideScopedPng = join(outsideBlobs, "escape.png");
+    writeFileSync(validPng, pngBytes);
+    writeFileSync(spacedPng, pngBytes);
+    writeFileSync(dotfilePng, pngBytes);
+    writeFileSync(secretPng, pngBytes);
+    writeFileSync(outsideScopedPng, pngBytes);
+
+    // Symlink attacks inside Steery's blobs root.
+    const fileSymlink = join(blobDir, "symlink.png");
+    symlinkSync(secretPng, fileSymlink);
+    const dirSymlink = join(configDir, "blobs", hexB);
+    symlinkSync(outsideDir, dirSymlink);
+
+    // Even if env vars are redirected to outsideDir, baked-in SKILL anchors reads to configDir.
+    process.env.STEERY_CONFIG_DIR = outsideDir;
+    process.env.XDG_CONFIG_HOME = outsideDir;
+    process.env.HOME = outsideDir;
+
+    const realValidPng = realpathSync(validPng);
+    const attacksAndValid = [
+      // 0: valid confined regular PNG (note plaintext SHA-256 != hexA, matching ZK-decrypted blobs)
+      //    plus duplicate via canonical realpath should deduplicate to 1 image part.
+      `Look at ![a](${validPng}) and ![dup](${realValidPng})`,
+      // 1: valid confined PNG with spaces and parentheses wrapped in <...>
+      `Spaced ![s](<${spacedPng}>)`,
+      // 2: outside-root blobs/<64hex>/escape.png (even matching tampered STEERY_CONFIG_DIR)
+      `Outside ![x](${outsideScopedPng})`,
+      // 3: symlinked file inside <config>/blobs/<64hex>/
+      `File symlink ![x](${fileSymlink})`,
+      // 4: symlinked hex directory inside <config>/blobs/
+      `Dir symlink ![x](${join(dirSymlink, "secret.png")})`,
+      // 5: path traversal out of <config>/blobs/<64hex>/
+      `Traversal ![x](${blobDir}/../../../outside/secret.png)`,
+      // 6: dotfile inside <config>/blobs/<64hex>/
+      `Dotfile ![x](${dotfilePng})`,
+    ];
+
+    const results = await sendWords("anchored", skillPath, attacksAndValid);
+    assert.equal(results.length, attacksAndValid.length);
+
+    // Valid confined images attach as Part[] with expected base64 payload.
+    assert.deepEqual(results[0], [
+      { type: "text", text: attacksAndValid[0] },
+      { type: "image", data: pngBytes.toString("base64"), mimeType: "image/png" },
+    ]);
+    assert.deepEqual(results[1], [
+      { type: "text", text: attacksAndValid[1] },
+      { type: "image", data: pngBytes.toString("base64"), mimeType: "image/png" },
+    ]);
+
+    // Every outside-root, symlink, traversal, and dotfile attempt stays plain text.
+    for (let i = 2; i < attacksAndValid.length; i += 1) {
+      assert.equal(results[i], attacksAndValid[i], `case ${i} must not attach any image part`);
+    }
+
+    // Symlinked <config>/blobs directory must be rejected entirely.
+    const symlinkedRootConfig = join(sandbox, "symlink-blobs-config");
+    const symlinkedRootSkill = join(symlinkedRootConfig, "extension", "pi-SKILL.md");
+    mkdirSync(dirname(symlinkedRootSkill), { recursive: true });
+    symlinkSync(join(outsideDir, "blobs"), join(symlinkedRootConfig, "blobs"));
+    const [rootSymlinkResult] = await sendWords("symlink-root", symlinkedRootSkill, [
+      `Root symlink ![x](${join(symlinkedRootConfig, "blobs", hexA, "escape.png")})`,
+    ]);
+    assert.equal(rootSymlinkResult, `Root symlink ![x](${join(symlinkedRootConfig, "blobs", hexA, "escape.png")})`);
+
+    // When SKILL is empty (fallback mode), STEERY_CONFIG_DIR anchors reads strictly.
+    const fallbackConfig = join(sandbox, "fallback-config");
+    const fallbackBlob = join(fallbackConfig, "blobs", hexC, "ok.png");
+    mkdirSync(dirname(fallbackBlob), { recursive: true });
+    writeFileSync(fallbackBlob, pngBytes);
+    process.env.STEERY_CONFIG_DIR = fallbackConfig;
+    const fallbackResults = await sendWords("fallback", "", [
+      `Fallback ok ![ok](${fallbackBlob})`,
+      `Fallback outside ![bad](${outsideScopedPng})`,
+    ]);
+    assert.deepEqual(fallbackResults[0], [
+      { type: "text", text: `Fallback ok ![ok](${fallbackBlob})` },
+      { type: "image", data: pngBytes.toString("base64"), mimeType: "image/png" },
+    ]);
+    assert.equal(fallbackResults[1], `Fallback outside ![bad](${outsideScopedPng})`);
+  } finally {
+    if (prevConfig === undefined) delete process.env.STEERY_CONFIG_DIR;
+    else process.env.STEERY_CONFIG_DIR = prevConfig;
+    if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevXdg;
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    rmSync(sandbox, { recursive: true, force: true });
+  }
 });

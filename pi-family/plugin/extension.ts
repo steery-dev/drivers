@@ -34,11 +34,14 @@ import {
   closeSync,
   constants,
   existsSync,
+  fstatSync,
+  lstatSync,
   openSync,
   readFileSync,
+  readSync,
+  realpathSync,
   renameSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
@@ -1644,9 +1647,113 @@ const PICTURES_MAX = 20;
 const PICTURE_BYTES_MAX = 20 << 20;
 /** A Markdown picture and its target: in `<…>` where the runtime wrapped a path holding a space or a parenthesis. */
 const PICTURE = /!\[[^\]\n]*\]\((?:<([^<>\n]+)>|([^\s()<>]+))\)/g;
-/** A file the runtime wrote for a Steery blob: `<config>/blobs/<sha256>/<name>`. */
-const BLOB = /[\\/]blobs[\\/][0-9a-f]{64}[\\/][^\\/]+$/;
+/** Relative blob tail inside Steery's blobs root: `<64hex>/<name>`. */
+const BLOB_TAIL = /^([0-9a-f]{64})[\\/]([^\\/]+)$/;
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+type BlobsRoot = { raw: string; real: string };
+
+/** Steery's config directory for this extension copy: baked-in `SKILL` first, else standard env fallback. */
+function steeryConfigDir(): string | undefined {
+  if (isAbsolute(SKILL)) return dirname(dirname(SKILL));
+  const cfg = process.env.STEERY_CONFIG_DIR;
+  if (cfg && isAbsolute(cfg)) return cfg;
+  const xdg = process.env.XDG_CONFIG_HOME;
+  if (xdg && isAbsolute(xdg)) return join(xdg, "steery");
+  const home = process.env.HOME;
+  if (home && isAbsolute(home)) return join(home, ".config", "steery");
+  return undefined;
+}
+
+/** Resolve Steery's non-symlink `<config>/blobs` directory once per `handed()` call. */
+function resolveBlobsRoot(): BlobsRoot | undefined {
+  const configDir = steeryConfigDir();
+  if (!configDir) return undefined;
+  const trimmedConfig = configDir.replace(/[\\/]+$/, "") || configDir;
+  try {
+    // Strip trailing slashes before lstatSync so POSIX never follows a symlinked leaf.
+    if (!lstatSync(trimmedConfig).isDirectory()) return undefined;
+    const raw = join(trimmedConfig, "blobs");
+    if (!lstatSync(raw).isDirectory()) return undefined;
+    const real = realpathSync(raw);
+    return { raw: raw.replace(/[\\/]+$/, ""), real: real.replace(/[\\/]+$/, "") };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Extract `[hex, name]` strictly when `path` sits directly inside `root/<64hex>/<name>`. */
+function blobTail(path: string, root: BlobsRoot): [string, string] | undefined {
+  let tail: string | undefined;
+  for (const prefix of root.raw === root.real ? [root.real] : [root.raw, root.real]) {
+    if (path.startsWith(prefix) && (path[prefix.length] === "/" || path[prefix.length] === "\\")) {
+      tail = path.slice(prefix.length + 1);
+      break;
+    }
+  }
+  if (!tail) return undefined;
+  const match = BLOB_TAIL.exec(tail);
+  if (!match) return undefined;
+  const [, hex, name] = match;
+  // Reject dotfiles (`.` / `..` / runtime `.tmp` / `.size` markers) and NUL bytes.
+  if (!name || name.startsWith(".") || name.includes("\0")) return undefined;
+  return [hex, name];
+}
+
+/** Read at most `maxBytes` strictly from an already-verified file descriptor. */
+function readFdBounded(fd: number, expectedSize: number, maxBytes: number): Buffer | undefined {
+  const chunkSize = Math.min(Math.max(Math.min(expectedSize, maxBytes), 1), 65_536);
+  const scratch = Buffer.allocUnsafe(chunkSize);
+  const chunks: Buffer[] = [];
+  let total = 0;
+  while (true) {
+    const n = readSync(fd, scratch, 0, scratch.length, null);
+    if (n === 0) break;
+    total += n;
+    if (total > maxBytes) return undefined;
+    chunks.push(Buffer.from(scratch.subarray(0, n)));
+  }
+  return total > 0 ? Buffer.concat(chunks, total) : undefined;
+}
+
+/**
+ * Safely read a regular blob file strictly inside `root.real/<hex>/<name>` without following
+ * symlinks at any segment inside `<config>/blobs`.
+ *
+ * Do not check `sha256(bytes) === hex`: ZK workspace blobs (`STZKB1`/`STZKB2`) are decrypted
+ * to plaintext on disk under their ciphertext SHA-256 (`blobs.rs`).
+ */
+function readConfinedBlob(root: BlobsRoot, hex: string, name: string): Buffer | undefined {
+  try {
+    const dir = join(root.real, hex);
+    if (!lstatSync(dir).isDirectory() || realpathSync(dir) !== dir) return undefined;
+
+    const file = join(dir, name);
+    const fileStat = lstatSync(file);
+    if (!fileStat.isFile() || realpathSync(file) !== file) return undefined;
+    if (fileStat.size === 0 || fileStat.size > PICTURE_BYTES_MAX) return undefined;
+
+    const noFollow = constants.O_NOFOLLOW;
+    if (process.platform !== "win32" && typeof noFollow !== "number") return undefined;
+    const flags =
+      constants.O_RDONLY |
+      (noFollow ?? 0) |
+      (process.platform === "win32" ? 0 : O_CLOEXEC) |
+      (typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0);
+    const fd = openSync(file, flags);
+    try {
+      const opened = fstatSync(fd);
+      if (!opened.isFile()) return undefined;
+      if (opened.dev !== fileStat.dev || opened.ino !== fileStat.ino) return undefined;
+      if (opened.size === 0 || opened.size > PICTURE_BYTES_MAX) return undefined;
+      return readFdBounded(fd, opened.size, PICTURE_BYTES_MAX);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return undefined;
+  }
+}
 
 /** A picture's media type, from its leading bytes, where it is one both harnesses take. */
 function pictureType(bytes: Buffer): string | undefined {
@@ -1661,26 +1768,31 @@ function pictureType(bytes: Buffer): string | undefined {
 /**
  * What the harness is handed for `words`: the words themselves where they show no picture
  * it can take; else the words, unchanged, as one text part, then each picture they show
- * from a file the runtime wrote for a Steery blob (`blobs.rs` `localize`), read in once.
- * A picture missing, of another type, or past [`PICTURES_MAX`] or [`PICTURE_BYTES_MAX`]
- * stays its path in the words only.
+ * from a regular file strictly inside Steery's `<config>/blobs/<64hex>/<name>` directory
+ * (`blobs.rs` `localize`), read in once without following symlinks.
+ * A picture missing, outside Steery's blobs root, symlinked, of another type, or past
+ * [`PICTURES_MAX`] or [`PICTURE_BYTES_MAX`] stays its path in the words only.
  */
 function handed(words: string): string | Part[] {
   const parts: Part[] = [{ type: "text", text: words }];
   const read = new Set<string>();
+  let root: BlobsRoot | null | undefined;
   for (const [, wrapped, bare] of words.matchAll(PICTURE)) {
     if (parts.length > PICTURES_MAX) break;
     const path = wrapped ?? bare;
-    if (path === undefined || read.has(path) || !isAbsolute(path) || !BLOB.test(path)) continue;
-    read.add(path);
-    try {
-      if (statSync(path).size > PICTURE_BYTES_MAX) continue;
-      const bytes = readFileSync(path);
-      const mimeType = pictureType(bytes);
-      if (mimeType) parts.push({ type: "image", data: bytes.toString("base64"), mimeType });
-    } catch {
-      continue;
-    }
+    if (path === undefined || !isAbsolute(path)) continue;
+    if (root === undefined) root = resolveBlobsRoot() ?? null;
+    if (root === null) break;
+    const parsed = blobTail(path, root);
+    if (!parsed) continue;
+    const [hex, name] = parsed;
+    const key = `${hex}/${name}`;
+    if (read.has(key)) continue;
+    read.add(key);
+    const bytes = readConfinedBlob(root, hex, name);
+    if (!bytes) continue;
+    const mimeType = pictureType(bytes);
+    if (mimeType) parts.push({ type: "image", data: bytes.toString("base64"), mimeType });
   }
   return parts.length > 1 ? parts : words;
 }
