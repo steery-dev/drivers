@@ -267,24 +267,38 @@ async fn omp_models(binary: &Path, gateway_configured: bool) -> Result<Vec<Model
 /// What the harness prints on standard output for `args`, within `within`; an error
 /// where it did not exit well.
 async fn said(binary: &Path, args: &[&str], within: Duration) -> Result<Vec<u8>, String> {
+    said_in(binary, args, None, None, within).await
+}
+
+/// Like [`said`], optionally overriding `PI_CODING_AGENT_DIR` and `HOME` for isolated
+/// per-turn / bundle model resolution.
+async fn said_in(
+    binary: &Path,
+    args: &[&str],
+    agent_dir: Option<&Path>,
+    home: Option<&Path>,
+    within: Duration,
+) -> Result<Vec<u8>, String> {
     let name = binary
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    let output = tokio::time::timeout(
-        within,
-        helper(binary)
-            .args(args)
-            .stdout(steery_sdk::start::Stdio::piped())
-            .output_async(),
-    )
-    .await
-    .map_err(|_| {
-        format!(
-            "{name} did not list its models within {} s",
-            within.as_secs()
-        )
-    })?
-    .map_err(|e| format!("{name} {}: {e}", args.join(" ")))?;
+    let mut cmd = helper(binary);
+    cmd.args(args).stdout(steery_sdk::start::Stdio::piped());
+    if let Some(dir) = agent_dir {
+        cmd.env("PI_CODING_AGENT_DIR", dir);
+    }
+    if let Some(dir) = home {
+        cmd.env("HOME", dir);
+    }
+    let output = tokio::time::timeout(within, cmd.output_async())
+        .await
+        .map_err(|_| {
+            format!(
+                "{name} did not list its models within {} s",
+                within.as_secs()
+            )
+        })?
+        .map_err(|e| format!("{name} {}: {e}", args.join(" ")))?;
     if !output.status.success() {
         return Err(format!(
             "{name} {} exited with {}",
@@ -1053,55 +1067,126 @@ fn pick_omp_synthesis_provider(
         .map(|(_, name)| name)
 }
 
-/// Check without modifying disk whether `requested` can be synthesized under a compatible
-/// provider in `root/models.{yml,yaml,json}`, returning the prospective `provider/bare` id.
-pub fn plan_omp_model_synthesis(root: &Path, requested: &str) -> Option<String> {
-    let requested = requested.trim();
-    if requested.is_empty() {
-        return None;
-    }
-    let (req_provider, raw_bare) = steery_sdk::model_match::split_provider(requested);
-    let bare = steery_sdk::model_match::strip_model_suffix(raw_bare).trim();
-    if bare.is_empty() {
-        return None;
-    }
-    let (_, parsed) = load_models_file(Harness::Omp, root)?;
-    let providers = parsed.get("providers").and_then(Value::as_object)?;
-    let chosen_provider = pick_omp_synthesis_provider(providers, req_provider, bare)?;
-    Some(format!("{chosen_provider}/{bare}"))
+/// Built-in Pi providers whose API keys can come from environment variables without `auth.json`.
+fn pi_provider_env_authenticated(provider: &str) -> bool {
+    let vars: &[&str] = match provider.to_ascii_lowercase().as_str() {
+        "anthropic" => &["ANTHROPIC_API_KEY"],
+        "openai" => &["OPENAI_API_KEY"],
+        "google" => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        "openrouter" => &["OPENROUTER_API_KEY"],
+        "xai" => &["XAI_API_KEY"],
+        _ => return false,
+    };
+    vars.iter()
+        .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()))
 }
 
-/// Check whether `root`'s models file (`models.{yml,yaml,json}` for `omp`, `models.json` for
-/// `pi`) already defines a model matching `requested` that is also permitted by `enabledModels`.
+/// Providers authenticated in `root/auth.json` (non-null entries), lowercased for lookup.
+fn pi_auth_providers(root: &Path) -> BTreeSet<String> {
+    let Ok(text) = std::fs::read_to_string(root.join("auth.json")) else {
+        return BTreeSet::new();
+    };
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) else {
+        return BTreeSet::new();
+    };
+    map.into_iter()
+        .filter(|(_, val)| !val.is_null())
+        .map(|(name, _)| name.to_ascii_lowercase())
+        .collect()
+}
+
+/// Whether `provider` is authenticated for `pi` in `root/auth.json` or via a standard API key env var.
+pub fn pi_has_authenticated_provider(root: &Path, provider: &str) -> bool {
+    pi_auth_providers(root).contains(&provider.to_ascii_lowercase())
+        || pi_provider_env_authenticated(provider)
+}
+
+/// Check whether `root`'s on-disk model definitions already define a model matching `requested`
+/// that is also permitted by `enabledModels`.
+///
+/// For `omp`, reads `models.{yml,yaml,json}`. For `pi`, reads custom providers in `models.json`
+/// plus authenticated built-in providers cached in `models-store.json` (matching `auth.json`,
+/// `models.json`, or standard provider API key env vars).
 pub fn find_defined_model(harness: Harness, root: &Path, requested: &str) -> Option<String> {
     let requested = requested.trim();
     if requested.is_empty() {
         return None;
     }
-    let (_, parsed) = load_models_file(harness, root)?;
-    let providers = parsed.get("providers").and_then(Value::as_object)?;
     let mut offers = Vec::new();
-    for (provider_name, cfg) in providers {
-        let Some(models) = cfg.get("models").and_then(Value::as_array) else {
-            continue;
-        };
-        for entry in models {
-            let Some(id) = entry.get("id").and_then(Value::as_str) else {
+    let mut seen = BTreeSet::new();
+    let mut configured_providers = BTreeSet::new();
+    if let Some((_, parsed)) = load_models_file(harness, root)
+        && let Some(providers) = parsed.get("providers").and_then(Value::as_object)
+    {
+        for (provider_name, cfg) in providers {
+            configured_providers.insert(provider_name.to_ascii_lowercase());
+            let Some(models) = cfg.get("models").and_then(Value::as_array) else {
                 continue;
             };
-            if id.is_empty() {
+            for entry in models {
+                let Some(id) = entry.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                if id.is_empty() {
+                    continue;
+                }
+                let selector = format!("{provider_name}/{id}");
+                if !seen.insert(selector.to_ascii_lowercase()) {
+                    continue;
+                }
+                offers.push(Model {
+                    provider: Some(provider_name.clone()),
+                    model: selector,
+                    label: entry.get("name").and_then(Value::as_str).map(str::to_owned),
+                    thinking: Vec::new(),
+                    cost: None,
+                    runs: Vec::new(),
+                    access: None,
+                });
+            }
+        }
+    }
+    if harness == Harness::Pi
+        && let Ok(text) = std::fs::read_to_string(root.join("models-store.json"))
+        && let Ok(Value::Object(store)) = serde_json::from_str::<Value>(&text)
+    {
+        let authed = pi_auth_providers(root);
+        for (provider_name, entry) in store {
+            let lower = provider_name.to_ascii_lowercase();
+            let active = authed.contains(&lower)
+                || configured_providers.contains(&lower)
+                || pi_provider_env_authenticated(&provider_name);
+            if !active {
                 continue;
             }
-            offers.push(Model {
-                provider: Some(provider_name.clone()),
-                model: format!("{provider_name}/{id}"),
-                label: entry.get("name").and_then(Value::as_str).map(str::to_owned),
-                thinking: Vec::new(),
-                cost: None,
-                runs: Vec::new(),
-                access: None,
-            });
+            let Some(models) = entry.get("models").and_then(Value::as_array) else {
+                continue;
+            };
+            for model in models {
+                let Some(id) = model.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                if id.is_empty() {
+                    continue;
+                }
+                let selector = format!("{provider_name}/{id}");
+                if !seen.insert(selector.to_ascii_lowercase()) {
+                    continue;
+                }
+                offers.push(Model {
+                    provider: Some(provider_name.clone()),
+                    model: selector,
+                    label: model.get("name").and_then(Value::as_str).map(str::to_owned),
+                    thinking: Vec::new(),
+                    cost: None,
+                    runs: Vec::new(),
+                    access: None,
+                });
+            }
         }
+    }
+    if offers.is_empty() {
+        return None;
     }
     let enabled = match harness {
         Harness::Omp => crate::harness::omp_list(root, "enabledModels"),
@@ -1111,6 +1196,73 @@ pub fn find_defined_model(harness: Harness, root: &Path, requested: &str) -> Opt
         offers = enabled_models(offers, &enabled);
     }
     resolve_in_catalog(&offers, requested)
+}
+
+/// Resolve `requested` against the harness's live model catalog inside `agent_dir` (including
+/// built-in OAuth/API-key providers not listed in `models.json` or `models.yml`).
+pub async fn resolve_live_model(
+    harness: Harness,
+    binary: &Path,
+    agent_dir: &Path,
+    home: Option<&Path>,
+    requested: &str,
+) -> Result<Option<String>, String> {
+    let requested = requested.trim();
+    if requested.is_empty() {
+        return Ok(None);
+    }
+    let models = match harness {
+        Harness::Omp => {
+            let stdout = said_in(
+                binary,
+                &["models", "--json", "--no-extensions"],
+                Some(agent_dir),
+                home,
+                A_TURN_WAITS,
+            )
+            .await?;
+            let mut models = omp_offers(&stdout)?;
+            if let Some(enabled) = crate::harness::omp_list(agent_dir, "enabledModels") {
+                models = enabled_models(models, &enabled);
+            }
+            models
+        }
+        Harness::Pi => {
+            let stdout = said_in(
+                binary,
+                &["--list-models"],
+                Some(agent_dir),
+                home,
+                A_TURN_WAITS,
+            )
+            .await?;
+            let mut models: Vec<Model> = pi_rows(&String::from_utf8_lossy(&stdout))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|row| Model {
+                    provider: row
+                        .model
+                        .split_once('/')
+                        .map(|(provider, _)| provider.to_owned()),
+                    model: row.model,
+                    label: None,
+                    thinking: Vec::new(),
+                    cost: None,
+                    runs: Vec::new(),
+                    access: None,
+                })
+                .collect();
+            if let Some(enabled) = pi_settings(agent_dir).and_then(|s| pi_enabled(&s)) {
+                models = enabled_models(models, &enabled);
+            }
+            models
+        }
+    };
+    if models.is_empty() {
+        return Ok(None);
+    }
+    // Keep deterministic tie-breaking order from the harness's own list.
+    Ok(resolve_in_catalog(&models, requested))
 }
 
 /// Synthesize a per-turn isolated `PI_CODING_AGENT_DIR` (`<folder>/omp-agent`) when `omp` does
@@ -1674,10 +1826,7 @@ mod tests {
                 "steery-google/gemini-4-neon-router",
                 Some("Gemini 4 Neon Router"),
             ),
-            model(
-                "steery-openai/gpt-6-astra-small",
-                Some("GPT-6 Astra Small"),
-            ),
+            model("steery-openai/gpt-6-astra-small", Some("GPT-6 Astra Small")),
             model(
                 "steery-claude/claude-opus-5-5-vision",
                 Some("Claude Opus 5.5 Vision"),
@@ -1739,10 +1888,6 @@ enabledModels:
         std::fs::write(root.join("CLAUDE.md"), "personal claude rules").unwrap();
         std::fs::write(root.join("history.db"), "personal history").unwrap();
 
-        assert_eq!(
-            plan_omp_model_synthesis(&root, "openai-gateway/gpt-6.3-astra").as_deref(),
-            Some("steery-openai/gpt-6.3-astra")
-        );
         assert_eq!(
             find_defined_model(Harness::Omp, &root, "claude-opus-5-5").as_deref(),
             Some("steery-claude/claude-opus-5-5")
@@ -1817,5 +1962,51 @@ enabledModels:
         );
 
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn pi_find_defined_model_reads_authenticated_built_in_providers_in_models_store() {
+        let root =
+            std::env::temp_dir().join(format!("pi-builtin-models-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // No models.json at all; only auth.json + models-store.json.
+        std::fs::write(
+            root.join("auth.json"),
+            r#"{"openai-codex":{"type":"oauth","access":"tok"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("models-store.json"),
+            r#"{
+                "openai-codex": {
+                    "models": [
+                        {"id": "gpt-6-luna", "name": "GPT-6 Luna"},
+                        {"id": "gpt-6.3-astra", "name": "GPT-6.3 Astra"}
+                    ]
+                },
+                "unauthed-provider": {
+                    "models": [
+                        {"id": "secret-model", "name": "Secret Model"}
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // Authenticated built-in provider resolves both bare and cross-provider requests.
+        assert_eq!(
+            find_defined_model(Harness::Pi, &root, "gpt-6-luna").as_deref(),
+            Some("openai-codex/gpt-6-luna")
+        );
+        assert_eq!(
+            find_defined_model(Harness::Pi, &root, "personal-openai/gpt-6.3-astra").as_deref(),
+            Some("openai-codex/gpt-6.3-astra")
+        );
+        // Unauthenticated providers in models-store.json are ignored.
+        assert_eq!(find_defined_model(Harness::Pi, &root, "secret-model"), None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

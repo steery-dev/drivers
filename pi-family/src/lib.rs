@@ -117,7 +117,7 @@ pub fn bundle_spec(harness: Harness) -> Value {
 /// encrypted AI bundle mount spec when invoked with `bundle-spec`.
 pub async fn serve(harness: Harness) -> std::io::Result<()> {
     if std::env::args().nth(1).as_deref() == Some(drive::LAUNCH_MODE) {
-        drive::exec_launch(harness, std::env::args().skip(2));
+        drive::exec_launch(harness, std::env::args().skip(2)).await;
     }
     if std::env::args().nth(1).as_deref() == Some("bundle-spec") {
         println!("{}", bundle_spec(harness));
