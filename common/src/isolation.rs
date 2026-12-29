@@ -30,6 +30,144 @@ pub const AMBIENT_EXCLUDE_GLOBS: &[&str] = &[
     "mcp-cache.json",
 ];
 
+/// Host AI-provider API keys, auth tokens, base-URL overrides, and built-in search/tool provider
+/// keys scrubbed on bundled turns for multi-provider harnesses (`omp`, `pi`).
+///
+/// Omits general developer/cloud CLI variables (`PATH`, `HOME`, `AWS_ACCESS_KEY_ID`,
+/// `AWS_SECRET_ACCESS_KEY`, `AWS_PROFILE`, `GH_TOKEN`, `GITHUB_TOKEN`, `STEERY_*`) so other
+/// tools and non-AI bundles continue to work normally.
+pub const MULTI_PROVIDER_SCRUB_ENV: &[&str] = &[
+    // Core Anthropic / OpenAI / Google / OpenRouter / xAI keys, tokens, and endpoint overrides
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_OAUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+    "FOUNDRY_BASE_URL",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_CLIENT_CERT",
+    "CLAUDE_CODE_CLIENT_KEY",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "OPENAI_ORG_ID",
+    "OPENAI_PROJECT",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_CLOUD_API_KEY",
+    "GOOGLE_CLOUD_ACCESS_TOKEN",
+    "OPENROUTER_API_KEY",
+    "OPENROUTER_BASE_URL",
+    "XAI_API_KEY",
+    "XAI_BASE_URL",
+    // Azure / Bedrock / Copilot / HuggingFace / major native multi-provider LLM keys & base URLs
+    "AZURE_OPENAI_API_KEY",
+    "AZURE_OPENAI_BASE_URL",
+    "AZURE_OPENAI_ENDPOINT",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "COPILOT_GITHUB_TOKEN",
+    "GROQ_API_KEY",
+    "CEREBRAS_API_KEY",
+    "MISTRAL_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "FIREWORKS_API_KEY",
+    "TOGETHER_API_KEY",
+    "COHERE_API_KEY",
+    "HF_TOKEN",
+    "HUGGINGFACE_HUB_TOKEN",
+    "NVIDIA_API_KEY",
+    "VENICE_API_KEY",
+    "AI_GATEWAY_API_KEY",
+    "VERCEL_AI_GATEWAY_API_KEY",
+    "CLOUDFLARE_AI_GATEWAY_API_KEY",
+    "CLOUDFLARE_AI_GATEWAY_BASE_URL",
+    "CLOUDFLARE_AI_GATEWAY_ANTHROPIC_BASE_URL",
+    "CLOUDFLARE_AI_GATEWAY_OPENAI_BASE_URL",
+    "CLOUDFLARE_AI_GATEWAY_COMPAT_BASE_URL",
+    // Additional native omp/pi LLM provider keys and base URLs
+    "MINIMAX_API_KEY",
+    "MOONSHOT_API_KEY",
+    "MOONSHOT_BASE_URL",
+    "KIMI_API_KEY",
+    "ZAI_API_KEY",
+    "ZHIPU_API_KEY",
+    "OPENCODE_API_KEY",
+    "SYNTHETIC_API_KEY",
+    "CHUTES_API_KEY",
+    "OLLAMA_API_KEY",
+    "OLLAMA_CLOUD_API_KEY",
+    "OLLAMA_BASE_URL",
+    "LITELLM_API_KEY",
+    "LITELLM_BASE_URL",
+    "LM_STUDIO_BASE_URL",
+    "LLAMA_CPP_BASE_URL",
+    "QIANFAN_API_KEY",
+    "NOVITA_API_KEY",
+    "SAMBANOVA_API_KEY",
+    "KILO_API_KEY",
+    "CURSOR_ACCESS_TOKEN",
+    "CLINE_API_KEY",
+    "COMMAND_CODE_API_KEY",
+    "CHARM_HYPER_API_KEY",
+    "CHARM_HYPER_API_BASE_URL",
+    "STEPFUN_API_KEY",
+    "HELMCODE_API_KEY",
+    "WAFER_SERVERLESS_API_KEY",
+    "YOLO_AUTO_API_KEY",
+    "SINGULARITYAPI_DEV_API_KEY",
+    "SINGULARITYAPI_DEV_API_BASE_URL",
+    "SINGULARITYAPI_TECH_API_KEY",
+    "SINGULARITYAPI_TECH_API_BASE_URL",
+    "ARKANECLOUD_API_KEY",
+    "SCW_SECRET_KEY",
+    "OTARI_API_KEY",
+    "OTARI_BASE_URL",
+    "VERDA_INFERENCE_API_KEY",
+    "SARVAM_API_KEY",
+    "UMANS_AI_CODING_PLAN_API_KEY",
+    "ABLITERATION_API_KEY",
+    "KIRO_API_KEY",
+    "NEURALWATT_API_KEY",
+    "STENCIL_API_KEY",
+    "TYPESAFE_API_KEY",
+    "TYPESAFE_BASE_URL",
+    "MODAL_BASE_URL",
+    "BIFROST_BASE_URL",
+    "FUGU_BASE_URL",
+    "AIAND_BASE_URL",
+    "SAKANA_BASE_URL",
+    // Native omp search & tool provider keys and base URLs
+    "EXA_API_KEY",
+    "BRAVE_API_KEY",
+    "PERPLEXITY_API_KEY",
+    "PERPLEXITY_COOKIES",
+    "TAVILY_API_KEY",
+    "TINYFISH_API_KEY",
+    "KEENABLE_API_KEY",
+    "SOFYA_API_KEY",
+    "FIRECRAWL_API_KEY",
+    "FIRECRAWL_BASE_URL",
+    "JINA_API_KEY",
+    "KAGI_API_KEY",
+    "ANTHROPIC_SEARCH_API_KEY",
+    "KIMI_SEARCH_API_KEY",
+    "KIMI_SEARCH_BASE_URL",
+    "MOONSHOT_SEARCH_API_KEY",
+    "MOONSHOT_SEARCH_BASE_URL",
+    "PARALLEL_API_KEY",
+];
+
+/// Combine [`MULTI_PROVIDER_SCRUB_ENV`] with harness-specific env vars to scrub on bundled turns,
+/// preserving order and removing duplicates.
+pub fn multi_provider_scrub_env(driver_vars: &[&str]) -> Vec<String> {
+    dedup_strings(
+        MULTI_PROVIDER_SCRUB_ENV
+            .iter()
+            .chain(driver_vars.iter())
+            .copied(),
+    )
+}
+
 /// Combine a driver's harness-specific `shield_home_paths` with [`SHARED_SHIELD_HOME_PATHS`],
 /// preserving order and removing duplicates.
 pub fn shield_home_paths(driver_paths: &[&str]) -> Vec<String> {
@@ -246,6 +384,51 @@ mod tests {
             excludes.iter().all(|g| !g.contains("**")),
             "exclude globs must stay simple dir/ or filename globs"
         );
+
+        let scrubbed = multi_provider_scrub_env(&["ANTHROPIC_API_KEY", "PI_CONFIG_DIR"]);
+        for required in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_OAUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "XAI_API_KEY",
+            "GROQ_API_KEY",
+            "MISTRAL_API_KEY",
+            "CEREBRAS_API_KEY",
+            "AZURE_OPENAI_API_KEY",
+            "PI_CONFIG_DIR",
+        ] {
+            assert!(
+                scrubbed.iter().any(|v| v == required),
+                "missing {required} from multi_provider_scrub_env"
+            );
+        }
+        assert_eq!(
+            scrubbed
+                .iter()
+                .filter(|v| v.as_str() == "ANTHROPIC_API_KEY")
+                .count(),
+            1,
+            "duplicate scrub_env entries are collapsed"
+        );
+        assert!(
+            scrubbed.iter().all(|v| {
+                !v.is_empty()
+                    && v.bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            }),
+            "every scrub_env name must be a valid uppercase env var"
+        );
+        for preserved in ["PI_CODING_AGENT_DIR", "HOME", "PATH", "GITHUB_TOKEN"] {
+            assert!(
+                !scrubbed.iter().any(|v| v == preserved),
+                "must not scrub {preserved}"
+            );
+        }
     }
 
     #[test]

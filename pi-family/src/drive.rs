@@ -407,6 +407,26 @@ struct LaunchSpec {
 struct PreparedLaunch {
     agent_dir: Option<PathBuf>,
     home: Option<PathBuf>,
+    scrub_env: bool,
+}
+
+/// Create or reset an empty, private working directory (`<turn_dir>/probe`) for
+/// `resolve_live_model` so probing harnesses never runs in an untrusted repository cwd.
+fn prepare_probe_cwd(turn_dir: &Path) -> Result<PathBuf, String> {
+    let probe = turn_dir.join("probe");
+    if probe.symlink_metadata().is_ok() {
+        std::fs::remove_dir_all(&probe)
+            .or_else(|_| std::fs::remove_file(&probe))
+            .map_err(|e| format!("cannot reset {}: {e}", probe.display()))?;
+    }
+    std::fs::create_dir_all(&probe)
+        .map_err(|e| format!("cannot create {}: {e}", probe.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(probe)
 }
 
 #[derive(Debug)]
@@ -448,6 +468,7 @@ async fn prepare_launch(
     };
 
     let should_resolve = spec.resolve_model || env_agent_dir.is_some();
+    let allow_env_auth = env_agent_dir.is_none();
     let mut override_agent_dir: Option<PathBuf> = None;
     let projected_home = match harness {
         Harness::Omp => {
@@ -486,17 +507,22 @@ async fn prepare_launch(
                 && should_resolve
             {
                 let root = active_root()?;
-                if let Some(defined) =
-                    crate::models::find_defined_model(Harness::Omp, &root, requested)
-                {
+                if let Some(defined) = crate::models::find_defined_model(
+                    Harness::Omp,
+                    &root,
+                    requested,
+                    allow_env_auth,
+                ) {
                     set_model_arg(rest, &defined);
                 } else {
                     let live = if env_agent_dir.is_some() {
+                        let probe_cwd = prepare_probe_cwd(&turn_dir).map_err(fail_start)?;
                         crate::models::resolve_live_model(
                             Harness::Omp,
                             binary,
                             &root,
                             projected.as_deref(),
+                            &probe_cwd,
                             requested,
                         )
                         .await
@@ -542,7 +568,12 @@ async fn prepare_launch(
             if let Some(requested) = spec.requested_model.as_deref()
                 && should_resolve
             {
-                let defined = crate::models::find_defined_model(Harness::Pi, &root, requested);
+                let defined = crate::models::find_defined_model(
+                    Harness::Pi,
+                    &root,
+                    requested,
+                    allow_env_auth,
+                );
                 // When the request explicitly names an authenticated built-in provider that
                 // differs from a cross-provider match in `models.json`, let live `pi --list-models`
                 // pick the exact built-in provider first.
@@ -552,7 +583,11 @@ async fn prepare_launch(
                         let (hit_provider, _) = steery_sdk::model_match::split_provider(hit);
                         req_provider.is_some_and(|rp| {
                             hit_provider.is_none_or(|hp| !hp.eq_ignore_ascii_case(rp))
-                                && crate::models::pi_has_authenticated_provider(&root, rp)
+                                && crate::models::pi_has_authenticated_provider(
+                                    &root,
+                                    rp,
+                                    allow_env_auth,
+                                )
                         })
                     });
                 let chosen = if let Some(hit) = defined.as_deref()
@@ -560,11 +595,13 @@ async fn prepare_launch(
                 {
                     Some(hit.to_owned())
                 } else if env_agent_dir.is_some() {
+                    let probe_cwd = prepare_probe_cwd(&turn_dir).map_err(fail_start)?;
                     crate::models::resolve_live_model(
                         Harness::Pi,
                         binary,
                         &agent_dir,
                         projected.as_deref(),
+                        &probe_cwd,
                         requested,
                     )
                     .await
@@ -594,6 +631,7 @@ async fn prepare_launch(
     Ok(PreparedLaunch {
         agent_dir: override_agent_dir,
         home: projected_home,
+        scrub_env: env_agent_dir.is_some(),
     })
 }
 
@@ -662,6 +700,11 @@ pub async fn exec_launch(harness: Harness, mut args: impl Iterator<Item = String
     };
     let mut cmd = std::process::Command::new(&*binary);
     cmd.args(&*rest);
+    if prepared.scrub_env {
+        for var in crate::bundle_scrub_env() {
+            cmd.env_remove(var);
+        }
+    }
     if let Some(agent_dir) = prepared.agent_dir {
         cmd.env("PI_CODING_AGENT_DIR", agent_dir);
     }
@@ -2172,14 +2215,15 @@ mod tests {
         std::fs::write(
             &fake_pi,
             "#!/bin/sh\n\
-             if [ \"$1\" = \"--list-models\" ]; then\n\
+             case \" $* \" in *\" --list-models \"*)\n\
                if [ -f \"$PI_CODING_AGENT_DIR/auth.json\" ] && grep -q openai-codex \"$PI_CODING_AGENT_DIR/auth.json\"; then\n\
                  printf 'provider      model       context  thinking\\nopenai-codex  gpt-6-luna  272K     yes\\n'\n\
                else\n\
                  printf 'No models available.\\n'\n\
                fi\n\
                exit 0\n\
-             fi\n\
+               ;;\n\
+             esac\n\
              exit 0\n",
         )
         .unwrap();
@@ -2557,14 +2601,15 @@ mod tests {
             &fake_pi,
             format!(
                 "#!/bin/sh\n\
-                 if [ \"$1\" = \"--list-models\" ]; then\n\
+                 case \" $* \" in *\" --list-models \"*)\n\
                    if [ -f \"{}\" ]; then\n\
                      printf 'provider         model       context  thinking\\npersonal-openai  gpt-6-luna  272K     yes\\n'\n\
                    else\n\
                      printf 'No models available.\\n'\n\
                    fi\n\
                    exit 0\n\
-                 fi\n\
+                   ;;\n\
+                 esac\n\
                  if [ \"$1\" = \"--mode\" ] && [ \"$2\" = \"rpc\" ]; then\n\
                    read -r _line\n\
                    if [ -f \"{}\" ]; then\n\
@@ -2747,6 +2792,211 @@ mod tests {
             match saved_agent_dir {
                 Some(d) => std::env::set_var("PI_CODING_AGENT_DIR", d),
                 None => std::env::remove_var("PI_CODING_AGENT_DIR"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Bundled `prepare_launch` probes `omp` and `pi` from a clean `0700` `<turn_dir>/probe` cwd
+    /// (never the untrusted repository cwd), passes confinement flags to `pi --list-models`,
+    /// scrubs all host AI-provider / base-URL / config-dir env vars, and sets `scrub_env = true`
+    /// for `exec_launch`.
+    #[cfg(unix)]
+    #[test]
+    fn bundled_launch_scrubs_host_provider_env_and_confines_live_model_probes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _held = crate::setup::tests::ENVIRONMENT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let leaked_vars = [
+            "GOOGLE_API_KEY",
+            "XAI_API_KEY",
+            "GROQ_API_KEY",
+            "MISTRAL_API_KEY",
+            "CEREBRAS_API_KEY",
+            "AZURE_OPENAI_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "OPENAI_BASE_URL",
+            "PI_CONFIG_DIR",
+            "PI_CODING_AGENT_SESSION_DIR",
+        ];
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> = leaked_vars
+            .iter()
+            .map(|&k| (k, std::env::var_os(k)))
+            .collect();
+        unsafe {
+            for &k in &leaked_vars {
+                std::env::set_var(k, format!("leaked-host-{k}"));
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "steery-pi-family-probe-confinement-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let host_home = base.join("host-home");
+        let bundle_omp = base.join("bundle/omp/agent");
+        let bundle_pi = base.join("bundle/pi/agent");
+        let turn_dir = base.join("turn");
+        let bin_dir = base.join("bin");
+        for dir in [&host_home, &bundle_omp, &bundle_pi, &turn_dir, &bin_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(bundle_pi.join("auth.json"), r#"{"openai-codex":{"type":"oauth"}}"#)
+            .unwrap();
+
+        let omp_record = base.join("omp-probe.txt");
+        let pi_record = base.join("pi-probe.txt");
+        let env_dump = leaked_vars
+            .iter()
+            .map(|k| format!("{k}=${{{k}:-}}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let fake_omp = bin_dir.join("omp");
+        std::fs::write(
+            &fake_omp,
+            format!(
+                "#!/bin/sh\n\
+                 printf 'cwd=%s\\nargs=%s\\nagent=%s\\nenv=%s\\n' \"$PWD\" \"$*\" \"$PI_CODING_AGENT_DIR\" \"{env_dump}\" > \"{}\"\n\
+                 printf '%s\\n' '{{\"models\":[{{\"provider\":\"bundle-openai\",\"id\":\"gpt-6-luna\",\"selector\":\"bundle-openai/gpt-6-luna\"}}]}}'\n",
+                omp_record.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_omp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_pi = bin_dir.join("pi");
+        std::fs::write(
+            &fake_pi,
+            format!(
+                "#!/bin/sh\n\
+                 printf 'cwd=%s\\nargs=%s\\nagent=%s\\nenv=%s\\n' \"$PWD\" \"$*\" \"$PI_CODING_AGENT_DIR\" \"{env_dump}\" > \"{}\"\n\
+                 printf 'provider      model       context  thinking\\nopenai-codex  gpt-6-luna  272K     yes\\n'\n",
+                pi_record.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_pi, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let expected_probe = turn_dir.join("probe").canonicalize().unwrap_or_else(|_| turn_dir.join("probe"));
+
+            let mut omp_rest = vec!["--mode".into(), "rpc".into(), "--model".into(), "gpt-6-luna".into()];
+            let omp_prep = prepare_launch(
+                Harness::Omp,
+                &fake_omp,
+                &LaunchSpec {
+                    turn_dir: Some(turn_dir.clone()),
+                    requested_model: Some("gpt-6-luna".into()),
+                    resolve_model: true,
+                    ..Default::default()
+                },
+                Some(&bundle_omp),
+                Some(&host_home),
+                None,
+                &mut omp_rest,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("omp bundled probe failed: {}", e.why));
+            assert!(omp_prep.scrub_env, "bundled omp launch must scrub env");
+            assert_eq!(omp_rest[3], "bundle-openai/gpt-6-luna");
+
+            let omp_log = std::fs::read_to_string(&omp_record).unwrap();
+            let probe_canon = turn_dir.join("probe").canonicalize().unwrap();
+            assert!(
+                omp_log.contains(&format!("cwd={}", probe_canon.display()))
+                    || omp_log.contains(&format!("cwd={}", expected_probe.display())),
+                "omp probe must run inside turn/probe, got: {omp_log}"
+            );
+            assert!(
+                !omp_log.contains("leaked-host-"),
+                "omp probe leaked host env var: {omp_log}"
+            );
+
+            let mut pi_rest = vec![
+                "--mode".into(),
+                "rpc".into(),
+                "--model".into(),
+                "gpt-6-luna".into(),
+                "--steery-model=gpt-6-luna".into(),
+            ];
+            let pi_prep = prepare_launch(
+                Harness::Pi,
+                &fake_pi,
+                &LaunchSpec {
+                    turn_dir: Some(turn_dir.clone()),
+                    requested_model: Some("gpt-6-luna".into()),
+                    resolve_model: true,
+                    ..Default::default()
+                },
+                Some(&bundle_pi),
+                Some(&host_home),
+                None,
+                &mut pi_rest,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("pi bundled probe failed: {}", e.why));
+            assert!(pi_prep.scrub_env, "bundled pi launch must scrub env");
+            assert_eq!(pi_rest[3], "openai-codex/gpt-6-luna");
+
+            let pi_log = std::fs::read_to_string(&pi_record).unwrap();
+            assert!(
+                pi_log.contains(&format!("cwd={}", probe_canon.display())),
+                "pi probe must run inside turn/probe, got: {pi_log}"
+            );
+            for flag in [
+                "--no-approve",
+                "--no-skills",
+                "--no-context-files",
+                "--no-prompt-templates",
+                "--no-themes",
+                "--no-session",
+                "--list-models",
+            ] {
+                assert!(
+                    pi_log.contains(flag),
+                    "pi probe missing confinement flag {flag}: {pi_log}"
+                );
+            }
+            assert!(
+                !pi_log.contains("leaked-host-"),
+                "pi probe leaked host env var: {pi_log}"
+            );
+
+            // Unbundled launch (`env_agent_dir = None`) does not scrub host provider env.
+            let mut unbundled_rest = vec!["--mode".into(), "rpc".into()];
+            let unbundled_prep = prepare_launch(
+                Harness::Pi,
+                &fake_pi,
+                &LaunchSpec {
+                    turn_dir: Some(turn_dir.clone()),
+                    ..Default::default()
+                },
+                None,
+                Some(&host_home),
+                None,
+                &mut unbundled_rest,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("unbundled pi launch failed: {}", e.why));
+            assert!(!unbundled_prep.scrub_env);
+        });
+
+        unsafe {
+            for (k, v) in saved {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
             }
         }
         let _ = std::fs::remove_dir_all(&base);
