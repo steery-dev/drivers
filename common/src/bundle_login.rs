@@ -6,8 +6,9 @@
 //! minimal `0600` credential files into the isolated bundle directory (`CODEX_HOME` or
 //! `CLAUDE_CONFIG_DIR`). Never invokes third-party CLIs during login and never touches host files.
 
+use std::ffi::OsStr;
 use std::io::{Read as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -213,7 +214,9 @@ impl CallbackServer {
             }
         })
         .await
-        .map_err(|_| format!("{provider_label} sign-in timed out waiting for the browser callback."))?
+        .map_err(|_| {
+            format!("{provider_label} sign-in timed out waiting for the browser callback.")
+        })?
     }
 }
 
@@ -252,7 +255,13 @@ async fn handle_connection(
     let method = parts.next()?;
     let target = parts.next()?;
     if method != "GET" {
-        write_http(stream, "405 Method Not Allowed", "text/plain", "Method not allowed").await;
+        write_http(
+            stream,
+            "405 Method Not Allowed",
+            "text/plain",
+            "Method not allowed",
+        )
+        .await;
         return None;
     }
 
@@ -376,22 +385,56 @@ fn render_html(heading: &str, body: &str) -> String {
     )
 }
 
-/// Open `url` with the program that `$BROWSER` names, where it names one, else in this
-/// computer's own browser. Steery names one that opens nothing where the person signs in on
-/// another device: that device opens the printed address.
+fn has_path_separator(name: &OsStr) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        name.as_bytes().contains(&b'/')
+    }
+    #[cfg(not(unix))]
+    {
+        name.to_string_lossy().chars().any(std::path::is_separator)
+    }
+}
+
+/// Resolve the browser launcher for `open_browser`:
+/// - When `$BROWSER` is set: check the path directly if it contains a path separator, otherwise
+///   look it up on `PATH`. An explicitly set empty or unresolvable `$BROWSER` returns `None`
+///   (suppresses launching a local browser) and never falls back to `/usr/bin/open` or `xdg-open`.
+/// - When `$BROWSER` is unset: fall back to `/usr/bin/open` on macOS or `xdg-open` on `PATH`.
+fn resolve_browser_opener(browser: Option<&OsStr>, path: Option<&OsStr>) -> Option<PathBuf> {
+    match browser {
+        Some(named) => {
+            if named.is_empty() {
+                return None;
+            }
+            if has_path_separator(named) {
+                crate::program::executable(PathBuf::from(named))
+            } else {
+                crate::program::on_path_in(named, path)
+            }
+        }
+        None => {
+            if cfg!(target_os = "macos") {
+                Some(PathBuf::from("/usr/bin/open"))
+            } else {
+                crate::program::on_path_in(OsStr::new("xdg-open"), path)
+            }
+        }
+    }
+}
+
+/// Open `url` with the program that `$BROWSER` names when `$BROWSER` is set (suppressing the
+/// launch if `$BROWSER` is empty or unresolvable), else in this computer's own browser. Steery
+/// sets `$BROWSER` to a no-op or pipe opener when the person signs in on another device.
 fn open_browser(url: &str) {
     if !url.starts_with("https://") || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return;
     }
-    let opener = std::env::var_os("BROWSER")
-        .and_then(|named| crate::program::executable(named.into()))
-        .or_else(|| {
-            if cfg!(target_os = "macos") {
-                Some(Path::new("/usr/bin/open").to_path_buf())
-            } else {
-                crate::program::on_path("xdg-open")
-            }
-        });
+    let opener = resolve_browser_opener(
+        std::env::var_os("BROWSER").as_deref(),
+        std::env::var_os("PATH").as_deref(),
+    );
     if let Some(opener) = opener {
         // The launcher must outlive the handle we drop while we wait for the callback.
         let _ = crate::program::helper(&opener)
@@ -530,22 +573,27 @@ async fn login_codex_with(
     let now = DateTime::<Utc>::from(std::time::SystemTime::now());
     let expires_at = utc(now + chrono::Duration::seconds(expires_in));
 
-    let account_id = decode_jwt_payload(id_token)
-        .and_then(|claims| {
-            claims["https://api.openai.com/auth"]["chatgpt_account_id"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        });
+    let account_id = decode_jwt_payload(id_token).and_then(|claims| {
+        claims["https://api.openai.com/auth"]["chatgpt_account_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
 
     let mut tokens = Map::new();
     if !id_token.is_empty() {
         tokens.insert("id_token".into(), Value::String(id_token.to_owned()));
     }
-    tokens.insert("access_token".into(), Value::String(access_token.to_owned()));
+    tokens.insert(
+        "access_token".into(),
+        Value::String(access_token.to_owned()),
+    );
     if !refresh_token.is_empty() {
-        tokens.insert("refresh_token".into(), Value::String(refresh_token.to_owned()));
+        tokens.insert(
+            "refresh_token".into(),
+            Value::String(refresh_token.to_owned()),
+        );
     }
     if let Some(acct) = account_id {
         tokens.insert("account_id".into(), Value::String(acct));
@@ -606,7 +654,11 @@ fn claude_exchange_body(
     ))
 }
 
-fn subscription_type_from_org(org_type: &str, has_max: bool, has_pro: bool) -> Option<&'static str> {
+fn subscription_type_from_org(
+    org_type: &str,
+    has_max: bool,
+    has_pro: bool,
+) -> Option<&'static str> {
     match org_type.trim().to_ascii_lowercase().as_str() {
         "claude_max" | "max" => Some("max"),
         "claude_pro" | "pro" => Some("pro"),
@@ -643,7 +695,13 @@ async fn login_claude_with(
         .wait_for_code(CLAUDE_CALLBACK_PATH, &state, "Claude Code", timeout)
         .await?;
 
-    let body = claude_exchange_body(&cb.code, redirect_uri, CLAUDE_CLIENT_ID, &pkce.verifier, &cb.state)?;
+    let body = claude_exchange_body(
+        &cb.code,
+        redirect_uri,
+        CLAUDE_CLIENT_ID,
+        &pkce.verifier,
+        &cb.state,
+    )?;
     let headers = [
         ("Accept", "application/json, text/plain, */*"),
         ("Content-Type", "application/json"),
@@ -869,7 +927,9 @@ mod tests {
 
     async fn send_get(port: u16, path_and_query: &str) -> String {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let req = format!("GET {path_and_query} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n");
+        let req = format!(
+            "GET {path_and_query} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
+        );
         stream.write_all(req.as_bytes()).await.unwrap();
         let mut out = String::new();
         stream.read_to_string(&mut out).await.unwrap();
@@ -903,7 +963,8 @@ mod tests {
         .to_string();
         let (token_url, token_req_task) = mock_token_server("200 OK", &token_body).await;
 
-        let dir = std::env::temp_dir().join(format!("steery-codex-login-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("steery-codex-login-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -937,7 +998,10 @@ mod tests {
         assert!(auth_url.starts_with(CODEX_AUTH_URL), "{auth_url}");
         let state = query_value(&auth_url, "state").unwrap();
         let challenge = query_value(&auth_url, "code_challenge").unwrap();
-        assert_eq!(query_value(&auth_url, "code_challenge_method").as_deref(), Some("S256"));
+        assert_eq!(
+            query_value(&auth_url, "code_challenge_method").as_deref(),
+            Some("S256")
+        );
 
         // Stray request to another path is ignored without aborting login.
         let favicon = send_get(port, "/favicon.ico").await;
@@ -945,7 +1009,10 @@ mod tests {
 
         let cb_resp = send_get(
             port,
-            &format!("{CODEX_CALLBACK_PATH}?code=codex-auth-code&state={}", form_encode(&state)),
+            &format!(
+                "{CODEX_CALLBACK_PATH}?code=codex-auth-code&state={}",
+                form_encode(&state)
+            ),
         )
         .await;
         assert!(cb_resp.starts_with("HTTP/1.1 200 OK"), "{cb_resp}");
@@ -971,7 +1038,10 @@ mod tests {
         assert_eq!(auth["tokens"]["access_token"], "codex-at");
         assert_eq!(auth["tokens"]["refresh_token"], "codex-rt");
         assert_eq!(auth["tokens"]["account_id"], "acct-codex-1");
-        assert_eq!(auth["tokens"]["oauth_provenance"]["client_id"], CODEX_CLIENT_ID);
+        assert_eq!(
+            auth["tokens"]["oauth_provenance"]["client_id"],
+            CODEX_CLIENT_ID
+        );
         assert!(auth["tokens"]["expires_at"].as_str().is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -997,7 +1067,8 @@ mod tests {
         .to_string();
         let (token_url, token_req_task) = mock_token_server("200 OK", &token_body).await;
 
-        let dir = std::env::temp_dir().join(format!("steery-claude-login-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("steery-claude-login-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -1032,26 +1103,41 @@ mod tests {
 
         let cb_resp = send_get(
             port,
-            &format!("{CLAUDE_CALLBACK_PATH}?code=claude-auth-code&state={}", form_encode(&state)),
+            &format!(
+                "{CLAUDE_CALLBACK_PATH}?code=claude-auth-code&state={}",
+                form_encode(&state)
+            ),
         )
         .await;
         assert!(cb_resp.starts_with("HTTP/1.1 200 OK"), "{cb_resp}");
 
         login_task.await.unwrap().unwrap();
         let token_req = token_req_task.await.unwrap();
-        assert!(token_req.contains("\"grant_type\":\"authorization_code\""), "{token_req}");
-        assert!(token_req.contains("\"code\":\"claude-auth-code\""), "{token_req}");
+        assert!(
+            token_req.contains("\"grant_type\":\"authorization_code\""),
+            "{token_req}"
+        );
+        assert!(
+            token_req.contains("\"code\":\"claude-auth-code\""),
+            "{token_req}"
+        );
         let body_json: Value =
             serde_json::from_str(token_req.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         let verifier = body_json["code_verifier"].as_str().unwrap();
-        assert_eq!(encode_base64url(&Sha256::digest(verifier.as_bytes())), challenge);
+        assert_eq!(
+            encode_base64url(&Sha256::digest(verifier.as_bytes())),
+            challenge
+        );
 
         let creds: Value =
             serde_json::from_slice(&std::fs::read(dir.join(".credentials.json")).unwrap()).unwrap();
         assert_eq!(creds["claudeAiOauth"]["accessToken"], "claude-at");
         assert_eq!(creds["claudeAiOauth"]["refreshToken"], "claude-rt");
         assert_eq!(creds["claudeAiOauth"]["subscriptionType"], "max");
-        assert_eq!(creds["claudeAiOauth"]["rateLimitTier"], "default_claude_max_20x");
+        assert_eq!(
+            creds["claudeAiOauth"]["rateLimitTier"],
+            "default_claude_max_20x"
+        );
 
         let cfg: Value =
             serde_json::from_slice(&std::fs::read(dir.join(".claude.json")).unwrap()).unwrap();
@@ -1085,10 +1171,110 @@ mod tests {
             }
         });
         let _ = rx2.await.unwrap();
-        let bad_resp = send_get(bad_port, &format!("{CLAUDE_CALLBACK_PATH}?code=abc&state=wrong")).await;
+        let bad_resp = send_get(
+            bad_port,
+            &format!("{CLAUDE_CALLBACK_PATH}?code=abc&state=wrong"),
+        )
+        .await;
         assert!(bad_resp.starts_with("HTTP/1.1 400"), "{bad_resp}");
         let err = bad_task.await.unwrap().unwrap_err();
         assert!(err.contains("state mismatch"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_browser_opener_handles_unset_path_bare_and_suppressed_browser() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("steery-browser-opener-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+
+        let fake_true = bin.join("true");
+        std::fs::write(&fake_true, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_true, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bare_exec = bin.join("steery-fake-browser");
+        std::fs::write(&bare_exec, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&bare_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let non_exec = bin.join("not-executable");
+        std::fs::write(&non_exec, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let fake_xdg = bin.join("xdg-open");
+        std::fs::write(&fake_xdg, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_xdg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path = bin.as_os_str();
+
+        // 1. Unset BROWSER falls back to platform default (/usr/bin/open on macOS, xdg-open on Linux).
+        let unset = resolve_browser_opener(None, Some(path));
+        if cfg!(target_os = "macos") {
+            assert_eq!(unset, Some(PathBuf::from("/usr/bin/open")));
+        } else {
+            assert_eq!(unset, Some(fake_xdg.clone()));
+        }
+
+        // 2. BROWSER=true resolves via PATH (never falling back to /usr/bin/open or xdg-open).
+        assert_eq!(
+            resolve_browser_opener(Some(OsStr::new("true")), Some(path)),
+            Some(fake_true.clone())
+        );
+        let sys_path = std::env::var_os("PATH");
+        let sys_true = resolve_browser_opener(Some(OsStr::new("true")), sys_path.as_deref());
+        assert!(
+            sys_true
+                .as_deref()
+                .is_some_and(|p| p.file_name() == Some(OsStr::new("true"))),
+            "BROWSER=true should resolve to a `true` binary on system PATH, got {sys_true:?}"
+        );
+
+        // 3. Explicit path BROWSER=/usr/bin/true (or explicit executable path) resolves directly, even with no PATH.
+        assert_eq!(
+            resolve_browser_opener(Some(fake_true.as_os_str()), None),
+            Some(fake_true.clone())
+        );
+        if Path::new("/usr/bin/true").is_file() {
+            assert_eq!(
+                resolve_browser_opener(Some(OsStr::new("/usr/bin/true")), None),
+                Some(PathBuf::from("/usr/bin/true"))
+            );
+        }
+
+        // 4. Bare PATH executable resolves via PATH.
+        assert_eq!(
+            resolve_browser_opener(Some(OsStr::new("steery-fake-browser")), Some(path)),
+            Some(bare_exec)
+        );
+
+        // 5. Explicitly set empty BROWSER='' suppresses opening (never falls back).
+        assert_eq!(
+            resolve_browser_opener(Some(OsStr::new("")), Some(path)),
+            None
+        );
+
+        // 6. Explicitly set unresolvable bare name, missing path, or non-executable file suppresses opening (never falls back).
+        assert_eq!(
+            resolve_browser_opener(Some(OsStr::new("no-such-steery-browser")), Some(path)),
+            None
+        );
+        assert_eq!(
+            resolve_browser_opener(Some(OsStr::new("/no/such/steery/browser")), Some(path)),
+            None
+        );
+        assert_eq!(
+            resolve_browser_opener(Some(non_exec.as_os_str()), Some(path)),
+            None
+        );
+        assert_eq!(
+            resolve_browser_opener(Some(OsStr::new("not-executable")), Some(path)),
+            None
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

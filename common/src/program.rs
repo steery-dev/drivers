@@ -21,7 +21,18 @@ const PROBE_RETRY_MAX: Duration = Duration::from_secs(60);
 
 /// The first executable named `name` on `PATH`.
 pub fn on_path(name: &str) -> Option<PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH")?).find_map(|dir| executable(dir.join(name)))
+    on_path_in(
+        std::ffi::OsStr::new(name),
+        std::env::var_os("PATH").as_deref(),
+    )
+}
+
+/// The first executable named `name` in `path`.
+pub fn on_path_in(name: &std::ffi::OsStr, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    if name.is_empty() {
+        return None;
+    }
+    std::env::split_paths(path?).find_map(|dir| executable(dir.join(name)))
 }
 
 /// `path`, where it is an executable file.
@@ -48,10 +59,12 @@ pub fn copies(name: &str, installed: Option<&Path>) -> Vec<PathBuf> {
             continue;
         };
         let file = copy.canonicalize().ok();
-        let listed = copies.iter().any(|(seen, seen_file)| match (seen_file, &file) {
-            (Some(seen_file), Some(file)) => seen_file == file,
-            _ => *seen == copy,
-        });
+        let listed = copies
+            .iter()
+            .any(|(seen, seen_file)| match (seen_file, &file) {
+                (Some(seen_file), Some(file)) => seen_file == file,
+                _ => *seen == copy,
+            });
         if !listed {
             copies.push((copy, file));
         }
@@ -128,10 +141,7 @@ impl ReleaseCache {
                 }
                 Some(ProbeState::Failed { failures, .. }) => break *failures,
                 Some(ProbeState::Probing) => {
-                    map = self
-                        .ready
-                        .wait(map)
-                        .unwrap_or_else(PoisonError::into_inner);
+                    map = self.ready.wait(map).unwrap_or_else(PoisonError::into_inner);
                     match map.get(&stamp) {
                         Some(ProbeState::Probing) => continue,
                         Some(ProbeState::Verified(release)) => return Some(*release),

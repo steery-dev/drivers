@@ -148,36 +148,23 @@ pub async fn start(
         }
     };
     let mut resolved_model: Option<String> = None;
-    let mut synthesize_model: Option<String> = None;
     let mut requested_model: Option<String> = None;
+    let mut resolve_model = false;
     if let Some(model) = &start.model {
+        // Always forward the originally requested model so `exec_launch` can re-resolve
+        // against a mounted bundle `PI_CODING_AGENT_DIR` even when the host catalog exact-matches.
+        requested_model = Some(model.clone());
         match catalog.resolve(harness, store.root(), model).await {
             Ok(Some(resolved)) => {
-                if resolved != *model {
-                    requested_model = Some(model.clone());
-                }
                 resolved_model = Some(resolved);
             }
             Ok(None) => {
-                if harness == Harness::Omp {
-                    match crate::models::plan_omp_model_synthesis(store.root(), model) {
-                        Some(synthesized) => {
-                            synthesize_model = Some(model.clone());
-                            resolved_model = Some(synthesized);
-                        }
-                        None => {
-                            return Err(Error::refused(
-                                steery_sdk::refusal::Word::ModelMissing,
-                                format!("{} does not list the model {model} here", harness.id()),
-                            ));
-                        }
-                    }
-                } else {
-                    return Err(Error::refused(
-                        steery_sdk::refusal::Word::ModelMissing,
-                        format!("{} does not list the model {model} here", harness.id()),
-                    ));
-                }
+                // Host store.root() does not list `model` (e.g. an empty ~/.omp/agent or
+                // ~/.pi/agent on a pool machine, or an omp model that needs synthesis). Defer
+                // final resolution, synthesis, and ModelMissing refusal to `exec_launch` after
+                // runtime bundle overlays mount `PI_CODING_AGENT_DIR`.
+                resolve_model = true;
+                resolved_model = Some(model.clone());
             }
             Err(why) => return Err(Error::refused(steery_sdk::refusal::Word::StartFailed, why)),
         }
@@ -251,10 +238,11 @@ pub async fn start(
     if let Some(file) = session_file {
         argv.extend(["--session-file".to_owned(), to_utf8(file)?]);
     }
-    if let Some(model) = synthesize_model {
-        argv.extend(["--synthesize-model".to_owned(), model]);
-    } else if let Some(model) = requested_model {
+    if let Some(model) = requested_model {
         argv.extend(["--requested-model".to_owned(), model]);
+    }
+    if resolve_model {
+        argv.push("--resolve-model".to_owned());
     }
     argv.push("--".to_owned());
     argv.extend(inner_argv);
@@ -412,8 +400,8 @@ struct LaunchSpec {
     session_id: Option<String>,
     session_rel: Option<String>,
     session_file: Option<PathBuf>,
-    synthesize_model: Option<String>,
     requested_model: Option<String>,
+    resolve_model: bool,
 }
 
 struct PreparedLaunch {
@@ -421,13 +409,15 @@ struct PreparedLaunch {
     home: Option<PathBuf>,
 }
 
+#[derive(Debug)]
 struct LaunchFailure {
     word: &'static str,
     why: String,
 }
 
-fn prepare_launch(
+async fn prepare_launch(
     harness: Harness,
+    binary: &Path,
     spec: &LaunchSpec,
     env_agent_dir: Option<&Path>,
     home: Option<&Path>,
@@ -457,6 +447,7 @@ fn prepare_launch(
         harness.root(home).map_err(fail_start)
     };
 
+    let should_resolve = spec.resolve_model || env_agent_dir.is_some();
     let mut override_agent_dir: Option<PathBuf> = None;
     let projected_home = match harness {
         Harness::Omp => {
@@ -483,75 +474,120 @@ fn prepare_launch(
                 spec.session_file.as_deref(),
                 env_agent_dir,
             );
-            if let Some(requested) = spec.synthesize_model.as_deref() {
-                let root = active_root()?;
-                if let Some(defined) =
-                    crate::models::find_defined_model(Harness::Omp, &root, requested)
-                {
-                    set_model_arg(rest, &defined);
-                } else {
-                    match crate::models::synthesize_isolated_omp_model(&root, &turn_dir, requested)
-                        .map_err(fail_start)?
-                    {
-                        Some((agent_dir, synthesized)) => {
-                            override_agent_dir = Some(agent_dir);
-                            set_model_arg(rest, &synthesized);
-                        }
-                        None => {
-                            return Err(LaunchFailure {
-                                word: refusal::MODEL_MISSING,
-                                why: format!("omp does not list the model {requested} here"),
-                            });
-                        }
-                    }
-                }
-            } else if let Some(requested) = spec.requested_model.as_deref()
-                && env_agent_dir.is_some()
-            {
-                let root = active_root()?;
-                if let Some(defined) =
-                    crate::models::find_defined_model(Harness::Omp, &root, requested)
-                {
-                    set_model_arg(rest, &defined);
-                } else if model_arg(rest).is_none_or(|cur| {
-                    crate::models::find_defined_model(Harness::Omp, &root, cur).is_none()
-                }) && let Some((agent_dir, synthesized)) =
-                    crate::models::synthesize_isolated_omp_model(&root, &turn_dir, requested)
-                        .map_err(fail_start)?
-                {
-                    override_agent_dir = Some(agent_dir);
-                    set_model_arg(rest, &synthesized);
-                }
-            }
-            match home {
+            let projected = match home {
                 Some(home) => steery_driver_common::isolation::project_home_always_without_agents(
                     home,
                     &turn_dir.join("home"),
                 )
                 .map_err(fail_start)?,
                 None => None,
+            };
+            if let Some(requested) = spec.requested_model.as_deref()
+                && should_resolve
+            {
+                let root = active_root()?;
+                if let Some(defined) =
+                    crate::models::find_defined_model(Harness::Omp, &root, requested)
+                {
+                    set_model_arg(rest, &defined);
+                } else {
+                    let live = if env_agent_dir.is_some() {
+                        crate::models::resolve_live_model(
+                            Harness::Omp,
+                            binary,
+                            &root,
+                            projected.as_deref(),
+                            requested,
+                        )
+                        .await
+                        .map_err(fail_start)?
+                    } else {
+                        None
+                    };
+                    if let Some(resolved) = live {
+                        set_model_arg(rest, &resolved);
+                    } else {
+                        match crate::models::synthesize_isolated_omp_model(
+                            &root, &turn_dir, requested,
+                        )
+                        .map_err(fail_start)?
+                        {
+                            Some((agent_dir, synthesized)) => {
+                                override_agent_dir = Some(agent_dir);
+                                set_model_arg(rest, &synthesized);
+                            }
+                            None => {
+                                return Err(LaunchFailure {
+                                    word: refusal::MODEL_MISSING,
+                                    why: format!("omp does not list the model {requested} here"),
+                                });
+                            }
+                        }
+                    }
+                }
             }
+            projected
         }
         Harness::Pi => {
             let root = active_root()?;
-            if let Some(requested) = spec.requested_model.as_deref()
-                && env_agent_dir.is_some()
-                && let Some(defined) =
-                    crate::models::find_defined_model(Harness::Pi, &root, requested)
-            {
-                set_model_arg(rest, &defined);
-                set_steery_model_arg(rest, &defined);
-            }
             let agent_dir = prepare_isolated_pi_agent_dir(&root, &turn_dir).map_err(fail_start)?;
-            override_agent_dir = Some(agent_dir);
-            match home {
+            let projected = match home {
                 Some(home) => steery_driver_common::isolation::project_home_without_agents(
                     home,
                     &turn_dir.join("home"),
                 )
                 .map_err(fail_start)?,
                 None => None,
+            };
+            if let Some(requested) = spec.requested_model.as_deref()
+                && should_resolve
+            {
+                let defined = crate::models::find_defined_model(Harness::Pi, &root, requested);
+                // When the request explicitly names an authenticated built-in provider that
+                // differs from a cross-provider match in `models.json`, let live `pi --list-models`
+                // pick the exact built-in provider first.
+                let prefer_live = env_agent_dir.is_some()
+                    && defined.as_deref().is_some_and(|hit| {
+                        let (req_provider, _) = steery_sdk::model_match::split_provider(requested);
+                        let (hit_provider, _) = steery_sdk::model_match::split_provider(hit);
+                        req_provider.is_some_and(|rp| {
+                            hit_provider.is_none_or(|hp| !hp.eq_ignore_ascii_case(rp))
+                                && crate::models::pi_has_authenticated_provider(&root, rp)
+                        })
+                    });
+                let chosen = if let Some(hit) = defined.as_deref()
+                    && !prefer_live
+                {
+                    Some(hit.to_owned())
+                } else if env_agent_dir.is_some() {
+                    crate::models::resolve_live_model(
+                        Harness::Pi,
+                        binary,
+                        &agent_dir,
+                        projected.as_deref(),
+                        requested,
+                    )
+                    .await
+                    .map_err(fail_start)?
+                    .or(defined)
+                } else {
+                    defined
+                };
+                match chosen {
+                    Some(resolved) => {
+                        set_model_arg(rest, &resolved);
+                        set_steery_model_arg(rest, &resolved);
+                    }
+                    None => {
+                        return Err(LaunchFailure {
+                            word: refusal::MODEL_MISSING,
+                            why: format!("pi does not list the model {requested} here"),
+                        });
+                    }
+                }
             }
+            override_agent_dir = Some(agent_dir);
+            projected
         }
     };
 
@@ -564,7 +600,7 @@ fn prepare_launch(
 /// Execute the shared `pi-family` turn wrapper: prepare `omp-pkg`, per-turn allowlisted
 /// `PI_CODING_AGENT_DIR` isolation/model synthesis against the active `PI_CODING_AGENT_DIR`,
 /// and clean `HOME` projection, then `exec` the harness in place.
-pub fn exec_launch(harness: Harness, mut args: impl Iterator<Item = String>) -> ! {
+pub async fn exec_launch(harness: Harness, mut args: impl Iterator<Item = String>) -> ! {
     let fail = |word: &str, why: String| -> ! {
         eprintln!("steery-refused: {}: {}", word, why.replace('\n', " "));
         std::process::exit(1);
@@ -584,8 +620,8 @@ pub fn exec_launch(harness: Harness, mut args: impl Iterator<Item = String>) -> 
             "--session-file" => {
                 spec.session_file = Some(PathBuf::from(args.next().unwrap_or_default()))
             }
-            "--synthesize-model" => spec.synthesize_model = Some(args.next().unwrap_or_default()),
             "--requested-model" => spec.requested_model = Some(args.next().unwrap_or_default()),
+            "--resolve-model" => spec.resolve_model = true,
             "--" => {
                 command.extend(args);
                 break;
@@ -612,12 +648,15 @@ pub fn exec_launch(harness: Harness, mut args: impl Iterator<Item = String>) -> 
         .map(PathBuf::from);
     let prepared = match prepare_launch(
         harness,
+        Path::new(&*binary),
         &spec,
         env_agent_dir.as_deref(),
         home.as_deref(),
         isolated_env.as_deref(),
         rest,
-    ) {
+    )
+    .await
+    {
         Ok(prepared) => prepared,
         Err(err) => fail(err.word, err.why),
     };
@@ -642,17 +681,6 @@ pub fn exec_launch(harness: Harness, mut args: impl Iterator<Item = String>) -> 
             Err(err) => fail(refusal::START_FAILED, format!("spawn {binary}: {err}")),
         }
     }
-}
-
-fn model_arg(args: &[String]) -> Option<&str> {
-    let mut i = 0;
-    while i + 1 < args.len() {
-        if args[i] == "--model" {
-            return Some(args[i + 1].as_str());
-        }
-        i += 1;
-    }
-    None
 }
 
 fn set_model_arg(args: &mut [String], model: &str) {
@@ -2108,8 +2136,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn prepare_launch_reads_active_bundle_pi_coding_agent_dir_for_omp_and_pi() {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prepare_launch_reads_active_bundle_pi_coding_agent_dir_for_omp_and_pi() {
+        use std::os::unix::fs::PermissionsExt;
+
         let base = std::env::temp_dir().join(format!(
             "steery-pi-family-bundle-launch-{}",
             std::process::id()
@@ -2121,11 +2152,38 @@ mod tests {
         let bundle_omp = base.join("bundle/omp/agent");
         let bundle_pi = base.join("bundle/pi/agent");
         let turn_dir = base.join("turn");
+        let bin_dir = base.join("bin");
         std::fs::create_dir_all(&host_omp).unwrap();
         std::fs::create_dir_all(&host_pi).unwrap();
         std::fs::create_dir_all(&bundle_omp).unwrap();
         std::fs::create_dir_all(&bundle_pi).unwrap();
         std::fs::create_dir_all(&turn_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let fake_omp = bin_dir.join("omp");
+        std::fs::write(
+            &fake_omp,
+            "#!/bin/sh\nif [ \"$1\" = \"models\" ]; then printf '%s\\n' '{\"models\":[]}'; exit 0; fi\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_omp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_pi = bin_dir.join("pi");
+        std::fs::write(
+            &fake_pi,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--list-models\" ]; then\n\
+               if [ -f \"$PI_CODING_AGENT_DIR/auth.json\" ] && grep -q openai-codex \"$PI_CODING_AGENT_DIR/auth.json\"; then\n\
+                 printf 'provider      model       context  thinking\\nopenai-codex  gpt-6-luna  272K     yes\\n'\n\
+               else\n\
+                 printf 'No models available.\\n'\n\
+               fi\n\
+               exit 0\n\
+             fi\n\
+             exit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_pi, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         // Personal host dirs contain personal credentials & extensions that must NEVER leak.
         std::fs::write(host_pi.join("auth.json"), r#"{"owner":"personal"}"#).unwrap();
@@ -2153,6 +2211,7 @@ mod tests {
         let mut pi_rest = vec!["--mode".into(), "rpc".into()];
         let pi_prep = prepare_launch(
             Harness::Pi,
+            &fake_pi,
             &LaunchSpec {
                 turn_dir: Some(turn_dir.clone()),
                 ..Default::default()
@@ -2162,6 +2221,7 @@ mod tests {
             None,
             &mut pi_rest,
         )
+        .await
         .unwrap_or_else(|e| panic!("pi launch failed: {}", e.why));
         let pi_agent = pi_prep.agent_dir.expect("pi isolates into turn/pi-agent");
         assert_eq!(pi_agent, turn_dir.join("pi-agent"));
@@ -2180,9 +2240,11 @@ mod tests {
         ];
         let omp_prep = prepare_launch(
             Harness::Omp,
+            &fake_omp,
             &LaunchSpec {
                 turn_dir: Some(turn_dir.clone()),
-                synthesize_model: Some("openai-gateway/gpt-6.3-astra".into()),
+                requested_model: Some("openai-gateway/gpt-6.3-astra".into()),
+                resolve_model: true,
                 ..Default::default()
             },
             Some(&bundle_omp),
@@ -2190,6 +2252,7 @@ mod tests {
             None,
             &mut omp_rest,
         )
+        .await
         .unwrap_or_else(|e| panic!("omp launch failed: {}", e.why));
         let omp_agent = omp_prep.agent_dir.expect("omp synthesizes turn/omp-agent");
         assert_eq!(omp_agent, turn_dir.join("omp-agent"));
@@ -2212,9 +2275,10 @@ mod tests {
         ];
         let defined_prep = prepare_launch(
             Harness::Omp,
+            &fake_omp,
             &LaunchSpec {
                 turn_dir: Some(turn_dir.clone()),
-                requested_model: Some("bundle-openai/gpt-6-luna".into()),
+                requested_model: Some("personal-openai/gpt-6-luna".into()),
                 ..Default::default()
             },
             Some(&bundle_omp),
@@ -2222,11 +2286,98 @@ mod tests {
             None,
             &mut defined_rest,
         )
+        .await
         .unwrap_or_else(|e| panic!("omp defined launch failed: {}", e.why));
         assert!(defined_prep.agent_dir.is_none());
         assert_eq!(defined_rest[3], "bundle-openai/gpt-6-luna");
 
-        // 4. Resuming a workspace session-state omp transcript falls back to the canonical
+        // 4. Bundled pi turn with built-in OAuth auth.json only (no models.json) resolves via live `pi --list-models`.
+        let oauth_bundle_pi = base.join("bundle/pi-oauth/agent");
+        std::fs::create_dir_all(&oauth_bundle_pi).unwrap();
+        std::fs::write(
+            oauth_bundle_pi.join("auth.json"),
+            r#"{"openai-codex":{"type":"oauth","access":"tok"}}"#,
+        )
+        .unwrap();
+        let mut pi_oauth_rest = vec![
+            "--mode".into(),
+            "rpc".into(),
+            "--model".into(),
+            "personal-openai/gpt-6-luna".into(),
+            "--steery-model=personal-openai/gpt-6-luna".into(),
+        ];
+        prepare_launch(
+            Harness::Pi,
+            &fake_pi,
+            &LaunchSpec {
+                turn_dir: Some(turn_dir.clone()),
+                requested_model: Some("personal-openai/gpt-6-luna".into()),
+                resolve_model: true,
+                ..Default::default()
+            },
+            Some(&oauth_bundle_pi),
+            Some(&host_home),
+            None,
+            &mut pi_oauth_rest,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("pi built-in oauth launch failed: {}", e.why));
+        assert_eq!(pi_oauth_rest[3], "openai-codex/gpt-6-luna");
+        assert_eq!(pi_oauth_rest[4], "--steery-model=openai-codex/gpt-6-luna");
+
+        // 5. Missing model in bundle (or unbundled with resolve_model) refuses with MODEL_MISSING.
+        let mut missing_pi_rest = vec![
+            "--mode".into(),
+            "rpc".into(),
+            "--model".into(),
+            "claude-opus-5-6".into(),
+            "--steery-model=claude-opus-5-6".into(),
+        ];
+        let missing_pi_err = prepare_launch(
+            Harness::Pi,
+            &fake_pi,
+            &LaunchSpec {
+                turn_dir: Some(turn_dir.clone()),
+                requested_model: Some("claude-opus-5-6".into()),
+                resolve_model: true,
+                ..Default::default()
+            },
+            Some(&oauth_bundle_pi),
+            Some(&host_home),
+            None,
+            &mut missing_pi_rest,
+        )
+        .await
+        .err()
+        .expect("missing model in bundle must fail with MODEL_MISSING");
+        assert_eq!(missing_pi_err.word, refusal::MODEL_MISSING);
+
+        let mut unbundled_missing_rest = vec![
+            "--mode".into(),
+            "rpc".into(),
+            "--model".into(),
+            "no-such/model".into(),
+        ];
+        let unbundled_err = prepare_launch(
+            Harness::Omp,
+            &fake_omp,
+            &LaunchSpec {
+                turn_dir: Some(turn_dir.clone()),
+                requested_model: Some("no-such/model".into()),
+                resolve_model: true,
+                ..Default::default()
+            },
+            None,
+            Some(&host_home),
+            None,
+            &mut unbundled_missing_rest,
+        )
+        .await
+        .err()
+        .expect("unbundled missing model must fail with MODEL_MISSING");
+        assert_eq!(unbundled_err.word, refusal::MODEL_MISSING);
+
+        // 6. Resuming a workspace session-state omp transcript falls back to the canonical
         //    --session-file path when PI_CODING_AGENT_DIR is unset or lacks that sessions/ mount,
         //    preventing `Error: Session "<uuid>" not found`, while still preferring the overlay
         //    path when mounted.
@@ -2236,9 +2387,15 @@ mod tests {
         std::fs::create_dir_all(ws_session.parent().unwrap()).unwrap();
         std::fs::write(&ws_session, "{}\n").unwrap();
         let rel = workspace_session_rel(&ws_session).expect("workspace_session_rel");
-        let mut no_overlay_rest = vec!["--mode".into(), "rpc".into(), "--resume".into(), "s1".into()];
+        let mut no_overlay_rest = vec![
+            "--mode".into(),
+            "rpc".into(),
+            "--resume".into(),
+            "s1".into(),
+        ];
         prepare_launch(
             Harness::Omp,
+            &fake_omp,
             &LaunchSpec {
                 turn_dir: Some(turn_dir.clone()),
                 session_rel: Some(rel.clone()),
@@ -2250,13 +2407,19 @@ mod tests {
             None,
             &mut no_overlay_rest,
         )
+        .await
         .unwrap_or_else(|e| panic!("omp no-overlay resume failed: {}", e.why));
         assert_eq!(no_overlay_rest[3], ws_session.to_str().unwrap());
 
-        let mut unmounted_overlay_rest =
-            vec!["--mode".into(), "rpc".into(), "--resume".into(), "s1".into()];
+        let mut unmounted_overlay_rest = vec![
+            "--mode".into(),
+            "rpc".into(),
+            "--resume".into(),
+            "s1".into(),
+        ];
         prepare_launch(
             Harness::Omp,
+            &fake_omp,
             &LaunchSpec {
                 turn_dir: Some(turn_dir.clone()),
                 session_rel: Some(rel.clone()),
@@ -2268,16 +2431,22 @@ mod tests {
             None,
             &mut unmounted_overlay_rest,
         )
+        .await
         .unwrap_or_else(|e| panic!("omp unmounted-overlay resume failed: {}", e.why));
         assert_eq!(unmounted_overlay_rest[3], ws_session.to_str().unwrap());
 
         let overlay_file = bundle_omp.join("sessions").join(&rel);
         std::fs::create_dir_all(overlay_file.parent().unwrap()).unwrap();
         std::fs::write(&overlay_file, "{}\n").unwrap();
-        let mut mounted_overlay_rest =
-            vec!["--mode".into(), "rpc".into(), "--resume".into(), "s1".into()];
+        let mut mounted_overlay_rest = vec![
+            "--mode".into(),
+            "rpc".into(),
+            "--resume".into(),
+            "s1".into(),
+        ];
         prepare_launch(
             Harness::Omp,
+            &fake_omp,
             &LaunchSpec {
                 turn_dir: Some(turn_dir.clone()),
                 session_rel: Some(rel),
@@ -2289,9 +2458,297 @@ mod tests {
             None,
             &mut mounted_overlay_rest,
         )
+        .await
         .unwrap_or_else(|e| panic!("omp mounted-overlay resume failed: {}", e.why));
         assert_eq!(mounted_overlay_rest[3], overlay_file.to_str().unwrap());
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Empty host `~/.omp/agent` and `~/.pi/agent` do not reject bundled turns in `drive::start`;
+    /// `drive::start` forwards `--requested-model` (both on host miss and on host exact-match) so
+    /// `prepare_launch` resolves against the mounted bundle `PI_CODING_AGENT_DIR`.
+    #[cfg(unix)]
+    #[test]
+    fn empty_host_and_host_exact_match_re_resolve_against_bundle_providers() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _held = crate::setup::tests::ENVIRONMENT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let saved_path = std::env::var_os("PATH");
+        let saved_home = std::env::var_os("HOME");
+        let saved_agent_dir = std::env::var_os("PI_CODING_AGENT_DIR");
+
+        let base = std::env::temp_dir().join(format!(
+            "steery-pi-family-start-bundle-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let bin = base.join("bin");
+        let home = base.join("home");
+        let config = base.join("config");
+        let cwd = base.join("work");
+        let turn_omp = base.join("turn-omp");
+        let turn_pi = base.join("turn-pi");
+        let empty_host_omp = home.join(".omp/agent");
+        let empty_host_pi = home.join(".pi/agent");
+        let bundle_omp = base.join("bundle/omp/agent");
+        let bundle_pi = base.join("bundle/pi/agent");
+        for dir in [
+            &bin,
+            &cwd,
+            &turn_omp,
+            &turn_pi,
+            &empty_host_omp,
+            &empty_host_pi,
+            &bundle_omp,
+            &bundle_pi,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        // Stage extension files required by omp_flags / pi_flags.
+        let omp_ext = config.join("extension/omp-pkg");
+        std::fs::create_dir_all(&omp_ext).unwrap();
+        std::fs::write(omp_ext.join("index.ts"), "export default () => {};").unwrap();
+        std::fs::write(
+            omp_ext.join(".mcp.json"),
+            r#"{"mcpServers":{"steery":{"type":"http","url":"http://127.0.0.1:7777/mcp"}}}"#,
+        )
+        .unwrap();
+        let pi_loader = config.join("extension/pi-loader.ts");
+        std::fs::write(&pi_loader, "").unwrap();
+
+        // Bundle providers differ from host (host starts empty, then has exact-match personal-openai).
+        std::fs::write(
+            bundle_omp.join("models.yml"),
+            "providers:\n  bundle-openai:\n    api: openai-responses\n    models:\n      - id: gpt-6-luna\n",
+        )
+        .unwrap();
+        std::fs::write(
+            bundle_pi.join("models.json"),
+            r#"{"providers":{"bundle-openai":{"models":[{"id":"gpt-6-luna","name":"GPT-6 Luna"}]}}}"#,
+        )
+        .unwrap();
+
+        let host_exact_flag = base.join("host-exact");
+        let fake_omp = bin.join("omp");
+        std::fs::write(
+            &fake_omp,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"models\" ]; then\n\
+                   if [ -f \"{}\" ]; then\n\
+                     printf '%s\\n' '{{\"models\":[{{\"provider\":\"personal-openai\",\"id\":\"gpt-6-luna\",\"selector\":\"personal-openai/gpt-6-luna\"}}]}}'\n\
+                   else\n\
+                     printf '%s\\n' '{{\"models\":[]}}'\n\
+                   fi\n\
+                   exit 0\n\
+                 fi\n\
+                 exit 0\n",
+                host_exact_flag.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_omp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_pi = bin.join("pi");
+        std::fs::write(
+            &fake_pi,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"--list-models\" ]; then\n\
+                   if [ -f \"{}\" ]; then\n\
+                     printf 'provider         model       context  thinking\\npersonal-openai  gpt-6-luna  272K     yes\\n'\n\
+                   else\n\
+                     printf 'No models available.\\n'\n\
+                   fi\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ \"$1\" = \"--mode\" ] && [ \"$2\" = \"rpc\" ]; then\n\
+                   read -r _line\n\
+                   if [ -f \"{}\" ]; then\n\
+                     printf '%s\\n' '{{\"id\":\"steery-models\",\"type\":\"response\",\"success\":true,\"data\":{{\"models\":[{{\"provider\":\"personal-openai\",\"id\":\"gpt-6-luna\",\"reasoning\":true}}]}}}}'\n\
+                   else\n\
+                     printf '%s\\n' '{{\"id\":\"steery-models\",\"type\":\"response\",\"success\":true,\"data\":{{\"models\":[]}}}}'\n\
+                   fi\n\
+                   exit 0\n\
+                 fi\n\
+                 exit 0\n",
+                host_exact_flag.display(),
+                host_exact_flag.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_pi, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        unsafe {
+            std::env::set_var("PATH", &bin);
+            std::env::set_var("HOME", &home);
+            std::env::remove_var("PI_CODING_AGENT_DIR");
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let parse_launch = |argv: &[String]| -> (LaunchSpec, PathBuf, Vec<String>) {
+            assert_eq!(argv[1], LAUNCH_MODE);
+            let mut spec = LaunchSpec::default();
+            let mut args = argv[2..].iter().cloned();
+            let mut command = Vec::new();
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--turn-dir" => spec.turn_dir = Some(PathBuf::from(args.next().unwrap())),
+                    "--omp-pkg" => spec.omp_pkg = Some(PathBuf::from(args.next().unwrap())),
+                    "--index" => spec.index = Some(PathBuf::from(args.next().unwrap())),
+                    "--fallback-mcp" => {
+                        spec.fallback_mcp = Some(PathBuf::from(args.next().unwrap()))
+                    }
+                    "--session-id" => spec.session_id = Some(args.next().unwrap()),
+                    "--session-rel" => spec.session_rel = Some(args.next().unwrap()),
+                    "--session-file" => {
+                        spec.session_file = Some(PathBuf::from(args.next().unwrap()))
+                    }
+                    "--requested-model" => spec.requested_model = Some(args.next().unwrap()),
+                    "--resolve-model" => spec.resolve_model = true,
+                    "--" => {
+                        command.extend(args);
+                        break;
+                    }
+                    other => panic!("unexpected launch flag {other}"),
+                }
+            }
+            let (binary, rest) = command.split_first().unwrap();
+            (spec, PathBuf::from(binary), rest.to_vec())
+        };
+
+        runtime.block_on(async {
+            let make_start = |folder: &Path, model: &str| Start {
+                act: Act::New,
+                external_id: None,
+                cwd: cwd.clone(),
+                folder: folder.to_path_buf(),
+                worktree: false,
+                model: Some(model.to_owned()),
+                thinking: None,
+                reads: Vec::new(),
+                bare: None,
+                session_key: None,
+            };
+
+            // Case A: Empty host ~/.omp/agent and ~/.pi/agent launch bundled turns without ModelMissing refusal.
+            for (harness, host_root, bundle_root, turn_dir) in [
+                (Harness::Omp, &empty_host_omp, &bundle_omp, &turn_omp),
+                (Harness::Pi, &empty_host_pi, &bundle_pi, &turn_pi),
+            ] {
+                let store = Store::new(harness, &home, host_root.clone(), None);
+                let catalog = Catalog::default();
+                let plan = start(
+                    &home,
+                    &config,
+                    &store,
+                    &catalog,
+                    make_start(turn_dir, "personal-openai/gpt-6-luna"),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{harness:?} empty host start refused: {e:?}"));
+
+                let (spec, binary, mut rest) = parse_launch(&plan.argv);
+                assert_eq!(
+                    spec.requested_model.as_deref(),
+                    Some("personal-openai/gpt-6-luna")
+                );
+                assert!(spec.resolve_model);
+
+                prepare_launch(
+                    harness,
+                    &binary,
+                    &spec,
+                    Some(bundle_root),
+                    Some(&home),
+                    None,
+                    &mut rest,
+                )
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("{harness:?} empty host bundled prepare failed: {}", e.why)
+                });
+                let pos = rest.iter().position(|a| a == "--model").unwrap();
+                assert_eq!(rest[pos + 1], "bundle-openai/gpt-6-luna");
+                if harness == Harness::Pi {
+                    assert!(
+                        rest.iter()
+                            .any(|a| a == "--steery-model=bundle-openai/gpt-6-luna")
+                    );
+                }
+            }
+
+            // Case B: Host exact-match STILL forwards --requested-model and re-resolves against bundle providers.
+            std::fs::write(&host_exact_flag, "1").unwrap();
+            for (harness, host_root, bundle_root, turn_dir) in [
+                (Harness::Omp, &empty_host_omp, &bundle_omp, &turn_omp),
+                (Harness::Pi, &empty_host_pi, &bundle_pi, &turn_pi),
+            ] {
+                let store = Store::new(harness, &home, host_root.clone(), None);
+                let catalog = Catalog::default();
+                let plan = start(
+                    &home,
+                    &config,
+                    &store,
+                    &catalog,
+                    make_start(turn_dir, "personal-openai/gpt-6-luna"),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{harness:?} host exact-match start failed: {e:?}"));
+
+                let (spec, binary, mut rest) = parse_launch(&plan.argv);
+                assert_eq!(
+                    spec.requested_model.as_deref(),
+                    Some("personal-openai/gpt-6-luna"),
+                    "{harness:?} must forward --requested-model even on host exact-match"
+                );
+                assert!(!spec.resolve_model);
+
+                prepare_launch(
+                    harness,
+                    &binary,
+                    &spec,
+                    Some(bundle_root),
+                    Some(&home),
+                    None,
+                    &mut rest,
+                )
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("{harness:?} exact-match bundled prepare failed: {}", e.why)
+                });
+                let pos = rest.iter().position(|a| a == "--model").unwrap();
+                assert_eq!(rest[pos + 1], "bundle-openai/gpt-6-luna");
+                if harness == Harness::Pi {
+                    assert!(
+                        rest.iter()
+                            .any(|a| a == "--steery-model=bundle-openai/gpt-6-luna")
+                    );
+                }
+            }
+        });
+
+        unsafe {
+            match saved_path {
+                Some(p) => std::env::set_var("PATH", p),
+                None => std::env::remove_var("PATH"),
+            }
+            match saved_home {
+                Some(h) => std::env::set_var("HOME", h),
+                None => std::env::remove_var("HOME"),
+            }
+            match saved_agent_dir {
+                Some(d) => std::env::set_var("PI_CODING_AGENT_DIR", d),
+                None => std::env::remove_var("PI_CODING_AGENT_DIR"),
+            }
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }
