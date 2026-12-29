@@ -178,7 +178,7 @@ impl Program for Driver {
             home: params.home.clone(),
             config: params.config.clone(),
             protocol,
-            store: store::Store::new(&root),
+            store: store::Store::new(&root).with_workspaces(&params.config),
             root,
         });
         self.changes.picked(protocol);

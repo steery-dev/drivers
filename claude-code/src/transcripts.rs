@@ -65,6 +65,7 @@ const NAMES: [(&[u8], &str); 3] = [
 /// transcript's end says it stands at now ([`Tails`]), and the reads that said nothing.
 pub struct Store {
     root: PathBuf,
+    workspaces: Option<PathBuf>,
     named: Mutex<BTreeSet<PathBuf>>,
     listings: Mutex<HashMap<PathBuf, Kept<Arc<[PathBuf]>>>>,
     /// Every transcript the last `sessions/list` filed, by its id: none where it missed a
@@ -123,6 +124,7 @@ impl Store {
         Self {
             tails: Tails::new(&root),
             root,
+            workspaces: None,
             named: Mutex::new(BTreeSet::new()),
             listings: Mutex::new(HashMap::new()),
             filing: Mutex::new(BTreeMap::new()),
@@ -137,6 +139,12 @@ impl Store {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Include per-workspace managed session-state directories under `<config>/session-state`.
+    pub fn with_workspaces(mut self, config: &Path) -> Self {
+        self.workspaces = Some(config.to_path_buf());
+        self
     }
 
     /// Where the conversation `transcript` holds stands now, as its end says it.
@@ -631,8 +639,19 @@ impl Store {
             .cloned()
             .collect();
         let mut complete = true;
+        let mut managed = Vec::new();
+        if let Some(config) = &self.workspaces {
+            let (dirs, whole) =
+                steery_driver_common::isolation::workspace_state_dirs(config, ".claude/projects");
+            complete &= whole;
+            for dir in dirs {
+                if seen.insert(dir.clone()) {
+                    managed.push(dir);
+                }
+            }
+        }
         let mut folders = Vec::new();
-        for projects in std::iter::once(own).chain(named) {
+        for projects in std::iter::once(own).chain(named).chain(managed) {
             let stamp = Stamp::at(&projects);
             match self.listing(&projects, stamp, |entry| {
                 entry.file_type().is_ok_and(|kind| kind.is_dir())
@@ -2166,5 +2185,35 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn with_workspaces_lists_session_state_transcripts() {
+        let root = scratch();
+        let config = scratch();
+        let ws = "0199e2a0-1111-7000-8000-000000000001";
+        let id = "0199e2a0-2222-7000-8000-000000000002";
+        let file = config
+            .join("session-state")
+            .join(ws)
+            .join(".claude/projects/work")
+            .join(format!("{id}.jsonl"));
+        write(
+            &file,
+            &[json!({
+                "type": "user",
+                "uuid": "u1",
+                "sessionId": id,
+                "cwd": "/tmp/work",
+                "timestamp": "2026-12-28T10:00:00Z",
+                "message": {"role": "user", "content": "hello workspace"}
+            })],
+        );
+        let store = Store::new(root.clone()).with_workspaces(&config);
+        let listed = store.list(List::default());
+        assert!(listed.complete);
+        assert!(listed.sessions.iter().any(|s| s.external_id == id));
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(config).unwrap();
     }
 }

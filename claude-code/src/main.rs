@@ -127,12 +127,26 @@ fn bundle_spec() -> Value {
         "description": "Private Claude Code account in CLAUDE_CONFIG_DIR.",
         "recommended_tier": "member",
         "recommended_lease_mode": "exclusive",
+        "workspace_state": true,
+        "history_dirs": ["claude/projects", "claude/sessions"],
         "mount": {
             "env_dirs": {
                 "CLAUDE_CONFIG_DIR": "claude"
             },
+            "host_dirs": {
+                "claude": ".claude"
+            },
             "shield_home_paths": shield_home_paths(&[".claude", ".claude.json"]),
             "static_env": {"STEERY_CLAUDE_BUNDLE": "1"},
+            "session_state_globs": [
+                "projects/",
+                "sessions/",
+                "jobs/",
+                "session-env/",
+                "file-history/",
+                "todos/",
+                "history.jsonl"
+            ],
             "exclude_globs": exclude_globs(&[
                 "agents/",
                 "backups/",
@@ -290,7 +304,7 @@ impl Program for ClaudeCode {
         protocol: u32,
     ) -> Result<wire::Initialized, Error> {
         let store = steery_driver_common::claude::root(&params.home)
-            .map(|root| Arc::new(transcripts::Store::new(root)));
+            .map(|root| Arc::new(transcripts::Store::new(root).with_workspaces(&params.config)));
         let place = Place {
             protocol,
             home: params.home.clone(),
@@ -649,6 +663,33 @@ mod tests {
         assert!(shields.contains(&".claude"));
         assert!(shields.contains(&".claude.json"));
         assert!(shields.contains(&".agents"));
+        assert_eq!(spec["workspace_state"].as_bool(), Some(true));
+        let history_dirs: Vec<&str> = spec["history_dirs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(history_dirs.contains(&"claude/projects"));
+        assert!(history_dirs.contains(&"claude/sessions"));
+        assert_eq!(
+            spec["mount"]["host_dirs"]["claude"].as_str(),
+            Some(".claude")
+        );
+        let state_globs: Vec<&str> = spec["mount"]["session_state_globs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(state_globs.contains(&"projects/"));
+        assert!(state_globs.contains(&"sessions/"));
+        for ambient in ["settings.json", "skills/", "hooks/", "CLAUDE.md", "mcp.json"] {
+            assert!(
+                !state_globs.contains(&ambient),
+                "ambient {ambient} leaked into session_state_globs"
+            );
+        }
         let excludes: Vec<&str> = spec["mount"]["exclude_globs"]
             .as_array()
             .unwrap()

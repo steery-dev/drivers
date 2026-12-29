@@ -150,7 +150,22 @@ fn bundle_spec() -> Value {
             "env_dirs": {
                 "CODEX_HOME": "codex"
             },
+            "host_dirs": {
+                "codex": ".codex"
+            },
             "shield_home_paths": shield_home_paths(&[".codex"]),
+            "session_state_globs": [
+                "sessions/",
+                "archived_sessions/",
+                "shell_snapshots/",
+                "history.jsonl",
+                "*.sqlite",
+                "*.sqlite-wal",
+                "*.sqlite-shm",
+                "*.db",
+                "*.db-wal",
+                "*.db-shm"
+            ],
             "exclude_globs": exclude_globs(&[
                 ".tmp/",
                 "archived_sessions/",
@@ -524,6 +539,18 @@ mod tests {
             .collect();
         assert!(shields.contains(&".codex"));
         assert!(shields.contains(&".agents"));
+        assert_eq!(spec["mount"]["host_dirs"]["codex"].as_str(), Some(".codex"));
+        let state_globs: Vec<&str> = spec["mount"]["session_state_globs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(state_globs.contains(&"sessions/"));
+        assert!(state_globs.contains(&"archived_sessions/"));
+        for ambient in ["skills/", "prompts/", "AGENTS.md", "mcp.json", ".mcp.json"] {
+            assert!(!state_globs.contains(&ambient), "ambient {ambient} leaked into session_state_globs");
+        }
         let excludes: Vec<&str> = spec["mount"]["exclude_globs"]
             .as_array()
             .unwrap()

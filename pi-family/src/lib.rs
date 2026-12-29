@@ -47,11 +47,15 @@ pub fn bundle_spec(harness: Harness) -> Value {
                 "env_dirs": {
                     "PI_CODING_AGENT_DIR": "omp/agent"
                 },
+                "host_dirs": {
+                    "omp/agent": ".omp/agent"
+                },
                 // Shield `~/.omp/agent`, `~/.omp/secrets`, and `~/.omp/profiles` rather than all
                 // of `~/.omp`: omp 19+ extracts and loads its compiled native addon from
                 // `~/.omp/natives/<version>/`, which fails with EPERM if `~/.omp` itself is
                 // denied by Seatbelt or bind-mounted over.
                 "shield_home_paths": shield_home_paths(&[".omp/agent", ".omp/secrets", ".omp/profiles"]),
+                "session_state_globs": ["sessions/"],
                 "exclude_globs": exclude_globs(&[
                     "sessions/",
                     "logs/",
@@ -86,7 +90,11 @@ pub fn bundle_spec(harness: Harness) -> Value {
                 "env_dirs": {
                     "PI_CODING_AGENT_DIR": "pi/agent"
                 },
+                "host_dirs": {
+                    "pi/agent": ".pi/agent"
+                },
                 "shield_home_paths": shield_home_paths(&[".pi"]),
+                "session_state_globs": ["sessions/"],
                 "exclude_globs": exclude_globs(&[
                     "sessions/",
                     "logs/",
@@ -480,6 +488,22 @@ mod tests {
                 Harness::Omp => "omp/agent/sessions",
                 Harness::Pi => "pi/agent/sessions",
             };
+            let (overlay_key, expected_host) = match harness {
+                Harness::Omp => ("omp/agent", ".omp/agent"),
+                Harness::Pi => ("pi/agent", ".pi/agent"),
+            };
+            assert_eq!(
+                spec["mount"]["host_dirs"][overlay_key].as_str(),
+                Some(expected_host),
+                "{harness:?} must declare explicit host_dirs"
+            );
+            let state_globs: Vec<&str> = spec["mount"]["session_state_globs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert_eq!(state_globs, vec!["sessions/"]);
             assert!(
                 history_dirs.contains(&expected_history),
                 "{harness:?} missing history_dirs entry {expected_history}: {history_dirs:?}"

@@ -1866,7 +1866,12 @@ mod tests {
             skill_block("---\nname: steery\n---\nHello Steery\n").as_deref(),
             Some("<skill name=\"steery\">\nHello Steery\n</skill>")
         );
-        // Steery's variables go to the one session the launch starts, in its own settings.
+        // Steery's variables go to the one session the launch starts, in its own settings;
+        // non-STEERY_* runtime ownership markers (like X_STEERY_RUNTIME_DIR) stay on the
+        // supervisor's launch environment so detached daemons retire on WindowServer restart.
+        assert!("STEERY_STARTED".starts_with(STEERY));
+        assert!("STEERY_CONFIG_DIR".starts_with(STEERY));
+        assert!(!"X_STEERY_RUNTIME_DIR".starts_with(STEERY));
         let given = json!({"STEERY_STARTED": "7:turn@t-1"});
         let carried: Value = serde_json::from_str(
             &settings(Some(&heard), None, given.as_object(), false).unwrap(),

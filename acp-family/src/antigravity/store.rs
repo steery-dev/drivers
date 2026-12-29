@@ -88,7 +88,9 @@ pub struct Store {
 
 struct StoreInner {
     root: PathBuf,
-    index: Mutex<Option<CachedIndex>>,
+    workspaces: Option<PathBuf>,
+    indexes: Mutex<HashMap<PathBuf, CachedIndex>>,
+    roots: Mutex<HashMap<String, PathBuf>>,
     heads: Mutex<HashMap<PathBuf, KeptHead>>,
     started: Mutex<HashMap<String, KeptStarted>>,
     idle: Mutex<HashMap<String, KeptIdle>>,
@@ -310,7 +312,24 @@ impl Store {
         Self {
             inner: Arc::new(StoreInner {
                 root: root.to_owned(),
-                index: Mutex::new(None),
+                workspaces: None,
+                indexes: Mutex::new(HashMap::new()),
+                roots: Mutex::new(HashMap::new()),
+                heads: Mutex::new(HashMap::new()),
+                started: Mutex::new(HashMap::new()),
+                idle: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
+    /// Include per-workspace managed session-state directories under `<config>/session-state`.
+    pub fn with_workspaces(self, config: &Path) -> Self {
+        Self {
+            inner: Arc::new(StoreInner {
+                root: self.inner.root.clone(),
+                workspaces: Some(config.to_path_buf()),
+                indexes: Mutex::new(HashMap::new()),
+                roots: Mutex::new(HashMap::new()),
                 heads: Mutex::new(HashMap::new()),
                 started: Mutex::new(HashMap::new()),
                 idle: Mutex::new(HashMap::new()),
@@ -320,6 +339,13 @@ impl Store {
 
     pub(super) fn root(&self) -> &Path {
         &self.inner.root
+    }
+
+    fn root_for(&self, id: &str) -> PathBuf {
+        lock(&self.inner.roots)
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| self.inner.root.clone())
     }
 
     /// `sessions/list`.
@@ -344,14 +370,16 @@ impl Store {
             }
         }
         if index.complete {
-            let root = &self.inner.root;
             lock(&self.inner.started).retain(|id, _| index.rows.contains_key(id));
             lock(&self.inner.idle).retain(|id, _| index.rows.contains_key(id));
             lock(&self.inner.heads).retain(|path, _| {
-                path.strip_prefix(root.join(BRAIN))
-                    .ok()
-                    .and_then(|rest| rest.components().next())
-                    .and_then(|c| c.as_os_str().to_str())
+                path.ancestors()
+                    .find_map(|ancestor| {
+                        let parent = ancestor.parent()?;
+                        (parent.file_name().and_then(|n| n.to_str()) == Some(BRAIN))
+                            .then(|| ancestor.file_name()?.to_str())
+                            .flatten()
+                    })
                     .is_some_and(|id| index.rows.contains_key(id))
             });
         }
@@ -422,12 +450,12 @@ impl Store {
     }
 
     pub(super) fn transcript(&self, id: &str) -> PathBuf {
-        self.inner.root.join(BRAIN).join(id).join(TRANSCRIPT)
+        self.root_for(id).join(BRAIN).join(id).join(TRANSCRIPT)
     }
 
     /// The step database of the conversation `id`.
     pub(super) fn steps(&self, id: &str) -> PathBuf {
-        self.inner.root.join(STEPS).join(format!("{id}.db"))
+        self.root_for(id).join(STEPS).join(format!("{id}.db"))
     }
 
     /// Why the newest turn of the conversation `id` failed, as its transcript's newest steps
@@ -458,12 +486,12 @@ impl Store {
 
     /// The presence lock of the conversation `id`, which an interactive Antigravity window holds.
     pub(super) fn lock(&self, id: &str) -> PathBuf {
-        self.inner.root.join(PRESENCE).join(format!("{id}.lock"))
+        self.root_for(id).join(PRESENCE).join(format!("{id}.lock"))
     }
 
     /// The liveness lock of the conversation `id`, which a turn this driver runs holds.
     pub(super) fn driven_lock(&self, id: &str) -> PathBuf {
-        self.inner.root.join(RUNNING).join(format!("{id}.lock"))
+        self.root_for(id).join(RUNNING).join(format!("{id}.lock"))
     }
 
     /// Whether an interactive Antigravity window holds `presence/<id>.lock`.
@@ -515,8 +543,7 @@ impl Store {
     /// Role, type name, and state recorded in `brain/<lead>/.system_generated/subagents/<child>.json`.
     fn subagent_meta(&self, lead_id: &str, child_id: &str) -> SubAgentMeta {
         let path = self
-            .inner
-            .root
+            .root_for(lead_id)
             .join(BRAIN)
             .join(lead_id)
             .join(SUBAGENTS)
@@ -577,7 +604,7 @@ impl Store {
         if steps >= DEPTH {
             return found;
         }
-        let brain = self.inner.root.join(BRAIN);
+        let brain = self.root_for(&child).join(BRAIN);
         let candidates: Vec<String> = if index.rows.is_empty() {
             let Ok(entries) = std::fs::read_dir(&brain) else {
                 return found;
@@ -863,19 +890,72 @@ impl Store {
     }
 
     fn try_index(&self) -> rusqlite::Result<Arc<Index>> {
-        let db_path = self.inner.root.join(DATABASE);
+        let mut all_roots = vec![self.inner.root.clone()];
+        let mut ws_complete = true;
+        if let Some(config) = &self.inner.workspaces {
+            let (ws_roots, whole) = steery_driver_common::isolation::workspace_state_dirs(
+                config,
+                ".gemini/antigravity-cli",
+            );
+            ws_complete = whole;
+            for ws_root in ws_roots {
+                if !all_roots.contains(&ws_root) {
+                    all_roots.push(ws_root);
+                }
+            }
+        }
+        if all_roots.len() == 1 && ws_complete {
+            let single = self.try_index_root(&all_roots[0])?;
+            let mut roots_map = lock(&self.inner.roots);
+            roots_map.clear();
+            return Ok(single);
+        }
+        let mut rows = BTreeMap::new();
+        let mut children: HashMap<String, Vec<String>> = HashMap::new();
+        let mut typed = HashSet::new();
+        let mut complete = ws_complete;
+        let mut max_raw_modified: Option<String> = None;
+        let mut id_roots = HashMap::new();
+        for root in &all_roots {
+            match self.try_index_root(root) {
+                Ok(part) => {
+                    complete &= part.complete;
+                    for (id, row) in &part.rows {
+                        id_roots.insert(id.clone(), root.clone());
+                        upsert_row(&mut rows, &mut children, &mut max_raw_modified, row.clone());
+                    }
+                    typed.extend(part.typed.iter().cloned());
+                }
+                Err(_) if *root != self.inner.root => {
+                    complete = false;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        *lock(&self.inner.roots) = id_roots;
+        Ok(Arc::new(Index {
+            rows,
+            children,
+            typed,
+            complete,
+            max_raw_modified,
+        }))
+    }
+
+    fn try_index_root(&self, root: &Path) -> rusqlite::Result<Arc<Index>> {
+        let db_path = root.join(DATABASE);
         let db_stamp = DbStamp::at(&db_path);
-        let driven_stamp = Stamp::at(&self.inner.root.join(DRIVEN));
-        let history_stamp = Stamp::at(&self.inner.root.join(HISTORY));
-        let mut guard = lock(&self.inner.index);
-        if let Some(cached) = guard.as_ref()
+        let driven_stamp = Stamp::at(&root.join(DRIVEN));
+        let history_stamp = Stamp::at(&root.join(HISTORY));
+        let mut guard = lock(&self.inner.indexes);
+        if let Some(cached) = guard.get(root)
             && cached.db_stamp == db_stamp
             && cached.driven_stamp == driven_stamp
             && cached.history_stamp == history_stamp
         {
             return Ok(Arc::clone(&cached.index));
         }
-        let (rows, children, max_raw_modified, complete) = if let Some(cached) = guard.as_ref()
+        let (rows, children, max_raw_modified, complete) = if let Some(cached) = guard.get(root)
             && cached.db_stamp == db_stamp
             && cached.index.complete
         {
@@ -886,17 +966,17 @@ impl Store {
                 true,
             )
         } else {
-            match self.load_rows(&db_path, guard.as_ref().map(|c| c.index.as_ref()))? {
+            match self.load_rows(&db_path, guard.get(root).map(|c| c.index.as_ref()))? {
                 Some(loaded) => (loaded.rows, loaded.children, loaded.max_raw_modified, true),
                 None => {
-                    if let Some(cached) = guard.as_mut()
+                    if let Some(cached) = guard.get_mut(root)
                         && cached.driven_stamp == driven_stamp
                         && cached.history_stamp == history_stamp
                     {
                         cached.db_stamp = db_stamp;
                         return Ok(Arc::clone(&cached.index));
                     }
-                    let Some(prev) = guard.as_ref() else {
+                    let Some(prev) = guard.get(root) else {
                         unreachable!("load_rows returns None only when a previous index exists");
                     };
                     (
@@ -908,14 +988,14 @@ impl Store {
                 }
             }
         };
-        let (typed, has_firsts) = if let Some(cached) = guard.as_ref()
+        let (typed, has_firsts) = if let Some(cached) = guard.get(root)
             && !cached.has_firsts
             && cached.driven_stamp == driven_stamp
             && cached.history_stamp == history_stamp
         {
             (cached.index.typed.clone(), false)
         } else {
-            self.typed(&rows)
+            self.typed_in(root, &rows)
         };
         let index = Arc::new(Index {
             rows,
@@ -924,13 +1004,16 @@ impl Store {
             complete,
             max_raw_modified,
         });
-        *guard = Some(CachedIndex {
-            db_stamp,
-            driven_stamp,
-            history_stamp,
-            has_firsts,
-            index: Arc::clone(&index),
-        });
+        guard.insert(
+            root.to_path_buf(),
+            CachedIndex {
+                db_stamp,
+                driven_stamp,
+                history_stamp,
+                has_firsts,
+                index: Arc::clone(&index),
+            },
+        );
         Ok(index)
     }
 
@@ -998,13 +1081,13 @@ impl Store {
 
     /// The conversations that `history.jsonl` says a person typed into, and those a turn
     /// this driver ran opened. Returns `(typed, has_firsts)`.
-    fn typed(&self, rows: &BTreeMap<String, Row>) -> (HashSet<String>, bool) {
-        let mut typed: HashSet<String> = std::fs::read_dir(self.inner.root.join(DRIVEN))
+    fn typed_in(&self, root: &Path, rows: &BTreeMap<String, Row>) -> (HashSet<String>, bool) {
+        let mut typed: HashSet<String> = std::fs::read_dir(root.join(DRIVEN))
             .into_iter()
             .flatten()
             .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
             .collect();
-        let Ok(file) = File::open(self.inner.root.join(HISTORY)) else {
+        let Ok(file) = File::open(root.join(HISTORY)) else {
             return (typed, false);
         };
         let mut firsts = Vec::new();
@@ -1036,7 +1119,10 @@ impl Store {
                     && workspaces.contains(&row.cwd)
                     && row.modified.is_none_or(|at| at >= min_from)
             })
-            .filter_map(|row| Some((row, self.head(&self.transcript(&row.id)).started?)))
+            .filter_map(|row| {
+                let transcript = root.join(BRAIN).join(&row.id).join(TRANSCRIPT);
+                Some((row, self.head(&transcript).started?))
+            })
             .collect();
         for prompt in firsts {
             // The transcript's times are whole seconds; the prompt's are milliseconds.
@@ -2133,5 +2219,55 @@ mod tests {
         )));
         // Both turns ending on CANCELED PLANNER_RESPONSE settle as Interrupted, never Finished.
         assert_eq!(ends(&poll2.events), ["Interrupted", "Interrupted"]);
+    }
+
+    #[test]
+    fn with_workspaces_lists_session_state_conversations() {
+        let base = std::env::temp_dir().join(format!("steery-agy-ws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let host_root = base.join("host/.gemini/antigravity-cli");
+        let config = base.join("config");
+        let ws = "0199e2a0-1111-7000-8000-000000000001";
+        let id = "0199e2a0-2222-7000-8000-000000000007";
+        let ws_root = config
+            .join("session-state")
+            .join(ws)
+            .join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(ws_root.join(DRIVEN)).unwrap();
+        std::fs::write(ws_root.join(DRIVEN).join(id), b"").unwrap();
+        let transcript = ws_root.join(BRAIN).join(id).join(TRANSCRIPT);
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(
+            &transcript,
+            "{\"step_index\":0,\"source\":\"USER\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-12-28T12:00:00Z\",\"content\":\"hello agy ws\"}\n",
+        )
+        .unwrap();
+        let db = Connection::open(ws_root.join(DATABASE)).unwrap();
+        db.execute(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, last_modified_time TEXT, workspace_uris TEXT, parent_conversation_id TEXT, agent_name TEXT)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'ws session', '2026-12-28T12:00:10Z', '[]', '', '')",
+            [id],
+        )
+        .unwrap();
+        drop(db);
+
+        let store = Store::new(&host_root).with_workspaces(&config);
+        let listed = store.list(List::default());
+        assert!(listed.complete);
+        assert!(listed.sessions.iter().any(|s| s.external_id == id));
+        let located = store
+            .locate(Locate {
+                external_id: id.to_owned(),
+            })
+            .expect("workspace conversation located");
+        assert_eq!(
+            located.session.transcripts,
+            vec![transcript.canonicalize().unwrap()]
+        );
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }
