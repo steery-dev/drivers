@@ -36,9 +36,11 @@ pub struct Window {
 /// The window that holds `lock`, the presence lock of a conversation, open; else why no
 /// door reaches the conversation.
 pub async fn find(lock: &Path) -> Result<Window, String> {
-    let file = std::fs::metadata(lock)
+    let file = std::fs::symlink_metadata(lock)
+        .ok()
+        .filter(|meta| meta.file_type().is_file())
         .map(|meta| file_id(&meta))
-        .map_err(|_| "Antigravity runs no window of this conversation".to_owned())?;
+        .ok_or_else(|| "Antigravity runs no window of this conversation".to_owned())?;
     let found = tokio::task::spawn_blocking(move || {
         let ports = ports();
         let mut pids: Vec<u32> = ports.iter().map(|(pid, _)| *pid).collect();

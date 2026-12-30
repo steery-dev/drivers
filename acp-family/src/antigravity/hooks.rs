@@ -14,7 +14,6 @@
 //! the lead's. And a lead that started a sub-agent fires `Stop` with `fullyIdle` false
 //! when its own loop pauses; the sub-agent's result wakes it, and it stops again idle.
 
-use std::fs::File;
 use std::io::{BufRead as _, BufReader};
 use std::path::PathBuf;
 
@@ -121,7 +120,7 @@ pub fn read(store: &Store, listed: &[Model], read: HookRead) -> Result<HookMomen
 
 fn moment(store: &Store, listed: &[Model], name: &str, document: &Value) -> Option<Moment> {
     let event = event(name)?;
-    let id = text(document, "conversationId")?;
+    let id = text(document, "conversationId").and_then(super::store::safe_conversation_id)?;
     let (external_id, sub_agent) = match store.lead(id) {
         Some(lead) => (lead, Some(id.to_owned())),
         None => (id.to_owned(), None),
@@ -210,7 +209,10 @@ fn prompted(store: &Store, id: &str, document: &Value) -> bool {
     else {
         return false;
     };
-    let Ok(file) = File::open(store.transcript(id)) else {
+    let Some(path) = store.existing_transcript(id) else {
+        return false;
+    };
+    let Ok(file) = super::store::open_regular_ro(&path) else {
         return false;
     };
     BufReader::new(file)
@@ -311,7 +313,9 @@ const ALWAYS: &str = "nothing: Antigravity offers no lasting allow to its ACP cl
 /// ([`Store::failure`]), else with the line alone.
 pub fn turn(store: &Store, read: HookRead) -> Result<HookMoment, Error> {
     let document = turn_hooks::parse(&read.document)?;
-    let Some(external_id) = turn_hooks::text(&document, "/sessionId") else {
+    let Some(external_id) =
+        turn_hooks::text(&document, "/sessionId").and_then(super::store::safe_conversation_id)
+    else {
         return Ok(HookMoment { moment: None });
     };
     let cwd = store.folder(external_id).ok().flatten();
