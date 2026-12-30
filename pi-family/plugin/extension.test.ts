@@ -654,6 +654,66 @@ test("omp immediate steer aborts active turn before sending so tools stop instea
   });
 });
 
+test("omp steer abort-before-send timeout does not trigger a second abort-after-hold stall and idle:true never aborts", async () => {
+  await withFakeWebSocket(async () => {
+    const { mod, cleanup } = await loadExtension("omp");
+    try {
+      let abortCalls = 0;
+      let hasPendingVal = false;
+      const pi = makeApi();
+      pi.sendUserMessage = (_content, options) => {
+        if (options?.deliverAs) hasPendingVal = true;
+      };
+      const ctx = makeCtx("omp-steer-single-abort", { idle: false, pending: false });
+      ctx.mode = "rpc";
+      ctx.isIdle = () => false;
+      ctx.hasPendingMessages = () => hasPendingVal;
+      ctx.abort = () => {
+        abortCalls += 1;
+        // Turn ignores abort and stays busy past STOPPED_WITHIN_MS (2500ms).
+      };
+
+      const running = mod.default(pi);
+      await pi.emit("session_start", { reason: "startup" }, ctx);
+      await pi.emit("agent_start", {}, ctx);
+      const ws = FakeWebSocket.instances.at(-1);
+      assert.ok(ws);
+      ws.open();
+      ws.receive({ t: "welcome", door: 1 });
+
+      // 1. idle:true (alone) must refuse harness-busy without calling ctx.abort().
+      ws.receive({ t: "ask", id: "alone-1", op: "say", words: "quiet only", mode: "steer", idle: true });
+      await delay(20);
+      const aloneAns = ws.sent.find((f) => f.t === "answer" && f.id === "alone-1");
+      assert.ok(aloneAns && aloneAns.refused === "harness-busy");
+      assert.equal(abortCalls, 0);
+
+      // 2. Steer whose abort times out must invoke ctx.abort() exactly ONCE (no second 2.5s stall).
+      const t0 = Date.now();
+      ws.receive({ t: "ask", id: "s-timeout", op: "say", words: "still busy", mode: "steer", idle: false });
+      const ans = await new Promise<Record<string, unknown>>((resolve, reject) => {
+        const deadline = setTimeout(() => reject(new Error("timed out waiting for s-timeout answer")), 4000);
+        const poll = setInterval(() => {
+          const hit = ws.sent.find((f) => f.t === "answer" && f.id === "s-timeout");
+          if (hit) {
+            clearInterval(poll);
+            clearTimeout(deadline);
+            resolve(hit);
+          }
+        }, 25);
+      });
+      const elapsed = Date.now() - t0;
+      assert.ok(ans.ok && (ans.ok as Record<string, unknown>).queued_at !== undefined, `expected queued answer, got ${JSON.stringify(ans)}`);
+      assert.equal(abortCalls, 1, "must not abort a second time after hold");
+      assert.ok(elapsed < 3800, `expected single 2.5s abort wait, took ${elapsed}ms`);
+
+      await running.stop();
+    } finally {
+      cleanup();
+    }
+  });
+});
+
 test("handed confines image attachments to Steery's non-symlink blobs root and rejects symlinks, traversal, and outside paths", async () => {
   const prevConfig = process.env.STEERY_CONFIG_DIR;
   const prevXdg = process.env.XDG_CONFIG_HOME;

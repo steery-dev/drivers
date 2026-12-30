@@ -69,6 +69,46 @@ pub fn efforts(model: &str) -> &'static [&'static str] {
     }
 }
 
+/// Recover the conversation's last recorded model and effort from its transcript on
+/// `Act::Continue` or `Act::Fork` when either was omitted, so resuming or forking inside
+/// Steery's isolated `CLAUDE_CONFIG_DIR` never reverts `--effort` to `medium`.
+pub(crate) fn recover_selection(
+    act: Act,
+    source_id: Option<&str>,
+    model: Option<String>,
+    thinking: Option<String>,
+    root: Option<&Path>,
+) -> (Option<String>, Option<String>) {
+    if !matches!(act, Act::Continue | Act::Fork) || (model.is_some() && thinking.is_some()) {
+        return (model, thinking);
+    }
+    let (Some(source_id), Some(root)) = (source_id, root) else {
+        return (model, thinking);
+    };
+    let store = crate::transcripts::Store::new(root.to_path_buf());
+    let Ok(transcript) = store.transcript_for_receipt(source_id) else {
+        return (model, thinking);
+    };
+    let now = store.now(&transcript);
+    let same_model = match (model.as_deref(), now.model.as_deref()) {
+        (None, _) => true,
+        (Some(picked), Some(prev)) => steery_sdk::model_match::same_model_liberal(picked, prev),
+        (Some(_), None) => false,
+    };
+    let recovered_model = model.or(now.model);
+    let recovered_thinking = thinking.or_else(|| {
+        same_model
+            .then_some(now.thinking)
+            .flatten()
+            .filter(|level| {
+                recovered_model
+                    .as_deref()
+                    .is_none_or(|m| efforts(m).contains(&level.as_str()))
+            })
+    });
+    (recovered_model, recovered_thinking)
+}
+
 /// The word that starts the turn mode, as `start`'s plan runs this binary.
 pub const MODE: &str = "turn";
 
@@ -529,7 +569,19 @@ async fn follow(
             kept = None;
         }
     }
-    let turn = recreated.as_ref().unwrap_or(turn);
+    let mut resolved = recreated.unwrap_or_else(|| turn.clone());
+    if kept.is_none() {
+        let (model, thinking) = recover_selection(
+            resolved.act,
+            resolved.id.as_deref(),
+            resolved.model,
+            resolved.thinking,
+            Some(root),
+        );
+        resolved.model = model;
+        resolved.thinking = thinking;
+    }
+    let turn = &resolved;
     let goes_on = turn.id.as_deref().filter(|_| turn.act == Act::Continue);
     let mut taking = Taking::before(words, root, goes_on);
     let launched = now();

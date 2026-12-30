@@ -61,10 +61,11 @@ struct ActiveTurn {
     live: LiveStream,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Said {
     Held(u64),
     Taken(u64, u64),
+    Failed(String),
     Dropped,
 }
 
@@ -367,19 +368,68 @@ impl Copy {
         Ok(())
     }
 
+    fn fail_says(&mut self, ids: &[String], error: &str) {
+        for id in ids {
+            self.said
+                .insert(id.clone(), Said::Failed(error.to_owned()));
+        }
+        let aliases = &self.aliases;
+        self.steers.retain(|(ask, _)| {
+            let key = aliases.get(ask).map_or(ask.as_str(), String::as_str);
+            !ids.iter().any(|id| id == key)
+        });
+        self.throws.retain(|_, say| !ids.contains(say));
+        self.aliases.retain(|_, say| !ids.contains(say));
+        for (ask, say) in std::mem::take(&mut self.owed) {
+            if ids.contains(&say) {
+                self.reply(&ask, Err((refusal::START_FAILED, error.to_owned())));
+            } else {
+                self.owed.push((ask, say));
+            }
+        }
+    }
+
+    async fn start_held(&mut self, server: &mut AppServer) -> Result<(), String> {
+        let held = std::mem::take(&mut self.held);
+        let ids: Vec<String> = held.iter().map(|(id, _)| id.clone()).collect();
+        if let Err(why) = self.start_turn(server, held).await {
+            self.fail_says(&ids, &why);
+            self.publish();
+            return Err(why);
+        }
+        Ok(())
+    }
+
     async fn interrupt(&mut self, server: &mut AppServer) -> Result<bool, String> {
         let Some(turn) = self.turn.as_mut().filter(|t| !t.cancelled) else {
             return Ok(false);
         };
         turn.cancelled = true;
-        let _ = server
+        match server
             .call_within(
                 "turn/interrupt",
                 json!({"threadId": self.thread, "turnId": turn.id}),
                 CALL_WITHIN,
             )
-            .await;
-        Ok(true)
+            .await
+        {
+            Ok(_) | Err(crate::appserver::Failed::Rpc { .. }) => Ok(true),
+            Err(err) => {
+                let why = err.to_string();
+                for (ask, _) in std::mem::take(&mut self.stops) {
+                    self.reply(&ask, Err((refusal::NO_ANSWER, why.clone())));
+                }
+                let held_ids: Vec<String> = std::mem::take(&mut self.held)
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect();
+                if !held_ids.is_empty() {
+                    self.fail_says(&held_ids, &why);
+                }
+                self.publish();
+                Err(why)
+            }
+        }
     }
 
     fn drop_held(&mut self) {
@@ -566,10 +616,14 @@ impl Copy {
                         .and_then(|p| p.pointer("/turn/error/message"))
                         .and_then(Value::as_str)
                         .map(str::to_owned);
-                    let (failed, stop) = match status {
-                        "completed" => (false, LiveStop::Stop),
-                        "interrupted" => (false, LiveStop::Aborted),
-                        _ => (true, LiveStop::Error),
+                    let (failed, error, stop) = if turn.cancelled {
+                        (false, None, LiveStop::Aborted)
+                    } else {
+                        match status {
+                            "completed" => (false, None, LiveStop::Stop),
+                            "interrupted" => (false, None, LiveStop::Aborted),
+                            _ => (true, error, LiveStop::Error),
+                        }
                     };
                     let at = now_ms();
                     if self.streams_live() {
@@ -601,8 +655,7 @@ impl Copy {
                     if self.parked || self.ending {
                         self.drop_held();
                     } else if !self.held.is_empty() {
-                        let held = std::mem::take(&mut self.held);
-                        self.start_turn(server, held).await?;
+                        let _ = self.start_held(server).await;
                     }
                     self.publish();
                 }
@@ -627,7 +680,7 @@ impl Copy {
         self.steers = wait_steers;
         for (ask, _) in late_steers {
             self.owed.retain(|(owed_ask, _)| owed_ask != &ask);
-            if let Some(Said::Held(at)) = self.said.get(self.say(&ask)).copied() {
+            if let Some(Said::Held(at)) = self.said.get(self.say(&ask)).cloned() {
                 self.reply(
                     &ask,
                     Ok(json!(DoorSaid {
@@ -676,9 +729,12 @@ impl Copy {
                     self.aliases.insert(id.clone(), first.clone());
                 }
                 let say = self.say(&id).to_owned();
-                match self.said.get(&say).copied() {
+                match self.said.get(&say).cloned() {
                     Some(Said::Taken(q, t)) => self.reply(&id, Ok(Self::taken(q, t))),
                     Some(Said::Held(_)) => self.owed.push((id, say)),
+                    Some(Said::Failed(why)) if words.is_empty() => {
+                        self.reply(&id, Err((refusal::START_FAILED, why)));
+                    }
                     Some(Said::Dropped) => self.reply(
                         &id,
                         Err((
@@ -690,18 +746,26 @@ impl Copy {
                         &id,
                         Err((refusal::REFUSED, "the copy remembers no say of this id".into())),
                     ),
-                    None if idle && !self.idle() => self.reply(
+                    None | Some(Said::Failed(_)) if idle && !self.idle() => self.reply(
                         &id,
                         Err((refusal::HARNESS_BUSY, "Codex runs a turn of the conversation".into())),
                     ),
-                    None => {
+                    None | Some(Said::Failed(_)) => {
                         if let Some(throw) = throw {
                             self.throws.insert(throw, id.clone());
                         }
                         if self.turn.is_none() {
-                            self.start_turn(server, vec![(id.clone(), words)]).await?;
-                            if let Some(Said::Taken(q, t)) = self.said.get(&id).copied() {
-                                self.reply(&id, Ok(Self::taken(q, t)));
+                            match self.start_turn(server, vec![(id.clone(), words)]).await {
+                                Ok(()) => {
+                                    if let Some(Said::Taken(q, t)) = self.said.get(&id).cloned() {
+                                        self.reply(&id, Ok(Self::taken(q, t)));
+                                    }
+                                }
+                                Err(why) => {
+                                    self.fail_says(std::slice::from_ref(&id), &why);
+                                    self.reply(&id, Err((refusal::START_FAILED, why)));
+                                    self.publish();
+                                }
                             }
                         } else if mode == DoorSayMode::Steer {
                             // Force-steer immediately: interrupt whatever turn or tool runs so
@@ -733,11 +797,14 @@ impl Copy {
             Ask::Pick {
                 model, thinking, ..
             } => {
+                let same = crate::turn::same_model(model.as_deref(), self.model.as_deref());
                 if let Some(m) = model {
                     self.model = Some(m);
                 }
                 if let Some(t) = thinking {
                     self.thinking = Some(t);
+                } else if !same {
+                    self.thinking = None;
                 }
                 self.publish();
                 self.reply(
@@ -794,8 +861,10 @@ impl Copy {
                 self.held.insert(0, forced);
                 self.parked = false;
                 if self.turn.is_none() {
-                    let held = std::mem::take(&mut self.held);
-                    self.start_turn(server, held).await?;
+                    if let Err(why) = self.start_held(server).await {
+                        self.reply(&id, Err((refusal::START_FAILED, why)));
+                        return Ok(());
+                    }
                     self.reply(
                         &id,
                         Ok(json!(DoorStopped {
@@ -878,6 +947,12 @@ pub async fn keep(asked: Asked) -> Result<(), String> {
     )?;
     let (thread, opened_model, opened_effort) =
         asked.open_thread_state(&mut server, method, params).await?;
+    let (model, thinking) = crate::turn::resolve_selection(
+        asked.model,
+        asked.thinking,
+        opened_model,
+        opened_effort,
+    );
     let began = now_ms();
     let (out, outgoing) = mpsc::unbounded_channel();
     let (state, watched) = watch::channel(LiveState::default());
@@ -885,8 +960,8 @@ pub async fn keep(asked: Asked) -> Result<(), String> {
     let live_welcomed = Arc::new(AtomicBool::new(false));
     let mut copy = Copy::new(
         thread.clone(),
-        asked.model.or(opened_model),
-        asked.thinking.or(opened_effort),
+        model,
+        thinking,
         began,
         Arc::clone(&live_welcomed),
         out,
@@ -2002,6 +2077,381 @@ for raw in sys.stdin:
             rollout: None,
         };
         let _ = keep(asked).await;
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancelled_failed_status_held_start_error_and_pick_thinking_parity() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("codex-door-parity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let codex = dir.join("codex");
+        std::fs::write(
+            &codex,
+            r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+active = None
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send({"id": mid, "result": {"userAgent": "codex-fake/1.0"}})
+    elif method == "thread/start":
+        send({"id": mid, "result": {"thread": {"id": "thr-parity-1"}, "model": "gpt-5.4", "reasoningEffort": "xhigh"}})
+    elif method == "turn/start":
+        text = msg["params"]["input"][0]["text"]
+        if text == "long work":
+            active = "turn-1"
+            send({"id": mid, "result": {"turn": {"id": active}}})
+        elif text == "boom":
+            send({"id": mid, "error": {"code": -32603, "message": "model rejected"}})
+    elif method == "turn/interrupt":
+        send({"id": mid, "result": {}})
+        if active:
+            tid = active
+            active = None
+            # Report status=failed with error message on an intentional interrupt; door must
+            # still settle as (failed=false, error=None, LiveStop::Aborted).
+            send({"method": "turn/completed", "params": {"threadId": "thr-parity-1", "turn": {"id": tid, "status": "failed", "error": {"message": "interrupted failure"}}}})
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://{addr}/door");
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+            let welcome = RuntimeFrame::Welcome {
+                door: door::DOOR,
+                entries: None,
+                live: true,
+                program_status: false,
+                dialog: false,
+                call_details: true,
+            };
+            ws.send(Message::text(serde_json::to_string(&welcome).unwrap()))
+                .await
+                .unwrap();
+
+            // 1. Switching model on open() without thinking must NOT inherit opened_effort=xhigh.
+            ws.send(Message::text(
+                serde_json::to_string(&RuntimeFrame::Ask(Ask::Pick {
+                    id: "p-check".into(),
+                    model: None,
+                    thinking: None,
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                if let PluginFrame::Answer { id, ok, .. } = serde_json::from_str(&text).unwrap()
+                    && id == "p-check"
+                {
+                    let ok = ok.unwrap();
+                    assert_eq!(ok["model"], "gpt-5.4-mini");
+                    assert!(
+                        ok.get("thinking").is_none_or(Value::is_null),
+                        "model switch on open() must not carry opened_effort: {ok:?}"
+                    );
+                    break;
+                }
+            }
+
+            // 2. Ask::Pick sets thinking, then model switch clears stale thinking.
+            ws.send(Message::text(
+                serde_json::to_string(&RuntimeFrame::Ask(Ask::Pick {
+                    id: "p-set".into(),
+                    model: Some("gpt-5.4".into()),
+                    thinking: Some("xhigh".into()),
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                if let PluginFrame::Answer { id, ok, .. } = serde_json::from_str(&text).unwrap()
+                    && id == "p-set"
+                {
+                    assert_eq!(ok.unwrap()["thinking"], "xhigh");
+                    break;
+                }
+            }
+            ws.send(Message::text(
+                serde_json::to_string(&RuntimeFrame::Ask(Ask::Pick {
+                    id: "p-switch".into(),
+                    model: Some("gpt-5.4-mini".into()),
+                    thinking: None,
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                if let PluginFrame::Answer { id, ok, .. } = serde_json::from_str(&text).unwrap()
+                    && id == "p-switch"
+                {
+                    let ok = ok.unwrap();
+                    assert_eq!(ok["model"], "gpt-5.4-mini");
+                    assert!(ok.get("thinking").is_none_or(Value::is_null));
+                    break;
+                }
+            }
+
+            // 3. Start turn 1, then steer with "boom" whose turn/start returns an RPC error.
+            ws.send(Message::text(
+                serde_json::to_string(&RuntimeFrame::Ask(Ask::Say {
+                    id: "s1".into(),
+                    words: "long work".into(),
+                    mode: DoorSayMode::Steer,
+                    idle: false,
+                    throw: None,
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                if let PluginFrame::Answer { id, ok, .. } = serde_json::from_str(&text).unwrap()
+                    && id == "s1"
+                {
+                    assert!(ok.unwrap().get("taken_at").is_some());
+                    break;
+                }
+            }
+
+            ws.send(Message::text(
+                serde_json::to_string(&RuntimeFrame::Ask(Ask::Say {
+                    id: "s2".into(),
+                    words: "boom".into(),
+                    mode: DoorSayMode::Steer,
+                    idle: false,
+                    throw: None,
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+
+            let mut s2_refused = false;
+            let mut s1_settled_clean = false;
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                match serde_json::from_str::<PluginFrame>(&text).unwrap() {
+                    PluginFrame::Answer {
+                        id, ok, refused, ..
+                    } if id == "s2" => {
+                        assert!(ok.is_none());
+                        assert_eq!(refused.as_deref(), Some(refusal::START_FAILED));
+                        s2_refused = true;
+                    }
+                    PluginFrame::State { state }
+                        if state.settled.iter().any(|s| s.says.iter().any(|x| x == "s1")) =>
+                    {
+                        let s1 = state
+                            .settled
+                            .iter()
+                            .find(|s| s.says.iter().any(|x| x == "s1"))
+                            .unwrap();
+                        assert!(!s1.failed, "cancelled turn must settle failed=false");
+                        assert!(s1.error.is_none(), "cancelled turn must settle error=None");
+                        s1_settled_clean = true;
+                    }
+                    _ => {}
+                }
+                if s2_refused && s1_settled_clean {
+                    break;
+                }
+            }
+            assert!(s2_refused && s1_settled_clean);
+
+            // 4. Door stays alive after held start_turn error.
+            ws.send(Message::text(
+                serde_json::to_string(&RuntimeFrame::Ask(Ask::Compact {
+                    id: "c1".into(),
+                    before: 0,
+                    summary: String::new(),
+                    least: 0,
+                }))
+                    .unwrap(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                if let PluginFrame::Answer { id, ok, .. } = serde_json::from_str(&text).unwrap()
+                    && id == "c1"
+                {
+                    assert!(ok.is_some());
+                    break;
+                }
+            }
+
+            let close = CloseFrame {
+                code: CloseCode::from(4410),
+                reason: "done".into(),
+            };
+            let _ = ws.send(Message::Close(Some(close))).await;
+        });
+
+        let asked = Asked {
+            codex,
+            act: "new".into(),
+            id: None,
+            worktree: false,
+            model: Some("gpt-5.4-mini".into()),
+            thinking: None,
+            bare: None,
+            bare_file: None,
+            bare_tools: BareTools::Shell,
+            inbox: None,
+            door: Some(url),
+            steery_config: None,
+            folder: Some(dir.clone()),
+            rollout: None,
+        };
+        let _ = keep(asked).await;
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn interrupt_wire_failure_refuses_held_steer_and_exits_cleanly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("codex-door-int-eof-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let codex = dir.join("codex");
+        std::fs::write(
+            &codex,
+            r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send({"id": mid, "result": {"userAgent": "codex-fake/1.0"}})
+    elif method == "thread/start":
+        send({"id": mid, "result": {"thread": {"id": "thr-int-1"}}})
+    elif method == "turn/start":
+        send({"id": mid, "result": {"turn": {"id": "turn-1"}}})
+    elif method == "turn/interrupt":
+        # Simulate broken app-server dying mid-interrupt instead of answering.
+        sys.exit(1)
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://{addr}/door");
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+            let welcome = RuntimeFrame::Welcome {
+                door: door::DOOR,
+                entries: None,
+                live: true,
+                program_status: false,
+                dialog: false,
+                call_details: true,
+            };
+            ws.send(Message::text(serde_json::to_string(&welcome).unwrap()))
+                .await
+                .unwrap();
+
+            ws.send(Message::text(
+                serde_json::to_string(&RuntimeFrame::Ask(Ask::Say {
+                    id: "s1".into(),
+                    words: "work".into(),
+                    mode: DoorSayMode::Steer,
+                    idle: false,
+                    throw: None,
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                if let PluginFrame::Answer { id, ok, .. } = serde_json::from_str(&text).unwrap()
+                    && id == "s1"
+                {
+                    assert!(ok.is_some());
+                    break;
+                }
+            }
+
+            ws.send(Message::text(
+                serde_json::to_string(&RuntimeFrame::Ask(Ask::Say {
+                    id: "s2".into(),
+                    words: "steer".into(),
+                    mode: DoorSayMode::Steer,
+                    idle: false,
+                    throw: None,
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                if let PluginFrame::Answer {
+                    id, ok, refused, ..
+                } = serde_json::from_str(&text).unwrap()
+                    && id == "s2"
+                {
+                    assert!(ok.is_none());
+                    assert_eq!(refused.as_deref(), Some(refusal::START_FAILED));
+                    break;
+                }
+            }
+        });
+
+        let asked = Asked {
+            codex,
+            act: "new".into(),
+            id: None,
+            worktree: false,
+            model: Some("gpt-5.4".into()),
+            thinking: None,
+            bare: None,
+            bare_file: None,
+            bare_tools: BareTools::Shell,
+            inbox: None,
+            door: Some(url),
+            steery_config: None,
+            folder: Some(dir.clone()),
+            rollout: None,
+        };
+        let outcome = keep(asked).await;
+        assert!(outcome.is_err(), "broken app-server during turn/interrupt must exit keep()");
         server.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

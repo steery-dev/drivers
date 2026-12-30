@@ -4310,22 +4310,6 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
             else bgTimeout(look, 10);
             return;
           }
-          // Immediate force-steer: abort any active turn or tool as soon as OMP holds the
-          // steer so the agent acts in milliseconds instead of waiting for tool/turn end.
-          if (running && mode === "steer" && ctx.abort && !preparation) {
-            say.queued_at ??= Date.now();
-            const stillRunning = () => turning || ctx.isIdle?.() === false;
-            let forced = forcing.get(say);
-            if (!forced) {
-              forced = abortFor(ctx, say, session, stillRunning).finally(() => forcing.delete(say));
-              forcing.set(say, forced);
-            }
-            void forced.finally(() => {
-              if (say.taken_at !== undefined) return;
-              for (const waiter of pending.filter((p) => p.say === say)) waiter.answer(saidOf(say));
-            });
-            return;
-          }
           queued(say);
           return;
         }
@@ -4534,8 +4518,8 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
         ? { ok: { stopped: false, running: background(ctx) } }
         : { refused: "refused", error: "no words of that say wait here" };
     }
-    const running = () => turning || ctx.isIdle?.() === false;
-    if (one.taken_at !== undefined || !running() || preparation) return { ok: { stopped: false, running: background(ctx) } };
+    const running = () => turning || (live ?? ctx).isIdle?.() === false;
+    if (one.taken_at !== undefined || !running() || preparation) return { ok: { stopped: false, running: background(live ?? ctx) } };
     let forced = forcing.get(one);
     if (!forced) {
       forced = abortFor(ctx, one, session, running).finally(() => forcing.delete(one));
@@ -4545,14 +4529,15 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
   };
   /** [`force`]'s abort of the turn running, for `one`'s words. */
   const abortFor = async (ctx: Context, one: Say, session: string | undefined, running: () => boolean): Promise<Said> => {
-    ctx.abort?.();
+    (live ?? ctx).abort?.();
     const deadline = Date.now() + STOPPED_WITHIN_MS;
-    const settled = () => one.taken_at !== undefined || (!running() && idle(ctx) === true);
+    const current = () => (inSession(session) && live ? live : ctx);
+    const settled = () => one.taken_at !== undefined || (!running() && idle(current()) === true);
     while (inSession(session) && !settled() && Date.now() < deadline) {
       await waitTurnChange(Math.min(50, Math.max(1, deadline - Date.now())));
     }
     if (!inSession(session)) return { refused: "no-answer", error: "the session moved before its turn stopped" };
-    if (one.taken_at === undefined && idle(ctx) === true && !one.again && says.includes(one)) {
+    if (one.taken_at === undefined && idle(current()) === true && !one.again && says.includes(one)) {
       one.again = true;
       one.running = false;
       one.starting = Date.now();

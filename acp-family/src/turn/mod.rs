@@ -682,11 +682,15 @@ async fn open(
             refusal::UNAVAILABLE
         ));
     }
-    for (option, value) in [("model", &asked.model), (host.thinking(), &asked.thinking)] {
+    let thinking_option = host.thinking();
+    for (option, value) in [("model", &asked.model), (thinking_option, &asked.thinking)] {
         if let Some(value) = value {
             if current_option(&opened, option) == Some(value.as_str()) {
                 continue;
             }
+            let preserve_thinking = (option == "model" && asked.thinking.is_none())
+                .then(|| current_option(&opened, thinking_option).map(str::to_owned))
+                .flatten();
             let (method, params) = host.pick(&session, option, value);
             let set = acp.call(method, params).await?;
             if let Some(options) = set.get("configOptions") {
@@ -694,6 +698,20 @@ async fn open(
                 verify_set_option(label, option, value, &opened)?;
             } else if option == "model" && opened.pointer("/models/currentModelId").is_some() {
                 opened["models"]["currentModelId"] = json!(value);
+            }
+            // Preserve the session's active thinking level across a model-only switch on
+            // open() when the new model reset thinking to a different default while still
+            // offering the prior level (matching live door Ask::Pick).
+            if let Some(prev) = preserve_thinking
+                && current_option(&opened, thinking_option) != Some(prev.as_str())
+                && option_values(config_option_entry(&opened, thinking_option)).contains(&prev)
+            {
+                let (method, params) = host.pick(&session, thinking_option, &prev);
+                let restored = acp.call(method, params).await?;
+                if let Some(options) = restored.get("configOptions") {
+                    opened["configOptions"] = options.clone();
+                    verify_set_option(label, thinking_option, &prev, &opened)?;
+                }
             }
         }
     }
@@ -764,14 +782,38 @@ pub(super) fn missing_model_catalog(opened: &Value) -> bool {
 }
 
 /// The current value ACP already selected for `option` on `opened`, if reported.
+fn config_option_entry<'a>(opened: &'a Value, option: &str) -> Option<&'a Value> {
+    opened.get("configOptions")?.as_array()?.iter().find(|entry| {
+        entry.get("id").and_then(Value::as_str) == Some(option)
+            || (option == "model"
+                && entry.get("category").and_then(Value::as_str) == Some("model"))
+    })
+}
+
+pub(super) fn option_values(option: Option<&Value>) -> Vec<String> {
+    let mut values = Vec::new();
+    let Some(entries) = option
+        .and_then(|option| option.get("options"))
+        .and_then(Value::as_array)
+    else {
+        return values;
+    };
+    for entry in entries {
+        if let Some(value) = entry.get("value").and_then(Value::as_str) {
+            values.push(value.to_owned());
+        } else if let Some(group) = entry.get("options").and_then(Value::as_array) {
+            for item in group {
+                if let Some(value) = item.get("value").and_then(Value::as_str) {
+                    values.push(value.to_owned());
+                }
+            }
+        }
+    }
+    values
+}
+
 fn current_option<'a>(opened: &'a Value, option: &str) -> Option<&'a str> {
-    if let Some(options) = opened.get("configOptions").and_then(Value::as_array)
-        && let Some(found) = options.iter().find(|entry| {
-            entry.get("id").and_then(Value::as_str) == Some(option)
-                || (option == "model"
-                    && entry.get("category").and_then(Value::as_str) == Some("model"))
-        })
-    {
+    if let Some(found) = config_option_entry(opened, option) {
         return found.get("currentValue").and_then(Value::as_str);
     }
     if option == "model" {
@@ -2011,5 +2053,96 @@ mod tests {
             "configOptions": [{"id": "model", "currentValue": "gemini-pro-orchestrator-neon"}]
         });
         assert!(verify_set_option("Antigravity", "thought_level", "xhigh", &fixed_effort).is_ok());
+    }
+
+    #[tokio::test]
+    async fn open_preserves_thinking_across_model_switch_when_supported() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("acp-open-preserve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-acp-open-preserve");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             while IFS= read -r line; do\n\
+               id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n\
+               case \"$line\" in\n\
+                 *'\"initialize\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":1}}\\n' \"$id\"\n\
+                   ;;\n\
+                 *'\"session/resume\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"sessionId\":\"ses-preserve\",\"configOptions\":[{\"id\":\"model\",\"currentValue\":\"model-a\",\"options\":[{\"value\":\"model-a\"},{\"value\":\"model-b\"},{\"value\":\"model-c\"}]},{\"id\":\"thought_level\",\"currentValue\":\"xhigh\",\"options\":[{\"value\":\"low\"},{\"value\":\"high\"},{\"value\":\"xhigh\"}]}]}}\\n' \"$id\"\n\
+                   ;;\n\
+                 *'\"value\":\"model-b\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"configOptions\":[{\"id\":\"model\",\"currentValue\":\"model-b\",\"options\":[{\"value\":\"model-a\"},{\"value\":\"model-b\"},{\"value\":\"model-c\"}]},{\"id\":\"thought_level\",\"currentValue\":\"low\",\"options\":[{\"value\":\"low\"},{\"value\":\"high\"},{\"value\":\"xhigh\"}]}]}}\\n' \"$id\"\n\
+                   ;;\n\
+                 *'\"value\":\"model-c\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"configOptions\":[{\"id\":\"model\",\"currentValue\":\"model-c\",\"options\":[{\"value\":\"model-a\"},{\"value\":\"model-b\"},{\"value\":\"model-c\"}]},{\"id\":\"thought_level\",\"currentValue\":\"low\",\"options\":[{\"value\":\"low\"},{\"value\":\"medium\"}]}]}}\\n' \"$id\"\n\
+                   ;;\n\
+                 *'\"value\":\"xhigh\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"configOptions\":[{\"id\":\"model\",\"currentValue\":\"model-b\",\"options\":[{\"value\":\"model-a\"},{\"value\":\"model-b\"},{\"value\":\"model-c\"}]},{\"id\":\"thought_level\",\"currentValue\":\"xhigh\",\"options\":[{\"value\":\"low\"},{\"value\":\"high\"},{\"value\":\"xhigh\"}]}]}}\\n' \"$id\"\n\
+                   ;;\n\
+               esac\n\
+             done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        struct PreserveHost;
+        impl Host for PreserveHost {
+            fn harness(&self) -> crate::Harness {
+                crate::Harness::Antigravity
+            }
+            fn told(&self) -> Told {
+                Told::Prompt
+            }
+            fn serves(&self) -> &'static [&'static str] {
+                &[]
+            }
+            fn opens(&self) -> Opens {
+                Opens::Resume
+            }
+            fn thinking(&self) -> &'static str {
+                "thought_level"
+            }
+        }
+
+        // 1. Model switch to model-b resets thought_level to low, but xhigh is offered -> restored.
+        let asked_b = Asked {
+            binary: script.clone(),
+            act: "continue".into(),
+            id: Some("ses-preserve".into()),
+            model: Some("model-b".into()),
+            thinking: None,
+            ..Asked::default()
+        };
+        let mut acp = Acp::open(&PreserveHost, &asked_b, None).await.unwrap();
+        let (_session, opened_b, _lock) = open(&PreserveHost, &asked_b, &mut acp, &dir)
+            .await
+            .expect("open with supported preserve_thinking must succeed");
+        assert_eq!(current_option(&opened_b, "model"), Some("model-b"));
+        assert_eq!(current_option(&opened_b, "thought_level"), Some("xhigh"));
+        acp.close().await;
+
+        // 2. Model switch to model-c does not offer xhigh -> leaves model-c's low default.
+        let asked_c = Asked {
+            binary: script,
+            act: "continue".into(),
+            id: Some("ses-preserve".into()),
+            model: Some("model-c".into()),
+            thinking: None,
+            ..Asked::default()
+        };
+        let mut acp = Acp::open(&PreserveHost, &asked_c, None).await.unwrap();
+        let (_session, opened_c, _lock) = open(&PreserveHost, &asked_c, &mut acp, &dir)
+            .await
+            .expect("open with unsupported preserve_thinking must not fail");
+        assert_eq!(current_option(&opened_c, "model"), Some("model-c"));
+        assert_eq!(current_option(&opened_c, "thought_level"), Some("low"));
+        acp.close().await;
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

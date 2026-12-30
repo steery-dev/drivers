@@ -121,7 +121,7 @@ impl Driver {
                 resumes_in_place: true,
                 forks_beside: false,
                 keeps: wire::Keeps {
-                    model: true,
+                    model: false,
                     thinking: false,
                 },
                 door: Some(harness::LiveDoor::Plugin),
@@ -319,5 +319,17 @@ impl Program for Driver {
             }
             _ => Err(Error::Unknown),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gemini_does_not_claim_to_keep_model_or_thinking() {
+        let info = Driver::info();
+        assert!(!info.facts.keeps.model);
+        assert!(!info.facts.keeps.thinking);
     }
 }

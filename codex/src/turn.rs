@@ -229,6 +229,31 @@ impl Asked {
     }
 }
 
+/// Whether `requested` stays on the same model as `current` (omitting a model stays on
+/// `current`; naming a model when `current` is unknown or differs counts as a switch).
+pub(crate) fn same_model(requested: Option<&str>, current: Option<&str>) -> bool {
+    match (requested, current) {
+        (None, _) => true,
+        (Some(picked), Some(prev)) => steery_sdk::model_match::same_model_liberal(picked, prev),
+        (Some(_), None) => false,
+    }
+}
+
+/// Resolve `(model, thinking)` from an explicit request and the thread's opened state:
+/// explicit picks always win, while `opened_effort` carries over only when the model did
+/// not change (`same_model`), matching `Runs::resuming`.
+pub(crate) fn resolve_selection(
+    requested_model: Option<String>,
+    requested_thinking: Option<String>,
+    opened_model: Option<String>,
+    opened_effort: Option<String>,
+) -> (Option<String>, Option<String>) {
+    let same = same_model(requested_model.as_deref(), opened_model.as_deref());
+    let model = requested_model.or(opened_model);
+    let thinking = requested_thinking.or_else(|| same.then_some(opened_effort).flatten());
+    (model, thinking)
+}
+
 /// Run one turn; the error is the line for standard error.
 pub async fn run(asked: Asked) -> Result<(), String> {
     if asked.door.is_some() {
@@ -286,14 +311,14 @@ pub async fn run(asked: Asked) -> Result<(), String> {
     )?;
     let (thread, opened_model, opened_effort) =
         asked.open_thread_state(&mut server, method, params).await?;
-    let effective_model = asked.model.as_deref().or(opened_model.as_deref());
-    let effective_thinking = asked.thinking.as_deref().or(opened_effort.as_deref());
+    let (effective_model, effective_thinking) =
+        resolve_selection(asked.model, asked.thinking, opened_model, opened_effort);
     let mut current = start(
         &mut server,
         &thread,
         &words,
-        effective_model,
-        effective_thinking,
+        effective_model.as_deref(),
+        effective_thinking.as_deref(),
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -311,8 +336,8 @@ pub async fn run(asked: Asked) -> Result<(), String> {
                     &mut server,
                     &thread,
                     &mut current,
-                    effective_model,
-                    effective_thinking,
+                    effective_model.as_deref(),
+                    effective_thinking.as_deref(),
                     stream,
                 )
                 .await;
@@ -771,5 +796,58 @@ mod tests {
         assert!(steery_mcp_with(&dir, vec![], Some(&dir.join("missing.json")), None).is_err());
         assert!(steery_mcp_with(&dir, vec![], Some(Path::new("")), None).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_selection_enforces_same_model_thinking_preservation() {
+        // Omitted model keeps opened model and opened effort.
+        let (m, t) = resolve_selection(
+            None,
+            None,
+            Some("gpt-5.4".into()),
+            Some("xhigh".into()),
+        );
+        assert_eq!(m.as_deref(), Some("gpt-5.4"));
+        assert_eq!(t.as_deref(), Some("xhigh"));
+
+        // Same model (liberal match) preserves opened effort.
+        let (m, t) = resolve_selection(
+            Some("openai/gpt-5.4".into()),
+            None,
+            Some("gpt-5.4".into()),
+            Some("xhigh".into()),
+        );
+        assert_eq!(m.as_deref(), Some("openai/gpt-5.4"));
+        assert_eq!(t.as_deref(), Some("xhigh"));
+
+        // Switching to a different model does not leak the old model's effort.
+        let (m, t) = resolve_selection(
+            Some("gpt-5.4-mini".into()),
+            None,
+            Some("gpt-5.4".into()),
+            Some("xhigh".into()),
+        );
+        assert_eq!(m.as_deref(), Some("gpt-5.4-mini"));
+        assert_eq!(t, None);
+
+        // Explicit model with unknown opened model does not leak opened effort.
+        let (m, t) = resolve_selection(
+            Some("gpt-5.4-mini".into()),
+            None,
+            None,
+            Some("xhigh".into()),
+        );
+        assert_eq!(m.as_deref(), Some("gpt-5.4-mini"));
+        assert_eq!(t, None);
+
+        // Explicit thinking always wins, even on a model switch.
+        let (m, t) = resolve_selection(
+            Some("gpt-5.4-mini".into()),
+            Some("medium".into()),
+            Some("gpt-5.4".into()),
+            Some("xhigh".into()),
+        );
+        assert_eq!(m.as_deref(), Some("gpt-5.4-mini"));
+        assert_eq!(t.as_deref(), Some("medium"));
     }
 }

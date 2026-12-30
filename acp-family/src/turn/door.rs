@@ -46,8 +46,8 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 use super::{
-    Acp, Answering, Asked, CANCELLED, CANCELLED_WITHIN, Host, LifecycleEvent, Told, abandon, ask,
-    open_or_stop, rejected, word,
+    Acp, Answering, Asked, CANCELLED, CANCELLED_WITHIN, Host, LifecycleEvent, abandon, ask,
+    open_or_stop, option_values, rejected, word,
 };
 
 /// How long a stop waits for the turn to end before it answers `no-answer`.
@@ -326,12 +326,10 @@ fn compacted(file: &Path, began: u64) {
         .and_then(|mut written| written.write_all(&bytes));
 }
 
-/// The turn that runs: its newest prompt's id, any earlier prompts superseded by an immediate
-/// mid-turn steer (`Told::Prompt`), when it began, the says whose words entered it, and failure
-/// detection for harnesses that report refusal text with `end_turn`.
+/// The turn that runs: its prompt's id, when it began, the says whose words entered it,
+/// and failure detection for harnesses that report refusal text with `end_turn`.
 struct Turn {
     prompt: u64,
-    superseded: Vec<u64>,
     began_at: u64,
     says: Vec<String>,
     /// The copy asked the harness to cancel it.
@@ -938,7 +936,6 @@ impl<'h, H: Host> Copy<'h, H> {
         self.background_waiting = false;
         self.turn = Some(Turn {
             prompt,
-            superseded: Vec::new(),
             began_at: at,
             says: ids,
             cancelled: false,
@@ -1010,13 +1007,6 @@ impl<'h, H: Host> Copy<'h, H> {
     /// session; true where the copy cancelled the turn on it.
     async fn message(&mut self, acp: &mut Acp, message: Value) -> Result<bool, String> {
         let id = message.get("id").and_then(Value::as_u64);
-        if let Some(id) = id
-            && let Some(turn) = self.turn.as_mut()
-            && let Some(pos) = turn.superseded.iter().position(|&old| old == id)
-        {
-            turn.superseded.remove(pos);
-            return Ok(false);
-        }
         if let Some(id) = id
             && self.turn.as_ref().is_some_and(|turn| turn.prompt == id)
         {
@@ -1641,9 +1631,7 @@ impl<'h, H: Host> Copy<'h, H> {
                 let forced = self.held.remove(at);
                 self.held.insert(0, forced);
                 self.parked = false;
-                if self.turn.is_none()
-                    && (self.autonomous.is_none() || self.host.told() == Told::Prompt)
-                {
+                if self.turn.is_none() && self.autonomous.is_none() {
                     let held = std::mem::take(&mut self.held);
                     self.prompt(acp, held).await?;
                     let stopped = DoorStopped {
@@ -1688,28 +1676,6 @@ fn config_option<'a>(options: &'a Value, id: &str) -> Option<&'a Value> {
         .as_array()?
         .iter()
         .find(|option| option.get("id").and_then(Value::as_str) == Some(id))
-}
-
-fn option_values(option: Option<&Value>) -> Vec<String> {
-    let mut values = Vec::new();
-    let Some(entries) = option
-        .and_then(|option| option.get("options"))
-        .and_then(Value::as_array)
-    else {
-        return values;
-    };
-    for entry in entries {
-        if let Some(value) = entry.get("value").and_then(Value::as_str) {
-            values.push(value.to_owned());
-        } else if let Some(group) = entry.get("options").and_then(Value::as_array) {
-            for item in group {
-                if let Some(value) = item.get("value").and_then(Value::as_str) {
-                    values.push(value.to_owned());
-                }
-            }
-        }
-    }
-    values
 }
 
 /// What the link heard from the door.
@@ -2073,6 +2039,7 @@ async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::turn::Told;
 
     struct TestHost;
     impl Host for TestHost {
@@ -2249,6 +2216,98 @@ mod tests {
         }
 
         acp.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn force_during_autonomous_wakeup_cancels_instead_of_prompting_on_prompt_host() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("acp-door-force-auto-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("methods.log");
+        let script = dir.join("fake-acp-force-auto");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 while IFS= read -r line; do\n\
+                   id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n\
+                   method=$(printf '%s' \"$line\" | sed -n 's/.*\"method\":\"\\([^\"]*\\)\".*/\\1/p')\n\
+                   printf '%s\\n' \"$method\" >> {log:?}\n\
+                   case \"$method\" in\n\
+                     initialize)\n\
+                       printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"protocolVersion\":1}}}}\\n' \"$id\"\n\
+                       ;;\n\
+                   esac\n\
+                 done\n",
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        struct PromptHost;
+        impl Host for PromptHost {
+            fn harness(&self) -> crate::Harness {
+                crate::Harness::Antigravity
+            }
+            fn told(&self) -> Told {
+                Told::Prompt
+            }
+        }
+
+        let host = PromptHost;
+        let asked = Asked {
+            binary: script,
+            act: "new".into(),
+            ..Asked::default()
+        };
+        let mut acp = Acp::open(&host, &asked, None).await.unwrap();
+        let (out, _outgoing) = mpsc::unbounded_channel();
+        let (state_tx, _state_rx) = watch::channel(LiveState::default());
+        let mut copy = Copy::new(
+            &host,
+            "ses-auto".into(),
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            false,
+            &json!({}),
+            1_000,
+            out,
+            state_tx,
+        );
+        // Simulate an active autonomous wakeup with a queued say waiting.
+        copy.autonomous = Some(Autonomous {
+            began_at: 1_500,
+            hook_driven: true,
+            last_activity: Instant::now(),
+            cancelled: false,
+            live_seq: 0,
+            live: LiveStream::new("acp-wake-1500"),
+        });
+        copy.held.push(("s1".into(), "override".into()));
+        copy.said.insert("s1".into(), Said::Held(1_600));
+
+        let cancelled = copy
+            .ask(
+                &mut acp,
+                Ask::Force {
+                    id: "f1".into(),
+                    say: "s1".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(cancelled, "Ask::Force during autonomous wakeup must cancel");
+        assert!(copy.turn.is_none(), "must not start a concurrent prompt while autonomous runs");
+        assert_eq!(copy.held.len(), 1, "held say waits for autonomous cancel to settle");
+        acp.close().await;
+
+        let methods = std::fs::read_to_string(&log).unwrap();
+        assert!(methods.lines().any(|m| m == "session/cancel"), "expected session/cancel: {methods}");
+        assert!(!methods.lines().any(|m| m == "session/prompt"), "must not send concurrent session/prompt: {methods}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
