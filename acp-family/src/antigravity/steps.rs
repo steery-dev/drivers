@@ -28,6 +28,9 @@ const ERROR_MESSAGE: i64 = 17;
 const TIMING_CHUNK: usize = 500;
 
 fn open_ro(db: &Path) -> rusqlite::Result<Connection> {
+    if !super::store::is_regular_non_symlink(db) {
+        return Err(rusqlite::Error::InvalidPath(db.to_path_buf()));
+    }
     let open = Connection::open_with_flags(
         db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -143,7 +146,10 @@ impl<'a> Reader<'a> {
         if self.failed {
             return None;
         }
-        let Some(path) = self.path.filter(|p| p.is_file()) else {
+        let Some(path) = self
+            .path
+            .filter(|p| super::store::is_regular_non_symlink(p))
+        else {
             self.failed = true;
             return None;
         };
@@ -523,7 +529,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let id = "7e1e968f-58b7-4b89-8870-feefdf24a541";
         let store = super::super::store::Store::new(&root);
-        let transcript = store.transcript(id);
+        let transcript = store.transcript(id).unwrap();
         std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
         let step = |index: u64, kind: &str| {
             format!(
@@ -537,7 +543,7 @@ mod tests {
             step(4, "USER_INPUT"),
         ];
         std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
-        let db = store.steps(id);
+        let db = store.steps(id).unwrap();
         database(
             &db,
             &[
@@ -645,7 +651,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let id = "2a4e8c90-1234-4567-89ab-cdef01234567";
         let store = super::super::store::Store::new(&root);
-        let transcript = store.transcript(id);
+        let transcript = store.transcript(id).unwrap();
         std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
 
         // Base epoch: 2026-12-25T12:00:00Z = 1_798_199_999 + 1 = 1_798_200_000
@@ -669,7 +675,7 @@ mod tests {
         ];
         std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
 
-        let db = store.steps(id);
+        let db = store.steps(id).unwrap();
         database(
             &db,
             &[
@@ -786,7 +792,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let id = "3b5f9d01-1234-4567-89ab-cdef01234567";
         let store = super::super::store::Store::new(&root);
-        let transcript = store.transcript(id);
+        let transcript = store.transcript(id).unwrap();
         std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
 
         let base = super::super::events::millis("2026-12-25T12:00:00Z").unwrap() / 1000;
@@ -817,7 +823,7 @@ mod tests {
         ];
         std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
 
-        let db = store.steps(id);
+        let db = store.steps(id).unwrap();
         database(
             &db,
             &[

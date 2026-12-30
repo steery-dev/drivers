@@ -15,7 +15,7 @@ use steery_sdk::wire::harness::{
 };
 use steery_sdk::Error;
 
-use super::store::{self, Store};
+use super::store;
 use super::{Place, door};
 use crate::turn::drive::{self as shared, now};
 
@@ -218,15 +218,15 @@ impl crate::turn::Host for Turns {
 pub fn held(place: &Place, held: &Held) -> Result<HeldBy, Error> {
     let store = &place.store;
     let id = &held.external_id;
-    if !store.transcript(id).is_file() && !store.steps(id).is_file() {
+    if store.existing_transcript(id).is_none() && store.existing_steps(id).is_none() {
         return Ok(HeldBy::Holder(Holder::Nobody {
             proof: "Antigravity has no such conversation".into(),
         }));
     }
-    let lock = if store.presence_running(id) {
-        store.lock(id)
-    } else if store.driven_running(id) {
-        store.driven_lock(id)
+    let lock = if let Some(lock) = store.held_presence_lock(id) {
+        lock
+    } else if let Some(lock) = store.held_driven_lock(id) {
+        lock
     } else {
         return Ok(HeldBy::Holder(Holder::Nobody {
             proof: "no process holds the conversation's presence or turn lock".into(),
@@ -250,13 +250,12 @@ pub fn idle(place: &Place, held: &Held) -> Sampled {
 }
 
 /// The person's words in the conversation, in order.
-fn said(store: &Store, id: &str) -> Result<Vec<String>, Error> {
-    let path = store.transcript(id);
+fn said(path: &Path) -> Result<Vec<String>, Error> {
     let mut cursor = None;
     let mut words = Vec::new();
     loop {
         let read = super::events::read(
-            &path,
+            path,
             None,
             cursor.as_deref(),
             None,
@@ -430,13 +429,12 @@ const STEPS_MARK_PREFIX: &str = "steps:";
 /// `brain/<id>/.system_generated/logs/transcript_full.jsonl` while keeping the conversation
 /// resumable. Returns `gone` when neither the transcript nor the step database exists.
 pub fn mark(place: &Place, mark: &ReceiptMark) -> Result<Marked, Error> {
-    if place.store.transcript(&mark.external_id).is_file() {
+    if let Some(transcript) = place.store.existing_transcript(&mark.external_id) {
         return Ok(Marked {
-            mark: said(&place.store, &mark.external_id)?.len().to_string(),
+            mark: said(&transcript)?.len().to_string(),
         });
     }
-    let db = place.store.steps(&mark.external_id);
-    if db.is_file() {
+    if let Some(db) = place.store.existing_steps(&mark.external_id) {
         let last = super::steps::last_user_input_idx(&db)?;
         let suffix = last.map_or_else(|| "none".to_owned(), |idx| idx.to_string());
         return Ok(Marked {
@@ -461,15 +459,14 @@ pub fn find(place: &Place, find: &ReceiptFind) -> Result<Receipt, Error> {
                 Error::invalid(format!("`{}` is no mark of this driver's", find.mark))
             })?)
         };
-        if place.store.transcript(&find.external_id).is_file() {
-            let words = said(&place.store, &find.external_id)?;
+        if let Some(transcript) = place.store.existing_transcript(&find.external_id) {
+            let words = said(&transcript)?;
             let receipt = shared::find(&words, &find.delivery)?;
             if receipt.found {
                 return Ok(receipt);
             }
         }
-        let db = place.store.steps(&find.external_id);
-        if db.is_file() {
+        if let Some(db) = place.store.existing_steps(&find.external_id) {
             let words = super::steps::user_inputs_after(&db, after)?;
             return shared::find(&words, &find.delivery);
         }
@@ -482,12 +479,11 @@ pub fn find(place: &Place, find: &ReceiptFind) -> Result<Receipt, Error> {
         .mark
         .parse()
         .map_err(|_| Error::invalid(format!("`{}` is no mark of this driver's", find.mark)))?;
-    if place.store.transcript(&find.external_id).is_file() {
-        let said = said(&place.store, &find.external_id)?;
+    if let Some(transcript) = place.store.existing_transcript(&find.external_id) {
+        let said = said(&transcript)?;
         return shared::find(said.get(mark..).unwrap_or_default(), &find.delivery);
     }
-    let db = place.store.steps(&find.external_id);
-    if db.is_file() {
+    if let Some(db) = place.store.existing_steps(&find.external_id) {
         let words = super::steps::user_inputs_after(&db, None)?;
         return shared::find(&words, &find.delivery);
     }
@@ -501,16 +497,25 @@ pub fn find(place: &Place, find: &ReceiptFind) -> Result<Receipt, Error> {
 /// shell gives the window a fresh token for its server as the command runs, so the window has
 /// a door (`super::door`) and no shell history keeps the token.
 pub fn terminal(place: &Place, terminal: &Terminal) -> Result<TerminalCommand, Error> {
+    let Some(id) = store::safe_conversation_id(&terminal.external_id) else {
+        return Err(Error::refused(
+            steery_sdk::refusal::Word::Gone,
+            format!(
+                "Antigravity has no conversation {} here",
+                terminal.external_id
+            ),
+        ));
+    };
     let cwd = place
         .store
-        .folder(&terminal.external_id)?
+        .folder(id)?
         .unwrap_or_else(|| terminal.cwd.clone());
     Ok(TerminalCommand {
         command: format!(
             "cd {} && {}=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \\n') agy {SKIP} --conversation {}",
             quoted(&cwd.to_string_lossy()),
             door::TOKEN,
-            quoted(&terminal.external_id)
+            quoted(id)
         ),
         app: None,
         line: None,
@@ -528,6 +533,7 @@ mod tests {
 
     use steery_sdk::wire::harness::Act;
 
+    use super::store::Store;
     use super::*;
 
     /// A conversation started while Antigravity listed a model once for each level runs on
@@ -705,7 +711,7 @@ mod tests {
         // 2. Pruned `brain/<id>/` while `conversations/<id>.db` still exists (live 2026-12-16
         //    Antigravity bounce incident): `mark` returns `steps:<idx>` instead of ENOENT.
         let id = "7aad0fb3-d2cc-4f98-aea2-9ea488fd87b7";
-        let db_path = place.store.steps(id);
+        let db_path = place.store.steps(id).unwrap();
         std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
         let db = rusqlite::Connection::open(&db_path).unwrap();
         db.execute(
@@ -746,7 +752,7 @@ mod tests {
             matches!(
                 active,
                 HeldBy::Look(Looked { ref look })
-                    if look.transcripts == vec![place.store.driven_lock(id)]
+                    if look.transcripts == vec![place.store.driven_lock(id).unwrap()]
             ),
             "pruned brain with live step db and held driven lock must report Look, got: {active:?}"
         );
@@ -812,7 +818,7 @@ mod tests {
         assert!(after.found);
 
         // If Antigravity recreates `transcript_full.jsonl` with a later prompt, `find` matches it too.
-        let transcript = place.store.transcript(id);
+        let transcript = place.store.transcript(id).unwrap();
         std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
         std::fs::write(
             &transcript,
@@ -1251,6 +1257,213 @@ mod tests {
         assert_eq!(hook_moment.prompt.as_deref(), Some("hello ws"));
 
         drop(pruned_db);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn traversal_and_symlinks_fail_closed_across_receipt_held_idle_terminal_and_hooks() {
+        use steery_sdk::wire::harness::HookRead;
+
+        let base = std::env::temp_dir().join(format!(
+            "agy-drive-traversal-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let host_root = super::super::root(&home);
+        let config = base.join("config");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&host_root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // Create an external SQLite DB with a steps table containing a delivery marker
+        // and a non-SQLite file to verify neither error leakage nor oracle behavior.
+        let ext_db = outside.join("secret.db");
+        let conn = rusqlite::Connection::open(&ext_db).unwrap();
+        conn.execute(
+            "create table steps (idx integer primary key, step_type integer, step_payload blob)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "insert into steps values (9, 14, ?1)",
+            [b"secret\nDelivery reference: steery-delivery:landing.secret-oracle".as_slice()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let ext_stem = outside.join("secret").to_string_lossy().into_owned();
+        let rel_traversal = "../../../../outside/secret";
+
+        let place = Place {
+            protocol: steery_sdk::PROTOCOLS[0],
+            home: home.clone(),
+            steery_config: config.clone(),
+            root: host_root.clone(),
+            store: Store::new(&host_root).with_workspaces(&config),
+        };
+
+        for bad in [ext_stem.as_str(), rel_traversal, "../secret", "-flag"] {
+            let mark_err = mark(
+                &place,
+                &ReceiptMark {
+                    external_id: bad.into(),
+                },
+            )
+            .expect_err("traversing receipt/mark must refuse");
+            assert!(
+                matches!(
+                    mark_err,
+                    Error::Refused(ref outcome)
+                        if outcome.word == steery_sdk::refusal::Word::Gone
+                ),
+                "expected Gone for `{bad}`, got: {mark_err:?}"
+            );
+
+            for mark_val in ["0", "steps:0", "steps:none"] {
+                let find_err = find(
+                    &place,
+                    &ReceiptFind {
+                        external_id: bad.into(),
+                        mark: mark_val.into(),
+                        delivery: "landing.secret-oracle".into(),
+                    },
+                )
+                .expect_err("traversing receipt/find must refuse");
+                assert!(
+                    matches!(
+                        find_err,
+                        Error::Refused(ref outcome)
+                            if outcome.word == steery_sdk::refusal::Word::Gone
+                    ),
+                    "expected Gone for `{bad}` with `{mark_val}`, got: {find_err:?}"
+                );
+            }
+
+            let held_res = held(
+                &place,
+                &Held {
+                    external_id: bad.into(),
+                },
+            )
+            .expect("held on traversing id returns Nobody");
+            assert!(matches!(
+                held_res,
+                HeldBy::Holder(Holder::Nobody { ref proof })
+                    if proof == "Antigravity has no such conversation"
+            ));
+
+            assert!(
+                idle(
+                    &place,
+                    &Held {
+                        external_id: bad.into(),
+                    },
+                )
+                .sample
+                .is_none()
+            );
+
+            let term_err = terminal(
+                &place,
+                &Terminal {
+                    external_id: bad.into(),
+                    cwd: home.clone(),
+                    holder: None,
+                },
+            )
+            .expect_err("traversing terminal must refuse");
+            assert!(matches!(
+                term_err,
+                Error::Refused(ref outcome)
+                    if outcome.word == steery_sdk::refusal::Word::Gone
+            ));
+
+            // Hooks (`PreInvocation` and turn `ended`) must ignore traversing IDs.
+            let hook = super::super::hooks::read(
+                &place.store,
+                &[],
+                HookRead {
+                    event: "PreInvocation".into(),
+                    document: serde_json::json!({
+                        "conversationId": bad,
+                        "invocationNum": 0,
+                        "initialNumSteps": 1,
+                        "lastUserInput": "probe"
+                    })
+                    .to_string(),
+                    env: Default::default(),
+                },
+            )
+            .unwrap();
+            assert!(hook.moment.is_none());
+
+            let turn_hook = super::super::hooks::turn(
+                &place.store,
+                HookRead {
+                    event: crate::turn::hooks::ENDED.into(),
+                    document: serde_json::json!({
+                        "sessionId": bad,
+                        "error": "boom"
+                    })
+                    .to_string(),
+                    env: Default::default(),
+                },
+            )
+            .unwrap();
+            assert!(turn_hook.moment.is_none());
+        }
+
+        // Symlinked step DB under valid UUID must also return Gone on mark/find and Nobody on held.
+        #[cfg(unix)]
+        {
+            let sym_id = "0199e2a0-5555-7000-8000-000000000001";
+            std::fs::create_dir_all(host_root.join("conversations")).unwrap();
+            std::os::unix::fs::symlink(
+                &ext_db,
+                host_root.join("conversations").join(format!("{sym_id}.db")),
+            )
+            .unwrap();
+            let sym_mark = mark(
+                &place,
+                &ReceiptMark {
+                    external_id: sym_id.into(),
+                },
+            )
+            .expect_err("symlinked step db must refuse mark");
+            assert!(matches!(
+                sym_mark,
+                Error::Refused(ref outcome)
+                    if outcome.word == steery_sdk::refusal::Word::Gone
+            ));
+            let sym_find = find(
+                &place,
+                &ReceiptFind {
+                    external_id: sym_id.into(),
+                    mark: "steps:0".into(),
+                    delivery: "landing.secret-oracle".into(),
+                },
+            )
+            .expect_err("symlinked step db must refuse find");
+            assert!(matches!(
+                sym_find,
+                Error::Refused(ref outcome)
+                    if outcome.word == steery_sdk::refusal::Word::Gone
+            ));
+            let sym_held = held(
+                &place,
+                &Held {
+                    external_id: sym_id.into(),
+                },
+            )
+            .unwrap();
+            assert!(matches!(
+                sym_held,
+                HeldBy::Holder(Holder::Nobody { ref proof })
+                    if proof == "Antigravity has no such conversation"
+            ));
+        }
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

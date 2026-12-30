@@ -28,7 +28,6 @@
 //! [`SETTLE`] since.
 
 use std::collections::HashMap;
-use std::fs::File;
 use std::io::{BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -186,7 +185,7 @@ fn read_inner(
     let unreadable = |e: std::io::Error| {
         steery_driver_common::outcome::unclassified(format!("cannot read {}: {e}", path.display()))
     };
-    let open = File::open(path).map_err(unreadable)?;
+    let open = super::store::open_regular_ro(path).map_err(unreadable)?;
     let meta = open.metadata().map_err(unreadable)?;
     let (dev, ino) = identity(&meta);
     let length = meta.len();
@@ -996,6 +995,10 @@ fn compact_object_fields(value: &Value, limit: usize) -> Value {
 
 /// Milliseconds since 1970 of a file's last change.
 pub fn changed(path: &Path) -> Option<u64> {
-    let at = std::fs::metadata(path).ok()?.modified().ok()?;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let at = meta.modified().ok()?;
     u64::try_from(at.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
 }

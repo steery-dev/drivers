@@ -67,13 +67,19 @@ impl Live {
     /// whose stream the driver then follows. The first message of the stream is the whole
     /// state, so a door answers from what runs as soon as it is found.
     async fn door(self: &Arc<Self>, store: &Store, id: &str) -> Result<Arc<Followed>, String> {
+        let Some(id) = super::store::safe_conversation_id(id) else {
+            return Err("Antigravity runs no window of this conversation".to_owned());
+        };
         if let Some(door) = lock(&self.doors)
             .get(id)
             .filter(|door| !door.ended.load(Ordering::Relaxed))
         {
             return Ok(Arc::clone(door));
         }
-        let window = door::find(&store.lock(id)).await?;
+        let lock_path = store
+            .existing_lock(id)
+            .ok_or_else(|| "Antigravity runs no window of this conversation".to_owned())?;
+        let window = door::find(&lock_path).await?;
         let mut stream = follow(&window, id).await?;
         let first = tokio::time::timeout(door::WITHIN, stream.next())
             .await

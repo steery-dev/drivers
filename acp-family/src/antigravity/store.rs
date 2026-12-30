@@ -45,15 +45,19 @@ const DATABASE: &str = "conversation_summaries.db";
 const HISTORY: &str = "history.jsonl";
 const PRESENCE: &str = "presence";
 const BRAIN: &str = "brain";
-const TRANSCRIPT: &str = ".system_generated/logs/transcript_full.jsonl";
-const SUBAGENTS: &str = ".system_generated/subagents";
+const TRANSCRIPT_SEGMENTS: &[&str] = &[".system_generated", "logs", "transcript_full.jsonl"];
+const SUBAGENTS_SEGMENTS: &[&str] = &[".system_generated", "subagents"];
 /// The folder of the conversations' step databases.
 const STEPS: &str = "conversations";
 
 /// The folder of the conversations that a turn this driver ran opened.
+#[cfg(test)]
 const DRIVEN: &str = "steery/driven";
+const DRIVEN_SEGMENTS: &[&str] = &["steery", "driven"];
 /// The folder of the liveness locks held by turns this driver is running.
-const RUNNING: &str = "steery/running";
+const RUNNING_SEGMENTS: &[&str] = &["steery", "running"];
+/// Maximum byte length of a valid Antigravity conversation identifier.
+const MAX_ID_LEN: usize = 128;
 /// How many opening transcript lines [`head`] scans past injected hook steps to find the
 /// first prompt or sub-agent task.
 const HEAD_LINES: usize = 32;
@@ -96,10 +100,257 @@ struct StoreInner {
     idle: Mutex<HashMap<String, KeptIdle>>,
 }
 
+/// A validated single-segment Antigravity conversation identifier.
+///
+/// Rejects empty strings, leading dots or dashes, path separators, traversal segments,
+/// control characters, and overly long inputs so callers cannot escape a store root or
+/// inject CLI flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ConversationId<'a>(&'a str);
+
+impl<'a> ConversationId<'a> {
+    pub(super) fn parse(id: &'a str) -> Option<Self> {
+        let bytes = id.as_bytes();
+        if bytes.is_empty() || bytes.len() > MAX_ID_LEN {
+            return None;
+        }
+        if !bytes[0].is_ascii_alphanumeric() {
+            return None;
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return None;
+        }
+        Some(Self(id))
+    }
+
+    pub(super) fn as_str(self) -> &'a str {
+        self.0
+    }
+}
+
+pub(super) fn safe_conversation_id(id: &str) -> Option<&str> {
+    ConversationId::parse(id).map(ConversationId::as_str)
+}
+
+#[derive(Clone, Copy)]
+enum LeafKind {
+    File,
+    Dir,
+}
+
+fn is_single_normal_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.contains('/')
+        && !seg.contains('\\')
+        && !seg.contains('\0')
+}
+
+/// Build `root/<segments...>` ensuring every segment is a single normal path component and
+/// no existing component strictly below `root` is a symlink or has an unexpected file type.
+/// When `must_exist` is true, every component must exist and the canonical leaf must stay
+/// inside `canonical_or_self(root)`.
+fn confined_path(
+    root: &Path,
+    segments: &[&str],
+    leaf: LeafKind,
+    must_exist: bool,
+) -> Option<PathBuf> {
+    let base = canonical_or_self(root);
+    if must_exist && !std::fs::metadata(&base).ok()?.is_dir() {
+        return None;
+    }
+    let last = segments.len().checked_sub(1)?;
+    let mut cur = base.clone();
+    let mut missing = false;
+    for (i, seg) in segments.iter().enumerate() {
+        if !is_single_normal_segment(seg) {
+            return None;
+        }
+        cur.push(seg);
+        if missing {
+            continue;
+        }
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                let ft = meta.file_type();
+                if ft.is_symlink() {
+                    return None;
+                }
+                if i < last {
+                    if !ft.is_dir() {
+                        return None;
+                    }
+                } else {
+                    match leaf {
+                        LeafKind::File if !ft.is_file() => return None,
+                        LeafKind::Dir if !ft.is_dir() => return None,
+                        _ => {}
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if must_exist {
+                    return None;
+                }
+                missing = true;
+            }
+            Err(_) => return None,
+        }
+    }
+    if must_exist {
+        let canon = cur.canonicalize().ok()?;
+        if !canon.starts_with(&base) {
+            return None;
+        }
+        return Some(canon);
+    }
+    Some(cur)
+}
+
+fn confined_existing_file(root: &Path, segments: &[&str]) -> Option<PathBuf> {
+    confined_path(root, segments, LeafKind::File, true)
+}
+
+fn confined_existing_dir(root: &Path, segments: &[&str]) -> Option<PathBuf> {
+    confined_path(root, segments, LeafKind::Dir, true)
+}
+
+/// Whether `path` exists as a regular non-symlink file.
+pub(super) fn is_regular_non_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
+
+fn stamp_regular(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    meta.file_type().is_file().then(|| Stamp::of(&meta))?
+}
+
+fn stamp_dir_non_symlink(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    meta.file_type().is_dir().then(|| Stamp::of(&meta))?
+}
+
+/// Open `path` read-only without following a final symlink, verifying it is a regular file.
+pub(super) fn open_regular_ro(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    {
+        if !is_regular_non_symlink(path) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing non-regular or symlink file {}", path.display()),
+            ));
+        }
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing non-regular file {}", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
+fn ensure_confined_dir(root: &Path, segments: &[&str]) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(root)?;
+    let base = canonical_or_self(root);
+    let mut cur = base.clone();
+    for seg in segments {
+        if !is_single_normal_segment(seg) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid Antigravity directory segment `{seg}`"),
+            ));
+        }
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if !meta.file_type().is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("refusing symlink or non-directory {}", cur.display()),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::create_dir(&cur) {
+                    Ok(()) => {}
+                    Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        if !std::fs::symlink_metadata(&cur)?.file_type().is_dir() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                format!("refusing symlink or non-directory {}", cur.display()),
+                            ));
+                        }
+                    }
+                    Err(create_err) => return Err(create_err),
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let canon = cur.canonicalize()?;
+    if !canon.starts_with(&base) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("confined directory escaped root: {}", canon.display()),
+        ));
+    }
+    Ok(canon)
+}
+
+fn open_confined_write(dir: &Path, filename: &str) -> std::io::Result<File> {
+    if !is_single_normal_segment(filename) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid Antigravity filename `{filename}`"),
+        ));
+    }
+    let target = dir.join(filename);
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    {
+        if let Ok(meta) = std::fs::symlink_metadata(&target)
+            && !meta.file_type().is_file()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing symlink or non-regular file {}", target.display()),
+            ));
+        }
+    }
+    let file = opts.open(&target)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing non-regular file {}", target.display()),
+        ));
+    }
+    Ok(file)
+}
+
 /// A SQLite database and its WAL file as they stood when read: file metadata plus the
 /// SQLite file-change counter (bytes 24..28 of the main database) and WAL header salt
 /// (bytes 16..24 of `-wal`), so even same-millisecond in-place page writes invalidate it.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct DbStamp {
     db: Option<Stamp>,
     change_counter: Option<[u8; 4]>,
@@ -110,14 +361,17 @@ pub(super) struct DbStamp {
 
 impl DbStamp {
     pub(super) fn at(db_path: &Path) -> Self {
-        let db = Stamp::at(db_path);
+        let db = stamp_regular(db_path);
         let change_counter = db.and_then(|_| read_bytes_at::<4>(db_path, 24));
         let wal_path = suffix_path(db_path, "-wal");
         // An empty `-wal` carries no frames; SQLite may create or delete it on read-only open/close.
-        let wal = Stamp::at(&wal_path).filter(|stamp| stamp.length() > 0);
+        let wal = stamp_regular(&wal_path).filter(|stamp| stamp.length() > 0);
         let wal_salt = wal.and_then(|_| read_bytes_at::<8>(&wal_path, 16));
         let shm_path = suffix_path(db_path, "-shm");
-        let shm_mx_frame = wal.and_then(|_| read_bytes_at::<4>(&shm_path, 16));
+        let shm_mx_frame = wal.and_then(|_| {
+            stamp_regular(&shm_path)?;
+            read_bytes_at::<4>(&shm_path, 16)
+        });
         Self {
             db,
             change_counter,
@@ -135,7 +389,7 @@ fn suffix_path(db_path: &Path, suffix: &str) -> PathBuf {
 }
 
 fn read_bytes_at<const N: usize>(path: &Path, offset: u64) -> Option<[u8; N]> {
-    let mut file = File::open(path).ok()?;
+    let mut file = open_regular_ro(path).ok()?;
     file.seek(SeekFrom::Start(offset)).ok()?;
     let mut buf = [0u8; N];
     file.read_exact(&mut buf).ok()?;
@@ -279,8 +533,14 @@ fn upsert_row(
     rows: &mut BTreeMap<String, Row>,
     children: &mut HashMap<String, Vec<String>>,
     max_raw_modified: &mut Option<String>,
-    row: Row,
+    mut row: Row,
 ) {
+    if ConversationId::parse(&row.id).is_none() {
+        return;
+    }
+    if !row.parent.is_empty() && ConversationId::parse(&row.parent).is_none() {
+        row.parent.clear();
+    }
     if !row.raw_modified.is_empty()
         && max_raw_modified
             .as_deref()
@@ -337,17 +597,22 @@ impl Store {
         }
     }
 
-    fn root_for(&self, id: &str) -> PathBuf {
-        if let Some(root) = lock(&self.inner.roots).get(id).cloned()
+    fn root_for(&self, id: &str) -> Option<PathBuf> {
+        let id = ConversationId::parse(id)?;
+        Some(self.root_for_id(id))
+    }
+
+    fn root_for_id(&self, id: ConversationId<'_>) -> PathBuf {
+        if let Some(root) = lock(&self.inner.roots).get(id.as_str()).cloned()
             && root.is_dir()
         {
             return root;
         }
         if self.inner.workspaces.is_none() {
-            return self.inner.root.clone();
+            return canonical_or_self(&self.inner.root);
         }
         let _ = self.index();
-        if let Some(root) = lock(&self.inner.roots).get(id).cloned()
+        if let Some(root) = lock(&self.inner.roots).get(id.as_str()).cloned()
             && root.is_dir()
         {
             return root;
@@ -356,10 +621,10 @@ impl Store {
         if all_roots.len() > 1
             && let Some(found) = find_artifact_root(&all_roots, id)
         {
-            lock(&self.inner.roots).insert(id.to_owned(), found.clone());
+            lock(&self.inner.roots).insert(id.as_str().to_owned(), found.clone());
             return found;
         }
-        self.inner.root.clone()
+        canonical_or_self(&self.inner.root)
     }
 
     /// `sessions/list`.
@@ -453,31 +718,87 @@ impl Store {
                 (&row.id, settle)
             }
         };
-        let steps = self.steps(id);
+        let transcript = self.transcript(id).ok_or_else(|| not_found(id))?;
+        let steps = self.existing_steps(id);
         events::read(
-            &self.transcript(id),
-            Some(&steps),
+            &transcript,
+            steps.as_deref(),
             read.cursor.as_deref(),
             read.tail,
             settle,
         )
     }
 
-    pub(super) fn transcript(&self, id: &str) -> PathBuf {
-        self.root_for(id).join(BRAIN).join(id).join(TRANSCRIPT)
+    fn transcript_path(&self, id: ConversationId<'_>, must_exist: bool) -> Option<PathBuf> {
+        let root = self.root_for_id(id);
+        confined_path(
+            &root,
+            &[
+                BRAIN,
+                id.as_str(),
+                TRANSCRIPT_SEGMENTS[0],
+                TRANSCRIPT_SEGMENTS[1],
+                TRANSCRIPT_SEGMENTS[2],
+            ],
+            LeafKind::File,
+            must_exist,
+        )
+    }
+
+    fn steps_path(&self, id: ConversationId<'_>, must_exist: bool) -> Option<PathBuf> {
+        let root = self.root_for_id(id);
+        let file = format!("{}.db", id.as_str());
+        confined_path(&root, &[STEPS, &file], LeafKind::File, must_exist)
+    }
+
+    fn lock_path(&self, id: ConversationId<'_>, must_exist: bool) -> Option<PathBuf> {
+        let root = self.root_for_id(id);
+        let file = format!("{}.lock", id.as_str());
+        confined_path(&root, &[PRESENCE, &file], LeafKind::File, must_exist)
+    }
+
+    fn driven_lock_path(&self, id: ConversationId<'_>, must_exist: bool) -> Option<PathBuf> {
+        let root = self.root_for_id(id);
+        let file = format!("{}.lock", id.as_str());
+        confined_path(
+            &root,
+            &[RUNNING_SEGMENTS[0], RUNNING_SEGMENTS[1], &file],
+            LeafKind::File,
+            must_exist,
+        )
+    }
+
+    pub(super) fn transcript(&self, id: &str) -> Option<PathBuf> {
+        let id = ConversationId::parse(id)?;
+        self.transcript_path(id, false)
+    }
+
+    pub(super) fn existing_transcript(&self, id: &str) -> Option<PathBuf> {
+        let id = ConversationId::parse(id)?;
+        self.transcript_path(id, true)
     }
 
     /// The step database of the conversation `id`.
-    pub(super) fn steps(&self, id: &str) -> PathBuf {
-        self.root_for(id).join(STEPS).join(format!("{id}.db"))
+    #[cfg(test)]
+    pub(super) fn steps(&self, id: &str) -> Option<PathBuf> {
+        let id = ConversationId::parse(id)?;
+        self.steps_path(id, false)
+    }
+
+    /// An existing non-symlink step database of the conversation `id`.
+    pub(super) fn existing_steps(&self, id: &str) -> Option<PathBuf> {
+        let id = ConversationId::parse(id)?;
+        self.steps_path(id, true)
     }
 
     /// Why the newest turn of the conversation `id` failed, as its transcript's newest steps
     /// and its step database say; none where it did not fail. The turn is read as ended.
     pub(super) fn failure(&self, id: &str) -> Option<Failure> {
+        let transcript = self.existing_transcript(id)?;
+        let steps = self.existing_steps(id);
         let read = events::read(
-            &self.transcript(id),
-            Some(&self.steps(id)),
+            &transcript,
+            steps.as_deref(),
             None,
             Some(u64::MAX),
             events::Settle::Ended,
@@ -498,30 +819,49 @@ impl Store {
         }
     }
 
-    /// The presence lock of the conversation `id`, which an interactive Antigravity window holds.
-    pub(super) fn lock(&self, id: &str) -> PathBuf {
-        self.root_for(id).join(PRESENCE).join(format!("{id}.lock"))
+    /// An existing non-symlink presence lock of the conversation `id`.
+    pub(super) fn existing_lock(&self, id: &str) -> Option<PathBuf> {
+        let id = ConversationId::parse(id)?;
+        self.lock_path(id, true)
     }
 
     /// The liveness lock of the conversation `id`, which a turn this driver runs holds.
-    pub(super) fn driven_lock(&self, id: &str) -> PathBuf {
-        self.root_for(id).join(RUNNING).join(format!("{id}.lock"))
+    #[cfg(test)]
+    pub(super) fn driven_lock(&self, id: &str) -> Option<PathBuf> {
+        let id = ConversationId::parse(id)?;
+        self.driven_lock_path(id, false)
+    }
+
+    /// An existing non-symlink liveness lock of the conversation `id`.
+    pub(super) fn existing_driven_lock(&self, id: &str) -> Option<PathBuf> {
+        let id = ConversationId::parse(id)?;
+        self.driven_lock_path(id, true)
+    }
+
+    /// The held presence lock of conversation `id`, when an interactive Antigravity window
+    /// holds an exclusive `flock` on it.
+    pub(super) fn held_presence_lock(&self, id: &str) -> Option<PathBuf> {
+        let path = self.existing_lock(id)?;
+        let file = open_regular_ro(&path).ok()?;
+        held(&file).then_some(path)
+    }
+
+    /// The held driven lock of conversation `id`, when a turn this driver runs holds a shared
+    /// `flock` on it.
+    pub(super) fn held_driven_lock(&self, id: &str) -> Option<PathBuf> {
+        let path = self.existing_driven_lock(id)?;
+        let file = open_regular_ro(&path).ok()?;
+        held_shared(&file).then_some(path)
     }
 
     /// Whether an interactive Antigravity window holds `presence/<id>.lock`.
     pub(super) fn presence_running(&self, id: &str) -> bool {
-        let Ok(file) = File::open(self.lock(id)) else {
-            return false;
-        };
-        held(&file)
+        self.held_presence_lock(id).is_some()
     }
 
     /// Whether a turn this driver runs holds `steery/running/<id>.lock`.
     pub(super) fn driven_running(&self, id: &str) -> bool {
-        let Ok(file) = File::open(self.driven_lock(id)) else {
-            return false;
-        };
-        held_shared(&file)
+        self.held_driven_lock(id).is_some()
     }
 
     /// Whether Antigravity runs the conversation `id`, interactively or through a driven turn.
@@ -531,14 +871,15 @@ impl Store {
 
     /// Newest transcript modification time across `id` and all of its descendants.
     fn activity(&self, index: &Index, id: &str) -> Option<SystemTime> {
-        std::iter::once(self.transcript(id))
+        std::iter::once(self.existing_transcript(id))
             .chain(
                 index
                     .descendants(id)
                     .into_iter()
-                    .map(|row| self.transcript(&row.id)),
+                    .map(|row| self.existing_transcript(&row.id)),
             )
-            .filter_map(|path| std::fs::metadata(path).ok()?.modified().ok())
+            .flatten()
+            .filter_map(|path| std::fs::symlink_metadata(path).ok()?.modified().ok())
             .max()
     }
 
@@ -546,8 +887,8 @@ impl Store {
     fn has_active_descendant(&self, index: &Index, id: &str) -> bool {
         let now = SystemTime::now();
         index.descendants(id).into_iter().any(|row| {
-            std::fs::metadata(self.transcript(&row.id))
-                .ok()
+            self.existing_transcript(&row.id)
+                .and_then(|path| std::fs::symlink_metadata(path).ok())
                 .and_then(|meta| meta.modified().ok())
                 .and_then(|at| now.duration_since(at).ok())
                 .is_some_and(|age| age < events::SETTLE)
@@ -556,15 +897,32 @@ impl Store {
 
     /// Role, type name, and state recorded in `brain/<lead>/.system_generated/subagents/<child>.json`.
     fn subagent_meta(&self, lead_id: &str, child_id: &str) -> SubAgentMeta {
-        let path = self
-            .root_for(lead_id)
-            .join(BRAIN)
-            .join(lead_id)
-            .join(SUBAGENTS)
-            .join(format!("{child_id}.json"));
-        let Ok(bytes) = std::fs::read(path) else {
+        let (Some(lead_id), Some(child_id)) =
+            (ConversationId::parse(lead_id), ConversationId::parse(child_id))
+        else {
             return SubAgentMeta::default();
         };
+        let root = self.root_for_id(lead_id);
+        let file_name = format!("{}.json", child_id.as_str());
+        let Some(path) = confined_existing_file(
+            &root,
+            &[
+                BRAIN,
+                lead_id.as_str(),
+                SUBAGENTS_SEGMENTS[0],
+                SUBAGENTS_SEGMENTS[1],
+                &file_name,
+            ],
+        ) else {
+            return SubAgentMeta::default();
+        };
+        let Ok(mut file) = open_regular_ro(&path) else {
+            return SubAgentMeta::default();
+        };
+        let mut bytes = Vec::new();
+        if file.read_to_end(&mut bytes).is_err() {
+            return SubAgentMeta::default();
+        }
         let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
             return SubAgentMeta::default();
         };
@@ -587,10 +945,13 @@ impl Store {
     /// Reuses (and incrementally refreshes once per DB/WAL change) the cached index rather
     /// than opening a fresh SQLite connection on every `terminal` call.
     pub(super) fn folder(&self, id: &str) -> Result<Option<PathBuf>, Error> {
+        let Some(id) = ConversationId::parse(id) else {
+            return Ok(None);
+        };
         let index = self.try_index().map_err(|error| {
             steery_driver_common::outcome::unclassified(format!("cannot read Antigravity's {DATABASE}: {error}"))
         })?;
-        Ok(index.rows.get(id).and_then(|row| row.cwd.clone()))
+        Ok(index.rows.get(id.as_str()).and_then(|row| row.cwd.clone()))
     }
 
     /// The conversation at the top of the sub-agent `id` runs under, where it is one:
@@ -598,16 +959,17 @@ impl Store {
     /// `brain/<lead>/.system_generated/subagents/<child>.json` for a sub-agent whose first
     /// hook fires before the database records its parent.
     pub(super) fn lead(&self, id: &str) -> Option<String> {
+        let id = ConversationId::parse(id)?;
         let index = self.index();
         let mut found = None;
-        let mut child = id.to_owned();
+        let mut child = id.as_str().to_owned();
         let mut steps = 0;
         while steps < DEPTH {
             let Some(parent) = index
                 .rows
                 .get(&child)
                 .map(|row| row.parent.as_str())
-                .filter(|parent| !parent.is_empty())
+                .and_then(safe_conversation_id)
             else {
                 break;
             };
@@ -622,11 +984,16 @@ impl Store {
             let (all_roots, _) = self.all_roots();
             let mut out = Vec::new();
             for root in all_roots {
-                let Ok(entries) = std::fs::read_dir(root.join(BRAIN)) else {
+                let Some(brain_dir) = confined_existing_dir(&root, &[BRAIN]) else {
+                    continue;
+                };
+                let Ok(entries) = std::fs::read_dir(brain_dir) else {
                     continue;
                 };
                 for entry in entries.flatten() {
-                    if let Ok(name) = entry.file_name().into_string() {
+                    if let Ok(name) = entry.file_name().into_string()
+                        && safe_conversation_id(&name).is_some()
+                    {
                         out.push((root.clone(), name));
                     }
                 }
@@ -641,28 +1008,40 @@ impl Store {
                 .saturating_sub(RECENT_LEAD_MS);
             let mut set: HashSet<&str> = HashSet::new();
             for id in &index.typed {
-                set.insert(id.as_str());
+                if safe_conversation_id(id).is_some() {
+                    set.insert(id.as_str());
+                }
             }
             for id in index.children.keys() {
-                set.insert(id.as_str());
+                if safe_conversation_id(id).is_some() {
+                    set.insert(id.as_str());
+                }
             }
             for row in index.rows.values() {
-                if row.modified.is_some_and(|at| at >= cutoff) || index.rows.len() <= 256 {
+                if (row.modified.is_some_and(|at| at >= cutoff) || index.rows.len() <= 256)
+                    && safe_conversation_id(&row.id).is_some()
+                {
                     set.insert(row.id.as_str());
                 }
             }
             set.into_iter()
-                .map(|lead| (self.root_for(lead), lead.to_owned()))
+                .filter_map(|lead| Some((self.root_for(lead)?, lead.to_owned())))
                 .collect()
         };
         for _ in steps..DEPTH {
             let file = format!("{child}.json");
             let Some((_, lead)) = candidates.iter().find(|(root, lead)| {
-                root.join(BRAIN)
-                    .join(lead)
-                    .join(SUBAGENTS)
-                    .join(&file)
-                    .is_file()
+                confined_existing_file(
+                    root,
+                    &[
+                        BRAIN,
+                        lead,
+                        SUBAGENTS_SEGMENTS[0],
+                        SUBAGENTS_SEGMENTS[1],
+                        &file,
+                    ],
+                )
+                .is_some()
             }) else {
                 break;
             };
@@ -675,13 +1054,17 @@ impl Store {
     /// How the conversation's last turn ended, read incrementally from the last cursor and
     /// cached while both the transcript and its step database stand unchanged.
     pub(super) fn idle(&self, id: &str, now: u64) -> Option<Sample> {
-        let path = self.transcript(id);
-        let Some(transcript_stamp) = Stamp::at(&path) else {
+        let id = ConversationId::parse(id)?.as_str();
+        let Some(path) = self.existing_transcript(id) else {
             lock(&self.inner.idle).remove(id);
             return None;
         };
-        let steps = self.steps(id);
-        let steps_stamp = DbStamp::at(&steps);
+        let Some(transcript_stamp) = stamp_regular(&path) else {
+            lock(&self.inner.idle).remove(id);
+            return None;
+        };
+        let steps = self.existing_steps(id);
+        let steps_stamp = steps.as_deref().map(DbStamp::at).unwrap_or_default();
         let kept = {
             let map = lock(&self.inner.idle);
             if let Some(kept) = map.get(id) {
@@ -700,7 +1083,7 @@ impl Store {
         loop {
             let batch = events::read(
                 &path,
-                Some(&steps),
+                steps.as_deref(),
                 cursor.as_deref(),
                 None,
                 events::Settle::Hold,
@@ -720,7 +1103,7 @@ impl Store {
         let mut settled = base.clone();
         let end = events::read(
             &path,
-            Some(&steps),
+            steps.as_deref(),
             Some(&cursor),
             None,
             events::Settle::Ended,
@@ -746,12 +1129,19 @@ impl Store {
 
     fn session(&self, index: &Index, row: &Row) -> Session {
         let transcript = self.transcript(&row.id);
-        let head = self.head(&transcript);
-        let updated_at = [row.modified, events::changed(&transcript), head.started]
-            .into_iter()
-            .flatten()
-            .max()
+        let head = transcript
+            .as_deref()
+            .map(|path| self.head(path))
             .unwrap_or_default();
+        let updated_at = [
+            row.modified,
+            transcript.as_deref().and_then(events::changed),
+            head.started,
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or_default();
         Session {
             external_id: row.id.clone(),
             cwd: row.cwd.clone(),
@@ -760,7 +1150,7 @@ impl Store {
                 .or(head.prompt),
             created_at: head.started,
             updated_at,
-            transcripts: vec![transcript],
+            transcripts: transcript.into_iter().collect(),
             parent: None,
             app: false,
             sub_agents: self.sub_agents(index, row),
@@ -786,7 +1176,10 @@ impl Store {
                 let started = self.started(&lead_row.id);
                 for child in children {
                     let transcript = self.transcript(&child.id);
-                    let head = self.head(&transcript);
+                    let head = transcript
+                        .as_deref()
+                        .map(|path| self.head(path))
+                        .unwrap_or_default();
                     let call = started.get(&child.id);
                     let meta = self.subagent_meta(&lead_row.id, &child.id);
                     let name = meta
@@ -800,7 +1193,7 @@ impl Store {
                         task: head.task,
                         started_at: call.map(|(at, _)| *at).or(head.started),
                         started_by: call.map(|(_, id)| id.clone()),
-                        transcripts: vec![transcript],
+                        transcripts: transcript.into_iter().collect(),
                     });
                     next.push((Some(child.id.clone()), child));
                 }
@@ -814,8 +1207,14 @@ impl Store {
     /// Paginates across batches and resumes from its last cursor while the transcript grows,
     /// returning immediately without reading the file when unchanged.
     fn started(&self, id: &str) -> BTreeMap<String, (u64, String)> {
-        let path = self.transcript(id);
-        let Some(stamp) = Stamp::at(&path) else {
+        let Some(id) = safe_conversation_id(id) else {
+            return BTreeMap::new();
+        };
+        let Some(path) = self.existing_transcript(id) else {
+            lock(&self.inner.started).remove(id);
+            return BTreeMap::new();
+        };
+        let Some(stamp) = stamp_regular(&path) else {
             lock(&self.inner.started).remove(id);
             return BTreeMap::new();
         };
@@ -877,7 +1276,7 @@ impl Store {
     /// sub-agent task, model response, or `HEAD_LINES` scanned), an append-only file never
     /// invalidates it.
     fn head(&self, transcript: &Path) -> Head {
-        let Some(stamp) = Stamp::at(transcript) else {
+        let Some(stamp) = stamp_regular(transcript) else {
             lock(&self.inner.heads).remove(transcript);
             return Head::default();
         };
@@ -983,8 +1382,12 @@ impl Store {
     fn try_index_root(&self, root: &Path) -> rusqlite::Result<Arc<Index>> {
         let db_path = root.join(DATABASE);
         let db_stamp = DbStamp::at(&db_path);
-        let driven_stamp = Stamp::at(&root.join(DRIVEN));
-        let history_stamp = Stamp::at(&root.join(HISTORY));
+        let driven_stamp = confined_existing_dir(root, DRIVEN_SEGMENTS)
+            .as_deref()
+            .and_then(stamp_dir_non_symlink);
+        let history_stamp = confined_existing_file(root, &[HISTORY])
+            .as_deref()
+            .and_then(stamp_regular);
         let mut guard = lock(&self.inner.indexes);
         if let Some(cached) = guard.get(root)
             && cached.db_stamp == db_stamp
@@ -1060,12 +1463,16 @@ impl Store {
     /// a full scan if any row was deleted or inserted with an older timestamp. Returns
     /// `Ok(None)` when `prev` is already identical to the database so callers avoid cloning.
     fn load_rows(&self, path: &Path, prev: Option<&Index>) -> rusqlite::Result<Option<LoadedRows>> {
-        if !path.exists() {
-            return Ok(Some(LoadedRows {
-                rows: BTreeMap::new(),
-                children: HashMap::new(),
-                max_raw_modified: None,
-            }));
+        match std::fs::symlink_metadata(path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Some(LoadedRows {
+                    rows: BTreeMap::new(),
+                    children: HashMap::new(),
+                    max_raw_modified: None,
+                }));
+            }
+            Ok(meta) if meta.file_type().is_file() => {}
+            _ => return Err(rusqlite::Error::InvalidPath(path.to_path_buf())),
         }
         let db = open_ro(path)?;
         if let Some(prev) = prev
@@ -1120,12 +1527,16 @@ impl Store {
     /// The conversations that `history.jsonl` says a person typed into, and those a turn
     /// this driver ran opened. Returns `(typed, has_firsts)`.
     fn typed_in(&self, root: &Path, rows: &BTreeMap<String, Row>) -> (HashSet<String>, bool) {
-        let mut typed: HashSet<String> = std::fs::read_dir(root.join(DRIVEN))
+        let mut typed: HashSet<String> = confined_existing_dir(root, DRIVEN_SEGMENTS)
+            .and_then(|dir| std::fs::read_dir(dir).ok())
             .into_iter()
             .flatten()
             .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|id| safe_conversation_id(id).is_some())
             .collect();
-        let Ok(file) = File::open(root.join(HISTORY)) else {
+        let Some(file) = confined_existing_file(root, &[HISTORY])
+            .and_then(|path| open_regular_ro(&path).ok())
+        else {
             return (typed, false);
         };
         let mut firsts = Vec::new();
@@ -1134,9 +1545,10 @@ impl Store {
                 continue;
             };
             match prompt.conversation {
-                Some(id) => {
+                Some(id) if safe_conversation_id(&id).is_some() => {
                     typed.insert(id);
                 }
+                Some(_) => {}
                 None => firsts.push(prompt),
             }
         }
@@ -1158,7 +1570,16 @@ impl Store {
                     && row.modified.is_none_or(|at| at >= min_from)
             })
             .filter_map(|row| {
-                let transcript = root.join(BRAIN).join(&row.id).join(TRANSCRIPT);
+                let transcript = confined_existing_file(
+                    root,
+                    &[
+                        BRAIN,
+                        &row.id,
+                        TRANSCRIPT_SEGMENTS[0],
+                        TRANSCRIPT_SEGMENTS[1],
+                        TRANSCRIPT_SEGMENTS[2],
+                    ],
+                )?;
                 Some((row, self.head(&transcript).started?))
             })
             .collect();
@@ -1192,17 +1613,28 @@ fn row_is_newer(incoming: &Row, existing: &Row) -> bool {
     }
 }
 
-fn conversation_artifact_mtime(root: &Path, id: &str) -> Option<SystemTime> {
+fn conversation_artifact_mtime(root: &Path, id: ConversationId<'_>) -> Option<SystemTime> {
+    let db = format!("{}.db", id.as_str());
+    let lock = format!("{}.lock", id.as_str());
     let files = [
-        root.join(BRAIN).join(id).join(TRANSCRIPT),
-        root.join(STEPS).join(format!("{id}.db")),
-        root.join(PRESENCE).join(format!("{id}.lock")),
-        root.join(RUNNING).join(format!("{id}.lock")),
+        confined_existing_file(
+            root,
+            &[
+                BRAIN,
+                id.as_str(),
+                TRANSCRIPT_SEGMENTS[0],
+                TRANSCRIPT_SEGMENTS[1],
+                TRANSCRIPT_SEGMENTS[2],
+            ],
+        ),
+        confined_existing_file(root, &[STEPS, &db]),
+        confined_existing_file(root, &[PRESENCE, &lock]),
+        confined_existing_file(root, &[RUNNING_SEGMENTS[0], RUNNING_SEGMENTS[1], &lock]),
     ];
     let mut newest: Option<SystemTime> = None;
-    for path in &files {
-        if let Ok(meta) = std::fs::metadata(path)
-            && meta.is_file()
+    for path in files.into_iter().flatten() {
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && meta.file_type().is_file()
         {
             let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
             newest = Some(newest.map_or(mtime, |prev| prev.max(mtime)));
@@ -1211,14 +1643,14 @@ fn conversation_artifact_mtime(root: &Path, id: &str) -> Option<SystemTime> {
     if newest.is_some() {
         return newest;
     }
-    let brain_dir = root.join(BRAIN).join(id);
-    std::fs::metadata(&brain_dir)
+    let brain_dir = confined_existing_dir(root, &[BRAIN, id.as_str()])?;
+    std::fs::symlink_metadata(&brain_dir)
         .ok()
-        .filter(|meta| meta.is_dir())
+        .filter(|meta| meta.file_type().is_dir())
         .map(|meta| meta.modified().unwrap_or(UNIX_EPOCH))
 }
 
-fn find_artifact_root(roots: &[PathBuf], id: &str) -> Option<PathBuf> {
+fn find_artifact_root(roots: &[PathBuf], id: ConversationId<'_>) -> Option<PathBuf> {
     roots
         .iter()
         .filter_map(|root| Some((conversation_artifact_mtime(root, id)?, root)))
@@ -1311,7 +1743,7 @@ impl Index {
 /// Scans past any `SessionStart` (`SYSTEM_SDK`) steps that hooks inject at line 0.
 /// Also returns whether the head is settled (will not change as further lines append).
 fn head(transcript: &Path) -> (Head, bool) {
-    let Ok(file) = File::open(transcript) else {
+    let Ok(file) = open_regular_ro(transcript) else {
         return (Head::default(), false);
     };
     let mut head = Head::default();
@@ -1442,9 +1874,14 @@ fn not_found(id: &str) -> Error {
 
 /// Mark the conversation `id` as one a turn this driver ran opened ([`DRIVEN`]).
 pub(super) fn drove(root: &Path, id: &str) -> std::io::Result<()> {
-    let driven = root.join(DRIVEN);
-    std::fs::create_dir_all(&driven)?;
-    File::create(driven.join(id)).map(drop)
+    let id = ConversationId::parse(id).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid Antigravity conversation id `{id}`"),
+        )
+    })?;
+    let driven = ensure_confined_dir(root, DRIVEN_SEGMENTS)?;
+    open_confined_write(&driven, id.as_str()).map(drop)
 }
 
 /// Hold a shared `flock` on `<root>/steery/running/<id>.lock` for the duration of a driven
@@ -1452,19 +1889,14 @@ pub(super) fn drove(root: &Path, id: &str) -> std::io::Result<()> {
 /// `agy acp` creates no `<root>/presence/<id>.lock`. Dropping the returned `File` (or process
 /// exit) releases the lock in the kernel.
 pub(super) fn hold(root: &Path, id: &str) -> std::io::Result<File> {
-    if id.is_empty() || id.starts_with('.') || id.contains('/') || id.contains('\\') {
-        return Err(std::io::Error::new(
+    let id = ConversationId::parse(id).ok_or_else(|| {
+        std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("invalid Antigravity conversation id `{id}`"),
-        ));
-    }
-    let dir = root.join(RUNNING);
-    std::fs::create_dir_all(&dir)?;
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(dir.join(format!("{id}.lock")))?;
+        )
+    })?;
+    let dir = ensure_confined_dir(root, RUNNING_SEGMENTS)?;
+    let file = open_confined_write(&dir, &format!("{}.lock", id.as_str()))?;
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd as _;
@@ -1488,6 +1920,9 @@ mod tests {
     use super::events::INVOKE_SUBAGENT;
     use super::*;
     use steery_sdk::wire::harness::{Event, TurnState, Voice};
+
+    const TRANSCRIPT: &str = ".system_generated/logs/transcript_full.jsonl";
+    const SUBAGENTS: &str = ".system_generated/subagents";
 
     fn root(scene: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2094,7 +2529,7 @@ mod tests {
         );
 
         // A late ERROR_MESSAGE step 7 lands in conversations/<id>.db -> idle picks it up.
-        let db_path = store.steps(id);
+        let db_path = store.steps(id).unwrap();
         std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
         let db = Connection::open(&db_path).unwrap();
         db.execute(
@@ -2422,7 +2857,10 @@ mod tests {
         let listed = store.list(List::default());
         assert_eq!(listed.sessions.len(), 1);
         assert_eq!(listed.sessions[0].title.as_deref(), Some("newer in a"));
-        assert_eq!(store.root_for(shared_id), root_a.canonicalize().unwrap());
+        assert_eq!(
+            store.root_for(shared_id),
+            Some(root_a.canonicalize().unwrap())
+        );
         assert_eq!(store.lead(child_id).as_deref(), Some(shared_id));
         assert_eq!(lock(&store.inner.indexes).len(), 2);
 
@@ -2434,6 +2872,247 @@ mod tests {
             1,
             "removed workspace root must be evicted from indexes cache"
         );
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn store_rejects_traversing_ids_and_symlinks_across_all_helpers() {
+        let base = std::env::temp_dir().join(format!(
+            "steery-agy-store-confinement-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let host_root = base.join("host/.gemini/antigravity-cli");
+        let config = base.join("config");
+        let ws = "0199e2a0-1111-7000-8000-000000000099";
+        let ws_root = config
+            .join("session-state")
+            .join(ws)
+            .join(".gemini/antigravity-cli");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&host_root).unwrap();
+        std::fs::create_dir_all(&ws_root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // External target files outside any Antigravity root.
+        let victim_file = outside.join("victim.txt");
+        std::fs::write(&victim_file, "precious-content").unwrap();
+        let victim_db = outside.join("victim.db");
+        let conn = Connection::open(&victim_db).unwrap();
+        conn.execute(
+            "create table steps (idx integer primary key, step_type integer, step_payload blob)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "insert into steps values (1, 14, ?1)",
+            [b"secret\nDelivery reference: steery-delivery:landing.leak".as_slice()],
+        )
+        .unwrap();
+        drop(conn);
+        let victim_transcript = outside.join("victim_transcript.jsonl");
+        std::fs::write(
+            &victim_transcript,
+            "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-12-28T12:00:00Z\",\"content\":\"<USER_REQUEST>secret</USER_REQUEST>\"}\n{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-28T12:00:05Z\",\"content\":\"done\"}\n",
+        )
+        .unwrap();
+        let victim_subagent = outside.join("victim_subagent.json");
+        std::fs::write(
+            &victim_subagent,
+            r#"{"subagentDescriptor":{"role":"leaked-role"},"state":"SUBAGENT_STATE_KILLED"}"#,
+        )
+        .unwrap();
+
+        // Plant a malicious conversation_id row in DB to verify index filtering.
+        let sum_db = Connection::open(host_root.join(DATABASE)).unwrap();
+        sum_db
+            .execute(
+                "create table conversation_summaries (conversation_id text primary key, title text, last_modified_time text, workspace_uris text, parent_conversation_id text, agent_name text)",
+                [],
+            )
+            .unwrap();
+        sum_db
+            .execute(
+                "insert into conversation_summaries values ('../../evil', 'evil', '2026-12-29 12:00:00.000000+00:00', '[]', '', '')",
+                [],
+            )
+            .unwrap();
+        drop(sum_db);
+
+        let store = Store::new(&host_root).with_workspaces(&config);
+        assert!(store.list(List::default()).sessions.is_empty());
+
+        let outside_db_stem = outside.join("victim").to_string_lossy().into_owned();
+        let outside_file_str = victim_file.to_string_lossy().into_owned();
+        let too_long = "a".repeat(MAX_ID_LEN + 1);
+        let bad_ids = [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "-flag",
+            "../../outside/victim",
+            "a/b",
+            "a\\b",
+            "bad\0id",
+            "bad id",
+            outside_db_stem.as_str(),
+            outside_file_str.as_str(),
+            too_long.as_str(),
+        ];
+        for bad in bad_ids {
+            assert_eq!(safe_conversation_id(bad), None, "must reject `{bad}`");
+            assert_eq!(store.root_for(bad), None, "root_for must reject `{bad}`");
+            assert_eq!(store.transcript(bad), None);
+            assert_eq!(store.existing_transcript(bad), None);
+            assert_eq!(store.steps(bad), None);
+            assert_eq!(store.existing_steps(bad), None);
+            assert_eq!(store.existing_lock(bad), None);
+            assert_eq!(store.existing_driven_lock(bad), None);
+            assert!(!store.presence_running(bad));
+            assert!(!store.driven_running(bad));
+            assert_eq!(store.lead(bad), None);
+            assert!(store.idle(bad, 1000).is_none());
+            assert!(store.failure(bad).is_none());
+            assert_eq!(store.folder(bad).unwrap(), None);
+            assert!(drove(&host_root, bad).is_err(), "drove must reject `{bad}`");
+            assert!(hold(&host_root, bad).is_err(), "hold must reject `{bad}`");
+        }
+        assert!(
+            lock(&store.inner.roots).is_empty(),
+            "invalid ids must never populate root cache"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&victim_file).unwrap(),
+            "precious-content",
+            "drove/hold must never truncate or overwrite external files"
+        );
+
+        // Symlink confinement tests with a valid UUID id.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let sym_id = "0199e2a0-4444-7000-8000-000000000001";
+            let sym_transcript_id = "0199e2a0-4444-7000-8000-000000000004";
+            let lead_id = "0199e2a0-4444-7000-8000-000000000002";
+
+            // 1. Symlinked step DB, presence lock, and subagent JSON (no real brain/<id> dir).
+            std::fs::create_dir_all(ws_root.join(STEPS)).unwrap();
+            symlink(&victim_db, ws_root.join(STEPS).join(format!("{sym_id}.db"))).unwrap();
+
+            std::fs::create_dir_all(ws_root.join(PRESENCE)).unwrap();
+            let locked_external = outside.join("external.lock");
+            let ext_lock_file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(&locked_external)
+                .unwrap();
+            {
+                use std::os::fd::AsRawFd as _;
+                assert_eq!(
+                    unsafe {
+                        libc::flock(ext_lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB)
+                    },
+                    0
+                );
+            }
+            symlink(
+                &locked_external,
+                ws_root.join(PRESENCE).join(format!("{sym_id}.lock")),
+            )
+            .unwrap();
+
+            let sub_dir = ws_root
+                .join(BRAIN)
+                .join(lead_id)
+                .join(".system_generated/subagents");
+            std::fs::create_dir_all(&sub_dir).unwrap();
+            symlink(&victim_subagent, sub_dir.join(format!("{sym_id}.json"))).unwrap();
+
+            // `find_artifact_root` must ignore symlinks and never cache `sym_id -> ws_root`.
+            assert_eq!(
+                find_artifact_root(
+                    std::slice::from_ref(&ws_root),
+                    ConversationId::parse(sym_id).unwrap()
+                ),
+                None
+            );
+            assert_eq!(store.existing_transcript(sym_id), None);
+            assert_eq!(store.existing_steps(sym_id), None);
+            assert_eq!(store.existing_lock(sym_id), None);
+            assert!(!store.presence_running(sym_id));
+            assert!(store.idle(sym_id, 1000).is_none());
+            assert!(store.failure(sym_id).is_none());
+            assert_eq!(store.lead(sym_id), None);
+            assert!(!store.subagent_meta(lead_id, sym_id).killed);
+            assert_eq!(store.subagent_meta(lead_id, sym_id).role, None);
+            assert!(!lock(&store.inner.roots).contains_key(sym_id));
+
+            // 1b. Symlinked leaf transcript inside a real `brain/<id>/.system_generated/logs` dir.
+            let sym_logs = ws_root
+                .join(BRAIN)
+                .join(sym_transcript_id)
+                .join(".system_generated/logs");
+            std::fs::create_dir_all(&sym_logs).unwrap();
+            symlink(&victim_transcript, sym_logs.join("transcript_full.jsonl")).unwrap();
+            assert_eq!(store.transcript(sym_transcript_id), None);
+            assert_eq!(store.existing_transcript(sym_transcript_id), None);
+            assert!(store.idle(sym_transcript_id, 1000).is_none());
+            assert!(store.failure(sym_transcript_id).is_none());
+
+            // 2. Symlinked intermediate `brain/<id>` dir must also be rejected in both ws and host roots.
+            let dir_sym_id = "0199e2a0-4444-7000-8000-000000000003";
+            symlink(&outside, ws_root.join(BRAIN).join(dir_sym_id)).unwrap();
+            assert_eq!(
+                find_artifact_root(
+                    std::slice::from_ref(&ws_root),
+                    ConversationId::parse(dir_sym_id).unwrap()
+                ),
+                None
+            );
+            assert_eq!(store.existing_transcript(dir_sym_id), None);
+            std::fs::create_dir_all(host_root.join(BRAIN)).unwrap();
+            symlink(&outside, host_root.join(BRAIN).join(dir_sym_id)).unwrap();
+            assert_eq!(store.transcript(dir_sym_id), None);
+            assert_eq!(store.existing_transcript(dir_sym_id), None);
+
+            // 3. Symlinked `steery/driven/<id>` file and symlinked `steery/driven` dir must fail closed.
+            let driven_dir = host_root.join(DRIVEN);
+            std::fs::create_dir_all(&driven_dir).unwrap();
+            symlink(&victim_file, driven_dir.join(sym_id)).unwrap();
+            assert!(
+                drove(&host_root, sym_id).is_err(),
+                "drove must refuse symlink target"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&victim_file).unwrap(),
+                "precious-content"
+            );
+
+            let running_dir = host_root.join("steery/running");
+            std::fs::create_dir_all(&running_dir).unwrap();
+            symlink(&victim_file, running_dir.join(format!("{sym_id}.lock"))).unwrap();
+            assert!(
+                hold(&host_root, sym_id).is_err(),
+                "hold must refuse symlink target"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&victim_file).unwrap(),
+                "precious-content"
+            );
+
+            // Symlinked `steery/driven` directory itself must be rejected.
+            let sym_root = base.join("sym-root");
+            std::fs::create_dir_all(sym_root.join("steery")).unwrap();
+            symlink(&outside, sym_root.join("steery/driven")).unwrap();
+            assert!(drove(&sym_root, sym_id).is_err());
+            assert!(!outside.join(sym_id).exists());
+
+            drop(ext_lock_file);
+        }
 
         std::fs::remove_dir_all(&base).unwrap();
     }
