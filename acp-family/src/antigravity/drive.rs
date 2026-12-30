@@ -74,7 +74,15 @@ impl crate::turn::Host for Turns {
         };
         if let Some(gemini_dir) = asked.gemini_dir.as_deref() {
             let lifecycle = if bare.is_none() && asked.door.is_some() {
-                crate::turn::LifecycleSocket::bind().ok()
+                match crate::turn::LifecycleSocket::bind() {
+                    Ok(sock) => Some(sock),
+                    Err(err) => {
+                        eprintln!(
+                            "steery-driver-antigravity: failed to bind lifecycle socket: {err}"
+                        );
+                        None
+                    }
+                }
             } else {
                 None
             };

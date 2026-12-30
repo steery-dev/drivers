@@ -378,7 +378,13 @@ impl Program for ClaudeCode {
                 ))
             }
             method::MCP_LIST => {
-                result(mcp::list(&self.place()?.home, self.root()?, given(params)?))
+                let place = self.place()?;
+                result(mcp::list(
+                    &place.home,
+                    self.root()?,
+                    &place.config,
+                    given(params)?,
+                ))
             }
             method::HOOK_READ => {
                 let store = Arc::clone(self.shared()?);

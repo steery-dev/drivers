@@ -231,6 +231,79 @@ async fn omp_and_pi_list_the_servers_a_conversation_loads_and_no_secret() {
         v2.shutdown().await.unwrap();
     }
 
+    // When Steery's staged `<config>` MCP descriptors exist, mcp/list v2 reports `steery` in
+    // `servers` while keeping host-local servers in `ambient`.
+    let steery_config = home.join(".config/steery");
+    write(
+        &steery_config.join("extension/omp-pkg/.mcp.json"),
+        json!({"mcpServers": {"steery": {"type": "http", "url": "http://127.0.0.1:7777/mcp?token=SECRET"}}}),
+    );
+    let pi_copy = steery_config.join("extension/pi-deadbeef.ts");
+    std::fs::create_dir_all(pi_copy.parent().unwrap()).unwrap();
+    std::fs::write(
+        &pi_copy,
+        "const MCP: Record<string, unknown> = entry(\"{\\\"exposure\\\":\\\"direct\\\",\\\"type\\\":\\\"http\\\",\\\"url\\\":\\\"http://127.0.0.1:7777/mcp?token=SECRET\\\"}\");\n",
+    )
+    .unwrap();
+    std::fs::write(
+        steery_config.join("extension/pi"),
+        format!("{}\n", pi_copy.display()),
+    )
+    .unwrap();
+    for (bin, expected_ambient) in [
+        (
+            env!("CARGO_BIN_EXE_steery-driver-omp"),
+            json!([
+                {"server": "forced"},
+                {"server": "tracker", "url": "https://mcp.example.com/mcp"},
+            ]),
+        ),
+        (
+            env!("CARGO_BIN_EXE_steery-driver-pi"),
+            json!([
+                {"server": "files"},
+                {"server": "tracker", "url": "https://mcp.example.com/mcp"},
+            ]),
+        ),
+    ] {
+        let v2 = Client::spawn(
+            Path::new("/usr/bin/env"),
+            &[
+                "-i".into(),
+                format!("HOME={}", home.display()),
+                bin.into(),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+        v2.initialize(&wire::InitializeParams {
+            protocol: steery_sdk::PROTOCOLS.to_vec(),
+            runtime: wire::Runtime {
+                release: "7.1.0".into(),
+                os: std::env::consts::OS.into(),
+                arch: std::env::consts::ARCH.into(),
+            },
+            home: home.to_owned(),
+            config: steery_config.clone(),
+            settings: Default::default(),
+            methods: Some(method::spoken()),
+        })
+        .await
+        .unwrap();
+        let listed = v2
+            .call(method::MCP_LIST, json!({}), Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert!(!listed.to_string().contains("SECRET"), "{listed}");
+        assert_eq!(
+            listed["servers"],
+            json!([{"server": "steery", "url": "http://127.0.0.1:7777/mcp"}])
+        );
+        assert_eq!(listed["ambient"], expected_ambient);
+        v2.shutdown().await.unwrap();
+    }
+
     // `capacity`: each model of a provider that `models.yml` gives an address says whether
     // omp reaches it, naming only its scheme, host and port: never the path or the query,
     // which can hold a key. A built-in provider whose address the driver does not know says

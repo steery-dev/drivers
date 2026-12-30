@@ -374,6 +374,7 @@ impl Program for Driver {
             method::MCP_LIST => result(mcp::list(
                 harness,
                 self.store()?.root(),
+                &self.place()?.config,
                 steery_sdk::params(params)?,
             )),
             method::HELD => result(drive::held(self.store()?, steery_sdk::params(params)?)),

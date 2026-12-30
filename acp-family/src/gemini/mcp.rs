@@ -27,8 +27,8 @@ use crate::jsonc::jsonc;
 
 /// The servers a conversation of Gemini, whose root is `root`, starts in `asked.cwd`; asked
 /// of no folder, the person's own servers, as no project and no trust limit them.
-pub fn list(_home: &Path, root: &Path, asked: McpList) -> Result<McpServers, Error> {
-    Ok(servers(root, asked.cwd.as_deref(), &Places::here(root)))
+pub fn list(_home: &Path, root: &Path, config: &Path, asked: McpList) -> Result<McpServers, Error> {
+    Ok(servers(root, config, asked.cwd.as_deref(), &Places::here(root)))
 }
 
 /// The files outside Gemini's root that Gemini reads its settings and trust from, and what
@@ -106,11 +106,12 @@ pub(super) fn last<'a>(scopes: &[&'a Value], pointer: &str) -> Option<&'a Value>
     scopes.iter().rev().find_map(|scope| scope.pointer(pointer))
 }
 
-fn servers(root: &Path, cwd: Option<&Path>, places: &Places) -> McpServers {
+fn servers(root: &Path, config: &Path, cwd: Option<&Path>, places: &Places) -> McpServers {
     let user_path = root.join("settings.json");
     let enablement = root.join("mcp-server-enablement.json");
     let extensions = root.join("extensions");
     let extension_enablement = extensions.join("extension-enablement.json");
+    let staged_path = super::setup::staged_settings_file(config);
     let mut watch = vec![
         places.system.clone(),
         places.defaults.clone(),
@@ -119,6 +120,7 @@ fn servers(root: &Path, cwd: Option<&Path>, places: &Places) -> McpServers {
         enablement.clone(),
         extensions.clone(),
         extension_enablement.clone(),
+        staged_path.clone(),
     ];
     let system = settings(&places.system);
     let defaults = settings(&places.defaults);
@@ -138,7 +140,7 @@ fn servers(root: &Path, cwd: Option<&Path>, places: &Places) -> McpServers {
             .trust
             .unwrap_or_else(|| !enabled || trusts(&places.trusted, cwd));
         if !trusted {
-            return steery_driver_common::mcp::split_bare_engine(Vec::new(), false, watch);
+            return steery_driver_common::mcp::split_bare_engine(Vec::new(), None, false, watch);
         }
         // Gemini's home folder is the parent of its root: there the project's file is the
         // person's own.
@@ -237,7 +239,8 @@ fn servers(root: &Path, cwd: Option<&Path>, places: &Places) -> McpServers {
             McpServer::new(name, url)
         })
         .collect();
-    steery_driver_common::mcp::split_bare_engine(servers, false, watch)
+    let staged = steery_driver_common::mcp::staged_steery(&staged_path);
+    steery_driver_common::mcp::split_bare_engine(servers, staged, false, watch)
 }
 
 /// Whether a JavaScript `||` takes `value`.
@@ -547,7 +550,8 @@ mod tests {
             trust: None,
         };
 
-        let trusted = servers(&root, Some(&project), &places);
+        let config = scratch.0.join("steery-config");
+        let trusted = servers(&root, &config, Some(&project), &places);
         assert_eq!(
             listed(&trusted),
             [
@@ -559,6 +563,7 @@ mod tests {
                 ("t", None),
             ]
         );
+        assert!(trusted.servers.is_empty());
         assert!(!trusted.complete);
         assert!(
             trusted
@@ -571,7 +576,7 @@ mod tests {
                 .contains(&root.join("extensions/one/gemini-extension.json"))
         );
 
-        let own = servers(&root, None, &places);
+        let own = servers(&root, &config, None, &places);
         assert_eq!(
             listed(&own),
             [
@@ -583,7 +588,23 @@ mod tests {
             ]
         );
 
-        let elsewhere_listed = servers(&root, Some(&elsewhere), &places);
+        let elsewhere_listed = servers(&root, &config, Some(&elsewhere), &places);
         assert!(elsewhere_listed.servers.is_empty() && elsewhere_listed.ambient.is_empty());
+
+        // When Steery's staged `<config>/gemini/settings.json` exists, `servers` includes
+        // `steery` on trusted folders and `cwd: None` while user servers stay in `ambient`.
+        scratch.put(
+            "steery-config/gemini/settings.json",
+            r#"{"mcpServers":{"steery":{"httpUrl":"http://127.0.0.1:7777/mcp"}}}"#,
+        );
+        let with_staged = servers(&root, &config, Some(&project), &places);
+        assert_eq!(with_staged.servers.len(), 1);
+        assert_eq!(with_staged.servers[0].server, "steery");
+        assert_eq!(
+            with_staged.servers[0].url.as_deref(),
+            Some("http://127.0.0.1:7777/mcp")
+        );
+        assert!(!with_staged.ambient.is_empty());
+        assert!(with_staged.watch.contains(&config.join("gemini/settings.json")));
     }
 }

@@ -12,9 +12,15 @@ use serde_json::Value;
 use steery_sdk::wire::harness::{McpList, McpServer, McpServers};
 use steery_sdk::Error;
 
-/// The servers a conversation of the Codex at `codex`, whose home is `root`, loads in
-/// `asked.cwd`; asked of no folder, where no project is, at `/`.
-pub async fn list(codex: &Path, root: &Path, asked: McpList) -> Result<McpServers, Error> {
+/// The servers a conversation of the Codex at `codex`, whose home is `root` and whose Steery
+/// configuration folder is `config`, loads in `asked.cwd`; asked of no folder, where no
+/// project is, at `/`.
+pub async fn list(
+    codex: &Path,
+    root: &Path,
+    config: &Path,
+    asked: McpList,
+) -> Result<McpServers, Error> {
     let cwd = asked.cwd.unwrap_or_else(|| PathBuf::from("/"));
     let entries = listed(codex, Some(root), &cwd, &[]).await?;
     let servers = entries
@@ -30,16 +36,19 @@ pub async fn list(codex: &Path, root: &Path, asked: McpList) -> Result<McpServer
             Some(McpServer::new(name, url))
         })
         .collect();
+    let staged_path = crate::setup::mcp_file(config);
+    let staged = steery_driver_common::mcp::staged_steery(&staged_path);
     let mut watch = vec![
         root.join("config.toml"),
         PathBuf::from("/etc/codex/config.toml"),
         PathBuf::from("/etc/codex/managed_config.toml"),
+        staged_path,
     ];
     if cwd != Path::new("/") {
         watch.push(cwd.join(".codex/config.toml"));
     }
     Ok(steery_driver_common::mcp::split_bare_engine(
-        servers, false, watch,
+        servers, staged, false, watch,
     ))
 }
 

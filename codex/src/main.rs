@@ -365,6 +365,7 @@ impl Program for Codex {
                 mcp::list(
                     &drive::binary()?,
                     self.drive()?.store.root(),
+                    &self.drive()?.config,
                     steery_sdk::params(params)?,
                 )
                 .await?,

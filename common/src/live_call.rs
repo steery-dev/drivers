@@ -237,13 +237,26 @@ pub fn extract_about(
 
 /// Fallback tool classification into protocol `Group` and optional MCP server name.
 pub fn classify_tool(tool: &str) -> (Option<Group>, Option<String>) {
-    if let Some(rest) = tool.strip_prefix("mcp__") {
-        let server = rest
-            .split("__")
-            .next()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        if server.as_deref() == Some("steery") {
+    if let Some(mut rest) = tool.strip_prefix("mcp__") {
+        while let Some(inner) = rest.strip_prefix("mcp__") {
+            rest = inner;
+        }
+        let server = if let Some((server, _)) = rest.split_once("__") {
+            (!server.is_empty()).then(|| server.to_owned())
+        } else if rest.eq_ignore_ascii_case("steery")
+            || rest
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("steery_"))
+        {
+            return (Some(Group::Steery), None);
+        } else {
+            let head = rest.split_once('_').map_or(rest, |(server, _)| server);
+            (!head.is_empty()).then(|| head.to_owned())
+        };
+        if server
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("steery"))
+        {
             return (Some(Group::Steery), None);
         }
         return (Some(Group::Mcp), server);
@@ -341,6 +354,18 @@ mod tests {
         assert_eq!(
             classify_tool("mcp__steery__cards_put"),
             (Some(Group::Steery), None)
+        );
+        assert_eq!(
+            classify_tool("mcp__steery_cards_put"),
+            (Some(Group::Steery), None)
+        );
+        assert_eq!(
+            classify_tool("mcp__github_create_pr"),
+            (Some(Group::Mcp), Some("github".into()))
+        );
+        assert_eq!(
+            classify_tool("mcp__my_server__do_work"),
+            (Some(Group::Mcp), Some("my_server".into()))
         );
         assert_eq!(classify_tool("run_command"), (Some(Group::Shell), None));
     }

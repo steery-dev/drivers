@@ -27,10 +27,17 @@ const PLUGINS: &str = "plugins";
 
 /// The servers a conversation of Antigravity, in the person's home `home`, starts in
 /// `asked.cwd`; asked of no folder, the person's own.
-pub fn list(home: &Path, asked: McpList) -> McpServers {
+pub fn list(home: &Path, steery_config: &Path, asked: McpList) -> McpServers {
     let config = super::config(home);
     let enablement = config.join("config.json");
-    let mut watch = vec![config.join(FILE), config.join(PLUGINS), enablement.clone()];
+    let staged_path = super::setup::mcp_file(steery_config);
+    let staged = steery_driver_common::mcp::staged_steery(&staged_path);
+    let mut watch = vec![
+        config.join(FILE),
+        config.join(PLUGINS),
+        enablement.clone(),
+        staged_path,
+    ];
     let plugins_on = json(&enablement);
     let mut servers: Vec<(String, Option<String>, bool)> = Vec::new();
     let mut add = |name: String, entry: &Value| {
@@ -87,6 +94,7 @@ pub fn list(home: &Path, asked: McpList) -> McpServers {
             .filter(|(.., on)| *on)
             .map(|(name, url, _)| McpServer::new(&name, url.as_deref()))
             .collect(),
+        staged,
         false,
         watch,
     )
@@ -152,7 +160,8 @@ mod tests {
             r#"{"plugins":{"gp":{"enabled":true},"gq":{"enabled":false}}}"#,
         );
 
-        let listed = list(&home, McpList { cwd: Some(cwd) });
+        let steery_config = home.join(".config/steery");
+        let listed = list(&home, &steery_config, McpList { cwd: Some(cwd.clone()) });
         assert!(listed.servers.is_empty(), "{listed:?}");
         let names: Vec<(&str, Option<&str>)> = listed
             .ambient
@@ -171,9 +180,29 @@ mod tests {
             ]
         );
         assert!(!listed.complete);
-        let mine = list(&home, McpList { cwd: None });
+        let mine = list(&home, &steery_config, McpList { cwd: None });
         assert!(mine.servers.is_empty());
         assert_eq!(mine.ambient.len(), 3);
+
+        // Staged `<config>/antigravity/mcp.json` reports `steery` in `servers` while
+        // keeping host-local servers in `ambient`.
+        write(
+            steery_config.join("antigravity/mcp.json"),
+            r#"{"type":"http","name":"steery","url":"http://127.0.0.1:7777/mcp"}"#,
+        );
+        let with_staged = list(&home, &steery_config, McpList { cwd: Some(cwd) });
+        assert_eq!(with_staged.servers.len(), 1);
+        assert_eq!(with_staged.servers[0].server, "steery");
+        assert_eq!(
+            with_staged.servers[0].url.as_deref(),
+            Some("http://127.0.0.1:7777/mcp")
+        );
+        assert_eq!(with_staged.ambient.len(), 6);
+        assert!(
+            with_staged
+                .watch
+                .contains(&steery_config.join("antigravity/mcp.json"))
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 }

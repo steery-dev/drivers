@@ -196,6 +196,19 @@ async fn claude_code_lists_the_servers_a_conversation_loads_and_no_secret() {
     let v2_listed = list(&v2, json!({})).await;
     assert_eq!(v2_listed["servers"], json!([]));
     assert_eq!(v2_listed["ambient"], user);
+
+    // When Steery's staged `<config>/claude-code/mcp.json` exists, v2 reports `steery` in
+    // `servers` while keeping host-local servers in `ambient`.
+    write(
+        &home.join(".config/steery/claude-code/mcp.json"),
+        json!({"mcpServers": {"steery": {"type": "http", "url": "http://127.0.0.1:7777/mcp?token=SECRET"}}}),
+    );
+    let v2_staged = list(&v2, json!({})).await;
+    assert_eq!(
+        v2_staged["servers"],
+        json!([{"server": "steery", "url": "http://127.0.0.1:7777/mcp"}])
+    );
+    assert_eq!(v2_staged["ambient"], user);
     v2.shutdown().await.unwrap();
 
     // The runtime hands a hook only the variables its entry names: Cursor's version, never

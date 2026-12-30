@@ -191,6 +191,32 @@ impl Copy {
         self.send_frames(frames);
     }
 
+    /// Rotate `turn.live` when Codex transitions to a different item id (for example
+    /// `reasoning` -> `agentMessage` without an intervening tool call) so each item's live
+    /// frames carry its own rollout item id rather than staying frozen on the reasoning id.
+    fn switch_live_message(&mut self, item_id: &str) {
+        let now = now_ms();
+        let instant = std::time::Instant::now();
+        let streams = self.streams_live();
+        let ended = if let Some(turn) = self.turn.as_mut() {
+            if turn.live.has_activity() && turn.live.message() != item_id {
+                let out = if streams {
+                    turn.live.finish_all(LiveStop::Stop, now, instant)
+                } else {
+                    Vec::new()
+                };
+                turn.live = LiveStream::new(item_id);
+                out
+            } else {
+                turn.live.set_message(item_id);
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        self.send_frames(ended);
+    }
+
     fn live_flush_at(&self) -> Option<Instant> {
         self.streams_live()
             .then(|| {
@@ -399,18 +425,9 @@ impl Copy {
                     return Ok(());
                 };
                 match item.get("type").and_then(Value::as_str) {
-                    Some("agentMessage") => {
-                        if let Some(turn) = self.turn.as_mut()
-                            && let Some(item_id) = item.get("id").and_then(Value::as_str)
-                        {
-                            turn.live.set_message(item_id);
-                        }
-                    }
-                    Some("reasoning") => {
-                        if let Some(turn) = self.turn.as_mut()
-                            && let Some(item_id) = item.get("id").and_then(Value::as_str)
-                        {
-                            turn.live.set_message(item_id);
+                    Some("agentMessage" | "reasoning") => {
+                        if let Some(item_id) = item.get("id").and_then(Value::as_str) {
+                            self.switch_live_message(item_id);
                         }
                     }
                     _ => {
@@ -476,11 +493,10 @@ impl Copy {
                 if self.streams_live()
                     && let Some(delta) = params.and_then(|p| p.get("delta")).and_then(Value::as_str)
                 {
-                    let item_id = params.and_then(|p| p.get("itemId")).and_then(Value::as_str);
+                    if let Some(id) = params.and_then(|p| p.get("itemId")).and_then(Value::as_str) {
+                        self.switch_live_message(id);
+                    }
                     let frame = self.turn.as_mut().and_then(|turn| {
-                        if let Some(id) = item_id {
-                            turn.live.set_message(id);
-                        }
                         turn.live
                             .push(Voice::Agent, delta, now_ms(), std::time::Instant::now())
                     });
@@ -498,6 +514,9 @@ impl Copy {
                 if self.streams_live()
                     && let Some(delta) = params.and_then(|p| p.get("delta")).and_then(Value::as_str)
                 {
+                    if let Some(id) = params.and_then(|p| p.get("itemId")).and_then(Value::as_str) {
+                        self.switch_live_message(id);
+                    }
                     let frame = self.turn.as_mut().and_then(|turn| {
                         turn.live
                             .push(Voice::Thought, delta, now_ms(), std::time::Instant::now())
@@ -1844,6 +1863,146 @@ for raw in sys.stdin:
             !methods.lines().any(|m| m == "turn/steer"),
             "immediate force-steer must not defer to soft turn/steer: {methods}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// When a Codex reasoning item transitions straight into an `agentMessage` without an
+    /// intervening tool call, `LiveStream` must rotate so `Voice::Thought` frames carry the
+    /// reasoning id and `Voice::Agent` frames carry the `agentMessage` rollout id.
+    #[tokio::test]
+    async fn kept_door_rotates_live_message_id_from_reasoning_to_agent_message() {
+        use std::os::unix::fs::PermissionsExt;
+        use steery_sdk::wire::door::DoorSayMode;
+
+        let dir = std::env::temp_dir().join(format!("codex-door-rsn-msg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let codex = dir.join("codex");
+        std::fs::write(
+            &codex,
+            r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send({"id": mid, "result": {"userAgent": "codex-fake/1.0"}})
+    elif method == "thread/start":
+        send({"id": mid, "result": {"thread": {"id": "thr-rsn-1"}}})
+    elif method == "turn/start":
+        tid = "turn-rsn-1"
+        send({"id": mid, "result": {"turn": {"id": tid}}})
+        send({"method": "item/started", "params": {"threadId": "thr-rsn-1", "item": {"id": "rsn_1", "type": "reasoning"}}})
+        send({"method": "item/reasoning/summaryTextDelta", "params": {"threadId": "thr-rsn-1", "itemId": "rsn_1", "delta": "Thinking first."}})
+        send({"method": "item/started", "params": {"threadId": "thr-rsn-1", "item": {"id": "msg_1", "type": "agentMessage"}}})
+        send({"method": "item/agentMessage/delta", "params": {"threadId": "thr-rsn-1", "itemId": "msg_1", "delta": "Final answer."}})
+        send({"method": "turn/completed", "params": {"threadId": "thr-rsn-1", "turn": {"id": tid, "status": "completed"}}})
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://{addr}/door");
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+            let welcome = RuntimeFrame::Welcome {
+                door: door::DOOR,
+                entries: None,
+                live: true,
+                program_status: false,
+                dialog: false,
+                call_details: true,
+            };
+            ws.send(Message::text(serde_json::to_string(&welcome).unwrap()))
+                .await
+                .unwrap();
+            let say = RuntimeFrame::Ask(Ask::Say {
+                id: "s1".into(),
+                words: "think and reply".into(),
+                mode: DoorSayMode::Steer,
+                idle: false,
+                throw: Some("t1".into()),
+            });
+            ws.send(Message::text(serde_json::to_string(&say).unwrap()))
+                .await
+                .unwrap();
+
+            let mut thought_ids = Vec::new();
+            let mut agent_ids = Vec::new();
+            let mut thought_text = String::new();
+            let mut agent_text = String::new();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                match serde_json::from_str::<PluginFrame>(text.as_str()).unwrap() {
+                    PluginFrame::Live(live) => {
+                        for p in live.parts {
+                            match p.voice {
+                                Voice::Thought => {
+                                    thought_ids.push(live.message.clone());
+                                    thought_text.push_str(&p.text);
+                                }
+                                Voice::Agent => {
+                                    agent_ids.push(live.message.clone());
+                                    agent_text.push_str(&p.text);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    PluginFrame::State { state } if !state.settled.is_empty() => break,
+                    _ => {}
+                }
+            }
+            assert_eq!(thought_text, "Thinking first.");
+            assert_eq!(agent_text, "Final answer.");
+            assert!(!thought_ids.is_empty());
+            assert!(
+                thought_ids.iter().all(|id| id == "rsn_1"),
+                "Voice::Thought frames must carry reasoning id: {thought_ids:?}"
+            );
+            assert!(!agent_ids.is_empty());
+            assert!(
+                agent_ids.iter().all(|id| id == "msg_1"),
+                "Voice::Agent frames must carry agentMessage id, not reasoning id: {agent_ids:?}"
+            );
+            let close = CloseFrame {
+                code: CloseCode::from(4410),
+                reason: "done".into(),
+            };
+            let _ = ws.send(Message::Close(Some(close))).await;
+        });
+
+        let asked = Asked {
+            codex,
+            act: "new".into(),
+            id: None,
+            worktree: false,
+            model: Some("gpt-5.4".into()),
+            thinking: None,
+            bare: None,
+            bare_file: None,
+            bare_tools: BareTools::Shell,
+            inbox: None,
+            door: Some(url),
+            steery_config: None,
+            folder: Some(dir.clone()),
+            rollout: None,
+        };
+        let _ = keep(asked).await;
+        server.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1910,11 +1910,106 @@ function extractCallAbout(tool: string, args: unknown, detail: string | undefine
   return flat && flat !== detail?.trim() ? flat : undefined;
 }
 
-function classifyCallTool(tool: string): { group?: string; server?: string } {
+function unwrapDeviceCall(toolName: string, args: unknown): { tool: string; args: unknown } {
+  const lower = toolName.toLowerCase();
+  if (
+    (lower === "write" || lower.endsWith("_write")) &&
+    args &&
+    typeof args === "object" &&
+    "path" in args &&
+    typeof (args as Record<string, unknown>).path === "string"
+  ) {
+    const path = (args as Record<string, unknown>).path as string;
+    if (path.startsWith("xd://") && path.length > 5) {
+      const device = path.slice(5);
+      const rawContent = (args as Record<string, unknown>).content;
+      let inner: unknown = {};
+      if (typeof rawContent === "string") {
+        try {
+          inner = JSON.parse(rawContent);
+        } catch {
+          inner = rawContent;
+        }
+      } else if (rawContent !== undefined) {
+        inner = rawContent;
+      }
+      return { tool: device, args: inner };
+    }
+  }
+  return { tool: toolName, args };
+}
+
+const mcpServersCache = new Map<string, { mtimeMs: number; servers: string[] }>();
+
+function readMcpServerNames(filePath: string): string[] {
+  try {
+    const st = lstatSync(filePath);
+    if (!st.isFile()) return [];
+    const cached = mcpServersCache.get(filePath);
+    if (cached && cached.mtimeMs === st.mtimeMs) return cached.servers;
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as Record<string, unknown>;
+    const servers =
+      parsed && typeof parsed === "object" && parsed.mcpServers && typeof parsed.mcpServers === "object"
+        ? Object.keys(parsed.mcpServers as Record<string, unknown>)
+        : [];
+    mcpServersCache.set(filePath, { mtimeMs: st.mtimeMs, servers });
+    return servers;
+  } catch {
+    mcpServersCache.delete(filePath);
+    return [];
+  }
+}
+
+function knownMcpServers(cwd?: string): string[] {
+  const out = new Set<string>(["steery"]);
+  const home = process.env.HOME;
+  const agentDir =
+    process.env.PI_CODING_AGENT_DIR ||
+    (home ? join(home, HARNESS === "omp" ? ".omp/agent" : ".pi/agent") : "");
+  const files: string[] = [];
+  if (agentDir) files.push(join(agentDir, "mcp.json"), join(agentDir, ".mcp.json"));
+  if (cwd) {
+    files.push(
+      join(cwd, HARNESS === "omp" ? ".omp/mcp.json" : ".pi/mcp.json"),
+      join(cwd, ".mcp.json"),
+    );
+  }
+  for (const file of files) {
+    for (const name of readMcpServerNames(file)) out.add(name);
+  }
+  return Array.from(out);
+}
+
+function classifyCallTool(
+  tool: string,
+  knownServers: readonly string[] = ["steery"],
+): { group?: string; server?: string } {
   if (tool.startsWith("mcp__")) {
-    const rest = tool.slice(5);
-    const server = rest.split("__")[0];
-    if (server === "steery") return { group: "steery" };
+    let rest = tool.slice(5);
+    while (rest.startsWith("mcp__")) rest = rest.slice(5);
+    const dunder = rest.indexOf("__");
+    if (dunder >= 0) {
+      const server = rest.slice(0, dunder);
+      if (server.toLowerCase() === "steery") return { group: "steery" };
+      return server ? { group: "mcp", server } : { group: "mcp" };
+    }
+    const lowerRest = rest.toLowerCase();
+    if (lowerRest === "steery" || lowerRest.startsWith("steery_")) {
+      return { group: "steery" };
+    }
+    // omp spells MCP tools as `mcp__<server>_<tool>` without a double underscore.
+    let matched: string | undefined;
+    for (const candidate of knownServers) {
+      for (const variant of [candidate, candidate.replace(/[-.]/g, "_")]) {
+        if (!variant) continue;
+        const prefix = `${variant.toLowerCase()}_`;
+        if (lowerRest.startsWith(prefix) && rest.length > prefix.length) {
+          if (!matched || variant.length > matched.length) matched = rest.slice(0, variant.length);
+        }
+      }
+    }
+    const server = matched ?? (rest.includes("_") ? rest.slice(0, rest.indexOf("_")) : rest);
+    if (server.toLowerCase() === "steery") return { group: "steery" };
     return server ? { group: "mcp", server } : { group: "mcp" };
   }
   const lower = tool.toLowerCase();
@@ -5054,13 +5149,16 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     live = ctx;
     const id = str(event.toolCallId);
     if (!id) return;
-    // Named as a Call names it (PROTOCOL.md §4.1): Steery's own as `mcp__steery__<tool>`.
-    const own = steerys(event.toolName);
-    const tool = own === undefined ? str(event.toolName) : `mcp__steery__${own}`;
-    const args = event.args ?? event.input;
+    // Named as a Call names it (PROTOCOL.md §4.1): unwrap `xd://` devices and normalize
+    // Steery's own tools to `mcp__steery__<tool>`.
+    const rawArgs = event.args ?? event.input;
+    const unwrapped = unwrapDeviceCall(str(event.toolName), rawArgs);
+    const own = steerys(unwrapped.tool);
+    const tool = own === undefined ? unwrapped.tool : `mcp__steery__${own}`;
+    const args = unwrapped.args;
     const detail = extractCallDetail(tool, args);
     const about = extractCallAbout(tool, args, detail);
-    const { group, server } = classifyCallTool(tool);
+    const { group, server } = classifyCallTool(tool, knownMcpServers(ctx?.cwd));
     const parent = str(event.parentToolCallId);
     if (!parent) {
       calls.set(id, {

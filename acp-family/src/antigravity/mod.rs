@@ -345,7 +345,14 @@ impl Program for Driver {
                     .await,
                 )
             }
-            method::MCP_LIST => result(mcp::list(&self.place()?.home, steery_sdk::params(params)?)),
+            method::MCP_LIST => {
+                let place = self.place()?;
+                result(mcp::list(
+                    &place.home,
+                    &place.steery_config,
+                    steery_sdk::params(params)?,
+                ))
+            }
             method::HOOK_READ => {
                 let read: harness::HookRead = steery_sdk::params(params)?;
                 if [crate::turn::hooks::PERMISSION, crate::turn::hooks::ENDED]

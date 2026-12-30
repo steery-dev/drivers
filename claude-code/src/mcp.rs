@@ -27,13 +27,21 @@ use steery_driver_common::mcp::{self, Servers};
 use steery_sdk::wire::harness::{McpList, McpServers};
 
 /// The servers a conversation started in `asked.cwd`, or anywhere, loads, for the person
-/// whose home is `home` and whose Claude Code configuration root is `root`.
-pub fn list(home: &Path, root: &Path, asked: McpList) -> McpServers {
+/// whose home is `home`, whose Claude Code configuration root is `root`, and whose Steery
+/// configuration folder is `config`.
+pub fn list(home: &Path, root: &Path, config: &Path, asked: McpList) -> McpServers {
     let state_file = crate::state_file(home, root);
     let state = mcp::json(&state_file).unwrap_or(Value::Null);
     let exclusive = steery_driver_common::claude::managed_folder().join("managed-mcp.json");
     let managed = steery_driver_common::claude::managed_files();
-    let mut watch = vec![state_file, root.join("settings.json"), exclusive.clone()];
+    let staged_path = crate::setup::launch_dir(config).join("mcp.json");
+    let staged = mcp::staged_steery(&staged_path);
+    let mut watch = vec![
+        state_file,
+        root.join("settings.json"),
+        exclusive.clone(),
+        staged_path,
+    ];
     watch.extend(managed.iter().cloned());
     let administered = managed.iter().any(|file| file.exists());
     let mut servers = Servers::default();
@@ -50,7 +58,12 @@ pub fn list(home: &Path, root: &Path, asked: McpList) -> McpServers {
         if let Some(file) = &read {
             add(&mut servers, file, |_| true);
         }
-        return mcp::split_bare_engine(servers.on(), read.is_some() && !administered, watch);
+        return mcp::split_bare_engine(
+            servers.on(),
+            staged,
+            read.is_some() && !administered,
+            watch,
+        );
     }
     let mut settings: Vec<Value> = mcp::json(&root.join("settings.json")).into_iter().collect();
     let mut off = Vec::new();
@@ -105,6 +118,7 @@ pub fn list(home: &Path, root: &Path, asked: McpList) -> McpServers {
     });
     mcp::split_bare_engine(
         servers.on(),
+        staged,
         !plugins && !administered && state.get("oauthAccount").is_none(),
         watch,
     )

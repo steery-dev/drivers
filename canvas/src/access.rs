@@ -159,6 +159,14 @@ impl Access {
         })
     }
 
+    /// Claude Code's settings for the person's home, shared by [`Self::road`] and
+    /// [`Self::road_access`].
+    fn claude_settings() -> Option<claude::Settings> {
+        std::env::var_os("HOME")
+            .and_then(|home| claude::root(std::path::Path::new(&home)).ok())
+            .and_then(|root| claude::Settings::read(&root, &claude::managed_files()))
+    }
+
     /// The endpoint that calls of `model` go to, and the proxy variables they go through: its
     /// base URL ([`Self::base`]) from this process's environment; on a plan, Claude Code's own
     /// road ([`claude::Settings`]). None with no access, or where Claude Code's settings are
@@ -170,10 +178,7 @@ impl Access {
         let (Family::Anthropic, Source::Plan(_)) = (Family::of(model), &self.claude) else {
             return (None, Proxies::new());
         };
-        let settings = std::env::var_os("HOME")
-            .and_then(|home| claude::root(std::path::Path::new(&home)).ok())
-            .and_then(|root| claude::Settings::read(&root, &claude::managed_files()));
-        match settings {
+        match Self::claude_settings() {
             Some(settings) => (settings.road().endpoint(), settings.proxies()),
             None => (None, Proxies::new()),
         }
@@ -192,24 +197,35 @@ impl Access {
     }
 
     /// Whose road calls of `model` take, for Steery's `runs_own` check (protocol 26):
-    /// `Configured` for a Claude gateway, `Maker` for a direct Anthropic/Gemini API key or
-    /// Claude Code plan, and `None` when unsigned.
+    /// delegates Claude plans to [`claude::Road::access`] and Google keys to
+    /// [`steery_driver_common::access::at`] so plain plans report `Maker`, Bedrock/Vertex
+    /// report `ThirdParty`, and custom gateways report `Configured`. `None` when unsigned.
     pub fn road_access(&self, model: &str) -> Option<RoadAccess> {
+        let settings = match (Family::of(model), &self.claude) {
+            (Family::Anthropic, Source::Plan(_)) => Self::claude_settings(),
+            _ => None,
+        };
+        self.road_access_with(model, settings.as_ref())
+    }
+
+    fn road_access_with(
+        &self,
+        model: &str,
+        claude_settings: Option<&claude::Settings>,
+    ) -> Option<RoadAccess> {
         match Family::of(model) {
-            Family::Google => self.google.as_ref().map(|_| RoadAccess::Maker),
+            Family::Google => self
+                .google
+                .as_ref()
+                .and_then(|google| steery_driver_common::access::at(&google.base, true)),
             Family::Anthropic => match &self.claude {
-                Source::Direct(direct) if direct.gateway => Some(RoadAccess::Configured),
-                Source::Direct(_) => Some(RoadAccess::Maker),
-                Source::Plan(_) => {
-                    let configured = std::env::var_os("HOME")
-                        .and_then(|home| claude::root(std::path::Path::new(&home)).ok())
-                        .and_then(|root| claude::Settings::read(&root, &claude::managed_files()))
-                        .is_some_and(|settings| settings.road().endpoint().is_some());
-                    Some(match configured {
-                        true => RoadAccess::Configured,
-                        false => RoadAccess::Maker,
-                    })
+                Source::Direct(direct) if direct.gateway => {
+                    steery_driver_common::access::at(&direct.base, false)
+                        .or(Some(RoadAccess::Configured))
                 }
+                Source::Direct(_) => Some(RoadAccess::Maker),
+                Source::Plan(_) => claude_settings
+                    .map_or(Some(RoadAccess::Maker), |settings| settings.road().access()),
                 Source::None => None,
             },
         }
@@ -629,5 +645,92 @@ impl Line {
                 system,
             } => gemini::stream(google, model, system, message, text, thought).await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings_from(json_body: &str) -> claude::Settings {
+        let dir = std::env::temp_dir().join(format!(
+            "steery-canvas-access-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings.json"), json_body).unwrap();
+        let settings = claude::Settings::read(&dir, &[]).expect("settings read");
+        let _ = std::fs::remove_dir_all(&dir);
+        settings
+    }
+
+    #[test]
+    fn road_access_classifies_claude_plan_third_party_and_gemini_gateways() {
+        let plan = Access {
+            claude: Source::Plan(PathBuf::from("/usr/local/bin/claude")),
+            google: None,
+        };
+        // Plain Claude Code plan (default api.anthropic.com) must report Maker, never Configured.
+        let plain = settings_from(r#"{"env":{}}"#);
+        assert_eq!(
+            plan.road_access_with("claude-sonnet-5-6", Some(&plain)),
+            Some(RoadAccess::Maker)
+        );
+        // Custom Anthropic gateway in Claude settings reports Configured.
+        let custom = settings_from(r#"{"env":{"ANTHROPIC_BASE_URL":"https://gw.corp.internal"}}"#);
+        assert_eq!(
+            plan.road_access_with("claude-sonnet-5-6", Some(&custom)),
+            Some(RoadAccess::Configured)
+        );
+        // Bedrock and Vertex report ThirdParty.
+        let bedrock = settings_from(
+            r#"{"env":{"CLAUDE_CODE_USE_BEDROCK":"1","AWS_REGION":"us-east-1"}}"#,
+        );
+        assert_eq!(
+            plan.road_access_with("claude-sonnet-5-6", Some(&bedrock)),
+            Some(RoadAccess::ThirdParty)
+        );
+        let vertex = settings_from(
+            r#"{"env":{"CLAUDE_CODE_USE_VERTEX":"1","CLOUD_ML_REGION":"global"}}"#,
+        );
+        assert_eq!(
+            plan.road_access_with("claude-sonnet-5-6", Some(&vertex)),
+            Some(RoadAccess::ThirdParty)
+        );
+        // OpenRouter in Claude settings reports ThirdParty.
+        let openrouter =
+            settings_from(r#"{"env":{"ANTHROPIC_BASE_URL":"https://openrouter.ai/api"}}"#);
+        assert_eq!(
+            plan.road_access_with("claude-sonnet-5-6", Some(&openrouter)),
+            Some(RoadAccess::ThirdParty)
+        );
+
+        // Google direct API reports Maker; custom CANVAS_GEMINI_BASE_URL reports Configured.
+        let google_maker = Access {
+            claude: Source::None,
+            google: Some(Google {
+                base: steery_driver_common::access::GEMINI_API.to_owned(),
+                key: "k".into(),
+            }),
+        };
+        assert_eq!(
+            google_maker.road_access("gemini-4-neon"),
+            Some(RoadAccess::Maker)
+        );
+        let google_gw = Access {
+            claude: Source::None,
+            google: Some(Google {
+                base: "https://gemini-proxy.internal".to_owned(),
+                key: "k".into(),
+            }),
+        };
+        assert_eq!(
+            google_gw.road_access("gemini-4-neon"),
+            Some(RoadAccess::Configured)
+        );
     }
 }

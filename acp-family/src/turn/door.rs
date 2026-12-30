@@ -8,8 +8,8 @@
 //! that runs. So words said while a turn runs, `steer` or `queue`, are held here
 //! (`{queued_at}`), and go in together as the next prompt once that turn ends. The copy
 //! keeps no records of its own: it answers a welcome that asks for entries with `lost`,
-//! and the runtime reads the harness's transcript. It sends no `live` frames, as the
-//! harness's ACP names no message that its records name again. It runs no compaction of
+//! and the runtime reads the harness's transcript. It streams `live` frames (`Voice::Agent`
+//! and `Voice::Thought`) over the door when the runtime welcomes them. It runs no compaction of
 //! Steery's: it answers `compact` with what it would keep. Steery's own hooks of the harness
 //! make a turn go on at its end, so the copy sends no `settle`.
 

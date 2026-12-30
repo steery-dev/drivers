@@ -811,3 +811,117 @@ test("handed confines image attachments to Steery's non-symlink blobs root and r
     rmSync(sandbox, { recursive: true, force: true });
   }
 });
+
+test("omp single-underscore MCP calls and xd:// devices classify cleanly in LiveState", async () => {
+  const sandbox = mkdtempSync(join(tmpdir(), "steery-ext-omp-mcp-"));
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+  try {
+    const agentDir = join(sandbox, "agent");
+    mkdirSync(agentDir, { recursive: true });
+    writeFileSync(
+      join(agentDir, "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          "cloud-zero": { url: "https://cz.example/mcp" },
+          github: { url: "https://gh.example/mcp" },
+        },
+      }),
+    );
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+
+    await withFakeWebSocket(async () => {
+      const { mod, cleanup } = await loadExtension("omp");
+      try {
+        const api = makeApi();
+        const ctx = makeCtx("omp-mcp-classify");
+        const running = mod.default(api);
+        try {
+          await api.emit("session_start", {}, ctx);
+          const ws = FakeWebSocket.instances[0];
+          assert.ok(ws);
+          ws.open();
+          ws.receive({ t: "welcome", door: 1, call_details: true });
+
+          // 1) Direct omp single-underscore Steery MCP call -> group: steery, no server.
+          await api.emit(
+            "tool_execution_start",
+            {
+              toolCallId: "c1",
+              toolName: "mcp__steery_cards_put",
+              args: { title: "Ship release" },
+            },
+            ctx,
+          );
+          // 2) xd:// device wrapping omp Steery MCP call -> group: steery, normalized tool & parsed detail.
+          await api.emit(
+            "tool_execution_start",
+            {
+              toolCallId: "c2",
+              toolName: "write",
+              args: {
+                path: "xd://mcp__steery_sessions_describe",
+                content: JSON.stringify({ title: "Track work" }),
+              },
+            },
+            ctx,
+          );
+          // 3) omp single-underscore hyphenated known server (`cloud-zero` -> `cloud_zero`).
+          await api.emit(
+            "tool_execution_start",
+            {
+              toolCallId: "c3",
+              toolName: "mcp__cloud_zero_list_costs",
+              args: { query: "monthly" },
+            },
+            ctx,
+          );
+          // 4) xd:// device wrapping shell tool -> group: shell, command detail.
+          await api.emit(
+            "tool_execution_start",
+            {
+              toolCallId: "c4",
+              toolName: "write",
+              args: {
+                path: "xd://bash",
+                content: JSON.stringify({ command: "git status -sb" }),
+              },
+            },
+            ctx,
+          );
+
+          const states = ws.sent.filter((f) => f.t === "state");
+          const latest = states[states.length - 1]?.state as {
+            calls: Array<{ id: string; tool: string; group?: string; server?: string; detail?: string }>;
+          };
+          assert.ok(latest);
+          const byId = new Map(latest.calls.map((c) => [c.id, c]));
+
+          assert.equal(byId.get("c1")?.tool, "mcp__steery__cards_put");
+          assert.equal(byId.get("c1")?.group, "steery");
+          assert.equal(byId.get("c1")?.server, undefined);
+          assert.equal(byId.get("c1")?.detail, "Ship release");
+
+          assert.equal(byId.get("c2")?.tool, "mcp__steery__sessions_describe");
+          assert.equal(byId.get("c2")?.group, "steery");
+          assert.equal(byId.get("c2")?.server, undefined);
+          assert.equal(byId.get("c2")?.detail, "Track work");
+
+          assert.equal(byId.get("c3")?.group, "mcp");
+          assert.equal(byId.get("c3")?.server, "cloud_zero");
+
+          assert.equal(byId.get("c4")?.tool, "bash");
+          assert.equal(byId.get("c4")?.group, "shell");
+          assert.equal(byId.get("c4")?.detail, "git status -sb");
+        } finally {
+          await running.stop();
+        }
+      } finally {
+        cleanup();
+      }
+    });
+  } finally {
+    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    rmSync(sandbox, { recursive: true, force: true });
+  }
+});

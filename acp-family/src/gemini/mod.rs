@@ -220,6 +220,7 @@ impl Program for Driver {
                 result(mcp::list(
                     &place.home,
                     &place.root,
+                    &place.config,
                     steery_sdk::params(params)?,
                 )?)
             }

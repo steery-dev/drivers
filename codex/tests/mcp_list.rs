@@ -160,6 +160,23 @@ async fn codex_lists_the_servers_a_conversation_loads_and_no_secret() {
     let v2_listed = list(&v2_client, json!({})).await;
     assert_eq!(v2_listed["servers"], json!([]));
     assert_eq!(v2_listed["ambient"], servers("/"));
+
+    // When Steery's staged `<config>/codex/mcp.json` exists, v2 reports `steery` in `servers`
+    // while keeping host-local Codex MCPs in `ambient`.
+    let staged_codex_mcp = home.join(".config/steery/codex/mcp.json");
+    std::fs::create_dir_all(staged_codex_mcp.parent().unwrap()).unwrap();
+    std::fs::write(
+        &staged_codex_mcp,
+        json!({"url": "http://127.0.0.1:7777/mcp?token=SECRET", "http_headers": {"Steery-Harness": "codex"}})
+            .to_string(),
+    )
+    .unwrap();
+    let v2_staged = list(&v2_client, json!({})).await;
+    assert_eq!(
+        v2_staged["servers"],
+        json!([{"server": "steery", "url": "http://127.0.0.1:7777/mcp"}])
+    );
+    assert_eq!(v2_staged["ambient"], servers("/"));
     v2_client.shutdown().await.unwrap();
 
     let missing = start(&home, "/usr/bin:/bin").await;

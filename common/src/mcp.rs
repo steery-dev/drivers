@@ -329,22 +329,45 @@ impl Servers {
     }
 }
 
+/// Read Steery's staged `<config>` MCP server descriptor from a JSON file, handling both
+/// `{"mcpServers": {"steery": {"url" | "httpUrl": "..."}}}` (omp, Claude Code, Gemini) and
+/// top-level `{"url" | "httpUrl": "..."}` (Codex, Antigravity) shapes.
+pub fn staged_steery(path: &Path) -> Option<McpServer> {
+    let value = json(path)?;
+    let entry = value
+        .get("mcpServers")
+        .and_then(|servers| servers.get("steery"))
+        .unwrap_or(&value);
+    let url = ["httpUrl", "url"]
+        .iter()
+        .find_map(|key| entry.get(*key).and_then(Value::as_str))
+        .filter(|url| !url.is_empty())?;
+    Some(McpServer::new("steery", Some(url)))
+}
+
 /// Partition host-configured MCP servers for bare-engine drivers that isolate Steery-managed turns
 /// to Steery's own gateway MCP server (`steery`).
 ///
-/// Managed-reachable servers (`steery`) stay in `servers`; all other host-local servers go into
-/// `ambient`. When talking to a runtime that agreed on `mcp/list` version 1, `steery_sdk::serve`
-/// folds `ambient` back into `servers` and omits `ambient`.
+/// Managed-reachable servers (`staged` Steery descriptor from `<config>`, or a host `steery`
+/// entry if unstaged) stay in `servers`; all other host-local servers go into `ambient`. When
+/// talking to a runtime that agreed on `mcp/list` version 1, `steery_sdk::serve` folds `ambient`
+/// back into `servers` and omits `ambient`.
 pub fn split_bare_engine(
     configured: Vec<McpServer>,
+    staged: Option<McpServer>,
     complete: bool,
     watch: Vec<PathBuf>,
 ) -> McpServers {
     let mut servers = Vec::new();
     let mut ambient = Vec::new();
+    if let Some(steery) = staged {
+        servers.push(steery);
+    }
     for server in configured {
         if server.server.trim().eq_ignore_ascii_case("steery") {
-            servers.push(server);
+            if servers.is_empty() {
+                servers.push(server);
+            }
         } else {
             ambient.push(server);
         }
@@ -457,6 +480,7 @@ mod tests {
                 McpServer::new("github", Some("https://api.githubcopilot.com/mcp")),
                 McpServer::new("files", None),
             ],
+            None,
             false,
             vec![PathBuf::from("/tmp/mcp.json")],
         );
@@ -467,6 +491,64 @@ mod tests {
         assert_eq!(listed.ambient[1].server, "files");
         assert!(!listed.complete);
         assert_eq!(listed.watch, vec![PathBuf::from("/tmp/mcp.json")]);
+
+        // Staged `<config>` steery descriptor populates `servers` even when host configs omit it,
+        // and deduplicates if a host config also lists `steery`.
+        let with_staged = split_bare_engine(
+            vec![
+                McpServer::new("steery", Some("https://old.example/mcp")),
+                McpServer::new("github", Some("https://api.githubcopilot.com/mcp")),
+            ],
+            Some(McpServer::new("steery", Some("http://127.0.0.1:7777/mcp"))),
+            false,
+            vec![PathBuf::from("/tmp/staged.json")],
+        );
+        assert_eq!(with_staged.servers.len(), 1);
+        assert_eq!(with_staged.servers[0].server, "steery");
+        assert_eq!(
+            with_staged.servers[0].url.as_deref(),
+            Some("http://127.0.0.1:7777/mcp")
+        );
+        assert_eq!(with_staged.ambient.len(), 1);
+        assert_eq!(with_staged.ambient[0].server, "github");
+    }
+
+    #[test]
+    fn staged_steery_reads_nested_and_top_level_descriptors_and_scrubs_secrets() {
+        let dir = std::env::temp_dir().join(format!("steery-staged-mcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let nested_url = dir.join("omp.json");
+        std::fs::write(
+            &nested_url,
+            r#"{"mcpServers":{"steery":{"type":"http","url":"http://127.0.0.1:7777/mcp?token=SECRET"}}}"#,
+        )
+        .unwrap();
+        let s1 = staged_steery(&nested_url).expect("nested url");
+        assert_eq!(s1.server, "steery");
+        assert_eq!(s1.url.as_deref(), Some("http://127.0.0.1:7777/mcp"));
+
+        let nested_http = dir.join("gemini.json");
+        std::fs::write(
+            &nested_http,
+            r#"{"mcpServers":{"steery":{"httpUrl":"http://127.0.0.1:8888/mcp#frag"}}}"#,
+        )
+        .unwrap();
+        let s2 = staged_steery(&nested_http).expect("nested httpUrl");
+        assert_eq!(s2.url.as_deref(), Some("http://127.0.0.1:8888/mcp"));
+
+        let flat = dir.join("codex.json");
+        std::fs::write(
+            &flat,
+            r#"{"type":"http","name":"steery","url":"http://127.0.0.1:9999/mcp"}"#,
+        )
+        .unwrap();
+        let s3 = staged_steery(&flat).expect("flat url");
+        assert_eq!(s3.url.as_deref(), Some("http://127.0.0.1:9999/mcp"));
+
+        assert_eq!(staged_steery(&dir.join("missing.json")), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
