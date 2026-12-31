@@ -63,9 +63,10 @@ pub fn bundle_spec(harness: Harness) -> serde_json::Value {
         }),
         Harness::Antigravity => serde_json::json!({
             "provider_setup_url": "https://antigravity.google/docs/getting-started",
+            "supports_refresh": true,
             "description": "Isolated Antigravity CLI account overlay via projected HOME with portable file token storage.",
             "recommended_tier": "member",
-            "recommended_lease_mode": "exclusive",
+            "recommended_lease_mode": "shared",
             "workspace_state": true,
             "history_dirs": [
                 "home/.gemini/antigravity-cli/brain",
@@ -145,10 +146,182 @@ pub fn bundle_spec(harness: Harness) -> serde_json::Value {
                         "AGY_ADC_AUTH",
                     ],
                 ),
-                "login_command": ["agy", "login"]
+                "login_command": ["agy", "login"],
+                "expiry_hints": [
+                    {
+                        "path": "home/.gemini/antigravity-cli/antigravity-oauth-token-unified",
+                        "json_path": "token.expiry"
+                    }
+                ]
             }
         }),
     }
+}
+
+const ANTIGRAVITY_TOKEN_FILE: &str = "antigravity-oauth-token-unified";
+const ANTIGRAVITY_TOKEN_SESSION_FILE: &str = "antigravity-oauth-token-unified-session";
+const WITHHELD_REFRESH_SENTINEL: &str = "renewed-by-steery";
+const BACKDATED_EXPIRY: &str = "1970-01-01T00:00:00Z";
+const ANTIGRAVITY_REFRESH_WITHIN: std::time::Duration = std::time::Duration::from_secs(20);
+
+fn antigravity_token_email(home: &std::path::Path) -> Option<String> {
+    let path = home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join(ANTIGRAVITY_TOKEN_FILE);
+    let raw = std::fs::read(&path).ok()?;
+    let doc: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    doc.get("id_token_email")
+        .and_then(serde_json::Value::as_str)
+        .and_then(steery_driver_common::bundle_probe::sanitize)
+}
+
+fn prepare_antigravity_refresh_doc(doc: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let refresh = doc
+        .pointer("/token/refresh_token")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != WITHHELD_REFRESH_SENTINEL);
+    if refresh.is_none() {
+        return Err(
+            "Antigravity bundle has no OAuth refresh token. Sign in again on Mac.".to_owned(),
+        );
+    }
+    let mut updated = doc.clone();
+    let Some(token_obj) = updated
+        .get_mut("token")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return Err(
+            "Antigravity bundle token file is malformed. Sign in again on Mac.".to_owned(),
+        );
+    };
+    token_obj.insert(
+        "expiry".to_owned(),
+        serde_json::Value::String(BACKDATED_EXPIRY.to_owned()),
+    );
+    Ok(updated)
+}
+
+fn verify_antigravity_refreshed_doc(
+    doc: &serde_json::Value,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let has_access = doc
+        .pointer("/token/access_token")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let fresh_expiry = doc
+        .pointer("/token/expiry")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| *s != BACKDATED_EXPIRY)
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .is_some_and(|dt| dt.with_timezone(&chrono::Utc) > now);
+    has_access && fresh_expiry
+}
+
+fn classify_antigravity_refresh_failure(said: &str) -> (u8, String) {
+    use steery_driver_common::bundle_probe::{REFRESH_EXIT_PERMANENT, REFRESH_EXIT_TRANSIENT};
+    let lower = said.to_ascii_lowercase();
+    if lower.contains("please sign in")
+        || lower.contains("not signed in")
+        || lower.contains("invalid_grant")
+        || lower.contains("revoked")
+        || lower.contains("expired or revoked")
+    {
+        return (
+            REFRESH_EXIT_PERMANENT,
+            "Antigravity OAuth refresh token was rejected. Sign in again on Mac.".to_owned(),
+        );
+    }
+    (
+        REFRESH_EXIT_TRANSIENT,
+        "Antigravity OAuth refresh failed transiently; Steery will retry.".to_owned(),
+    )
+}
+
+/// Refresh an isolated Antigravity bundle's portable OAuth file token in-place using `agy`
+/// (`steery-driver-antigravity bundle-refresh`). Backdates `token.expiry` so `agy usage --json`
+/// performs a fresh OAuth2 access-token refresh using its built-in client without embedding any
+/// OAuth client secret in Steery, and restores the original file if refresh fails.
+async fn bundle_refresh_antigravity() -> Result<(), (u8, String)> {
+    use steery_driver_common::bundle_probe::{REFRESH_EXIT_PERMANENT, REFRESH_EXIT_TRANSIENT};
+    use steery_driver_common::fs::{write_bytes_0600, write_json_0600};
+    use steery_driver_common::program::{ask_within, helper};
+
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        return Err((
+            REFRESH_EXIT_PERMANENT,
+            "Antigravity bundle has no HOME configured.".to_owned(),
+        ));
+    };
+    let cli_dir = home.join(".gemini").join("antigravity-cli");
+    let tok_path = cli_dir.join(ANTIGRAVITY_TOKEN_FILE);
+    let sess_path = cli_dir.join(ANTIGRAVITY_TOKEN_SESSION_FILE);
+
+    let orig_bytes = std::fs::read(&tok_path).map_err(|_| {
+        (
+            REFRESH_EXIT_PERMANENT,
+            "Antigravity bundle has no file token credentials to refresh. Sign in again on Mac."
+                .to_owned(),
+        )
+    })?;
+    let orig_doc: serde_json::Value = serde_json::from_slice(&orig_bytes).map_err(|_| {
+        (
+            REFRESH_EXIT_PERMANENT,
+            "Antigravity bundle token file is not valid JSON. Sign in again on Mac.".to_owned(),
+        )
+    })?;
+    let backdated = prepare_antigravity_refresh_doc(&orig_doc)
+        .map_err(|why| (REFRESH_EXIT_PERMANENT, why))?;
+
+    let Some(binary) = antigravity::binary(&home) else {
+        return Err((
+            REFRESH_EXIT_TRANSIENT,
+            "agy is not installed on this machine.".to_owned(),
+        ));
+    };
+
+    if !sess_path.exists() {
+        let _ = write_bytes_0600(&sess_path, &[]);
+    }
+    write_json_0600(&tok_path, &backdated).map_err(|err| {
+        (
+            REFRESH_EXIT_TRANSIENT,
+            format!("staging Antigravity token refresh: {err}"),
+        )
+    })?;
+
+    let mut command = helper(&binary);
+    command
+        .args(["usage", "--json"])
+        .env("HOME", &home)
+        .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+        .current_dir(&home);
+    let answer = match ask_within(command, ANTIGRAVITY_REFRESH_WITHIN).await {
+        Ok(answer) => answer,
+        Err(why) => {
+            let _ = write_bytes_0600(&tok_path, &orig_bytes);
+            return Err((
+                REFRESH_EXIT_TRANSIENT,
+                format!("Antigravity refresh timed out or failed to run: {why}"),
+            ));
+        }
+    };
+
+    let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now());
+    let refreshed_ok = answer.code == Some(0)
+        && std::fs::read(&tok_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|doc| verify_antigravity_refreshed_doc(&doc, now));
+
+    if refreshed_ok {
+        return Ok(());
+    }
+
+    let _ = write_bytes_0600(&tok_path, &orig_bytes);
+    Err(classify_antigravity_refresh_failure(&answer.said))
 }
 
 /// Probe safe account and plan display metadata (`<driver> bundle-probe`) inside an isolated
@@ -192,6 +365,9 @@ async fn bundle_probe(harness: Harness) -> steery_driver_common::bundle_probe::B
                 }
                 _ => BundleProbe::default(),
             };
+            if probe.account.is_none() {
+                probe.account = antigravity_token_email(&home);
+            }
             if let Ok(Ok(quota)) = usage {
                 for group in quota.groups {
                     probe.add_quota_group(group);
@@ -234,6 +410,13 @@ pub async fn serve(harness: Harness) -> std::io::Result<()> {
                 println!("{}", bundle_probe(Harness::Antigravity).await.to_json());
                 Ok(())
             }
+            Some("bundle-refresh") => {
+                if let Err((code, msg)) = bundle_refresh_antigravity().await {
+                    eprintln!("{msg}");
+                    std::process::exit(i32::from(code));
+                }
+                Ok(())
+            }
             _ => steery_sdk::serve(antigravity::Driver::new).await,
         },
     }
@@ -250,6 +433,17 @@ mod tests {
 
         assert_eq!(mount["static_env"]["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"], "1");
         assert_eq!(mount["login_command"], serde_json::json!(["agy", "login"]));
+        assert_eq!(spec["supports_refresh"].as_bool(), Some(true));
+        assert_eq!(spec["recommended_lease_mode"].as_str(), Some("shared"));
+        assert_eq!(
+            mount["expiry_hints"],
+            serde_json::json!([
+                {
+                    "path": "home/.gemini/antigravity-cli/antigravity-oauth-token-unified",
+                    "json_path": "token.expiry"
+                }
+            ])
+        );
         assert!(
             mount.get("include_paths").is_none(),
             "antigravity preset must stay immune to CLI token filename drift"
@@ -447,6 +641,50 @@ mod tests {
             resolved,
             projected_home.join(".gemini"),
             "bundled Gemini root() must resolve under projected HOME after scrub_env"
+        );
+    }
+
+    #[test]
+    fn antigravity_refresh_helpers_validate_and_classify() {
+        use super::{
+            BACKDATED_EXPIRY, WITHHELD_REFRESH_SENTINEL, classify_antigravity_refresh_failure,
+            prepare_antigravity_refresh_doc, verify_antigravity_refreshed_doc,
+        };
+        use steery_driver_common::bundle_probe::{REFRESH_EXIT_PERMANENT, REFRESH_EXIT_TRANSIENT};
+
+        let missing_refresh = serde_json::json!({"token": {"access_token": "abc"}});
+        assert!(prepare_antigravity_refresh_doc(&missing_refresh).is_err());
+
+        let withheld = serde_json::json!({
+            "token": {"access_token": "abc", "refresh_token": WITHHELD_REFRESH_SENTINEL}
+        });
+        assert!(prepare_antigravity_refresh_doc(&withheld).is_err());
+
+        let valid = serde_json::json!({
+            "token": {
+                "access_token": "old",
+                "refresh_token": "real-refresh",
+                "expiry": "2026-12-31T22:00:00Z"
+            },
+            "id_token_email": "dev@example.com"
+        });
+        let backdated = prepare_antigravity_refresh_doc(&valid).expect("backdated doc");
+        assert_eq!(backdated["token"]["expiry"], BACKDATED_EXPIRY);
+        assert_eq!(backdated["token"]["refresh_token"], "real-refresh");
+
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-31T21:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert!(!verify_antigravity_refreshed_doc(&backdated, now));
+        assert!(verify_antigravity_refreshed_doc(&valid, now));
+
+        assert_eq!(
+            classify_antigravity_refresh_failure("Error: Please sign in to view account usage.").0,
+            REFRESH_EXIT_PERMANENT
+        );
+        assert_eq!(
+            classify_antigravity_refresh_failure("connection reset by peer").0,
+            REFRESH_EXIT_TRANSIENT
         );
     }
 }
