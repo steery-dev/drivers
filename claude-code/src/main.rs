@@ -128,7 +128,7 @@ fn bundle_spec() -> Value {
         "supports_refresh": true,
         "description": "Private Claude Code account in CLAUDE_CONFIG_DIR.",
         "recommended_tier": "member",
-        "recommended_lease_mode": "exclusive",
+        "recommended_lease_mode": "shared",
         "workspace_state": true,
         "history_dirs": ["claude/projects", "claude/sessions"],
         "mount": {

@@ -145,7 +145,7 @@ fn bundle_spec() -> Value {
         "supports_refresh": true,
         "description": "Isolated OpenAI Codex account overlay via CODEX_HOME.",
         "recommended_tier": "member",
-        "recommended_lease_mode": "exclusive",
+        "recommended_lease_mode": "shared",
         "workspace_state": true,
         "history_dirs": ["codex/sessions", "codex/archived_sessions"],
         "mount": {
