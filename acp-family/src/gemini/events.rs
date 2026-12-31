@@ -770,7 +770,7 @@ pub(super) fn call(id: &str, name: &str, input: Value, server: Option<&str>) -> 
             let server_l = server.to_lowercase();
             let tool_l = tool.to_lowercase();
             let (group, named_server) = shared::served(&server_l, &tool_l, &server, &[]);
-            let steery = (group == Group::Steery && !tool.is_empty()).then(|| tool.clone());
+            let steery = shared::steery_tool(&server, &tool);
             (format!("mcp__{server}__{tool}"), group, named_server, steery)
         }
         None => (name.to_owned(), group(name), None, None),

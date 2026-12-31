@@ -63,7 +63,41 @@ impl crate::turn::Host for Turns {
         bare: Option<BareTools>,
     ) -> Result<crate::turn::LaunchPrep, String> {
         let mut prep = crate::turn::LaunchPrep::default();
-        if bare.is_none() {
+        if bare.is_some() {
+            // Re-assert per-turn bare settings and prompt paths created by `bare_env` so
+            // bundle `scrub_env` stripping of host `GEMINI_CLI_SYSTEM_*` / `GEMINI_SYSTEM_MD`
+            // never drops Steery's own per-turn bare isolation files.
+            if let Some(turn_folder) = asked.folder.as_deref() {
+                let bare_settings = turn_folder.join(PER_TURN_BARE_SETTINGS_FILE);
+                if confine::is_regular_non_symlink(&bare_settings) {
+                    let path_str = bare_settings.to_string_lossy().into_owned();
+                    prep.env
+                        .insert("GEMINI_CLI_SYSTEM_SETTINGS_PATH".into(), path_str.clone());
+                    prep.env
+                        .insert("GEMINI_CLI_SYSTEM_DEFAULTS_PATH".into(), path_str);
+                }
+                let bare_system = turn_folder.join(PER_TURN_BARE_SYSTEM_FILE);
+                if confine::is_regular_non_symlink(&bare_system) {
+                    prep.env.insert(
+                        "GEMINI_SYSTEM_MD".into(),
+                        bare_system.to_string_lossy().into_owned(),
+                    );
+                }
+            }
+        } else {
+            // Re-assert the per-turn system settings file written by `launch_env` so bundle
+            // `scrub_env` stripping of host `GEMINI_CLI_SYSTEM_*` never drops Steery's MCP and
+            // isolation policy even when `STEERY_ISOLATED_MCP_CONFIG` is absent.
+            if let Some(turn_folder) = asked.folder.as_deref() {
+                let per_turn = turn_folder.join(PER_TURN_SETTINGS_FILE);
+                if confine::is_regular_non_symlink(&per_turn) {
+                    let path_str = per_turn.to_string_lossy().into_owned();
+                    prep.env
+                        .insert("GEMINI_CLI_SYSTEM_SETTINGS_PATH".into(), path_str.clone());
+                    prep.env
+                        .insert("GEMINI_CLI_SYSTEM_DEFAULTS_PATH".into(), path_str);
+                }
+            }
             let iso_path = std::env::var_os(steery_driver_common::mcp::ISOLATED_MCP_CONFIG_ENV)
                 .map(PathBuf::from);
             if let Some(mut iso) =
@@ -269,6 +303,8 @@ pub fn start(
 }
 
 const PER_TURN_SETTINGS_FILE: &str = "gemini-system-settings.json";
+const PER_TURN_BARE_SETTINGS_FILE: &str = "gemini-bare-settings.json";
+const PER_TURN_BARE_SYSTEM_FILE: &str = "gemini-bare-system.md";
 
 /// Apply bare-engine isolation policy keys onto a Gemini CLI system settings object so
 /// user skills and extensions cannot load even if discovered.
@@ -298,13 +334,13 @@ fn bare_env(turn_folder: &Path, system: &str) -> Result<BTreeMap<String, String>
     obj.insert("mcpServers".into(), json!({}));
     obj.insert("hooksConfig".into(), json!({ "enabled": false }));
     enforce_gemini_isolation_policy(&mut obj, json!([]));
-    let out = turn_folder.join("gemini-bare-settings.json");
+    let out = turn_folder.join(PER_TURN_BARE_SETTINGS_FILE);
     write_settings_file_0600(&out, &Value::Object(obj))?;
     let path = out.to_string_lossy().into_owned();
     env.insert("GEMINI_CLI_SYSTEM_SETTINGS_PATH".into(), path.clone());
     env.insert("GEMINI_CLI_SYSTEM_DEFAULTS_PATH".into(), path);
     if !system.trim().is_empty() {
-        let prompt = turn_folder.join("gemini-bare-system.md");
+        let prompt = turn_folder.join(PER_TURN_BARE_SYSTEM_FILE);
         std::fs::write(&prompt, system)
             .map_err(|e| format!("cannot write {}: {e}", prompt.display()))?;
         env.insert(
@@ -748,6 +784,62 @@ mod tests {
         let empty_dir = dir.join("empty");
         let empty_env = bare_env(&empty_dir, "   ").unwrap();
         assert!(!empty_env.contains_key("GEMINI_SYSTEM_MD"));
+
+        // `Turns::prepare_launch` re-asserts per-turn bare and normal settings files from
+        // `asked.folder`, so bundle `scrub_env` stripping of host `GEMINI_CLI_SYSTEM_*` /
+        // `GEMINI_SYSTEM_MD` never drops Steery's own per-turn isolation files.
+        let real_root = dir.join("real-home/.gemini");
+        std::fs::create_dir_all(&real_root).unwrap();
+        let turns = Turns {
+            root: Some(real_root),
+        };
+        let bare_asked = crate::turn::Asked {
+            binary: PathBuf::from("gemini"),
+            act: "new".into(),
+            id: None,
+            folder: Some(dir.clone()),
+            model: None,
+            thinking: None,
+            inbox: None,
+            hook: None,
+            door: None,
+            steery_config: None,
+            mcp: None,
+            gemini_dir: None,
+            hooks_file: None,
+            reads: Vec::new(),
+            bare: Some(dir.join(PER_TURN_BARE_SYSTEM_FILE)),
+            bare_tools: BareTools::Shell,
+        };
+        let bare_prep = crate::turn::Host::prepare_launch(&turns, &bare_asked, Some(BareTools::Shell)).unwrap();
+        assert_eq!(
+            bare_prep.env.get("GEMINI_CLI_SYSTEM_SETTINGS_PATH").map(String::as_str),
+            Some(dir.join(PER_TURN_BARE_SETTINGS_FILE).to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            bare_prep.env.get("GEMINI_CLI_SYSTEM_DEFAULTS_PATH").map(String::as_str),
+            Some(dir.join(PER_TURN_BARE_SETTINGS_FILE).to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            bare_prep.env.get("GEMINI_SYSTEM_MD").map(String::as_str),
+            Some(dir.join(PER_TURN_BARE_SYSTEM_FILE).to_string_lossy().as_ref())
+        );
+
+        let normal_dir = dir.join("normal");
+        launch_env(&dir.join("cfg"), &normal_dir, None).unwrap();
+        let normal_asked = crate::turn::Asked {
+            folder: Some(normal_dir.clone()),
+            ..bare_asked
+        };
+        let normal_prep = crate::turn::Host::prepare_launch(&turns, &normal_asked, None).unwrap();
+        assert_eq!(
+            normal_prep.env.get("GEMINI_CLI_SYSTEM_SETTINGS_PATH").map(String::as_str),
+            Some(normal_dir.join(PER_TURN_SETTINGS_FILE).to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            normal_prep.env.get("GEMINI_CLI_SYSTEM_DEFAULTS_PATH").map(String::as_str),
+            Some(normal_dir.join(PER_TURN_SETTINGS_FILE).to_string_lossy().as_ref())
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

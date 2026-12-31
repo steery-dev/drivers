@@ -13,6 +13,13 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use steery_sdk::wire::harness::{McpServer, McpServers};
 
+/// Atomically write sensitive per-turn MCP configuration bytes to `path` with owner-only `0600`
+/// permissions (and `0700` parent directories on Unix), tightening any pre-existing looser mode.
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    crate::fs::write_bytes_0600(path, bytes)
+        .map_err(|err| format!("cannot write {}: {err}", path.display()))
+}
+
 /// Environment variable set by the Steery runtime pointing at a turn-scoped JSON file
 /// declaring only the Steery gateway MCP server (`mcpServers.steery`).
 pub const ISOLATED_MCP_CONFIG_ENV: &str = "STEERY_ISOLATED_MCP_CONFIG";
@@ -600,5 +607,39 @@ mod tests {
                 {"name": "Steery-Harness", "value": "antigravity"}
             ])
         );
+    }
+
+    #[test]
+    fn write_private_file_writes_0600_and_tightens_existing_file() {
+        let dir = std::env::temp_dir().join(format!("steery-private-mcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let nested = dir.join("omp-pkg").join(".mcp.json");
+
+        write_private_file(&nested, br#"{"mcpServers":{"steery":{"url":"http://127.0.0.1:7777/mcp"}}}"#)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&nested).unwrap(),
+            r#"{"mcpServers":{"steery":{"url":"http://127.0.0.1:7777/mcp"}}}"#
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let file_mode = std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600, "private MCP file must be mode 0600");
+            let dir_mode = std::fs::metadata(nested.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700, "created parent dir must be mode 0700");
+
+            // Pre-existing 0644 file is atomically replaced and tightened back to 0600.
+            std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o644)).unwrap();
+            write_private_file(&nested, br#"{"mcpServers":{}}"#).unwrap();
+            let tightened = std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+            assert_eq!(tightened, 0o600, "existing looser file must tighten to 0600");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

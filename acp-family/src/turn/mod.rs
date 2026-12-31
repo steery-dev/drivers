@@ -668,9 +668,9 @@ async fn open(
                 .and_then(Value::as_str)
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned)
-                .ok_or_else(|| format!("{}: {label}'s {act} named no session", refusal::REFUSED))?;
+                .ok_or_else(|| format!("{}: {label}'s {act} named no session", refusal::UNCLASSIFIED))?;
             if id == Some(session.as_str()) {
-                return Err(format!("{}: {label} returned the original session for a fork", refusal::REFUSED));
+                return Err(format!("{}: {label} returned the original session for a fork", refusal::UNCLASSIFIED));
             }
             (session, opened)
         }
@@ -1033,9 +1033,8 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
         // it takes no second prompt while one runs ([`Told::After`]).
         let mut later: Vec<(String, UnixStream)> = Vec::new();
         let mut cancelled: Option<tokio::time::Instant> = None;
-        // The permissions that wait on the hook, by their request ids.
-        let mut asking = JoinSet::new();
-        let mut waiting: Vec<Value> = Vec::new();
+        // The permissions that wait on the hook, indexed by Tokio task id.
+        let mut asking = PendingAsks::default();
         // How the harness's answer to the newest prompt says the turn ended, the failure it
         // said only in words, and whether Steery's hook already made the turn go on.
         let mut stopped: Option<String> = None;
@@ -1077,8 +1076,7 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
                         acp.answer(&id, rejection).await?;
                     }
                     (Some(hook), None, false) => {
-                        waiting.push(id.clone());
-                        asking.spawn(ask(hook.clone(), id, params));
+                        asking.spawn(hook.clone(), id, params);
                     }
                     (None, None, false) => {
                         let rejection = json!({"outcome": rejected(params.get("options"))});
@@ -1120,8 +1118,7 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
                         stopped = Some(reason.unwrap_or("error").to_owned());
                     }
                 }
-                Some(Ok((id, answer))) = asking.join_next() => {
-                    waiting.retain(|waits| *waits != id);
+                Some((id, answer)) = asking.join_next() => {
                     acp.answer(&id, answer).await?;
                 }
                 Ok((stream, _)) = accept(heard.as_ref()) => {
@@ -1138,14 +1135,14 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
                     Some(_) => break,
                     None => {
                         cancelled = Some(acp.cancel(&session).await?);
-                        abandon(&mut acp, &mut asking, &mut waiting).await?;
+                        asking.abandon(&mut acp).await?;
                     }
                 },
                 _ = interrupts.recv() => match cancelled {
                     Some(_) => break,
                     None => {
                         cancelled = Some(acp.cancel(&session).await?);
-                        abandon(&mut acp, &mut asking, &mut waiting).await?;
+                        asking.abandon(&mut acp).await?;
                     }
                 },
                 () = deadline => break,
@@ -1183,18 +1180,66 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
 static CANCELLED: std::sync::LazyLock<Value> =
     std::sync::LazyLock::new(|| json!({"outcome": {"outcome": "cancelled"}}));
 
-/// End the hooks still running, and answer their permissions cancelled, as ACP asks of a
-/// client once it cancels.
-async fn abandon(
-    acp: &mut Acp,
-    asking: &mut JoinSet<(Value, Value)>,
-    waiting: &mut Vec<Value>,
-) -> Result<(), String> {
-    asking.abort_all();
-    for id in waiting.drain(..) {
-        acp.answer(&id, CANCELLED.clone()).await?;
+/// In-flight ACP `session/request_permission` hook tasks, indexed by Tokio task id so a
+/// panicked or aborted task still identifies its exact request id for dialog cleanup and
+/// fail-closed ACP answers.
+#[derive(Default)]
+struct PendingAsks {
+    tasks: JoinSet<(Value, Value)>,
+    pending: Vec<(tokio::task::Id, Value, Option<Value>)>,
+}
+
+impl PendingAsks {
+    fn spawn(&mut self, hook: String, id: Value, params: Value) {
+        let options = params.get("options").cloned();
+        let handle = self.tasks.spawn(ask(hook, id.clone(), params));
+        self.pending.push((handle.id(), id, options));
     }
-    Ok(())
+
+    #[cfg(test)]
+    fn spawn_task<F>(&mut self, id: Value, params: &Value, future: F) -> tokio::task::AbortHandle
+    where
+        F: std::future::Future<Output = (Value, Value)> + Send + 'static,
+    {
+        let options = params.get("options").cloned();
+        let handle = self.tasks.spawn(future);
+        self.pending.push((handle.id(), id, options));
+        handle
+    }
+
+    async fn join_next(&mut self) -> Option<(Value, Value)> {
+        loop {
+            let joined = self.tasks.join_next().await?;
+            match joined {
+                Ok((id, answer)) => {
+                    self.pending.retain(|(_, req_id, _)| req_id != &id);
+                    return Some((id, answer));
+                }
+                Err(err) => {
+                    let task_id = err.id();
+                    if let Some(pos) = self.pending.iter().position(|(tid, _, _)| *tid == task_id) {
+                        let (_, id, options) = self.pending.remove(pos);
+                        let answer = if err.is_cancelled() {
+                            CANCELLED.clone()
+                        } else {
+                            json!({"outcome": rejected(options.as_ref())})
+                        };
+                        return Some((id, answer));
+                    }
+                }
+            }
+        }
+    }
+
+    /// End the hooks still running, and answer their permissions cancelled, as ACP asks of a
+    /// client once it cancels.
+    async fn abandon(&mut self, acp: &mut Acp) -> Result<(), String> {
+        self.tasks.shutdown().await;
+        for (_, id, _) in self.pending.drain(..) {
+            acp.answer(&id, CANCELLED.clone()).await?;
+        }
+        Ok(())
+    }
 }
 
 /// Run Steery's hook at a permission the harness asks for, the request's `params` on its
@@ -1431,11 +1476,11 @@ impl Acp {
         let stdin = self
             .stdin
             .as_mut()
-            .ok_or_else(|| format!("{}: {label}'s input is closed", refusal::REFUSED))?;
+            .ok_or_else(|| format!("{}: {label}'s input is closed", refusal::UNCLASSIFIED))?;
         stdin
             .write_all(line.as_bytes())
             .await
-            .map_err(|e| format!("{}: {label} did not take a message: {e}", refusal::REFUSED))?;
+            .map_err(|e| format!("{}: {label} did not take a message: {e}", refusal::UNCLASSIFIED))?;
         Ok(line)
     }
 
@@ -1470,7 +1515,7 @@ impl Acp {
                         .last()
                         .as_deref()
                         .and_then(service_refusal)
-                        .unwrap_or(refusal::REFUSED);
+                        .unwrap_or(refusal::UNCLASSIFIED);
                     let base = match self.stage.as_deref() {
                         Some(stage) => format!(
                             "{refusal_word}: {label} ended before it answered {stage}"
@@ -1482,7 +1527,7 @@ impl Acp {
                 Err(e) => {
                     return Err(self.note_stderr(format!(
                         "{}: {label}'s output did not read: {e}",
-                        refusal::REFUSED
+                        refusal::UNCLASSIFIED
                     )));
                 }
             };
@@ -1617,7 +1662,7 @@ async fn out(line: &str) -> Result<(), String> {
         .write_all(line.as_bytes())
         .await
         .and(stdout.flush().await)
-        .map_err(|e| format!("{}: the turn's output is closed: {e}", refusal::REFUSED))
+        .map_err(|e| format!("{}: the turn's output is closed: {e}", refusal::UNCLASSIFIED))
 }
 
 /// The answer that rejects a permission once: the harness's `reject_once` option, else
@@ -1649,10 +1694,10 @@ fn should_fallback_to_load(err: &str) -> bool {
     lower.contains("session/load") || lower.contains("failed to read session")
 }
 
-/// Reclassify a generic `refused:` error from `session/resume` or `session/load` as `gone:`
+/// Reclassify a generic `unclassified:` error from `session/resume` or `session/load` as `gone:`
 /// when the harness reports that the target session does not exist or cannot be read.
 fn classify_missing_session(err: String) -> String {
-    let prefix = format!("{}: ", refusal::REFUSED);
+    let prefix = format!("{}: ", refusal::UNCLASSIFIED);
     let Some(rest) = err.strip_prefix(&prefix) else {
         return err;
     };
@@ -1730,7 +1775,7 @@ pub(super) fn word(error: &Value) -> &'static str {
     {
         refusal::MODEL_MISSING
     } else {
-        refusal::REFUSED
+        refusal::UNCLASSIFIED
     }
 }
 
@@ -1849,7 +1894,7 @@ mod tests {
         );
         assert_eq!(
             word(&json!({"code": -32000, "message": "auth"})),
-            refusal::REFUSED
+            refusal::UNCLASSIFIED
         );
         assert_eq!(
             word(&json!({
@@ -2048,21 +2093,24 @@ mod tests {
 
     #[test]
     fn resume_load_fallback_and_missing_session_classification() {
-        let agy_resume_err =
-            "refused: Antigravity's session/resume: Failed to read session 3a85d1dc-0122-44d7-a795-7f97a3b408e9; retry, or load it with session/load";
-        assert!(should_fallback_to_load(agy_resume_err));
+        let agy_resume_err = format!(
+            "{}: Antigravity's session/resume: Failed to read session 3a85d1dc-0122-44d7-a795-7f97a3b408e9; retry, or load it with session/load",
+            refusal::UNCLASSIFIED
+        );
+        assert!(should_fallback_to_load(&agy_resume_err));
         assert!(!should_fallback_to_load("signed-out: Antigravity's session/resume: Authentication required"));
         assert!(!should_fallback_to_load("limited: Antigravity's session/resume: Error 429"));
 
-        let classified = classify_missing_session(agy_resume_err.to_owned());
+        let classified = classify_missing_session(agy_resume_err);
         assert!(
             classified.starts_with(&format!("{}: ", refusal::GONE)),
             "expected gone prefix, got: {classified}"
         );
-        assert_eq!(
-            classify_missing_session("refused: Antigravity's session/resume: socket closed".to_owned()),
-            "refused: Antigravity's session/resume: socket closed"
+        let socket_err = format!(
+            "{}: Antigravity's session/resume: socket closed",
+            refusal::UNCLASSIFIED
         );
+        assert_eq!(classify_missing_session(socket_err.clone()), socket_err);
         assert_eq!(
             word(&json!({"code": -32000, "message": "Authentication required"})),
             SIGNED_OUT

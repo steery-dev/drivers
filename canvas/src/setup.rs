@@ -37,7 +37,7 @@ pub async fn plan(home: &Path, root: &Path, setup: Setup) -> Planned {
     let mut needs = Vec::new();
     let why = Mutex::new(None);
     let now = sure(|| async {
-        let access = Access::read();
+        let access = Access::read(home);
         let notice = access.check(&PLOTTER.model(&access)).await;
         let signed_in = notice.is_none();
         *why.lock().unwrap_or_else(PoisonError::into_inner) = notice;

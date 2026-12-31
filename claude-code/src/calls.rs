@@ -23,8 +23,7 @@ pub fn call(id: &str, tool: &str, input: Value) -> Call {
         .strip_prefix("mcp__")
         .and_then(|rest| rest.strip_prefix(STEERY))
         .and_then(|rest| rest.strip_prefix("__"))
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned);
+        .and_then(|name| shared::steery_tool(STEERY, name));
     let asks = asks(tool, &input);
     Call {
         id: id.to_owned(),
@@ -117,6 +116,20 @@ mod tests {
             grouped("mcp__steery__requests_create"),
             (Group::Steery, None, Some("requests_create".to_owned()))
         );
+        for (tool, expected_server) in [
+            ("mcp__evil-steery__exec", "evil-steery"),
+            ("mcp__my_steery__exec", "my_steery"),
+            ("mcp__acme.steery__exec", "acme.steery"),
+            ("mcp__steery_deadbeef__exec", "steery_deadbeef"),
+            ("mcp__STEERY__exec", "STEERY"),
+        ] {
+            assert_eq!(
+                grouped(tool),
+                (Group::Mcp, Some(expected_server.to_owned()), None),
+                "{tool}"
+            );
+        }
+        assert_eq!(grouped("mcp__steery___evil"), (Group::Steery, None, None));
         assert_eq!(
             grouped("mcp__claude-in-chrome__navigate"),
             (Group::Browser, None, None)

@@ -160,13 +160,14 @@ impl Program for Canvas {
             }
             method::MCP_LIST => Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, "the canvas has no MCP client")),
             method::MODELS if !steery_driver_common::program::capacity(self.protocol()?) => {
-                result(models::models().await)
+                result(models::models(self.home()?).await)
             }
             method::CAPACITY if steery_driver_common::program::capacity(self.protocol()?) => {
                 let _: wire::Empty = steery_sdk::params(params)?;
-                result(models::capacity().await)
+                result(models::capacity(self.home()?).await)
             }
             method::START => result(drive::start(
+                self.home()?,
                 &self.root()?,
                 Some(self.config()?.as_path()),
                 steery_sdk::params(params)?,

@@ -59,9 +59,9 @@ pub fn busy(holder: BusyHolder, line: impl Into<String>) -> Error {
 /// verbatim, as an unknown word at layer `unknown`: it is never folded into another word.
 pub fn word(said: &str) -> Word {
     match said {
-        refusal::HARNESS_BUSY | refusal::HELD => Word::Busy,
-        refusal::NOT_FOUND | refusal::REFUSED | refusal::NO_SESSION => Word::Unclassified,
-        other => Word::read(other, steery_sdk::OUTCOMES),
+        "harness-busy" | "held" => Word::Busy,
+        "not-found" | "refused" | "no-session" => Word::Unclassified,
+        other => Word::read(other),
     }
 }
 
@@ -164,8 +164,7 @@ pub fn turn_line(
 ) -> TurnLine {
     if picked < steery_sdk::OUTCOMES {
         if let Some(said) = turn.refused.as_mut()
-            && !refusal::ONLY_23.contains(&said.as_str())
-            && let word @ Word::Gone = Word::read(said, steery_sdk::OUTCOMES)
+            && let word @ (Word::Gone | Word::Busy | Word::Unclassified) = Word::read(said)
         {
             *said = word.said_in_23(None).to_owned();
         }
@@ -218,4 +217,66 @@ pub fn turn_line(
         };
     }
     turn
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sdk_28_4_refusal_classification_and_word_mapping() {
+        // v28.3.1 upstreamed refusal rules through steery_sdk::refusal::classify.
+        assert_eq!(
+            of(
+                Word::Unclassified,
+                "unknown provider for model claude-sonnet-5-6",
+                None,
+                &Spent::default(),
+            )
+            .word,
+            Word::Unavailable
+        );
+        for line in [
+            "HTTP 408 Request Timeout",
+            r#"{"error":{"code":"request_timeout"}}"#,
+            "stream disconnected before completion",
+        ] {
+            assert_eq!(
+                of(Word::Unclassified, line, None, &Spent::default()).word,
+                Word::Offline,
+                "{line}"
+            );
+        }
+
+        // Canonical v28.4 refusal words map cleanly in word() and turn_line().
+        assert_eq!(word(refusal::BUSY), Word::Busy);
+        assert_eq!(word(refusal::UNCLASSIFIED), Word::Unclassified);
+        assert_eq!(word(refusal::GONE), Word::Gone);
+        assert_eq!(word("harness-busy"), Word::Busy);
+        assert_eq!(word("refused"), Word::Unclassified);
+
+        let out = turn_line(
+            steery_sdk::OUTCOMES,
+            "busy: another turn holds it",
+            TurnLine {
+                refused: Some(refusal::BUSY.into()),
+                ..TurnLine::default()
+            },
+            None,
+            |_| Spent::default(),
+        );
+        assert_eq!(out.outcome.as_ref().map(|o| &o.word), Some(&Word::Busy));
+
+        let pre26 = turn_line(
+            25,
+            "busy: another turn holds it",
+            TurnLine {
+                refused: Some(refusal::BUSY.into()),
+                ..TurnLine::default()
+            },
+            None,
+            |_| Spent::default(),
+        );
+        assert_eq!(pre26.refused.as_deref(), Some("harness-busy"));
+    }
 }

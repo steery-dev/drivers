@@ -266,7 +266,6 @@ impl Program for Driver {
                     .with_workspaces(&params.config)
             }),
         });
-        self.changes.picked(self.place()?.protocol);
         if let Ok(store) = self.store() {
             // The harness lists its models from its models file, so the gateway sync comes
             // first. A file that cannot take the gateway is said in the plan.
@@ -587,6 +586,13 @@ mod tests {
                 "OPENAI_BASE_URL",
                 "GEMINI_API_KEY",
                 "GOOGLE_API_KEY",
+                "GOOGLE_APPLICATION_CREDENTIALS",
+                "STEERY_OMP_GATEWAY_KEY",
+                "STEERY_OMP_GATEWAY_URL",
+                "STEERY_OMP_GATEWAY_HEADER",
+                "STEERY_PI_GATEWAY_KEY",
+                "STEERY_PI_GATEWAY_URL",
+                "STEERY_PI_GATEWAY_HEADER",
                 "OPENROUTER_API_KEY",
                 "XAI_API_KEY",
                 "AZURE_OPENAI_API_KEY",

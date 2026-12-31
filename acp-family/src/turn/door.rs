@@ -38,11 +38,10 @@ use steery_sdk::wire::harness::{
 };
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use super::{
-    Acp, Answering, Asked, CANCELLED, CANCELLED_WITHIN, Host, LifecycleEvent, abandon, ask,
+    Acp, Answering, Asked, CANCELLED, CANCELLED_WITHIN, Host, LifecycleEvent, PendingAsks,
     open_or_stop, option_values, rejected, word,
 };
 
@@ -123,9 +122,8 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
             told,
             Arc::clone(&live_welcomed),
         ));
-        // The permissions that wait on the hook, by their request ids.
-        let mut asking = JoinSet::new();
-        let mut waiting: Vec<Value> = Vec::new();
+        // The permissions that wait on the hook, indexed by Tokio task id.
+        let mut asking = PendingAsks::default();
         let mut ending: Option<Instant> = None;
         let mut lifecycle_buf = [0u8; 4096];
         let result = loop {
@@ -146,9 +144,8 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
                     (_, true, false) => acp.answer(&id, CANCELLED.clone()).await?,
                     (Some(hook), false, false) => {
                         let hook = hook.clone();
-                        waiting.push(id.clone());
                         copy.open_dialog(id.clone(), &params);
-                        asking.spawn(ask(hook, id, params));
+                        asking.spawn(hook, id, params);
                     }
                     (None, false, false) => {
                         let rejection = json!({"outcome": rejected(params.get("options"))});
@@ -192,7 +189,7 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
                     if let Some(message) = message? {
                         let cancelled = copy.message(&mut acp, message).await?;
                         if cancelled {
-                            abandon(&mut acp, &mut asking, &mut waiting).await?;
+                            asking.abandon(&mut acp).await?;
                             copy.clear_dialogs();
                         }
                     }
@@ -204,22 +201,21 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
                         copy.lifecycle(&mut acp, event).await;
                     }
                 }
-                Some(Ok((id, answer))) = asking.join_next() => {
-                    waiting.retain(|waits| *waits != id);
+                Some((id, answer)) = asking.join_next() => {
                     copy.close_dialog(&id);
                     acp.answer(&id, answer).await?;
                 }
                 heard = heard.recv() => match heard {
                     Some(Heard::Ask(asked)) => {
                         if copy.ask(&mut acp, asked).await? {
-                            abandon(&mut acp, &mut asking, &mut waiting).await?;
+                            asking.abandon(&mut acp).await?;
                             copy.clear_dialogs();
                         }
                     }
                     Some(Heard::Gone(why)) => {
-                        break Err(format!("{}: the door closed: {why}", refusal::REFUSED));
+                        break Err(format!("{}: the door closed: {why}", refusal::UNCLASSIFIED));
                     }
-                    None => break Err(format!("{}: the door's link ended", refusal::REFUSED)),
+                    None => break Err(format!("{}: the door's link ended", refusal::UNCLASSIFIED)),
                 },
                 () = stops => copy.door.expire_waits(),
                 () = live_flush => copy.flush_live(),
@@ -229,7 +225,7 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
                     None => {
                         ending = Some(Instant::now() + CANCELLED_WITHIN);
                         if copy.end(&mut acp).await? {
-                            abandon(&mut acp, &mut asking, &mut waiting).await?;
+                            asking.abandon(&mut acp).await?;
                             copy.clear_dialogs();
                         }
                     }
@@ -239,7 +235,7 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
                     None => {
                         ending = Some(Instant::now() + CANCELLED_WITHIN);
                         if copy.end(&mut acp).await? {
-                            abandon(&mut acp, &mut asking, &mut waiting).await?;
+                            asking.abandon(&mut acp).await?;
                             copy.clear_dialogs();
                         }
                     }
@@ -284,7 +280,7 @@ fn compacted(file: &Path, began: u64) {
         _ => PluginFrame::Answer {
             id,
             ok: None,
-            refused: Some(refusal::REFUSED.into()),
+            refused: Some(refusal::UNCLASSIFIED.into()),
             error: Some("the ask is not a compact this copy reads".into()),
         },
     };
@@ -1416,7 +1412,7 @@ impl<'h, H: Host> Copy<'h, H> {
             Ask::Compact { .. } => {
                 let answer = match self.turn {
                     Some(_) => Err((
-                        refusal::HARNESS_BUSY,
+                        steery_driver_common::door::HARNESS_BUSY,
                         format!("{label} runs a turn of the conversation"),
                     )),
                     None => Ok(compacted_value(self.began)),
@@ -1593,6 +1589,65 @@ mod tests {
         );
         copy.clear_dialogs();
         assert!(state_rx.borrow().dialog.is_none());
+    }
+
+    #[tokio::test]
+    async fn panicked_and_aborted_permission_tasks_clear_copy_dialogs_without_leak() {
+        let (out, _outgoing) = mpsc::unbounded_channel();
+        let (state_tx, state_rx) = watch::channel(LiveState::default());
+        let host = TestHost;
+        let mut copy = Copy::new(
+            &host,
+            "ses-join-err".into(),
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            false,
+            &json!({}),
+            1_000,
+            out,
+            state_tx,
+        );
+        let mut asking = PendingAsks::default();
+
+        // Spawn two concurrent permission tasks: one panics, one stays pending until aborted.
+        let params_panic = json!({
+            "toolCall": {"title": "run_shell_command"},
+            "options": [{"optionId": "reject-once", "kind": "reject_once"}]
+        });
+        let params_abort = json!({
+            "toolCall": {"title": "write_file"}
+        });
+        copy.open_dialog(json!(101), &params_panic);
+        asking.spawn_task(json!(101), &params_panic, async {
+            panic!("simulated permission hook panic");
+        });
+        copy.open_dialog(json!(102), &params_abort);
+        let abort_handle = asking.spawn_task(json!(102), &params_abort, async {
+            std::future::pending::<(Value, Value)>().await
+        });
+
+        // Panicked task resolves with its exact id and fail-closed rejection, clearing only its dialog.
+        let (id1, answer1) = asking.join_next().await.expect("panicked task yields cleanup");
+        assert_eq!(id1, json!(101));
+        assert_eq!(answer1["outcome"]["optionId"], "reject-once");
+        copy.close_dialog(&id1);
+        assert_eq!(
+            state_rx.borrow().dialog.as_ref().map(|d| d.title.as_str()),
+            Some("Allow write_file?"),
+            "sibling dialog remains open while panicked task dialog closes"
+        );
+
+        // Aborted task resolves with its exact id and cancelled outcome, clearing the last dialog.
+        abort_handle.abort();
+        let (id2, answer2) = asking.join_next().await.expect("aborted task yields cleanup");
+        assert_eq!(id2, json!(102));
+        assert_eq!(answer2["outcome"]["outcome"], "cancelled");
+        copy.close_dialog(&id2);
+        assert!(
+            state_rx.borrow().dialog.is_none(),
+            "aborted permission task must clear copy.dialogs"
+        );
     }
 
     #[tokio::test]

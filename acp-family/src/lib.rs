@@ -49,7 +49,15 @@ pub fn bundle_spec(harness: Harness) -> serde_json::Value {
                     "*.db-wal",
                     "*.db-shm"
                 ]),
-                "scrub_env": scrub_env(GOOGLE_SCRUB_ENV, &[]),
+                "scrub_env": scrub_env(
+                    GOOGLE_SCRUB_ENV,
+                    &[
+                        "GEMINI_CLI_HOME",
+                        "GEMINI_CLI_SYSTEM_SETTINGS_PATH",
+                        "GEMINI_CLI_SYSTEM_DEFAULTS_PATH",
+                        "GEMINI_SYSTEM_MD",
+                    ],
+                ),
                 "login_command": ["gemini"]
             }
         }),
@@ -127,12 +135,14 @@ pub fn bundle_spec(harness: Harness) -> serde_json::Value {
                         "ANTIGRAVITY_APP_DATA_DIR",
                         "ANTIGRAVITY_CONVERSATION_ID",
                         "ANTIGRAVITY_CSRF_TOKEN",
+                        "ANTIGRAVITY_SERVER_CSRF_TOKEN",
                         "ANTIGRAVITY_LS_ADDRESS",
                         "ANTIGRAVITY_LS_VERSION",
                         "ANTIGRAVITY_PROJECT_ID",
                         "ANTIGRAVITY_ROOT_CONVERSATION_ID",
                         "ANTIGRAVITY_SOURCE_METADATA",
                         "ANTIGRAVITY_TRAJECTORY_ID",
+                        "AGY_ADC_AUTH",
                     ],
                 ),
                 "login_command": ["agy", "login"]
@@ -321,6 +331,7 @@ mod tests {
         for var in [
             "GEMINI_API_KEY",
             "GOOGLE_API_KEY",
+            "GOOGLE_APPLICATION_CREDENTIALS",
             "GOOGLE_GEMINI_BASE_URL",
             "GOOGLE_VERTEX_BASE_URL",
             "GOOGLE_GENAI_USE_VERTEXAI",
@@ -328,6 +339,16 @@ mod tests {
             "GOOGLE_CLOUD_ACCESS_TOKEN",
             "GOOGLE_CLOUD_PROJECT",
             "GOOGLE_CLOUD_LOCATION",
+            "GEMINI_CLI_HOME",
+            "GEMINI_CLI_SYSTEM_SETTINGS_PATH",
+            "GEMINI_CLI_SYSTEM_DEFAULTS_PATH",
+            "GEMINI_SYSTEM_MD",
+            "STEERY_OMP_GATEWAY_KEY",
+            "STEERY_OMP_GATEWAY_URL",
+            "STEERY_OMP_GATEWAY_HEADER",
+            "STEERY_PI_GATEWAY_KEY",
+            "STEERY_PI_GATEWAY_URL",
+            "STEERY_PI_GATEWAY_HEADER",
         ] {
             assert!(
                 gemini_scrubbed.contains(&var),
@@ -344,6 +365,7 @@ mod tests {
         for var in [
             "GEMINI_API_KEY",
             "GOOGLE_API_KEY",
+            "GOOGLE_APPLICATION_CREDENTIALS",
             "GOOGLE_GEMINI_BASE_URL",
             "GOOGLE_VERTEX_BASE_URL",
             "GOOGLE_GENAI_USE_VERTEXAI",
@@ -356,14 +378,69 @@ mod tests {
             "ANTIGRAVITY_APP_DATA_DIR",
             "ANTIGRAVITY_CONVERSATION_ID",
             "ANTIGRAVITY_CSRF_TOKEN",
+            "ANTIGRAVITY_SERVER_CSRF_TOKEN",
             "ANTIGRAVITY_LS_ADDRESS",
             "ANTIGRAVITY_LS_VERSION",
             "ANTIGRAVITY_PROJECT_ID",
             "ANTIGRAVITY_ROOT_CONVERSATION_ID",
             "ANTIGRAVITY_SOURCE_METADATA",
             "ANTIGRAVITY_TRAJECTORY_ID",
+            "AGY_ADC_AUTH",
+            "STEERY_OMP_GATEWAY_KEY",
+            "STEERY_OMP_GATEWAY_URL",
+            "STEERY_OMP_GATEWAY_HEADER",
+            "STEERY_PI_GATEWAY_KEY",
+            "STEERY_PI_GATEWAY_URL",
+            "STEERY_PI_GATEWAY_HEADER",
         ] {
             assert!(scrubbed.contains(&var), "missing scrubbed env var {var}");
         }
+    }
+
+    #[test]
+    fn gemini_bundle_scrub_env_neutralizes_ambient_gemini_cli_home_in_root() {
+        let spec = bundle_spec(Harness::Gemini);
+        let scrubbed: Vec<&str> = spec["mount"]["scrub_env"]
+            .as_array()
+            .expect("gemini scrub_env array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(
+            scrubbed.contains(&"GEMINI_CLI_HOME"),
+            "gemini bundle scrub_env must scrub GEMINI_CLI_HOME"
+        );
+
+        let saved = std::env::var_os("GEMINI_CLI_HOME");
+        let projected_home = std::path::Path::new("/tmp/steery-bundle-projected-home");
+        let host_override = std::path::Path::new("/Users/host/custom-gemini-home");
+        unsafe {
+            std::env::set_var("GEMINI_CLI_HOME", host_override);
+        }
+        assert_eq!(
+            crate::gemini::root(projected_home),
+            host_override.join(".gemini"),
+            "unscrubbed ambient GEMINI_CLI_HOME overrides projected HOME"
+        );
+        // Simulate bundle mount applying every key in `mount.scrub_env`.
+        unsafe {
+            for var in &scrubbed {
+                if *var == "GEMINI_CLI_HOME" {
+                    std::env::remove_var(var);
+                }
+            }
+        }
+        let resolved = crate::gemini::root(projected_home);
+        unsafe {
+            match saved {
+                Some(v) => std::env::set_var("GEMINI_CLI_HOME", v),
+                None => std::env::remove_var("GEMINI_CLI_HOME"),
+            }
+        }
+        assert_eq!(
+            resolved,
+            projected_home.join(".gemini"),
+            "bundled Gemini root() must resolve under projected HOME after scrub_env"
+        );
     }
 }

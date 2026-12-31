@@ -295,7 +295,6 @@ impl Program for Codex {
         protocol: u32,
     ) -> Result<wire::Initialized, Error> {
         let protocol = *self.protocol.get_or_init(|| protocol);
-        self.changes.picked(protocol);
         let _ = self.home.set(params.home.clone());
         let _ = self.config.set(params.config.clone());
         let _ = self.place.set(home::root(&params.home).map(|root| {
@@ -575,6 +574,12 @@ mod tests {
             "AZURE_OPENAI_BASE_URL",
             "AZURE_OPENAI_ENDPOINT",
             "AZURE_OPENAI_API_VERSION",
+            "STEERY_OMP_GATEWAY_KEY",
+            "STEERY_OMP_GATEWAY_URL",
+            "STEERY_OMP_GATEWAY_HEADER",
+            "STEERY_PI_GATEWAY_KEY",
+            "STEERY_PI_GATEWAY_URL",
+            "STEERY_PI_GATEWAY_HEADER",
         ] {
             assert!(scrubbed.contains(&var), "codex missing scrubbed env var {var}");
         }

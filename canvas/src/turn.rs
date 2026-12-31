@@ -90,13 +90,13 @@ pub async fn run(args: impl Iterator<Item = String>) -> ExitCode {
     say(&json!({"named": id}));
     let cwd = match cwd.map_or_else(std::env::current_dir, std::path::absolute) {
         Ok(cwd) => cwd,
-        Err(e) => return refused(&format!("no folder to run in: {e}")),
+        Err(e) => return refused(&home, &format!("no folder to run in: {e}")),
     };
     let Ok(transcript) = home::transcript_to_be(&root, &id) else {
-        return refused(&format!("{id} cannot name a canvas session"));
+        return refused(&home, &format!("{id} cannot name a canvas session"));
     };
     if let Err(e) = std::fs::create_dir_all(home::sessions(&root)) {
-        return refused(&format!("cannot make the sessions' folder: {e}"));
+        return refused(&home, &format!("cannot make the sessions' folder: {e}"));
     }
     let holder = home::holder(&root, &id);
     if let Some(pid) = std::fs::read_to_string(&holder)
@@ -104,12 +104,15 @@ pub async fn run(args: impl Iterator<Item = String>) -> ExitCode {
         .and_then(|text| text.trim().parse::<u32>().ok())
         .filter(|pid| *pid != std::process::id() && kernel::started(*pid).is_some())
     {
-        return refused(&format!("the session {id} has a turn running (pid {pid})"));
+        return refused(
+            &home,
+            &format!("the session {id} has a turn running (pid {pid})"),
+        );
     }
     if let Err(e) = std::fs::write(&holder, std::process::id().to_string()) {
-        return refused(&format!("cannot write {}: {e}", holder.display()));
+        return refused(&home, &format!("cannot write {}: {e}", holder.display()));
     }
-    let code = Turn::new(id, cwd, &root, transcript, steery_config)
+    let code = Turn::new(id, cwd, &home, &root, transcript, steery_config)
         .run()
         .await;
     let _ = std::fs::remove_file(&holder);
@@ -117,18 +120,18 @@ pub async fn run(args: impl Iterator<Item = String>) -> ExitCode {
 }
 
 /// The service a failure of this turn names before any call is in hand: the plotter's.
-fn service() -> String {
-    let access = Access::read();
+fn service(home: &Path) -> String {
+    let access = Access::read(home);
     access.service(&PLOTTER.model(&access)).to_owned()
 }
 
 /// A turn that fails at once, with a fresh `id` and the time now, writing nothing.
-fn refused(line: &str) -> ExitCode {
+fn refused(home: &Path, line: &str) -> ExitCode {
     say(&json!({"ended": {
         "id": fresh(),
         "at": now_at(),
         "state": TurnState::Failed,
-        "failure": {"kind": FailureKind::Other, "line": line, "service": service()},
+        "failure": {"kind": FailureKind::Other, "line": line, "service": service(home)},
     }}));
     ExitCode::FAILURE
 }
@@ -162,12 +165,13 @@ impl Turn {
     fn new(
         id: String,
         cwd: PathBuf,
+        home: &Path,
         root: &Path,
         transcript: PathBuf,
         steery_config: Option<PathBuf>,
     ) -> Self {
         let began_at = transcript::now();
-        let access = Access::read();
+        let access = Access::read(home);
         let plotter = PLOTTER.model(&access);
         let stop = Arc::new(Notify::new());
         let door = door::url(root).map(|url| {

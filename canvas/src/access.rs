@@ -27,7 +27,7 @@
 //! into the same text and tokens ([`Reading`], [`Usage`]), and a failed call says its kind,
 //! its service and its own words ([`Failure`]).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Map, Value};
@@ -88,10 +88,12 @@ impl Family {
     }
 }
 
-/// The person's access, read once: Anthropic's ways, and the Google key.
+/// The person's access, read once: Anthropic's ways, the Google key, and the initialized home
+/// directory used to read Claude Code's settings.
 pub struct Access {
     pub claude: Source,
     pub google: Option<Google>,
+    pub home: Option<PathBuf>,
 }
 
 /// A Google key: the base URL and the key, in its header.
@@ -137,11 +139,12 @@ impl Google {
 }
 
 impl Access {
-    /// The access of this process's environment.
-    pub fn read() -> Self {
+    /// The access of this process's environment for `home`.
+    pub fn read(home: &Path) -> Self {
         Self {
-            claude: Source::read(),
+            claude: Source::read(home),
             google: Google::read(),
+            home: Some(home.to_path_buf()),
         }
     }
 
@@ -159,11 +162,12 @@ impl Access {
         })
     }
 
-    /// Claude Code's settings for the person's home, shared by [`Self::road`] and
+    /// Claude Code's settings for the person's initialized home, shared by [`Self::road`] and
     /// [`Self::road_access`].
-    fn claude_settings() -> Option<claude::Settings> {
-        std::env::var_os("HOME")
-            .and_then(|home| claude::root(std::path::Path::new(&home)).ok())
+    fn claude_settings(&self) -> Option<claude::Settings> {
+        self.home
+            .as_deref()
+            .and_then(|home| claude::root(home).ok())
             .and_then(|root| claude::Settings::read(&root, &claude::managed_files()))
     }
 
@@ -178,7 +182,7 @@ impl Access {
         let (Family::Anthropic, Source::Plan(_)) = (Family::of(model), &self.claude) else {
             return (None, Proxies::new());
         };
-        match Self::claude_settings() {
+        match self.claude_settings() {
             Some(settings) => (settings.road().endpoint(), settings.proxies()),
             None => (None, Proxies::new()),
         }
@@ -202,7 +206,7 @@ impl Access {
     /// report `ThirdParty`, and custom gateways report `Configured`. `None` when unsigned.
     pub fn road_access(&self, model: &str) -> Option<RoadAccess> {
         let settings = match (Family::of(model), &self.claude) {
-            (Family::Anthropic, Source::Plan(_)) => Self::claude_settings(),
+            (Family::Anthropic, Source::Plan(_)) => self.claude_settings(),
             _ => None,
         };
         self.road_access_with(model, settings.as_ref())
@@ -265,8 +269,8 @@ pub struct Direct {
 }
 
 impl Source {
-    /// The source of this process's environment.
-    pub fn read() -> Self {
+    /// The source of this process's environment for `home`.
+    pub fn read(home: &Path) -> Self {
         let base = var(claude::BASE_URL)
             .map(|base| base.trim_end_matches('/').to_owned())
             .filter(|base| !base.is_empty());
@@ -285,9 +289,7 @@ impl Source {
                 bearer,
                 key,
             }),
-            None => std::env::var_os("HOME")
-                .and_then(|home| crate::home::claude(&PathBuf::from(home)))
-                .map_or(Self::None, Self::Plan),
+            None => crate::home::claude(home).map_or(Self::None, Self::Plan),
         }
     }
 
@@ -673,6 +675,7 @@ mod tests {
         let plan = Access {
             claude: Source::Plan(PathBuf::from("/usr/local/bin/claude")),
             google: None,
+            home: None,
         };
         // Plain Claude Code plan (default api.anthropic.com) must report Maker, never Configured.
         let plain = settings_from(r#"{"env":{}}"#);
@@ -716,6 +719,7 @@ mod tests {
                 base: steery_driver_common::access::GEMINI_API.to_owned(),
                 key: "k".into(),
             }),
+            home: None,
         };
         assert_eq!(
             google_maker.road_access("gemini-4-neon"),
@@ -727,10 +731,45 @@ mod tests {
                 base: "https://gemini-proxy.internal".to_owned(),
                 key: "k".into(),
             }),
+            home: None,
         };
         assert_eq!(
             google_gw.road_access("gemini-4-neon"),
             Some(RoadAccess::Configured)
         );
+    }
+
+    #[test]
+    fn claude_settings_uses_initialized_home_instead_of_env_home() {
+        let home = std::env::temp_dir().join(format!(
+            "steery-canvas-home-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let claude_dir = home.join(".claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::write(
+            claude_dir.join("settings.json"),
+            r#"{"env":{"ANTHROPIC_BASE_URL":"https://gw.initialized.internal"}}"#,
+        )
+        .unwrap();
+        let plan = Access {
+            claude: Source::Plan(PathBuf::from("/usr/local/bin/claude")),
+            google: None,
+            home: Some(home.clone()),
+        };
+        assert_eq!(
+            plan.road_access("claude-sonnet-5-6"),
+            Some(RoadAccess::Configured)
+        );
+        let (endpoint, _) = plan.road("claude-sonnet-5-6");
+        assert_eq!(
+            endpoint.as_ref().map(ToString::to_string).as_deref(),
+            Some("https://gw.initialized.internal:443")
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

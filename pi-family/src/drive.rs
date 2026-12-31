@@ -819,7 +819,7 @@ fn prepare_omp_pkg(
             index.display()
         ));
     }
-    std::fs::create_dir_all(omp_pkg)
+    steery_driver_common::fs::create_dir_0700(omp_pkg)
         .map_err(|e| format!("cannot create {}: {e}", omp_pkg.display()))?;
     steery_driver_common::isolation::symlink_replace(index, &omp_pkg.join("index.ts"))?;
     let mcp_dest = omp_pkg.join(".mcp.json");
@@ -849,8 +849,7 @@ fn prepare_omp_pkg(
             });
             let bytes = serde_json::to_vec_pretty(&doc)
                 .map_err(|e| format!("cannot serialize {}: {e}", mcp_dest.display()))?;
-            std::fs::write(&mcp_dest, bytes)
-                .map_err(|e| format!("cannot write {}: {e}", mcp_dest.display()))?;
+            steery_driver_common::mcp::write_private_file(&mcp_dest, &bytes)?;
         }
         None => {
             let bytes = std::fs::read(fallback_mcp).map_err(|e| {
@@ -870,11 +869,9 @@ fn prepare_omp_pkg(
                 );
                 let out = serde_json::to_vec_pretty(&doc)
                     .map_err(|e| format!("cannot serialize {}: {e}", mcp_dest.display()))?;
-                std::fs::write(&mcp_dest, out)
-                    .map_err(|e| format!("cannot write {}: {e}", mcp_dest.display()))?;
+                steery_driver_common::mcp::write_private_file(&mcp_dest, &out)?;
             } else {
-                std::fs::write(&mcp_dest, bytes)
-                    .map_err(|e| format!("cannot write {}: {e}", mcp_dest.display()))?;
+                steery_driver_common::mcp::write_private_file(&mcp_dest, &bytes)?;
             }
         }
     }
@@ -1186,7 +1183,7 @@ fn steery_refused(said: &str) -> Option<&'static str> {
         SIGNED_OUT => SIGNED_OUT,
         LIMITED => LIMITED,
         refusal::NO_PLACE => refusal::NO_PLACE,
-        refusal::NOT_FOUND | refusal::GONE => refusal::GONE,
+        "not-found" | refusal::GONE => refusal::GONE,
         _ => refusal::SELECTION_UNSUPPORTED,
     })
 }
@@ -1581,6 +1578,16 @@ mod tests {
         )
         .unwrap();
         assert!(per_turn_pkg.join("index.ts").symlink_metadata().is_ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(per_turn_pkg.join(".mcp.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "isolated omp-pkg/.mcp.json must be mode 0600");
+        }
         let written: Value =
             serde_json::from_slice(&std::fs::read(per_turn_pkg.join(".mcp.json")).unwrap())
                 .unwrap();
@@ -1610,7 +1617,17 @@ mod tests {
             )
             .is_err()
         );
-        // Unset STEERY_ISOLATED_MCP_CONFIG falls back to staged .mcp.json and injects headers.
+        // Unset STEERY_ISOLATED_MCP_CONFIG falls back to staged .mcp.json and injects headers,
+        // tightening any looser mode back to 0600.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(
+                per_turn_pkg.join(".mcp.json"),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+        }
         prepare_omp_pkg(
             &per_turn_pkg,
             &package.join("index.ts"),
@@ -1619,6 +1636,16 @@ mod tests {
             Some("omp-ses-2"),
         )
         .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(per_turn_pkg.join(".mcp.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "fallback omp-pkg/.mcp.json must be mode 0600");
+        }
         let fallback: Value =
             serde_json::from_slice(&std::fs::read(per_turn_pkg.join(".mcp.json")).unwrap())
                 .unwrap();
@@ -2838,6 +2865,7 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let leaked_vars = [
             "GOOGLE_API_KEY",
+            "GOOGLE_APPLICATION_CREDENTIALS",
             "XAI_API_KEY",
             "GROQ_API_KEY",
             "MISTRAL_API_KEY",
@@ -2848,6 +2876,12 @@ mod tests {
             "OPENAI_BASE_URL",
             "PI_CONFIG_DIR",
             "PI_CODING_AGENT_SESSION_DIR",
+            "STEERY_OMP_GATEWAY_KEY",
+            "STEERY_OMP_GATEWAY_URL",
+            "STEERY_OMP_GATEWAY_HEADER",
+            "STEERY_PI_GATEWAY_KEY",
+            "STEERY_PI_GATEWAY_URL",
+            "STEERY_PI_GATEWAY_HEADER",
         ];
         let saved: Vec<(&str, Option<std::ffi::OsString>)> = leaked_vars
             .iter()

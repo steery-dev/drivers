@@ -1493,24 +1493,8 @@ pub fn synthesize_isolated_omp_model(
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-        file.write_all(bytes)
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
-    }
+    steery_driver_common::fs::write_bytes_0600(path, bytes)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 /// The files whose change changes what the harness lists. omp: its configuration and

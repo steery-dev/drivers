@@ -558,7 +558,7 @@ impl Copy {
             Ask::Compact { .. } => {
                 let answer = match self.turn {
                     Some(_) => Err((
-                        refusal::HARNESS_BUSY,
+                        steery_driver_common::door::HARNESS_BUSY,
                         "Codex runs a turn of the conversation".into(),
                     )),
                     None => Ok(compacted_value(self.began)),
@@ -686,8 +686,8 @@ pub async fn keep(asked: Asked) -> Result<(), String> {
             },
             heard = heard.recv() => match heard {
                 Some(Heard::Ask(ask)) => copy.ask(&mut server, ask).await?,
-                Some(Heard::Gone(why)) => break Err(format!("{}: the door closed: {why}", refusal::REFUSED)),
-                None => break Err(format!("{}: the door's link ended", refusal::REFUSED)),
+                Some(Heard::Gone(why)) => break Err(format!("{}: the door closed: {why}", refusal::UNCLASSIFIED)),
+                None => break Err(format!("{}: the door's link ended", refusal::UNCLASSIFIED)),
             },
             () = stops => copy.door.expire_waits(),
             () = live_flush => copy.flush_live(),

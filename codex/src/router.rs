@@ -276,7 +276,7 @@ fn refusal(error: &str) -> Option<&'static str> {
     } else if MAY_HAVE_TAKEN.iter().any(|code| error.contains(code)) {
         Some(steery_sdk::refusal::NO_ANSWER)
     } else {
-        Some(steery_sdk::refusal::REFUSED)
+        Some(steery_sdk::refusal::UNCLASSIFIED)
     }
 }
 
@@ -1352,7 +1352,7 @@ mod tests {
         );
         assert_eq!(
             refusal("\"thread-not-loaded\""),
-            Some(steery_sdk::refusal::REFUSED)
+            Some(steery_sdk::refusal::UNCLASSIFIED)
         );
     }
 

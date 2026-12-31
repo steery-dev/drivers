@@ -27,11 +27,11 @@ pub fn create_dir_0700(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Atomically write pretty-printed JSON to `path` with owner-only `0600` permissions on Unix.
+/// Atomically write raw `bytes` to `path` with owner-only `0600` permissions on Unix.
 ///
 /// Missing parent directories are created with `0700` mode without altering permissions on any
 /// already-existing parent directory (such as `/tmp` or `$HOME`).
-pub fn write_json_0600(path: &Path, value: &Value) -> std::io::Result<()> {
+pub fn write_bytes_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 
@@ -53,6 +53,7 @@ pub fn write_json_0600(path: &Path, value: &Value) -> std::io::Result<()> {
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
         .unwrap_or("file");
     let tmp_name = format!(".{file_name}.tmp-{}-{seq}", std::process::id());
     let tmp = match path.parent() {
@@ -60,16 +61,13 @@ pub fn write_json_0600(path: &Path, value: &Value) -> std::io::Result<()> {
         _ => PathBuf::from(tmp_name),
     };
 
-    let bytes = serde_json::to_vec_pretty(value)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-
     let write_res: std::io::Result<()> = (|| {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
         opts.mode(0o600);
         let mut file = opts.open(&tmp)?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         Ok(())
     })();
@@ -82,6 +80,13 @@ pub fn write_json_0600(path: &Path, value: &Value) -> std::io::Result<()> {
         return Err(err);
     }
     Ok(())
+}
+
+/// Atomically write pretty-printed JSON to `path` with owner-only `0600` permissions on Unix.
+pub fn write_json_0600(path: &Path, value: &Value) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    write_bytes_0600(path, &bytes)
 }
 
 #[cfg(test)]

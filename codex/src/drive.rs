@@ -1438,11 +1438,11 @@ fn ended(line: &Value) -> Option<Ended> {
 /// resume beside a live writer, a thread it cannot find, or anything else.
 fn refused(said: &str) -> &'static str {
     if said.contains("active writer") {
-        refusal::HARNESS_BUSY
+        refusal::BUSY
     } else if said.contains("not found") || said.contains("no rollout") {
         refusal::GONE
     } else {
-        refusal::REFUSED
+        refusal::UNCLASSIFIED
     }
 }
 
@@ -1821,7 +1821,7 @@ mod tests {
             )
             .refused
             .as_deref(),
-            Some(refusal::HARNESS_BUSY)
+            Some(refusal::BUSY)
         );
         assert_eq!(
             line(Stream::Stderr, "thread/resume: no rollout found", None)

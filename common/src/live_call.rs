@@ -341,6 +341,20 @@ mod tests {
             classify_tool("mcp__steery_cards_put"),
             (Some(Group::Steery), None)
         );
+        for (tool, expected_server) in [
+            ("mcp__evil-steery__exec", "evil-steery"),
+            ("mcp__my_steery__exec", "my_steery"),
+            ("mcp__acme.steery__exec", "acme.steery"),
+            ("mcp__steery_deadbeef__exec", "steery_deadbeef"),
+            ("mcp__steery_deadbeef_exec", "steery_deadbeef"),
+            ("mcp__STEERY__exec", "STEERY"),
+        ] {
+            assert_eq!(
+                classify_tool(tool),
+                (Some(Group::Mcp), Some(expected_server.into())),
+                "{tool}"
+            );
+        }
         assert_eq!(
             classify_tool("mcp__github_create_pr"),
             (Some(Group::Mcp), Some("github".into()))
