@@ -1138,7 +1138,8 @@ impl Store {
     }
 
     fn try_index_root(&self, root: &Path) -> rusqlite::Result<Arc<Index>> {
-        let db_path = root.join(DATABASE);
+        let db_path =
+            confined_existing_file(root, &[DATABASE]).unwrap_or_else(|| root.join(DATABASE));
         let db_stamp = DbStamp::at(&db_path);
         let driven_stamp = confined_existing_dir(root, DRIVEN_SEGMENTS)
             .as_deref()
@@ -2869,5 +2870,88 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overlay_session_state_symlinks_allow_drove_hold_and_index() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "steery-antigravity-overlay-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let config_dir = base.join("config");
+        let state_root = config_dir
+            .join("session-state")
+            .join("01a10ff4-65e3-78a3-b20e-2d1b836a497c")
+            .join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(state_root.join("steery")).unwrap();
+        std::fs::create_dir_all(state_root.join(BRAIN)).unwrap();
+        std::fs::create_dir_all(state_root.join(STEPS)).unwrap();
+        std::fs::create_dir_all(state_root.join(PRESENCE)).unwrap();
+
+        let id = "0199e2a0-5555-7000-8000-000000000001";
+        let logs = state_root
+            .join(BRAIN)
+            .join(id)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("transcript_full.jsonl"), b"{}\n").unwrap();
+        std::fs::write(state_root.join(HISTORY), b"").unwrap();
+
+        let overlay_root = base.join("run/home/.gemini/antigravity-cli");
+        std::fs::create_dir_all(&overlay_root).unwrap();
+        for dir in ["steery", BRAIN, STEPS, PRESENCE] {
+            symlink(state_root.join(dir), overlay_root.join(dir)).unwrap();
+        }
+        symlink(state_root.join(HISTORY), overlay_root.join(HISTORY)).unwrap();
+
+        let prev_cfg = std::env::var_os("STEERY_CONFIG_DIR");
+        let prev_rt = std::env::var_os("X_STEERY_RUNTIME_DIR");
+        // SAFETY: unit test mutates process env solely for this test case and restores it.
+        unsafe {
+            std::env::set_var("STEERY_CONFIG_DIR", &config_dir);
+            std::env::remove_var("X_STEERY_RUNTIME_DIR");
+        }
+
+        // `drove` and `hold` must succeed through Steery's top-level `steery` overlay symlink
+        // and persist into `<config>/session-state/<ws>/.gemini/antigravity-cli/steery/...`.
+        drove(&overlay_root, id).expect("drove must succeed on session-state overlay");
+        assert!(state_root.join(DRIVEN).join(id).is_file());
+        let lock = hold(&overlay_root, id).expect("hold must succeed on session-state overlay");
+        assert!(
+            state_root
+                .join(RUNNING_SEGMENTS[0])
+                .join(RUNNING_SEGMENTS[1])
+                .join(format!("{id}.lock"))
+                .is_file()
+        );
+        drop(lock);
+
+        let store = Store::new(&overlay_root);
+        assert_eq!(
+            store.existing_transcript(id),
+            Some(
+                logs.join("transcript_full.jsonl")
+                    .canonicalize()
+                    .unwrap()
+            )
+        );
+        let idx = store.try_index_root(&overlay_root).expect("index overlay");
+        assert!(idx.typed.contains(id));
+
+        unsafe {
+            match prev_cfg {
+                Some(v) => std::env::set_var("STEERY_CONFIG_DIR", v),
+                None => std::env::remove_var("STEERY_CONFIG_DIR"),
+            }
+            match prev_rt {
+                Some(v) => std::env::set_var("X_STEERY_RUNTIME_DIR", v),
+                None => std::env::remove_var("X_STEERY_RUNTIME_DIR"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
