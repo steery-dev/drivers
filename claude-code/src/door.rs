@@ -1479,6 +1479,15 @@ impl Copy {
             Ask::Pick {
                 model, thinking, ..
             } => {
+                if let Some(picked) = model.as_deref()
+                    && let Some(root) = std::env::var_os("HOME")
+                        .map(PathBuf::from)
+                        .and_then(|home| steery_driver_common::claude::root(&home).ok())
+                    && let Err(why) = crate::drive::validate_model(&root, Some(picked))
+                {
+                    self.reply(&id, Err((refusal::MODEL_MISSING, why)));
+                    return Ok(());
+                }
                 let same_model = match (model.as_deref(), self.spec.model.as_deref()) {
                     (None, _) => true,
                     (Some(picked), Some(prev)) => {
@@ -1679,16 +1688,19 @@ pub async fn keep(turn: Turn) -> Result<(), String> {
         Act::Fork => source_id.as_deref(),
         _ => None,
     };
+    let active_root = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|home| steery_driver_common::claude::root(&home).ok());
     let (model, thinking) = crate::turn::recover_selection(
         turn.act,
         source_for_recovery,
         turn.model,
         turn.thinking,
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .and_then(|home| steery_driver_common::claude::root(&home).ok())
-            .as_deref(),
+        active_root.as_deref(),
     );
+    if let Some(root) = active_root.as_deref() {
+        crate::drive::validate_model(root, model.as_deref())?;
+    }
     let steery_config = turn.steery_config.clone();
     let spec = ChildSpec {
         binary: turn.binary,

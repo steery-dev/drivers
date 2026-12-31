@@ -298,8 +298,14 @@ fn kept_output(file: &Path, details: Option<&Value>) -> Option<String> {
     // The lead's own folder, then each folder up from a sub-agent's transcript.
     std::iter::once(lead.as_path())
         .chain(file.ancestors().skip(1).take(FOLDERS_UP))
+        .filter(|folder| {
+            std::fs::symlink_metadata(folder).is_ok_and(|meta| meta.file_type().is_dir())
+        })
         .flat_map(|folder| {
-            ["bash-original", "bash"].map(|kind| folder.join(format!("{id}.{kind}.log")))
+            ["bash-original", "bash"].into_iter().filter_map(move |kind| {
+                let name = format!("{id}.{kind}.log");
+                steery_driver_common::confine::confined_existing_file(folder, &[&name])
+            })
         })
         .find_map(|artifact| ends(&artifact, KEPT_OUTPUT))
 }
@@ -308,7 +314,7 @@ fn kept_output(file: &Path, details: Option<&Value>) -> Option<String> {
 /// `most` in whole lines with a line `…` between them.
 fn ends(path: &Path, most: u64) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = steery_driver_common::confine::open_regular_ro(path).ok()?;
     let size = file.metadata().ok()?.len();
     if size <= most {
         let mut bytes = Vec::with_capacity(size as usize);
@@ -2078,6 +2084,27 @@ mod tests {
             ),
             Some("Command exited with code 2".to_owned())
         );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = dir.join("outside-secret.log");
+            std::fs::write(&outside, "secret outside artifact\n").unwrap();
+            std::fs::create_dir_all(dir.join("t")).unwrap();
+            let sym_log = dir.join("t/sym99.bash.log");
+            symlink(&outside, &sym_log).unwrap();
+            assert_eq!(ends(&sym_log, KEPT_OUTPUT), None);
+            let sym_msg = refused(
+                "bash",
+                "truncated",
+                json!({"meta": {"truncation": {"artifactId": "sym99"}}}),
+            );
+            assert_eq!(
+                kept_output(&dir.join("t.jsonl"), sym_msg.get("details")),
+                None
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

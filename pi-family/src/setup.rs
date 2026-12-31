@@ -181,6 +181,13 @@ pub async fn plan(
                 value: json!(loader),
                 carries: vec![Part::Plugin],
             });
+            entries.push(Entry {
+                path: config.join("extension/pi-mcp.json"),
+                format: Format::Json,
+                at: None,
+                value: json!({ "mcpServers": { SERVER: pi_entry(&setup) } }),
+                carries: vec![Part::Mcp],
+            });
         }
     }
     notes.push(format!(
@@ -441,6 +448,28 @@ pub(crate) mod tests {
                 .entries
                 .iter()
                 .any(|entry| entry.path == dir.join("config/extension/omp-pkg/index.ts"))
+        );
+        // Pi stages a dedicated JSON MCP descriptor under `<config>/extension/pi-mcp.json`.
+        std::fs::remove_file(bin.join("omp")).unwrap();
+        let fake_pi = bin.join("pi");
+        std::fs::write(&fake_pi, "#!/bin/sh\necho 99.0.0\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_pi, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let pi_planned = runtime
+            .block_on(plan(Harness::Pi, &dir, &dir.join("config"), given()))
+            .unwrap();
+        let pi_mcp = pi_planned
+            .entries
+            .iter()
+            .find(|entry| entry.path == dir.join("config/extension/pi-mcp.json"))
+            .expect("pi stages JSON MCP descriptor");
+        assert_eq!(pi_mcp.format, Format::Json);
+        assert_eq!(pi_mcp.carries, vec![Part::Mcp]);
+        assert_eq!(
+            pi_mcp.value.pointer("/mcpServers/steery/url").and_then(Value::as_str),
+            Some("http://127.0.0.1:7777/mcp")
         );
         unsafe {
             std::env::set_var("PATH", path);

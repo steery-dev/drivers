@@ -7,18 +7,18 @@
 //! runtime to look for, and what stands of it is true only while nobody does.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
 use std::io::{BufReader, Read as _, Seek as _, SeekFrom};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+use steery_driver_common::confine;
 use steery_driver_common::lines::{self, Line, RECORD};
 use steery_driver_common::receipt::{self, DELIVERED, marked};
 use steery_sdk::Error;
 use steery_sdk::wire::harness::{
     Act, BareTools, Beyond, Execution, Held, HeldBy, Holder, HookMoment, HookRead, Launch, Look,
-    Looked, Marked, Model, Receipt, ReceiptFind, ReceiptMark, Sample, Sampled, Start, Terminal,
+    Looked, Marked, Receipt, ReceiptFind, ReceiptMark, Sample, Sampled, Start, Terminal,
     TerminalCommand, TurnState,
 };
 
@@ -150,14 +150,7 @@ impl crate::turn::Host for Turns {
         let Some(root) = &self.root else {
             return Err(std::io::Error::other("no HOME names Gemini's root"));
         };
-        if session.is_empty() || session.starts_with('.') || session.contains('/') {
-            return Err(std::io::Error::other(format!(
-                "Gemini opened a session named `{session}`"
-            )));
-        }
-        let started = super::store::started(root);
-        std::fs::create_dir_all(&started)?;
-        File::create(started.join(session))?;
+        super::store::mark_started(root, session)?;
         Ok(None)
     }
 
@@ -218,14 +211,13 @@ pub fn idle(store: &Store, held: &Held) -> Sampled {
 
 /// `start`: the launch plan of a turn ([`shared::launch`]), kept past its words behind the
 /// door whose address setup wrote. Gemini has no fork, no hand-over and no thinking level an
-/// ACP client can pick; a model its last list (`listed`) does not have is refused before
-/// anything runs. Steery's staged `settings.json` is passed per launch through
-/// `GEMINI_CLI_SYSTEM_DEFAULTS_PATH`.
+/// ACP client can pick; model availability is validated post-mount inside the ACP turn wrapper
+/// so workspace Model Pool bundle overlays run on signed-out or cross-account pool machines.
+/// Steery's staged `settings.json` is passed per launch through `GEMINI_CLI_SYSTEM_DEFAULTS_PATH`.
 pub fn start(
     _root: &Path,
     config: &Path,
     store: &Store,
-    listed: &[Model],
     start: Start,
 ) -> Result<Launch, Error> {
     if matches!(start.act, Act::Fork | Act::Hand) {
@@ -240,7 +232,6 @@ pub fn start(
             "Gemini CLI takes no thinking level from its ACP client",
         ));
     }
-    shared::offered("Gemini CLI", listed, start.model.as_deref(), None)?;
     let staged_door = super::setup::staged_door_file(config);
     let door = shared::hook(&staged_door).ok_or_else(|| {
         Error::refused(
@@ -497,7 +488,7 @@ pub fn find(store: &Store, find: &ReceiptFind) -> Result<Receipt, Error> {
     let unread = |e: std::io::Error| {
         steery_driver_common::outcome::unclassified(format!("{}: {e}", path.display()))
     };
-    let mut file = File::open(path).map_err(unread)?;
+    let mut file = confine::open_regular_ro(path).map_err(unread)?;
     let meta = file.metadata().map_err(unread)?;
     let same = meta.dev() == mark.dev && meta.ino() == mark.ino && meta.len() >= mark.bytes;
     let start = if same { mark.bytes } else { 0 };
@@ -540,10 +531,19 @@ pub fn terminal(
     store: &Store,
     terminal: &Terminal,
 ) -> Result<TerminalCommand, Error> {
-    let (_, cwd) = store.files(&terminal.external_id)?;
+    let Some(id) = confine::safe_id(&terminal.external_id) else {
+        return Err(Error::refused(
+            steery_sdk::refusal::Word::Gone,
+            format!(
+                "Gemini CLI keeps no conversation `{}` that a person ran here",
+                terminal.external_id
+            ),
+        ));
+    };
+    let (_, cwd) = store.files(id)?;
     let cwd = cwd.unwrap_or_else(|| terminal.cwd.clone());
     let staged = super::setup::staged_settings_file(config);
-    let prefix = if staged.is_file() {
+    let prefix = if confine::is_regular_non_symlink(&staged) {
         let q = quoted(&staged.to_string_lossy());
         format!("GEMINI_CLI_SYSTEM_SETTINGS_PATH={q} GEMINI_CLI_SYSTEM_DEFAULTS_PATH={q} ")
     } else {
@@ -553,7 +553,7 @@ pub fn terminal(
         command: format!(
             "cd {} && {prefix}gemini --resume {}",
             quoted(&cwd.to_string_lossy()),
-            quoted(&terminal.external_id)
+            quoted(id)
         ),
         app: None,
         line: None,
@@ -570,7 +570,7 @@ const ALWAYS: &str = "what the option names: Gemini CLI keeps it for this conver
 /// puts before `__` in its id (`geminiChat.ts`), and another by its ACP `kind`.
 pub fn permission(store: &Store, read: &HookRead) -> Result<HookMoment, Error> {
     let document = hooks::parse(&read.document)?;
-    let Some(external_id) = hooks::text(&document, "/sessionId") else {
+    let Some(external_id) = hooks::text(&document, "/sessionId").and_then(confine::safe_id) else {
         return Ok(HookMoment { moment: None });
     };
     let cwd = store.files(external_id).ok().and_then(|(_, cwd)| cwd);
@@ -768,5 +768,105 @@ mod tests {
         assert!(!empty_env.contains_key("GEMINI_SYSTEM_MD"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_defers_model_validation_to_post_mount_acp_open() {
+        let dir = std::env::temp_dir().join(format!("steery-gemini-defer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join(".gemini");
+        let config = dir.join("steery");
+        let turn_dir = dir.join("turn");
+        let bin = dir.join("bin");
+        for p in [&root, &config, &turn_dir, &bin] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let door_path = super::super::setup::staged_door_file(&config);
+        std::fs::create_dir_all(door_path.parent().unwrap()).unwrap();
+        std::fs::write(&door_path, "ws://127.0.0.1:7777/door\n").unwrap();
+        let fake_gemini = bin.join("gemini");
+        std::fs::write(&fake_gemini, "#!/bin/sh\necho '0.67.0'\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_gemini, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let saved_path = std::env::var_os("PATH");
+        unsafe {
+            std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+        }
+        let store = Store::new(&root);
+        let launched = start(
+            &root,
+            &config,
+            &store,
+            Start {
+                act: Act::New,
+                external_id: None,
+                cwd: dir.clone(),
+                folder: turn_dir,
+                worktree: false,
+                model: Some("bundle-only-gemini-model".into()),
+                thinking: None,
+                reads: Vec::new(),
+                bare: None,
+                session_key: None,
+            },
+        );
+        unsafe {
+            match saved_path {
+                Some(p) => std::env::set_var("PATH", p),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+        let plan = launched.expect("Gemini start must defer model check to post-mount ACP open");
+        assert!(plan.argv.iter().any(|arg| arg == "bundle-only-gemini-model"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_and_opened_reject_invalid_ids_and_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "steery-gemini-drive-confine-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join(".gemini");
+        let outside = base.join("outside");
+        let config = base.join("config");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let store = Store::new(&root);
+        for bad in ["../escape", "--evil-flag", "a/b", ".hidden", ""] {
+            let err = terminal(
+                &config,
+                &store,
+                &Terminal {
+                    external_id: bad.into(),
+                    cwd: base.clone(),
+                    holder: None,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("gone"),
+                "unexpected error for `{bad}`: {err}"
+            );
+        }
+
+        // Symlinked steery/started directory blocks Turns::opened.
+        std::fs::create_dir_all(root.join("steery")).unwrap();
+        symlink(&outside, root.join("steery/started")).unwrap();
+        let turns = Turns {
+            root: Some(root.clone()),
+        };
+        assert!(crate::turn::Host::opened(&turns, "11111111-1111-4111-8111-111111111111").is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

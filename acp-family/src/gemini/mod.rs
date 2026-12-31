@@ -13,7 +13,7 @@ mod setup;
 mod store;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use serde_json::Value;
 use steery_sdk::wire::{self, harness};
@@ -36,13 +36,11 @@ fn vendor_model(model: &str) -> Option<String> {
     model.starts_with("gemini-").then(|| model.to_owned())
 }
 
-/// The driver: what `initialize` said, the listings it answered, and the models Gemini
-/// listed last.
+/// The driver: what `initialize` said and the listings it answered.
 #[derive(Default)]
 pub struct Driver {
     place: OnceLock<Place>,
     changes: steery_sdk::listing::Changes,
-    listed: Mutex<Vec<harness::Model>>,
 }
 
 /// The person's home, Gemini's root, Steery's config folder, negotiated protocol, and
@@ -243,14 +241,12 @@ impl Program for Driver {
             method::MODELS if !steery_driver_common::program::capacity(self.place()?.protocol) => {
                 let _: wire::Empty = steery_sdk::params(params)?;
                 let models = models::list(&self.place()?.root).await?;
-                *self.listed.lock().unwrap_or_else(|e| e.into_inner()) = models.models.clone();
                 result(models)
             }
             // Gemini CLI runs Google's models by Google's own ids; it names no account.
             method::CAPACITY if steery_driver_common::program::capacity(self.place()?.protocol) => {
                 let _: wire::Empty = steery_sdk::params(params)?;
                 let (models, reach) = models::capacity(&self.place()?.root).await?;
-                *self.listed.lock().unwrap_or_else(|e| e.into_inner()) = models.models.clone();
                 result(steery_driver_common::capacity::of_models(
                     models,
                     VENDOR,
@@ -266,17 +262,11 @@ impl Program for Driver {
             method::HELD => result(drive::held(self.store()?, &steery_sdk::params(params)?)?),
             method::IDLE => result(drive::idle(self.store()?, &steery_sdk::params(params)?)),
             method::START => {
-                let listed = self
-                    .listed
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
                 let place = self.place()?;
                 result(drive::start(
                     &place.root,
                     &place.config,
                     &place.store,
-                    &listed,
                     steery_sdk::params(params)?,
                 )?)
             }

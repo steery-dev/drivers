@@ -42,9 +42,10 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
 /** `O_CLOEXEC` from `<fcntl.h>`, which `node:fs` does not export. */
@@ -1939,20 +1940,81 @@ function unwrapDeviceCall(toolName: string, args: unknown): { tool: string; args
   return { tool: toolName, args };
 }
 
-const mcpServersCache = new Map<string, { mtimeMs: number; servers: string[] }>();
+const MAX_MCP_CONFIG_BYTES = 1024 * 1024;
+const mcpServersCache = new Map<
+  string,
+  { realPath: string; mtimeMs: number; size: number; servers: string[] }
+>();
 
-function readMcpServerNames(filePath: string): string[] {
+function isWithinRoot(candidate: string, root: string): boolean {
+  const cleanRoot = root.length > 1 ? root.replace(/[\\/]+$/, "") : root;
+  if (candidate === cleanRoot) return true;
+  const suffix = cleanRoot.endsWith(sep) || cleanRoot.endsWith("/") ? "" : sep;
+  return candidate.startsWith(`${cleanRoot}${suffix}`);
+}
+
+function readMcpServerNames(filePath: string, allowedRoots: readonly string[]): string[] {
   try {
-    const st = lstatSync(filePath);
-    if (!st.isFile()) return [];
+    const realPath = realpathSync(filePath);
+    let confined = false;
+    for (const root of allowedRoots) {
+      if (!root) continue;
+      try {
+        if (isWithinRoot(realPath, realpathSync(root))) {
+          confined = true;
+          break;
+        }
+      } catch {
+        // Ignore missing candidate roots.
+      }
+    }
+    if (!confined) {
+      mcpServersCache.delete(filePath);
+      return [];
+    }
+    const st = statSync(realPath);
+    if (!st.isFile() || st.size > MAX_MCP_CONFIG_BYTES) {
+      mcpServersCache.delete(filePath);
+      return [];
+    }
     const cached = mcpServersCache.get(filePath);
-    if (cached && cached.mtimeMs === st.mtimeMs) return cached.servers;
-    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as Record<string, unknown>;
+    if (
+      cached &&
+      cached.realPath === realPath &&
+      cached.mtimeMs === st.mtimeMs &&
+      cached.size === st.size
+    ) {
+      return cached.servers;
+    }
+    const flags = constants.O_RDONLY | O_CLOEXEC | (constants.O_NOFOLLOW ?? 0);
+    const fd = openSync(realPath, flags);
+    let raw: Buffer | undefined;
+    try {
+      const opened = fstatSync(fd);
+      if (!opened.isFile() || opened.size > MAX_MCP_CONFIG_BYTES) {
+        mcpServersCache.delete(filePath);
+        return [];
+      }
+      raw = readFdBounded(fd, opened.size, MAX_MCP_CONFIG_BYTES);
+    } finally {
+      closeSync(fd);
+    }
+    if (!raw) {
+      mcpServersCache.delete(filePath);
+      return [];
+    }
+    const text = raw.toString("utf8").replace(/^\uFEFF/, "");
+    const parsed = JSON.parse(text) as Record<string, unknown>;
     const servers =
       parsed && typeof parsed === "object" && parsed.mcpServers && typeof parsed.mcpServers === "object"
         ? Object.keys(parsed.mcpServers as Record<string, unknown>)
         : [];
-    mcpServersCache.set(filePath, { mtimeMs: st.mtimeMs, servers });
+    mcpServersCache.set(filePath, {
+      realPath,
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      servers,
+    });
     return servers;
   } catch {
     mcpServersCache.delete(filePath);
@@ -1966,16 +2028,21 @@ function knownMcpServers(cwd?: string): string[] {
   const agentDir =
     process.env.PI_CODING_AGENT_DIR ||
     (home ? join(home, HARNESS === "omp" ? ".omp/agent" : ".pi/agent") : "");
-  const files: string[] = [];
-  if (agentDir) files.push(join(agentDir, "mcp.json"), join(agentDir, ".mcp.json"));
+  const configDir = steeryConfigDir();
+  const agentRoots = [agentDir, home ?? "", configDir ?? ""].filter(Boolean);
+  if (agentDir) {
+    for (const file of [join(agentDir, "mcp.json"), join(agentDir, ".mcp.json")]) {
+      for (const name of readMcpServerNames(file, agentRoots)) out.add(name);
+    }
+  }
   if (cwd) {
-    files.push(
+    const cwdRoots = [cwd];
+    for (const file of [
       join(cwd, HARNESS === "omp" ? ".omp/mcp.json" : ".pi/mcp.json"),
       join(cwd, ".mcp.json"),
-    );
-  }
-  for (const file of files) {
-    for (const name of readMcpServerNames(file)) out.add(name);
+    ]) {
+      for (const name of readMcpServerNames(file, cwdRoots)) out.add(name);
+    }
   }
   return Array.from(out);
 }

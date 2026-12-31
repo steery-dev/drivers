@@ -86,7 +86,7 @@ pub fn find_file(
 
 /// Where the transcript at `path` ends now.
 pub fn end(path: &Path) -> io::Result<End> {
-    let mut file = File::open(path)?;
+    let mut file = crate::confine::open_regular_ro(path)?;
     let meta = file.metadata()?;
     Ok(End {
         dev: meta.dev(),
@@ -131,7 +131,7 @@ pub fn found(
     input: impl Fn(&Value, &str) -> bool,
 ) -> Result<bool, String> {
     let unread = |e: io::Error| format!("{}: {e}", path.display());
-    let mut file = File::open(path).map_err(unread)?;
+    let mut file = crate::confine::open_regular_ro(path).map_err(unread)?;
     let meta = file.metadata().map_err(unread)?;
     let same = meta.dev() == end.dev && meta.ino() == end.ino && meta.len() >= end.bytes;
     let start = if same { end.bytes } else { 0 };

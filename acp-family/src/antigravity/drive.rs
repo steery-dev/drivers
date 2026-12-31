@@ -25,10 +25,6 @@ pub(crate) const LABEL: &str = "Antigravity";
 /// The config option of a session that picks its thinking level.
 pub(super) const THINKING: &str = "thought_level";
 
-/// Why `start` refuses where Antigravity is signed out.
-const SIGNED_OUT: &str =
-    "Antigravity is signed out: run `agy` in a terminal and sign in, or set `GEMINI_API_KEY`";
-
 /// The flag that makes `agy` approve every call itself, without asking.
 const SKIP: &str = "--dangerously-skip-permissions";
 
@@ -287,31 +283,18 @@ fn said(path: &Path) -> Result<Vec<String>, Error> {
 /// `start`: the launch plan of a turn ([`shared::launch`]). Antigravity's ACP server resumes
 /// a conversation, forks it, or starts one. A model that Antigravity
 /// names with its level written on (`gemini-4-carbon-low`, as a conversation started before
-/// models were listed with their levels still runs on) is that listed model at that level
-/// ([`super::models::run_of`]). A model or thinking level its last list (`listed`) does not
-/// have is refused before anything runs; the turn sets them as the session's `model` and
-/// `thought_level` (`gemini-4-neon`, `high`). The turn runs in the person's home that
-/// `initialize` named, where Antigravity keeps its root.
-pub fn start(
-    place: &Place,
-    listed: &[Model],
-    signed_out: bool,
-    mut start: Start,
-) -> Result<Launch, Error> {
-    if signed_out {
-        return Err(Error::refused(steery_sdk::refusal::Word::SignedOut, SIGNED_OUT));
-    }
+/// models were listed with their levels still runs on) is normalized against cached `listed`
+/// models here and again post-mount against the live ACP session catalog ([`super::models::run_of`]).
+/// Sign-in, model availability, and thinking-level validation happen post-mount inside the ACP
+/// turn wrapper so workspace Model Pool bundle overlays run on signed-out or cross-account pool
+/// machines. The turn runs in the person's home that `initialize` named unless overridden by a
+/// bundle overlay.
+pub fn start(place: &Place, listed: &[Model], mut start: Start) -> Result<Launch, Error> {
     if let Some(named) = start.model.take() {
         let (model, level) = super::models::run_of(listed, &named);
         start.model = Some(model);
         start.thinking = start.thinking.take().or(level);
     }
-    shared::offered(
-        LABEL,
-        listed,
-        start.model.as_deref(),
-        start.thinking.as_deref(),
-    )?;
     let hook = shared::hook(&super::setup::hook_file(&place.steery_config));
     let door = shared::hook(&super::setup::door_file(&place.steery_config));
     let mcp_path = super::setup::mcp_file(&place.steery_config);
@@ -576,7 +559,6 @@ mod tests {
             let launch = start(
                 &place,
                 &listed,
-                false,
                 Start {
                     act: Act::New,
                     external_id: None,
@@ -603,10 +585,34 @@ mod tests {
             picked.contains("--model gemini-4-carbon --thinking high"),
             "a level picked beside it stands: {picked}"
         );
+        // Host-unlisted models and thinking levels defer to post-mount ACP validation so
+        // bundled turns on signed-out or cross-account pool machines are never refused pre-mount.
+        let deferred = run("bundle-only-model", Some("xhigh"));
+        assert!(
+            deferred.contains("--model bundle-only-model --thinking xhigh"),
+            "host-unlisted model/thinking must pass through to post-mount ACP open: {deferred}"
+        );
+        let empty_host = start(
+            &place,
+            &[],
+            Start {
+                act: Act::New,
+                external_id: None,
+                cwd: home.clone(),
+                folder: home.join("turn"),
+                worktree: false,
+                model: Some("gemini-4-neon".into()),
+                thinking: Some("high".into()),
+                reads: Vec::new(),
+                bare: None,
+                session_key: None,
+            },
+        )
+        .expect("empty/signed-out host catalog must defer to post-mount ACP validation");
+        assert!(empty_host.argv.join(" ").contains("--model gemini-4-neon --thinking high"));
         let moved = start(
             &place,
             &listed,
-            false,
             Start {
                 act: Act::New,
                 external_id: None,
@@ -645,7 +651,6 @@ mod tests {
         let kept = start(
             &place,
             &listed,
-            false,
             Start {
                 act: Act::New,
                 external_id: None,

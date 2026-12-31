@@ -32,15 +32,13 @@ pub(crate) const MINIMUM: &str = "1.5.5";
 pub(crate) const SESSION_VARIABLE: &str = "ANTIGRAVITY_CONVERSATION_ID";
 
 /// The driver: what `initialize` said, the listings it answered, Antigravity's models as
-/// `models` last listed them, which `start` checks a pick against, whether that listing
-/// found Antigravity signed out, the buckets its last `capacity` counted, which name the
+/// `models` last listed them, the buckets its last `capacity` counted, which name the
 /// bucket a limited turn spends, and the Antigravity windows whose own door it follows.
 pub struct Driver {
     place: OnceLock<Place>,
     changes: steery_sdk::listing::Changes,
     listed: Arc<Mutex<Vec<harness::Model>>>,
     refreshed: AtomicBool,
-    signed_out: AtomicBool,
     buckets: Mutex<Vec<steery_sdk::wire::capacity::Bucket>>,
     live: Arc<live::Live>,
 }
@@ -81,7 +79,6 @@ impl Driver {
             live: Arc::new(live::Live::new(notifier, Arc::clone(&listed))),
             listed,
             refreshed: AtomicBool::new(false),
-            signed_out: AtomicBool::new(false),
             buckets: Mutex::default(),
         }
     }
@@ -128,8 +125,6 @@ impl Driver {
         *self.listed.lock().unwrap_or_else(|e| e.into_inner()) = models.models.clone();
         self.refreshed.store(true, Ordering::Relaxed);
         models::save_cached(&place.steery_config, &models.models);
-        self.signed_out
-            .store(models.signed_in == Some(false), Ordering::Relaxed);
         Ok(models)
     }
 
@@ -408,36 +403,11 @@ impl Program for Driver {
             method::START => {
                 let start: harness::Start = steery_sdk::params(params)?;
                 let place = self.place()?;
+                // Use cached models only for best-effort joined model-level normalization;
+                // never block `start` on a live host `agy models` / `agy acp` probe or refuse
+                // against host sign-in/catalog state before a bundle overlay mounts.
                 let kept = self.cached_listed();
-                // Use the disk-preloaded model list immediately on cold start so `start`
-                // never blocks ~8s on `agy models` + `agy acp` when the cache already knows
-                // the pick. Fall back to a live refresh only when the cache is empty or does
-                // not recognize the requested model or thinking level.
-                if !kept.is_empty() {
-                    match drive::start(
-                        place,
-                        &kept,
-                        self.signed_out.load(Ordering::Relaxed),
-                        start.clone(),
-                    ) {
-                        Ok(launch) => return result(launch),
-                        Err(Error::Refused(ref outcome))
-                            if !self.refreshed.load(Ordering::Relaxed)
-                                && matches!(
-                                    outcome.word,
-                                    steery_sdk::refusal::Word::ModelMissing
-                                        | steery_sdk::refusal::Word::SelectionUnsupported
-                                ) => {}
-                        Err(err) => return Err(err),
-                    }
-                }
-                let listed = self.listed().await;
-                result(drive::start(
-                    place,
-                    &listed,
-                    self.signed_out.load(Ordering::Relaxed),
-                    start,
-                )?)
+                result(drive::start(place, &kept, start)?)
             }
             method::TURN_READ => {
                 let read: harness::TurnRead = steery_sdk::params(params)?;

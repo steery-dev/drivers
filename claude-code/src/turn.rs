@@ -582,6 +582,7 @@ async fn follow(
         resolved.thinking = thinking;
     }
     let turn = &resolved;
+    crate::drive::validate_model(root, turn.model.as_deref())?;
     let goes_on = turn.id.as_deref().filter(|_| turn.act == Act::Continue);
     let mut taking = Taking::before(words, root, goes_on);
     let launched = now();

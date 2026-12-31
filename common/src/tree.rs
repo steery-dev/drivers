@@ -265,7 +265,7 @@ impl<S: Shape> Trees<S> {
         read: impl FnOnce(Walk<'_>) -> Result<T, String>,
     ) -> Result<T, String> {
         let failed = |e: std::io::Error| format!("{}: {e}", file.display());
-        let open = File::open(file).map_err(failed)?;
+        let open = crate::confine::open_regular_ro(file).map_err(failed)?;
         let index = {
             let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
             let (clock, trees) = &mut *kept;
