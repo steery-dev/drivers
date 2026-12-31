@@ -11,6 +11,7 @@
 //! one's: those are the conversation's sub-agents, never conversations of their own.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+#[cfg(test)]
 use std::fs::File;
 use std::io::{self, BufReader};
 use std::os::unix::fs::MetadataExt;
@@ -785,7 +786,7 @@ impl Titles {
 /// pi's title for a transcript: its newest `session_info` name, else what its person
 /// asked for first.
 fn pi_title(file: &Path) -> Option<String> {
-    let mut reader = BufReader::new(File::open(file).ok()?);
+    let mut reader = BufReader::new(steery_driver_common::confine::open_regular_ro(file).ok()?);
     let mut line = Vec::with_capacity(4096);
     let (mut named, mut asked) = (None, None);
     loop {
@@ -1145,7 +1146,7 @@ impl Started {
     }
 
     fn read_on(&mut self, file: &Path) -> io::Result<()> {
-        let open = File::open(file)?;
+        let open = steery_driver_common::confine::open_regular_ro(file)?;
         if self.followed.restart(&open)? {
             self.jobs.clear();
             self.asked.clear();
@@ -1258,7 +1259,7 @@ pub struct Head {
 /// `session` header says.
 pub fn head(file: &Path) -> Head {
     let mut found = Head::default();
-    let Ok(open) = File::open(file) else {
+    let Ok(open) = steery_driver_common::confine::open_regular_ro(file) else {
         return found;
     };
     let mut reader = BufReader::new(open);
@@ -1476,7 +1477,7 @@ fn still(stamp: Stamp) -> bool {
 }
 
 fn record_ids(file: &Path) -> Option<HashSet<String>> {
-    let bytes = std::fs::read(file).ok()?;
+    let bytes = steery_driver_common::confine::read_regular_bytes(file, None).ok()?;
     Some(
         bytes
             .split(|b| *b == b'\n')
@@ -2525,5 +2526,35 @@ pub(crate) mod tests {
         found.sort_unstable();
         assert_eq!(found, ["o1", "o2"]);
         assert_eq!(ids(&listed(&omp, &[])).len(), 2, "remembered");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transcript_readers_refuse_symlink_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "steery-pi-transcript-sym-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let real = dir.join("real.jsonl");
+        std::fs::write(
+            &real,
+            "{\"type\":\"session\",\"id\":\"s1\",\"title\":\"Secret Title\",\"cwd\":\"/tmp\",\"timestamp\":\"2026-12-30T00:00:00Z\"}\n\
+             {\"type\":\"session_info\",\"name\":\"Secret Name\"}\n",
+        )
+        .unwrap();
+        let link = dir.join("2026-12-30_s1.jsonl");
+        symlink(&real, &link).unwrap();
+
+        assert_eq!(head(&link).id, None);
+        assert_eq!(pi_title(&link), None);
+        assert!(Started::default().read_on(&link).is_err());
+        assert!(record_ids(&link).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

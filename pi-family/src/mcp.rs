@@ -15,8 +15,9 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+use steery_driver_common::confine;
 use steery_driver_common::mcp::{self, Servers};
-use steery_sdk::wire::harness::{McpList, McpServer, McpServers};
+use steery_sdk::wire::harness::{McpList, McpServers};
 
 use crate::Harness;
 use crate::harness::{OMP_CONFIG, omp_setting};
@@ -58,41 +59,22 @@ pub fn list(harness: Harness, root: &Path, config: &Path, asked: McpList) -> Mcp
     let staged = match harness {
         Harness::Omp => {
             watch.extend(OMP_CONFIG.map(|name| root.join(name)));
-            let staged_path = config.join("extension/omp-pkg/.mcp.json");
-            let staged = mcp::staged_steery(&staged_path);
-            watch.push(staged_path);
+            let staged_segments = ["extension", "omp-pkg", ".mcp.json"];
+            let staged = confine::confined_existing_file(config, &staged_segments)
+                .and_then(|path| mcp::staged_steery(&path));
+            watch.push(config.join("extension/omp-pkg/.mcp.json"));
             staged
         }
         Harness::Pi => {
             watch.push(root.join("trust.json"));
-            let pointer = config.join("extension/pi");
-            watch.push(pointer.clone());
-            pi_staged_steery(&pointer, &mut watch)
+            let staged_segments = ["extension", "pi-mcp.json"];
+            let staged = confine::confined_existing_file(config, &staged_segments)
+                .and_then(|path| mcp::staged_steery(&path));
+            watch.push(config.join("extension/pi-mcp.json"));
+            staged
         }
     };
     mcp::split_bare_engine(servers.on(), staged, false, watch)
-}
-
-/// Extract Steery's MCP URL from pi's staged extension copy named by `<config>/extension/pi`.
-fn pi_staged_steery(pointer: &Path, watch: &mut Vec<PathBuf>) -> Option<McpServer> {
-    let target = std::fs::read_to_string(pointer).ok()?;
-    let target = target.trim();
-    if target.is_empty() {
-        return None;
-    }
-    let copy_path = PathBuf::from(target);
-    watch.push(copy_path.clone());
-    let source = std::fs::read_to_string(&copy_path).ok()?;
-    const MARKER: &str = "const MCP: Record<string, unknown> = entry(";
-    let after = source.split_once(MARKER)?.1;
-    let end = after.find(");")?;
-    let raw_json: String = serde_json::from_str(after[..end].trim()).ok()?;
-    let parsed: Value = serde_json::from_str(&raw_json).ok()?;
-    let url = parsed
-        .get("url")
-        .and_then(Value::as_str)
-        .filter(|url| !url.is_empty())?;
-    Some(McpServer::new("steery", Some(url)))
 }
 
 /// omp's files, the one it ranks highest first.

@@ -330,10 +330,16 @@ impl Servers {
 }
 
 /// Read Steery's staged `<config>` MCP server descriptor from a JSON file, handling both
-/// `{"mcpServers": {"steery": {"url" | "httpUrl": "..."}}}` (omp, Claude Code, Gemini) and
+/// `{"mcpServers": {"steery": {"url" | "httpUrl": "..."}}}` (omp, Claude Code, Gemini, pi) and
 /// top-level `{"url" | "httpUrl": "..."}` (Codex, Antigravity) shapes.
+///
+/// Opens the descriptor without following symlinks and enforces a size bound so a tampered
+/// symlink under `<config>` cannot expose arbitrary host files.
 pub fn staged_steery(path: &Path) -> Option<McpServer> {
-    let value = json(path)?;
+    const MAX_STAGED_BYTES: u64 = 1 << 20;
+    let bytes = crate::confine::read_regular_bytes(path, Some(MAX_STAGED_BYTES)).ok()?;
+    let trimmed = bytes.strip_prefix("\u{feff}".as_bytes()).unwrap_or(&bytes);
+    let value: Value = serde_json::from_slice(trimmed).ok()?;
     let entry = value
         .get("mcpServers")
         .and_then(|servers| servers.get("steery"))

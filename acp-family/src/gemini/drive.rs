@@ -7,12 +7,12 @@
 //! runtime to look for, and what stands of it is true only while nobody does.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
 use std::io::{BufReader, Read as _, Seek as _, SeekFrom};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+use steery_driver_common::confine;
 use steery_driver_common::lines::{self, Line, RECORD};
 use steery_driver_common::receipt::{self, DELIVERED, marked};
 use steery_sdk::Error;
@@ -150,14 +150,7 @@ impl crate::turn::Host for Turns {
         let Some(root) = &self.root else {
             return Err(std::io::Error::other("no HOME names Gemini's root"));
         };
-        if session.is_empty() || session.starts_with('.') || session.contains('/') {
-            return Err(std::io::Error::other(format!(
-                "Gemini opened a session named `{session}`"
-            )));
-        }
-        let started = super::store::started(root);
-        std::fs::create_dir_all(&started)?;
-        File::create(started.join(session))?;
+        super::store::mark_started(root, session)?;
         Ok(None)
     }
 
@@ -497,7 +490,7 @@ pub fn find(store: &Store, find: &ReceiptFind) -> Result<Receipt, Error> {
     let unread = |e: std::io::Error| {
         steery_driver_common::outcome::unclassified(format!("{}: {e}", path.display()))
     };
-    let mut file = File::open(path).map_err(unread)?;
+    let mut file = confine::open_regular_ro(path).map_err(unread)?;
     let meta = file.metadata().map_err(unread)?;
     let same = meta.dev() == mark.dev && meta.ino() == mark.ino && meta.len() >= mark.bytes;
     let start = if same { mark.bytes } else { 0 };
@@ -540,10 +533,19 @@ pub fn terminal(
     store: &Store,
     terminal: &Terminal,
 ) -> Result<TerminalCommand, Error> {
-    let (_, cwd) = store.files(&terminal.external_id)?;
+    let Some(id) = confine::safe_id(&terminal.external_id) else {
+        return Err(Error::refused(
+            steery_sdk::refusal::Word::Gone,
+            format!(
+                "Gemini CLI keeps no conversation `{}` that a person ran here",
+                terminal.external_id
+            ),
+        ));
+    };
+    let (_, cwd) = store.files(id)?;
     let cwd = cwd.unwrap_or_else(|| terminal.cwd.clone());
     let staged = super::setup::staged_settings_file(config);
-    let prefix = if staged.is_file() {
+    let prefix = if confine::is_regular_non_symlink(&staged) {
         let q = quoted(&staged.to_string_lossy());
         format!("GEMINI_CLI_SYSTEM_SETTINGS_PATH={q} GEMINI_CLI_SYSTEM_DEFAULTS_PATH={q} ")
     } else {
@@ -553,7 +555,7 @@ pub fn terminal(
         command: format!(
             "cd {} && {prefix}gemini --resume {}",
             quoted(&cwd.to_string_lossy()),
-            quoted(&terminal.external_id)
+            quoted(id)
         ),
         app: None,
         line: None,
@@ -570,7 +572,7 @@ const ALWAYS: &str = "what the option names: Gemini CLI keeps it for this conver
 /// puts before `__` in its id (`geminiChat.ts`), and another by its ACP `kind`.
 pub fn permission(store: &Store, read: &HookRead) -> Result<HookMoment, Error> {
     let document = hooks::parse(&read.document)?;
-    let Some(external_id) = hooks::text(&document, "/sessionId") else {
+    let Some(external_id) = hooks::text(&document, "/sessionId").and_then(confine::safe_id) else {
         return Ok(HookMoment { moment: None });
     };
     let cwd = store.files(external_id).ok().and_then(|(_, cwd)| cwd);
@@ -768,5 +770,50 @@ mod tests {
         assert!(!empty_env.contains_key("GEMINI_SYSTEM_MD"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_and_opened_reject_invalid_ids_and_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "steery-gemini-drive-confine-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join(".gemini");
+        let outside = base.join("outside");
+        let config = base.join("config");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let store = Store::new(&root);
+        for bad in ["../escape", "--evil-flag", "a/b", ".hidden", ""] {
+            let err = terminal(
+                &config,
+                &store,
+                &Terminal {
+                    external_id: bad.into(),
+                    cwd: base.clone(),
+                    holder: None,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("gone"),
+                "unexpected error for `{bad}`: {err}"
+            );
+        }
+
+        // Symlinked steery/started directory blocks Turns::opened.
+        std::fs::create_dir_all(root.join("steery")).unwrap();
+        symlink(&outside, root.join("steery/started")).unwrap();
+        let turns = Turns {
+            root: Some(root.clone()),
+        };
+        assert!(crate::turn::Host::opened(&turns, "11111111-1111-4111-8111-111111111111").is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
