@@ -229,7 +229,13 @@ pub fn refusal_of_settled(entry: &Value) -> Option<&'static str> {
 
 /// The refusal word Claude Code's own words for what it would not start mean.
 pub fn refusal_of(said: &str) -> &'static str {
-    if said.contains("No conversation found") {
+    if said
+        .trim_start()
+        .strip_prefix(refusal::MODEL_MISSING)
+        .is_some_and(|rest| rest.starts_with(':'))
+    {
+        refusal::MODEL_MISSING
+    } else if said.contains("No conversation found") {
         refusal::GONE
     } else if said.contains("not trusted") {
         refusal::UNTRUSTED

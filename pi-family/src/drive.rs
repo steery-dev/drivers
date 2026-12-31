@@ -158,15 +158,14 @@ pub async fn start(
             Ok(Some(resolved)) => {
                 resolved_model = Some(resolved);
             }
-            Ok(None) => {
-                // Host store.root() does not list `model` (e.g. an empty ~/.omp/agent or
-                // ~/.pi/agent on a pool machine, or an omp model that needs synthesis). Defer
-                // final resolution, synthesis, and ModelMissing refusal to `exec_launch` after
-                // runtime bundle overlays mount `PI_CODING_AGENT_DIR`.
+            Ok(None) | Err(_) => {
+                // Host store.root() did not resolve `model` (empty ~/.omp/agent or ~/.pi/agent
+                // on a pool machine, host catalog probe error, or an omp model that needs
+                // synthesis). Defer final resolution, synthesis, and ModelMissing refusal to
+                // `exec_launch` after runtime bundle overlays mount `PI_CODING_AGENT_DIR`.
                 resolve_model = true;
                 resolved_model = Some(model.clone());
             }
-            Err(why) => return Err(Error::refused(steery_sdk::refusal::Word::StartFailed, why)),
         }
     }
     // Made once nothing is left to refuse, so a turn refused leaves no worktree behind.
@@ -435,6 +434,28 @@ struct LaunchFailure {
     why: String,
 }
 
+/// Whether a bundled turn should prefer live model resolution over a cross-provider
+/// `find_defined_model` hit because the request explicitly names an authenticated built-in
+/// provider in `root`.
+fn prefer_live_for_defined(
+    harness: Harness,
+    root: &Path,
+    requested: &str,
+    defined: Option<&str>,
+    bundled: bool,
+    allow_env_auth: bool,
+) -> bool {
+    bundled
+        && defined.is_some_and(|hit| {
+            let (req_provider, _) = steery_sdk::model_match::split_provider(requested);
+            let (hit_provider, _) = steery_sdk::model_match::split_provider(hit);
+            req_provider.is_some_and(|rp| {
+                hit_provider.is_none_or(|hp| !hp.eq_ignore_ascii_case(rp))
+                    && crate::models::has_authenticated_provider(harness, root, rp, allow_env_auth)
+            })
+        })
+}
+
 async fn prepare_launch(
     harness: Harness,
     binary: &Path,
@@ -507,47 +528,55 @@ async fn prepare_launch(
                 && should_resolve
             {
                 let root = active_root()?;
-                if let Some(defined) = crate::models::find_defined_model(
+                let defined = crate::models::find_defined_model(
                     Harness::Omp,
                     &root,
                     requested,
                     allow_env_auth,
-                ) {
-                    set_model_arg(rest, &defined);
+                );
+                let prefer_live = prefer_live_for_defined(
+                    Harness::Omp,
+                    &root,
+                    requested,
+                    defined.as_deref(),
+                    env_agent_dir.is_some(),
+                    allow_env_auth,
+                );
+                let chosen = if let Some(hit) = defined.as_deref()
+                    && !prefer_live
+                {
+                    Some(hit.to_owned())
+                } else if env_agent_dir.is_some() {
+                    let probe_cwd = prepare_probe_cwd(&turn_dir).map_err(fail_start)?;
+                    crate::models::resolve_live_model(
+                        Harness::Omp,
+                        binary,
+                        &root,
+                        projected.as_deref(),
+                        &probe_cwd,
+                        requested,
+                    )
+                    .await
+                    .map_err(fail_start)?
+                    .or(defined)
                 } else {
-                    let live = if env_agent_dir.is_some() {
-                        let probe_cwd = prepare_probe_cwd(&turn_dir).map_err(fail_start)?;
-                        crate::models::resolve_live_model(
-                            Harness::Omp,
-                            binary,
-                            &root,
-                            projected.as_deref(),
-                            &probe_cwd,
-                            requested,
-                        )
-                        .await
+                    defined
+                };
+                if let Some(resolved) = chosen {
+                    set_model_arg(rest, &resolved);
+                } else {
+                    match crate::models::synthesize_isolated_omp_model(&root, &turn_dir, requested)
                         .map_err(fail_start)?
-                    } else {
-                        None
-                    };
-                    if let Some(resolved) = live {
-                        set_model_arg(rest, &resolved);
-                    } else {
-                        match crate::models::synthesize_isolated_omp_model(
-                            &root, &turn_dir, requested,
-                        )
-                        .map_err(fail_start)?
-                        {
-                            Some((agent_dir, synthesized)) => {
-                                override_agent_dir = Some(agent_dir);
-                                set_model_arg(rest, &synthesized);
-                            }
-                            None => {
-                                return Err(LaunchFailure {
-                                    word: refusal::MODEL_MISSING,
-                                    why: format!("omp does not list the model {requested} here"),
-                                });
-                            }
+                    {
+                        Some((agent_dir, synthesized)) => {
+                            override_agent_dir = Some(agent_dir);
+                            set_model_arg(rest, &synthesized);
+                        }
+                        None => {
+                            return Err(LaunchFailure {
+                                word: refusal::MODEL_MISSING,
+                                why: format!("omp does not list the model {requested} here"),
+                            });
                         }
                     }
                 }
@@ -574,22 +603,14 @@ async fn prepare_launch(
                     requested,
                     allow_env_auth,
                 );
-                // When the request explicitly names an authenticated built-in provider that
-                // differs from a cross-provider match in `models.json`, let live `pi --list-models`
-                // pick the exact built-in provider first.
-                let prefer_live = env_agent_dir.is_some()
-                    && defined.as_deref().is_some_and(|hit| {
-                        let (req_provider, _) = steery_sdk::model_match::split_provider(requested);
-                        let (hit_provider, _) = steery_sdk::model_match::split_provider(hit);
-                        req_provider.is_some_and(|rp| {
-                            hit_provider.is_none_or(|hp| !hp.eq_ignore_ascii_case(rp))
-                                && crate::models::pi_has_authenticated_provider(
-                                    &root,
-                                    rp,
-                                    allow_env_auth,
-                                )
-                        })
-                    });
+                let prefer_live = prefer_live_for_defined(
+                    Harness::Pi,
+                    &root,
+                    requested,
+                    defined.as_deref(),
+                    env_agent_dir.is_some(),
+                    allow_env_auth,
+                );
                 let chosen = if let Some(hit) = defined.as_deref()
                     && !prefer_live
                 {
@@ -888,7 +909,7 @@ fn omp_flags(config: &Path, folder: &Path, bare: Option<BareTools>) -> Result<Ve
         folder.join("omp-pkg")
     };
     let package = if bare.is_some() { "omp-plugins, " } else { "" };
-    let bare_overlay = if matches!(bare, Some(BareTools::None)) {
+    let bare_overlay = if bare.is_some() {
         "\
 dev:
   autoqa: false
@@ -1658,7 +1679,8 @@ mod tests {
         let overlay = std::fs::read_to_string(folder.join("omp.yml")).unwrap();
         assert!(overlay.contains("autoqa: false"), "{overlay}");
         assert!(overlay.contains("backend: \"off\""), "{overlay}");
-        // Invariant: omp_flags never pairs `--no-tools` with `-e` / `--extension`.
+        // Invariant: omp_flags never pairs `--no-tools` with `-e` / `--extension`, and
+        // disables autoqa, lsp, and memory in omp.yml for BOTH BareTools::Shell and BareTools::None.
         for mode in [None, Some(BareTools::Shell), Some(BareTools::None)] {
             let flags = omp_flags(&config, &folder, mode).unwrap();
             let has_ext = flags
@@ -1667,6 +1689,22 @@ mod tests {
             assert!(
                 !(has_ext && flags.iter().any(|arg| arg == "--no-tools")),
                 "omp_flags({mode:?}) must not combine --no-tools with -e: {flags:?}"
+            );
+            let overlay = std::fs::read_to_string(folder.join("omp.yml")).unwrap();
+            assert_eq!(
+                overlay.contains("autoqa: false"),
+                mode.is_some(),
+                "omp.yml bare overlay for {mode:?}: {overlay}"
+            );
+            assert_eq!(
+                overlay.contains("backend: \"off\""),
+                mode.is_some(),
+                "omp.yml memory overlay for {mode:?}: {overlay}"
+            );
+            assert_eq!(
+                overlay.contains("lsp:\n  enabled: false"),
+                mode.is_some(),
+                "omp.yml lsp overlay for {mode:?}: {overlay}"
             );
         }
 
@@ -2997,6 +3035,172 @@ mod tests {
                     Some(val) => std::env::set_var(k, val),
                     None => std::env::remove_var(k),
                 }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_catalog_error_defers_and_omp_prefers_live_authenticated_provider() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _held = crate::setup::tests::ENVIRONMENT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let saved_path = std::env::var_os("PATH");
+        let saved_home = std::env::var_os("HOME");
+        let saved_agent_dir = std::env::var_os("PI_CODING_AGENT_DIR");
+
+        let base = std::env::temp_dir().join(format!(
+            "steery-pi-family-omp-prefer-live-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let config = base.join("steery");
+        let host_omp = home.join(".omp/agent");
+        let bundle_omp = base.join("bundle/omp/agent");
+        let turn_dir = base.join("turn");
+        let bin_dir = base.join("bin");
+        for dir in [&home, &config, &host_omp, &bundle_omp, &turn_dir, &bin_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let omp_ext = config.join("extension/omp-pkg");
+        std::fs::create_dir_all(&omp_ext).unwrap();
+        std::fs::write(omp_ext.join("index.ts"), "export default () => {};").unwrap();
+        std::fs::write(
+            omp_ext.join(".mcp.json"),
+            r#"{"mcpServers":{"steery":{"type":"http","url":"http://127.0.0.1:7777/mcp"}}}"#,
+        )
+        .unwrap();
+
+        // Bundle has custom proxy model in models.yml AND authenticated built-in openai-codex in auth.json.
+        std::fs::write(
+            bundle_omp.join("models.yml"),
+            "providers:\n  bundle-proxy:\n    baseUrl: https://proxy.example/v1\n    apiKey: k\n    api: openai-completions\n    models:\n      - id: gpt-6-luna\n        name: GPT-6 Luna\n",
+        )
+        .unwrap();
+        std::fs::write(
+            bundle_omp.join("auth.json"),
+            r#"{"openai-codex":{"type":"oauth"}}"#,
+        )
+        .unwrap();
+
+        // Fake omp fails on host catalog probe (no PI_CODING_AGENT_DIR) but lists openai-codex inside bundle.
+        let fake_omp = bin_dir.join("omp");
+        std::fs::write(
+            &fake_omp,
+            "#!/bin/sh\n\
+             if [ -z \"${PI_CODING_AGENT_DIR:-}\" ]; then\n\
+               echo 'host catalog broken' >&2\n\
+               exit 1\n\
+             fi\n\
+             printf '%s\\n' '{\"models\":[{\"provider\":\"openai-codex\",\"id\":\"gpt-6-luna\",\"selector\":\"openai-codex/gpt-6-luna\"}]}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_omp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        unsafe {
+            std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()));
+            std::env::set_var("HOME", &home);
+            std::env::remove_var("PI_CODING_AGENT_DIR");
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // 1. Host catalog.resolve Err must defer (resolve_model = true), never fail StartFailed.
+            let store = Store::new(Harness::Omp, &home, host_omp.clone(), None);
+            let catalog = Catalog::default();
+            let plan = start(
+                &home,
+                &config,
+                &store,
+                &catalog,
+                Start {
+                    act: Act::New,
+                    external_id: None,
+                    cwd: base.clone(),
+                    folder: turn_dir.clone(),
+                    worktree: false,
+                    model: Some("openai-codex/gpt-6-luna".into()),
+                    thinking: None,
+                    reads: Vec::new(),
+                    bare: None,
+                    session_key: None,
+                },
+            )
+            .await
+            .expect("host catalog probe error must defer to exec_launch");
+
+            let mut spec = LaunchSpec::default();
+            let mut args = plan.argv[2..].iter().cloned();
+            let mut command = Vec::new();
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--turn-dir" => spec.turn_dir = Some(PathBuf::from(args.next().unwrap())),
+                    "--omp-pkg" => spec.omp_pkg = Some(PathBuf::from(args.next().unwrap())),
+                    "--index" => spec.index = Some(PathBuf::from(args.next().unwrap())),
+                    "--fallback-mcp" => {
+                        spec.fallback_mcp = Some(PathBuf::from(args.next().unwrap()))
+                    }
+                    "--session-id" => spec.session_id = Some(args.next().unwrap()),
+                    "--session-rel" => spec.session_rel = Some(args.next().unwrap()),
+                    "--session-file" => {
+                        spec.session_file = Some(PathBuf::from(args.next().unwrap()))
+                    }
+                    "--requested-model" => spec.requested_model = Some(args.next().unwrap()),
+                    "--resolve-model" => spec.resolve_model = true,
+                    "--" => {
+                        command.extend(args);
+                        break;
+                    }
+                    other => panic!("unexpected launch flag {other}"),
+                }
+            }
+            let binary = PathBuf::from(command.remove(0));
+            let mut rest = command;
+            assert!(spec.resolve_model, "host catalog Err must set --resolve-model");
+            assert_eq!(
+                spec.requested_model.as_deref(),
+                Some("openai-codex/gpt-6-luna")
+            );
+
+            // 2. Inside bundle overlay, omp prefers live openai-codex/gpt-6-luna over cross-provider bundle-proxy/gpt-6-luna.
+            prepare_launch(
+                Harness::Omp,
+                &binary,
+                &spec,
+                Some(&bundle_omp),
+                Some(&home),
+                None,
+                &mut rest,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("omp prefer_live prepare failed: {}", e.why));
+            let pos = rest.iter().position(|a| a == "--model").unwrap();
+            assert_eq!(
+                rest[pos + 1],
+                "openai-codex/gpt-6-luna",
+                "omp must prefer authenticated built-in provider over cross-provider models.yml match"
+            );
+        });
+
+        unsafe {
+            match saved_path {
+                Some(p) => std::env::set_var("PATH", p),
+                None => std::env::remove_var("PATH"),
+            }
+            match saved_home {
+                Some(h) => std::env::set_var("HOME", h),
+                None => std::env::remove_var("HOME"),
+            }
+            match saved_agent_dir {
+                Some(d) => std::env::set_var("PI_CODING_AGENT_DIR", d),
+                None => std::env::remove_var("PI_CODING_AGENT_DIR"),
             }
         }
         let _ = std::fs::remove_dir_all(&base);

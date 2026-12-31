@@ -18,7 +18,7 @@ use steery_driver_common::receipt::{self, DELIVERED, marked};
 use steery_sdk::Error;
 use steery_sdk::wire::harness::{
     Act, BareTools, Beyond, Execution, Held, HeldBy, Holder, HookMoment, HookRead, Launch, Look,
-    Looked, Marked, Model, Receipt, ReceiptFind, ReceiptMark, Sample, Sampled, Start, Terminal,
+    Looked, Marked, Receipt, ReceiptFind, ReceiptMark, Sample, Sampled, Start, Terminal,
     TerminalCommand, TurnState,
 };
 
@@ -218,14 +218,13 @@ pub fn idle(store: &Store, held: &Held) -> Sampled {
 
 /// `start`: the launch plan of a turn ([`shared::launch`]), kept past its words behind the
 /// door whose address setup wrote. Gemini has no fork, no hand-over and no thinking level an
-/// ACP client can pick; a model its last list (`listed`) does not have is refused before
-/// anything runs. Steery's staged `settings.json` is passed per launch through
-/// `GEMINI_CLI_SYSTEM_DEFAULTS_PATH`.
+/// ACP client can pick; model availability is validated post-mount inside the ACP turn wrapper
+/// so workspace Model Pool bundle overlays run on signed-out or cross-account pool machines.
+/// Steery's staged `settings.json` is passed per launch through `GEMINI_CLI_SYSTEM_DEFAULTS_PATH`.
 pub fn start(
     _root: &Path,
     config: &Path,
     store: &Store,
-    listed: &[Model],
     start: Start,
 ) -> Result<Launch, Error> {
     if matches!(start.act, Act::Fork | Act::Hand) {
@@ -240,7 +239,6 @@ pub fn start(
             "Gemini CLI takes no thinking level from its ACP client",
         ));
     }
-    shared::offered("Gemini CLI", listed, start.model.as_deref(), None)?;
     let staged_door = super::setup::staged_door_file(config);
     let door = shared::hook(&staged_door).ok_or_else(|| {
         Error::refused(
@@ -767,6 +765,61 @@ mod tests {
         let empty_env = bare_env(&empty_dir, "   ").unwrap();
         assert!(!empty_env.contains_key("GEMINI_SYSTEM_MD"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_defers_model_validation_to_post_mount_acp_open() {
+        let dir = std::env::temp_dir().join(format!("steery-gemini-defer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join(".gemini");
+        let config = dir.join("steery");
+        let turn_dir = dir.join("turn");
+        let bin = dir.join("bin");
+        for p in [&root, &config, &turn_dir, &bin] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let door_path = super::super::setup::staged_door_file(&config);
+        std::fs::create_dir_all(door_path.parent().unwrap()).unwrap();
+        std::fs::write(&door_path, "ws://127.0.0.1:7777/door\n").unwrap();
+        let fake_gemini = bin.join("gemini");
+        std::fs::write(&fake_gemini, "#!/bin/sh\necho '0.67.0'\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_gemini, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let saved_path = std::env::var_os("PATH");
+        unsafe {
+            std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+        }
+        let store = Store::new(&root);
+        let launched = start(
+            &root,
+            &config,
+            &store,
+            Start {
+                act: Act::New,
+                external_id: None,
+                cwd: dir.clone(),
+                folder: turn_dir,
+                worktree: false,
+                model: Some("bundle-only-gemini-model".into()),
+                thinking: None,
+                reads: Vec::new(),
+                bare: None,
+                session_key: None,
+            },
+        );
+        unsafe {
+            match saved_path {
+                Some(p) => std::env::set_var("PATH", p),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+        let plan = launched.expect("Gemini start must defer model check to post-mount ACP open");
+        assert!(plan.argv.iter().any(|arg| arg == "bundle-only-gemini-model"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

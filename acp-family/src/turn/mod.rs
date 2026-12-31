@@ -683,12 +683,43 @@ async fn open(
         ));
     }
     let thinking_option = host.thinking();
-    for (option, value) in [("model", &asked.model), (thinking_option, &asked.thinking)] {
+    let (has_config_models, offered_models) = offered_models_of(&opened);
+    let (picked_model, picked_thinking) = normalize_joined_model(
+        has_config_models,
+        &offered_models,
+        asked.model.clone(),
+        asked.thinking.clone(),
+    );
+    if let Some(model) = picked_model.as_deref()
+        && !offered_models.is_empty()
+        && !offered_models.iter().any(|known| known == model)
+    {
+        return Err(format!(
+            "{}: {label} lists no model {model}",
+            refusal::MODEL_MISSING
+        ));
+    }
+    for (option, value) in [("model", &picked_model), (thinking_option, &picked_thinking)] {
         if let Some(value) = value {
+            if option == thinking_option && has_config_models {
+                let offered_thinking = option_values(config_option_entry(&opened, thinking_option));
+                if !offered_thinking.is_empty()
+                    && !offered_thinking.iter().any(|known| known == value)
+                {
+                    let active_model = picked_model
+                        .as_deref()
+                        .or_else(|| current_option(&opened, "model"))
+                        .unwrap_or("model");
+                    return Err(format!(
+                        "{}: {label}'s {active_model} has no thinking level {value}",
+                        refusal::SELECTION_UNSUPPORTED
+                    ));
+                }
+            }
             if current_option(&opened, option) == Some(value.as_str()) {
                 continue;
             }
-            let preserve_thinking = (option == "model" && asked.thinking.is_none())
+            let preserve_thinking = (option == "model" && picked_thinking.is_none())
                 .then(|| current_option(&opened, thinking_option).map(str::to_owned))
                 .flatten();
             let (method, params) = host.pick(&session, option, value);
@@ -716,6 +747,58 @@ async fn open(
         }
     }
     Ok((session, opened, lock))
+}
+
+/// Extract the live offered model IDs from an ACP session-open response (`configOptions`
+/// `model` entry or legacy `models.availableModels`), returning `(uses_config_options, ids)`.
+fn offered_models_of(opened: &Value) -> (bool, Vec<String>) {
+    if let Some(entry) = config_option_entry(opened, "model") {
+        return (true, option_values(Some(entry)));
+    }
+    let legacy = opened
+        .pointer("/models/availableModels")
+        .and_then(Value::as_array)
+        .map(|models| {
+            models
+                .iter()
+                .filter_map(|model| {
+                    model
+                        .get("modelId")
+                        .and_then(Value::as_str)
+                        .or_else(|| model.as_str())
+                        .map(str::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (false, legacy)
+}
+
+/// Normalize a joined model name like `gemini-4-carbon-low` against live `configOptions`
+/// base models when the host had no cached list pre-mount.
+fn normalize_joined_model(
+    has_config_models: bool,
+    offered: &[String],
+    model: Option<String>,
+    thinking: Option<String>,
+) -> (Option<String>, Option<String>) {
+    let Some(named) = model else {
+        return (None, thinking);
+    };
+    if !has_config_models || offered.is_empty() || offered.contains(&named) {
+        return (Some(named), thinking);
+    }
+    let split = offered
+        .iter()
+        .filter_map(|known| {
+            let level = named.strip_prefix(known.as_str())?.strip_prefix('-')?;
+            (!level.is_empty()).then(|| (known.clone(), level.to_owned()))
+        })
+        .max_by_key(|(known, _)| known.len());
+    match split {
+        Some((base, level)) => (Some(base), thinking.or(Some(level))),
+        None => (Some(named), thinking),
+    }
 }
 
 /// Refuse when ACP's `session/set_config_option` returns `configOptions` whose active value
@@ -1382,12 +1465,17 @@ impl Acp {
                 Ok(Some(line)) => line,
                 Ok(None) => {
                     self.flush_stderr().await;
+                    let refusal_word = self
+                        .stderr
+                        .last()
+                        .as_deref()
+                        .and_then(service_refusal)
+                        .unwrap_or(refusal::REFUSED);
                     let base = match self.stage.as_deref() {
                         Some(stage) => format!(
-                            "{}: {label} ended before it answered {stage}",
-                            refusal::REFUSED
+                            "{refusal_word}: {label} ended before it answered {stage}"
                         ),
-                        None => format!("{}: {label} ended before it answered", refusal::REFUSED),
+                        None => format!("{refusal_word}: {label} ended before it answered"),
                     };
                     return Err(self.note_stderr(base));
                 }
@@ -1603,6 +1691,8 @@ pub(super) fn service_refusal(line: &str) -> Option<&'static str> {
             if lower.contains("authentication required")
                 || lower.contains("not logged into")
                 || lower.contains("not signed in")
+                || lower.contains("please sign in")
+                || lower.contains("environment variable is not set")
             {
                 Some(SIGNED_OUT)
             } else {
@@ -1627,6 +1717,18 @@ pub(super) fn word(error: &Value) -> &'static str {
         refusal::SELECTION_UNSUPPORTED
     } else if let Some(classified) = structured_refusal(error) {
         classified
+    } else if error
+        .get("message")
+        .and_then(Value::as_str)
+        .is_some_and(|msg| {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("unknown model")
+                || lower.contains("model not found")
+                || lower.contains("invalid model")
+                || lower.contains("not a valid model")
+        })
+    {
+        refusal::MODEL_MISSING
     } else {
         refusal::REFUSED
     }
@@ -2141,6 +2243,160 @@ mod tests {
             .expect("open with unsupported preserve_thinking must not fail");
         assert_eq!(current_option(&opened_c, "model"), Some("model-c"));
         assert_eq!(current_option(&opened_c, "thought_level"), Some("low"));
+        acp.close().await;
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn open_validates_models_thinking_joined_names_and_sign_in_post_mount() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("acp-open-post-mount-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-acp-post-mount");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             if [ \"${FAKE_SIGNED_OUT:-}\" = \"1\" ]; then\n\
+               echo 'Error: Please sign in to view available models.' >&2\n\
+               exit 1\n\
+             fi\n\
+             while IFS= read -r line; do\n\
+               id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n\
+               case \"$line\" in\n\
+                 *'\"initialize\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":1}}\\n' \"$id\"\n\
+                   ;;\n\
+                 *'\"session/new\"'*)\n\
+                   if [ \"${FAKE_LEGACY:-}\" = \"1\" ]; then\n\
+                     printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"sessionId\":\"ses-gem\",\"models\":{\"currentModelId\":\"gemini-2.5-pro\",\"availableModels\":[{\"modelId\":\"gemini-2.5-pro\"},{\"modelId\":\"gemini-2.5-flash\"}]}}}\\n' \"$id\"\n\
+                   else\n\
+                     printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"sessionId\":\"ses-agy\",\"configOptions\":[{\"id\":\"model\",\"currentValue\":\"gemini-4-neon\",\"options\":[{\"value\":\"gemini-4-neon\"},{\"value\":\"gemini-4-carbon\"}]},{\"id\":\"thought_level\",\"currentValue\":\"high\",\"options\":[{\"value\":\"low\"},{\"value\":\"high\"}]}]}}\\n' \"$id\"\n\
+                   fi\n\
+                   ;;\n\
+                 *'\"value\":\"gemini-4-carbon\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"configOptions\":[{\"id\":\"model\",\"currentValue\":\"gemini-4-carbon\",\"options\":[{\"value\":\"gemini-4-neon\"},{\"value\":\"gemini-4-carbon\"}]},{\"id\":\"thought_level\",\"currentValue\":\"high\",\"options\":[{\"value\":\"low\"},{\"value\":\"high\"}]}]}}\\n' \"$id\"\n\
+                   ;;\n\
+                 *'\"value\":\"low\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"configOptions\":[{\"id\":\"model\",\"currentValue\":\"gemini-4-carbon\",\"options\":[{\"value\":\"gemini-4-neon\"},{\"value\":\"gemini-4-carbon\"}]},{\"id\":\"thought_level\",\"currentValue\":\"low\",\"options\":[{\"value\":\"low\"},{\"value\":\"high\"}]}]}}\\n' \"$id\"\n\
+                   ;;\n\
+               esac\n\
+             done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        struct PostMountHost {
+            env: BTreeMap<String, String>,
+        }
+        impl Host for PostMountHost {
+            fn harness(&self) -> crate::Harness {
+                crate::Harness::Antigravity
+            }
+            fn told(&self) -> Told {
+                Told::Prompt
+            }
+            fn serves(&self) -> &'static [&'static str] {
+                &[]
+            }
+            fn thinking(&self) -> &'static str {
+                "thought_level"
+            }
+            fn prepare_launch(
+                &self,
+                _asked: &Asked,
+                _bare: Option<BareTools>,
+            ) -> Result<LaunchPrep, String> {
+                Ok(LaunchPrep {
+                    env: self.env.clone(),
+                    ..LaunchPrep::default()
+                })
+            }
+        }
+
+        // 1. Joined model-level name normalized post-mount even when host had no cached models.
+        let host = PostMountHost {
+            env: BTreeMap::new(),
+        };
+        let asked_joined = Asked {
+            binary: script.clone(),
+            act: "new".into(),
+            model: Some("gemini-4-carbon-low".into()),
+            ..Asked::default()
+        };
+        let mut acp = Acp::open(&host, &asked_joined, None).await.unwrap();
+        let (_session, opened, _lock) = open(&host, &asked_joined, &mut acp, &dir)
+            .await
+            .expect("joined model-level name normalizes against live configOptions");
+        assert_eq!(current_option(&opened, "model"), Some("gemini-4-carbon"));
+        assert_eq!(current_option(&opened, "thought_level"), Some("low"));
+        acp.close().await;
+
+        // 2. Unlisted model refused post-mount with MODEL_MISSING.
+        let asked_missing = Asked {
+            binary: script.clone(),
+            act: "new".into(),
+            model: Some("nonexistent-model".into()),
+            ..Asked::default()
+        };
+        let mut acp = Acp::open(&host, &asked_missing, None).await.unwrap();
+        let err = open(&host, &asked_missing, &mut acp, &dir)
+            .await
+            .expect_err("missing model must refuse post-mount");
+        assert!(
+            err.starts_with(&format!("{}: ", refusal::MODEL_MISSING)),
+            "expected model-missing, got: {err}"
+        );
+        acp.close().await;
+
+        // 3. Unsupported thinking level refused post-mount with SELECTION_UNSUPPORTED.
+        let asked_think = Asked {
+            binary: script.clone(),
+            act: "new".into(),
+            model: Some("gemini-4-carbon".into()),
+            thinking: Some("xhigh".into()),
+            ..Asked::default()
+        };
+        let mut acp = Acp::open(&host, &asked_think, None).await.unwrap();
+        let err = open(&host, &asked_think, &mut acp, &dir)
+            .await
+            .expect_err("unsupported thinking level must refuse post-mount");
+        assert!(
+            err.starts_with(&format!("{}: ", refusal::SELECTION_UNSUPPORTED)),
+            "expected selection-unsupported, got: {err}"
+        );
+        acp.close().await;
+
+        // 4. Legacy availableModels (Gemini) refuses unlisted model post-mount with MODEL_MISSING.
+        let legacy_host = PostMountHost {
+            env: BTreeMap::from([("FAKE_LEGACY".into(), "1".into())]),
+        };
+        let mut acp = Acp::open(&legacy_host, &asked_missing, None).await.unwrap();
+        let err = open(&legacy_host, &asked_missing, &mut acp, &dir)
+            .await
+            .expect_err("legacy missing model must refuse post-mount");
+        assert!(
+            err.starts_with(&format!("{}: ", refusal::MODEL_MISSING)),
+            "expected legacy model-missing, got: {err}"
+        );
+        acp.close().await;
+
+        // 5. Signed-out ACP exit classifies as SIGNED_OUT post-mount.
+        let signed_out_host = PostMountHost {
+            env: BTreeMap::from([("FAKE_SIGNED_OUT".into(), "1".into())]),
+        };
+        let mut acp = Acp::open(&signed_out_host, &asked_joined, None)
+            .await
+            .unwrap();
+        let err = open(&signed_out_host, &asked_joined, &mut acp, &dir)
+            .await
+            .expect_err("signed-out exit must refuse post-mount");
+        assert!(
+            err.starts_with(&format!("{SIGNED_OUT}: ")),
+            "expected signed-out, got: {err}"
+        );
         acp.close().await;
 
         let _ = std::fs::remove_dir_all(&dir);

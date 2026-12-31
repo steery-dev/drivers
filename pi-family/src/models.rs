@@ -1096,18 +1096,37 @@ fn pick_omp_synthesis_provider(
         .map(|(_, name)| name)
 }
 
-/// Built-in Pi providers whose API keys can come from environment variables without `auth.json`.
-fn pi_provider_env_authenticated(provider: &str) -> bool {
-    let vars: &[&str] = match provider.to_ascii_lowercase().as_str() {
+/// Standard API key env vars for built-in providers.
+fn provider_env_vars(provider: &str) -> &'static [&'static str] {
+    match provider.to_ascii_lowercase().as_str() {
         "anthropic" => &["ANTHROPIC_API_KEY"],
         "openai" => &["OPENAI_API_KEY"],
         "google" => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
         "openrouter" => &["OPENROUTER_API_KEY"],
         "xai" => &["XAI_API_KEY"],
-        _ => return false,
-    };
-    vars.iter()
+        _ => &[],
+    }
+}
+
+/// Built-in providers whose API keys can come from environment variables without `auth.json`.
+fn pi_provider_env_authenticated(provider: &str) -> bool {
+    provider_env_vars(provider)
+        .iter()
         .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()))
+}
+
+/// Whether `root/.env` sets a non-empty standard API key for `provider`.
+fn omp_dotenv_authenticated(root: &Path, provider: &str) -> bool {
+    let vars = provider_env_vars(provider);
+    if vars.is_empty() {
+        return false;
+    }
+    let Ok(entries) = dotenvy::from_path_iter(root.join(".env")) else {
+        return false;
+    };
+    entries.flatten().any(|(key, value)| {
+        !value.trim().is_empty() && vars.iter().any(|expected| key.eq_ignore_ascii_case(expected))
+    })
 }
 
 /// Providers authenticated in `root/auth.json` (non-null entries), lowercased for lookup.
@@ -1124,10 +1143,19 @@ fn pi_auth_providers(root: &Path) -> BTreeSet<String> {
         .collect()
 }
 
-/// Whether `provider` is authenticated for `pi` in `root/auth.json` (or via a standard API key
-/// env var when `allow_env_auth` is true, i.e. unbundled host turns).
-pub fn pi_has_authenticated_provider(root: &Path, provider: &str, allow_env_auth: bool) -> bool {
+/// Whether `provider` is authenticated for `harness` in `root`:
+/// - non-null entry in `root/auth.json` (both `pi` and `omp`),
+/// - for `omp`, presence of `root/agent.db` (SQLite OAuth/credential store) or a matching key in `root/.env`,
+/// - or standard provider API key env vars when `allow_env_auth` is true (unbundled host turns).
+pub fn has_authenticated_provider(
+    harness: Harness,
+    root: &Path,
+    provider: &str,
+    allow_env_auth: bool,
+) -> bool {
     pi_auth_providers(root).contains(&provider.to_ascii_lowercase())
+        || (harness == Harness::Omp
+            && (root.join("agent.db").is_file() || omp_dotenv_authenticated(root, provider)))
         || (allow_env_auth && pi_provider_env_authenticated(provider))
 }
 
@@ -2088,8 +2116,8 @@ enabledModels:
         .unwrap();
 
         // Bundled turns (`allow_env_auth = false`) must never treat ambient host keys as auth.
-        assert!(!pi_has_authenticated_provider(&root, "google", false));
-        assert!(!pi_has_authenticated_provider(&root, "xai", false));
+        assert!(!has_authenticated_provider(Harness::Pi, &root, "google", false));
+        assert!(!has_authenticated_provider(Harness::Pi, &root, "xai", false));
         assert_eq!(
             find_defined_model(Harness::Pi, &root, "google/gemini-4-neon", false),
             None
@@ -2100,8 +2128,8 @@ enabledModels:
         );
 
         // Unbundled host turns (`allow_env_auth = true`) still honor host keys.
-        assert!(pi_has_authenticated_provider(&root, "google", true));
-        assert!(pi_has_authenticated_provider(&root, "xai", true));
+        assert!(has_authenticated_provider(Harness::Pi, &root, "google", true));
+        assert!(has_authenticated_provider(Harness::Pi, &root, "xai", true));
         assert_eq!(
             find_defined_model(Harness::Pi, &root, "google/gemini-4-neon", true).as_deref(),
             Some("google/gemini-4-neon")

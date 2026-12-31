@@ -952,11 +952,31 @@ fn listed(root: &Path, managed: &[PathBuf]) -> Vec<Model> {
     models
 }
 
+/// Validate `model` against `availableModels` in managed settings and the active
+/// `CLAUDE_CONFIG_DIR` / `~/.claude` `root`. Evaluated post-mount inside the turn wrapper
+/// so workspace Model Pool bundles are checked against their own overlay settings rather than
+/// the host machine's `~/.claude/settings.json`.
+pub(crate) fn validate_model(root: &Path, model: Option<&str>) -> Result<(), String> {
+    let Some(model) = model else {
+        return Ok(());
+    };
+    if model.trim().is_empty()
+        || !allows(allowed(&claude::managed_files(), root).as_deref(), model)
+    {
+        return Err(format!(
+            "{}: Claude Code does not run {model} here",
+            steery_sdk::refusal::MODEL_MISSING
+        ));
+    }
+    Ok(())
+}
+
 /// `start`: the plan of a turn this driver's own binary runs in its turn mode
 /// ([`turn`]), the words on standard input. A continue or a fork names a conversation
-/// Claude Code has here; a model is one its `availableModels` let run ([`allows`]), as
-/// `models` lists it or as any other model it runs; an effort is one of Claude's own
-/// levels.
+/// Claude Code has here; an effort is one of Claude's own levels; `availableModels`
+/// restriction is validated post-mount inside the turn wrapper against the active
+/// `CLAUDE_CONFIG_DIR` so workspace Model Pool bundle overlays run cleanly on hosts with
+/// different personal model allowlists.
 pub fn start(store: &Store, config: &Path, start: Start) -> Result<Launch, Error> {
     let binary = crate::binary()
         .ok_or_else(|| Error::refused(steery_sdk::refusal::Word::NoBinary, "claude is not installed here"))?;
@@ -980,8 +1000,7 @@ pub fn start(store: &Store, config: &Path, start: Start) -> Result<Launch, Error
         return Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, format!("Claude Code does not take the effort {thinking}")));
     }
     if let Some(model) = &start.model
-        && (model.trim().is_empty()
-            || !allows(allowed(&claude::managed_files(), store.root()).as_deref(), model))
+        && model.trim().is_empty()
     {
         return Err(Error::refused(steery_sdk::refusal::Word::ModelMissing, format!("Claude Code does not run {model} here")));
     }
@@ -1659,5 +1678,69 @@ mod tests {
                 "{id} in {folder}"
             );
         }
+    }
+
+    #[test]
+    fn host_available_models_defers_to_post_mount_validation() {
+        let bench = crate::registry::tests::Scratch::new("defer-models");
+        let host_root = bench.path().join("host-claude");
+        let bundle_root = bench.path().join("bundle-claude");
+        let config = bench.path().join("steery");
+        let turn_dir = bench.path().join("turn");
+        let bin = bench.path().join("bin");
+        for dir in [&host_root, &bundle_root, &config, &turn_dir, &bin] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        // Host restricts availableModels to sonnet only; bundle allows opus.
+        std::fs::write(
+            host_root.join("settings.json"),
+            r#"{"availableModels":["sonnet"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            bundle_root.join("settings.json"),
+            r#"{"availableModels":["opus"]}"#,
+        )
+        .unwrap();
+        crate::tests::stand_in(&bin.join("claude"), "#!/bin/sh\necho '2.1.350'\n");
+
+        let saved_path = std::env::var_os("PATH");
+        unsafe {
+            std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+        }
+        let store = Store::new(host_root.clone());
+        let launched = start(
+            &store,
+            &config,
+            Start {
+                act: Act::New,
+                external_id: None,
+                cwd: bench.path().to_path_buf(),
+                folder: turn_dir,
+                worktree: false,
+                model: Some("opus".into()),
+                thinking: None,
+                reads: Vec::new(),
+                bare: None,
+                session_key: None,
+            },
+        );
+        unsafe {
+            match saved_path {
+                Some(p) => std::env::set_var("PATH", p),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+        let plan = launched.expect("host availableModels must not refuse pre-mount");
+        assert!(plan.argv.iter().any(|arg| arg == "opus"));
+
+        // Post-mount validation against bundle root allows opus and rejects sonnet.
+        assert!(validate_model(&bundle_root, Some("opus")).is_ok());
+        let err = validate_model(&bundle_root, Some("sonnet"))
+            .expect_err("bundle availableModels must refuse disallowed model post-mount");
+        assert_eq!(
+            crate::agents::refusal_of(&err),
+            steery_sdk::refusal::MODEL_MISSING
+        );
     }
 }

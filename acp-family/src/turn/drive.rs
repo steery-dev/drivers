@@ -9,7 +9,7 @@ use serde_json::Value;
 use steery_driver_common::receipt::{DELIVERED, marked};
 use steery_driver_common::runs::Runs;
 use steery_sdk::wire::harness::{
-    Act, BareTools, Ended, Holder, Launch, Model, Receipt, Start, Stdin, Stop, Stopped, Stream,
+    Act, BareTools, Ended, Holder, Launch, Receipt, Start, Stdin, Stop, Stopped, Stream,
     TurnLine, TurnRead, TurnState,
 };
 use steery_sdk::{Error, refusal};
@@ -65,32 +65,6 @@ const ANSWERING: [&str; 5] = [
     "tool_call_update",
     "plan",
 ];
-
-/// A model and thinking level that the harness's last list has; an empty list checks
-/// nothing.
-pub fn offered(
-    label: &str,
-    listed: &[Model],
-    model: Option<&str>,
-    thinking: Option<&str>,
-) -> Result<(), Error> {
-    let (Some(model), false) = (model, listed.is_empty()) else {
-        return Ok(());
-    };
-    let Some(entry) = listed.iter().find(|entry| entry.model == model) else {
-        return Err(Error::refused(
-            steery_sdk::refusal::Word::ModelMissing,
-            format!("{label} lists no model {model}"),
-        ));
-    };
-    match thinking {
-        Some(level) if !entry.thinking.iter().any(|known| known == level) => Err(Error::refused(
-            steery_sdk::refusal::Word::SelectionUnsupported,
-            format!("{label}'s {model} has no thinking level {level}"),
-        )),
-        _ => Ok(()),
-    }
-}
 
 /// Steery's hook command line, as setup wrote it in `file`.
 pub fn hook(file: &Path) -> Option<String> {
