@@ -575,6 +575,12 @@ mod tests {
             "AZURE_OPENAI_BASE_URL",
             "AZURE_OPENAI_ENDPOINT",
             "AZURE_OPENAI_API_VERSION",
+            "STEERY_OMP_GATEWAY_KEY",
+            "STEERY_OMP_GATEWAY_URL",
+            "STEERY_OMP_GATEWAY_HEADER",
+            "STEERY_PI_GATEWAY_KEY",
+            "STEERY_PI_GATEWAY_URL",
+            "STEERY_PI_GATEWAY_HEADER",
         ] {
             assert!(scrubbed.contains(&var), "codex missing scrubbed env var {var}");
         }

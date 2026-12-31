@@ -32,7 +32,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-use crate::turn::{BARE_ENV, BYPASS_FLAG, STEERY, Turn, efforts};
+use crate::turn::{BARE_ENV, BYPASS_FLAG, Turn, efforts};
 
 const INTERRUPT_WITHIN: Duration = Duration::from_millis(1500);
 const STDERR_KEPT: usize = 20;
@@ -104,17 +104,11 @@ impl ClaudeChild {
             .and_then(|home| steery_driver_common::claude::root(&home).ok());
         let begun = spec.begun(root.as_deref());
         let mut command = Command::new(&spec.binary);
-        let steery_env: serde_json::Map<String, Value> = std::env::vars_os()
-            .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
-            .filter(|(name, _)| name.starts_with(STEERY))
-            .map(|(name, value)| (name, Value::String(value)))
-            .collect();
+        let steery_env = crate::turn::allowed_steery_env();
+        crate::turn::strip_steery_env(&mut command);
         for (name, _) in std::env::vars_os() {
             if let Some(name) = name.to_str()
-                && (matches!(
-                    name,
-                    "STEERY_LEAD" | "STEERY_STARTED" | "OMPCODE" | "CLAUDECODE"
-                ) || name.starts_with("PI_"))
+                && (matches!(name, "OMPCODE" | "CLAUDECODE") || name.starts_with("PI_"))
             {
                 command.env_remove(name);
             }
@@ -214,13 +208,15 @@ impl ClaudeChild {
                 }
                 let mut env = steery_env;
                 env.extend(BARE_ENV.map(|(k, v)| (k.to_owned(), Value::from(v))));
-                let settings = crate::turn::settings(
+                let settings_json = crate::turn::settings(
                     None,
                     steery_hooks.as_ref(),
                     Some(&env),
                     spec.keyed,
                 )?;
-                command.args(["--settings".to_owned(), settings]);
+                let settings_path =
+                    crate::turn::write_settings_file(&iso_config_dir, &settings_json)?;
+                command.args(["--settings".to_owned(), settings_path]);
             }
         }
         command.args(spec.conversation(begun));
@@ -2700,5 +2696,137 @@ done
         };
         let _ = keep(turn).await;
         server.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn door_spawn_uses_0600_settings_file_and_never_leaks_secret_steery_env() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::registry::tests::Scratch::new("door-settings-file");
+        let binary = dir.path().join("claude");
+        let argv_file = dir.path().join("argv.txt");
+        let env_file = dir.path().join("env.txt");
+        crate::tests::stand_in(
+            &binary,
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$@\" > '{argv}'\n\
+                 env > '{env}'\n\
+                 while IFS= read -r line; do :; done\n",
+                argv = argv_file.display(),
+                env = env_file.display(),
+            ),
+        );
+
+        let secret_vars = [
+            ("STEERY_OMP_GATEWAY_KEY", "secret-omp-key-123"),
+            ("STEERY_PI_GATEWAY_KEY", "secret-pi-key-456"),
+            ("STEERY_DOOR", "ws://127.0.0.1:9999/t/secret-door-tok/door"),
+            ("STEERY_KEY", "secret-runtime-key"),
+            ("STEERY_LEAD", "claude-code:leaked-lead"),
+            ("STEERY_STARTED", "99:turn@t-door"),
+        ];
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> = secret_vars
+            .iter()
+            .map(|(k, _)| (*k, std::env::var_os(k)))
+            .collect();
+        unsafe {
+            for (k, v) in secret_vars {
+                std::env::set_var(k, v);
+            }
+        }
+
+        let spec = ChildSpec {
+            binary,
+            cwd: dir.path().to_path_buf(),
+            reads: Vec::new(),
+            system: None,
+            is_bare: false,
+            bare_tools: BareTools::Shell,
+            worktree: false,
+            steery_config: None,
+            folder: Some(dir.path().to_path_buf()),
+            keyed: false,
+            act: Act::New,
+            source_id: None,
+            session_id: "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d".into(),
+            has_transcript: false,
+            model: Some("sonnet".into()),
+            thinking: None,
+        };
+        let spawned = ClaudeChild::spawn(&spec);
+
+        unsafe {
+            for (k, v) in saved {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+
+        let child = spawned.expect("door child spawns");
+        for _ in 0..50 {
+            if argv_file.is_file() && env_file.is_file() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        child.kill().await;
+
+        let argv_lines: Vec<String> = std::fs::read_to_string(&argv_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let settings_idx = argv_lines
+            .iter()
+            .position(|a| a == "--settings")
+            .expect("door launch passes --settings");
+        let settings_arg = &argv_lines[settings_idx + 1];
+        assert!(
+            !settings_arg.trim_start().starts_with('{'),
+            "--settings must pass a file path, not inline JSON: {settings_arg}"
+        );
+        let settings_path = Path::new(settings_arg);
+        assert_eq!(
+            std::fs::metadata(settings_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "settings file must be mode 0600"
+        );
+        let settings_doc: Value =
+            serde_json::from_str(&std::fs::read_to_string(settings_path).unwrap()).unwrap();
+        assert_eq!(settings_doc["crossSessionInbound"], "accept");
+        assert_eq!(settings_doc["env"]["STEERY_STARTED"], "99:turn@t-door");
+        for secret in [
+            "STEERY_OMP_GATEWAY_KEY",
+            "STEERY_PI_GATEWAY_KEY",
+            "STEERY_DOOR",
+            "STEERY_KEY",
+            "STEERY_LEAD",
+        ] {
+            assert!(
+                settings_doc["env"].get(secret).is_none(),
+                "{secret} leaked into settings file"
+            );
+        }
+
+        let raw_argv = argv_lines.join(" ");
+        let raw_env = std::fs::read_to_string(&env_file).unwrap();
+        for forbidden in [
+            "secret-omp-key-123",
+            "secret-pi-key-456",
+            "secret-door-tok",
+            "secret-runtime-key",
+            "leaked-lead",
+        ] {
+            assert!(!raw_argv.contains(forbidden), "argv leaked {forbidden}");
+            assert!(!raw_env.contains(forbidden), "child env leaked {forbidden}");
+        }
     }
 }

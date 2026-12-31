@@ -188,7 +188,10 @@ fn bundle_spec() -> Value {
                 "*.db-shm",
                 "*.tmp"
             ]),
-            "scrub_env": scrub_env(ANTHROPIC_SCRUB_ENV, &["CLAUDE_SECURESTORAGE_CONFIG_DIR"]),
+            "scrub_env": scrub_env(
+                ANTHROPIC_SCRUB_ENV,
+                &["CLAUDE_SECURESTORAGE_CONFIG_DIR", crate::sign_in::KEY_MARKER],
+            ),
             "login_command": ["claude", "auth", "login"],
             "expiry_hints": [
                 {"path": "claude/.credentials.json", "json_path": "claudeAiOauth.expiresAt"}
@@ -718,6 +721,7 @@ mod tests {
             .collect();
         for var in [
             "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+            "CLAUDE_KEY_FROM_STEERY",
             "ANTHROPIC_API_KEY",
             "CLAUDE_CODE_OAUTH_TOKEN",
             "ANTHROPIC_AUTH_TOKEN",
@@ -738,6 +742,12 @@ mod tests {
             "FOUNDRY_BASE_URL",
             "CLAUDE_CODE_CLIENT_CERT",
             "CLAUDE_CODE_CLIENT_KEY",
+            "STEERY_OMP_GATEWAY_KEY",
+            "STEERY_OMP_GATEWAY_URL",
+            "STEERY_OMP_GATEWAY_HEADER",
+            "STEERY_PI_GATEWAY_KEY",
+            "STEERY_PI_GATEWAY_URL",
+            "STEERY_PI_GATEWAY_HEADER",
         ] {
             assert!(
                 scrubbed.contains(&var),
