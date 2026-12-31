@@ -1033,9 +1033,8 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
         // it takes no second prompt while one runs ([`Told::After`]).
         let mut later: Vec<(String, UnixStream)> = Vec::new();
         let mut cancelled: Option<tokio::time::Instant> = None;
-        // The permissions that wait on the hook, by their request ids.
-        let mut asking = JoinSet::new();
-        let mut waiting: Vec<Value> = Vec::new();
+        // The permissions that wait on the hook, indexed by Tokio task id.
+        let mut asking = PendingAsks::default();
         // How the harness's answer to the newest prompt says the turn ended, the failure it
         // said only in words, and whether Steery's hook already made the turn go on.
         let mut stopped: Option<String> = None;
@@ -1077,8 +1076,7 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
                         acp.answer(&id, rejection).await?;
                     }
                     (Some(hook), None, false) => {
-                        waiting.push(id.clone());
-                        asking.spawn(ask(hook.clone(), id, params));
+                        asking.spawn(hook.clone(), id, params);
                     }
                     (None, None, false) => {
                         let rejection = json!({"outcome": rejected(params.get("options"))});
@@ -1120,8 +1118,7 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
                         stopped = Some(reason.unwrap_or("error").to_owned());
                     }
                 }
-                Some(Ok((id, answer))) = asking.join_next() => {
-                    waiting.retain(|waits| *waits != id);
+                Some((id, answer)) = asking.join_next() => {
                     acp.answer(&id, answer).await?;
                 }
                 Ok((stream, _)) = accept(heard.as_ref()) => {
@@ -1138,14 +1135,14 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
                     Some(_) => break,
                     None => {
                         cancelled = Some(acp.cancel(&session).await?);
-                        abandon(&mut acp, &mut asking, &mut waiting).await?;
+                        asking.abandon(&mut acp).await?;
                     }
                 },
                 _ = interrupts.recv() => match cancelled {
                     Some(_) => break,
                     None => {
                         cancelled = Some(acp.cancel(&session).await?);
-                        abandon(&mut acp, &mut asking, &mut waiting).await?;
+                        asking.abandon(&mut acp).await?;
                     }
                 },
                 () = deadline => break,
@@ -1183,18 +1180,66 @@ async fn run(host: &impl Host, asked: Asked) -> Result<(), String> {
 static CANCELLED: std::sync::LazyLock<Value> =
     std::sync::LazyLock::new(|| json!({"outcome": {"outcome": "cancelled"}}));
 
-/// End the hooks still running, and answer their permissions cancelled, as ACP asks of a
-/// client once it cancels.
-async fn abandon(
-    acp: &mut Acp,
-    asking: &mut JoinSet<(Value, Value)>,
-    waiting: &mut Vec<Value>,
-) -> Result<(), String> {
-    asking.abort_all();
-    for id in waiting.drain(..) {
-        acp.answer(&id, CANCELLED.clone()).await?;
+/// In-flight ACP `session/request_permission` hook tasks, indexed by Tokio task id so a
+/// panicked or aborted task still identifies its exact request id for dialog cleanup and
+/// fail-closed ACP answers.
+#[derive(Default)]
+struct PendingAsks {
+    tasks: JoinSet<(Value, Value)>,
+    pending: Vec<(tokio::task::Id, Value, Option<Value>)>,
+}
+
+impl PendingAsks {
+    fn spawn(&mut self, hook: String, id: Value, params: Value) {
+        let options = params.get("options").cloned();
+        let handle = self.tasks.spawn(ask(hook, id.clone(), params));
+        self.pending.push((handle.id(), id, options));
     }
-    Ok(())
+
+    #[cfg(test)]
+    fn spawn_task<F>(&mut self, id: Value, params: &Value, future: F) -> tokio::task::AbortHandle
+    where
+        F: std::future::Future<Output = (Value, Value)> + Send + 'static,
+    {
+        let options = params.get("options").cloned();
+        let handle = self.tasks.spawn(future);
+        self.pending.push((handle.id(), id, options));
+        handle
+    }
+
+    async fn join_next(&mut self) -> Option<(Value, Value)> {
+        loop {
+            let joined = self.tasks.join_next().await?;
+            match joined {
+                Ok((id, answer)) => {
+                    self.pending.retain(|(_, req_id, _)| req_id != &id);
+                    return Some((id, answer));
+                }
+                Err(err) => {
+                    let task_id = err.id();
+                    if let Some(pos) = self.pending.iter().position(|(tid, _, _)| *tid == task_id) {
+                        let (_, id, options) = self.pending.remove(pos);
+                        let answer = if err.is_cancelled() {
+                            CANCELLED.clone()
+                        } else {
+                            json!({"outcome": rejected(options.as_ref())})
+                        };
+                        return Some((id, answer));
+                    }
+                }
+            }
+        }
+    }
+
+    /// End the hooks still running, and answer their permissions cancelled, as ACP asks of a
+    /// client once it cancels.
+    async fn abandon(&mut self, acp: &mut Acp) -> Result<(), String> {
+        self.tasks.shutdown().await;
+        for (_, id, _) in self.pending.drain(..) {
+            acp.answer(&id, CANCELLED.clone()).await?;
+        }
+        Ok(())
+    }
 }
 
 /// Run Steery's hook at a permission the harness asks for, the request's `params` on its
