@@ -1274,7 +1274,7 @@ impl Copy {
             Ask::Compact { .. } => {
                 let answer = match self.turn {
                     Some(_) => Err((
-                        refusal::HARNESS_BUSY,
+                        steery_driver_common::door::HARNESS_BUSY,
                         "Claude Code runs a turn of the conversation".into(),
                     )),
                     None => Ok(compacted_value(self.began)),
@@ -1444,8 +1444,8 @@ pub async fn keep(turn: Turn) -> Result<(), String> {
             },
             heard = heard.recv() => match heard {
                 Some(Heard::Ask(ask)) => copy.ask(ask).await?,
-                Some(Heard::Gone(why)) => break Err(format!("{}: the door closed: {why}", refusal::REFUSED)),
-                None => break Err(format!("{}: the door's link ended", refusal::REFUSED)),
+                Some(Heard::Gone(why)) => break Err(format!("{}: the door closed: {why}", refusal::UNCLASSIFIED)),
+                None => break Err(format!("{}: the door's link ended", refusal::UNCLASSIFIED)),
             },
             () = interrupt_timeout => copy.escalate_interrupt().await,
             () = live_flush => copy.flush_live(),

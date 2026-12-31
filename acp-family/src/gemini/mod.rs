@@ -177,7 +177,6 @@ impl Program for Driver {
             store: store::Store::new(&root).with_workspaces(&params.config),
             root,
         });
-        self.changes.picked(protocol);
         Ok(wire::Initialized {
             protocol,
             program: Harness::Gemini.program()?,

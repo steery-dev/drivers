@@ -24,7 +24,6 @@ use steery_driver_common::door::{
     REDIAL_MOST as REDIAL_MAX, REDIAL_OLD as VERSION_WAIT, answer_frame, ask_id, queued_value,
     stopped_value, taken_value,
 };
-use steery_sdk::refusal;
 use steery_sdk::wire::door::refusal::{ENDING, NOT_TAKEN};
 use steery_sdk::wire::door::{
     Ask, DOOR, DoorMode, LIVE_EVERY_MS, Live, LiveEnd, LivePart, LiveStop, PluginFrame,
@@ -829,7 +828,7 @@ fn asked(shared: &Shared, io: &mut Io, ask: Ask) -> Option<String> {
         Ask::Force { say, .. } => force(shared, &id, &say),
         _ => refused(
             &id,
-            refusal::REFUSED,
+            steery_driver_common::door::REFUSED,
             &format!("a canvas turn takes no {op} ask"),
         ),
     };
@@ -869,7 +868,7 @@ fn say(
     if words.is_empty() {
         return Some(refused(
             id,
-            refusal::REFUSED,
+            steery_driver_common::door::REFUSED,
             "the turn remembers no say of this id",
         ));
     }
@@ -883,7 +882,7 @@ fn say(
     if idle {
         return Some(refused(
             id,
-            refusal::HARNESS_BUSY,
+            steery_driver_common::door::HARNESS_BUSY,
             "a canvas turn draws in this session",
         ));
     }
@@ -911,7 +910,7 @@ fn force(shared: &Shared, id: &str, say: &str) -> String {
                 true
             }
             Some(_) => false,
-            None => return refused(id, refusal::REFUSED, "no words of that say wait here"),
+            None => return refused(id, steery_driver_common::door::REFUSED, "no words of that say wait here"),
         }
     };
     if held {

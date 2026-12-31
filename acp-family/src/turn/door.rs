@@ -217,9 +217,9 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
                         }
                     }
                     Some(Heard::Gone(why)) => {
-                        break Err(format!("{}: the door closed: {why}", refusal::REFUSED));
+                        break Err(format!("{}: the door closed: {why}", refusal::UNCLASSIFIED));
                     }
-                    None => break Err(format!("{}: the door's link ended", refusal::REFUSED)),
+                    None => break Err(format!("{}: the door's link ended", refusal::UNCLASSIFIED)),
                 },
                 () = stops => copy.door.expire_waits(),
                 () = live_flush => copy.flush_live(),
@@ -284,7 +284,7 @@ fn compacted(file: &Path, began: u64) {
         _ => PluginFrame::Answer {
             id,
             ok: None,
-            refused: Some(refusal::REFUSED.into()),
+            refused: Some(refusal::UNCLASSIFIED.into()),
             error: Some("the ask is not a compact this copy reads".into()),
         },
     };
@@ -1416,7 +1416,7 @@ impl<'h, H: Host> Copy<'h, H> {
             Ask::Compact { .. } => {
                 let answer = match self.turn {
                     Some(_) => Err((
-                        refusal::HARNESS_BUSY,
+                        steery_driver_common::door::HARNESS_BUSY,
                         format!("{label} runs a turn of the conversation"),
                     )),
                     None => Ok(compacted_value(self.began)),

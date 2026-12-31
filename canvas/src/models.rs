@@ -7,6 +7,8 @@
 //! this order: an Anthropic gateway or key runs Claude; else a Google key runs Gemini; else
 //! a plan (`claude` on `PATH`) runs Claude; else none, and Claude's names the notice.
 
+use std::path::Path;
+
 use steery_sdk::wire::harness::{Model, Models};
 
 use crate::access::{Access, Family};
@@ -63,8 +65,8 @@ pub const SIMPLIFIER: Role = Role {
 /// reply; the sketcher draws unsettled partials and the simplifier compacts the board. Steery
 /// names a listed model in each start, so the one listed is the one a start may name
 /// ([`crate::drive::start`]).
-pub async fn models() -> Models {
-    let access = Access::read();
+pub async fn models(home: &Path) -> Models {
+    let access = Access::read(home);
     listed(&access, PLOTTER.model(&access)).await
 }
 
@@ -95,8 +97,8 @@ async fn listed(access: &Access, model: String) -> Models {
 /// and counts nothing, so the identity has no account and no bucket: it reads `unknown`. The
 /// model says whether the canvas reaches the endpoint its calls go to ([`Access::road`]),
 /// probed while it checks the access.
-pub async fn capacity() -> steery_sdk::wire::capacity::Capacity {
-    let access = Access::read();
+pub async fn capacity(home: &Path) -> steery_sdk::wire::capacity::Capacity {
+    let access = Access::read(home);
     let model = PLOTTER.model(&access);
     let (endpoint, proxies) = access.road(&model);
     let (listed, reach) = tokio::join!(
@@ -136,6 +138,7 @@ mod tests {
         Access {
             claude,
             google: google.then(|| Google::new("key".into())),
+            home: None,
         }
     }
 

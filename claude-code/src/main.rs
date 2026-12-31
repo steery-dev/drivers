@@ -319,7 +319,6 @@ impl Program for ClaudeCode {
                 self.notifier.clone(),
             );
         }
-        self.changes.picked(self.place()?.protocol);
         Ok(wire::Initialized {
             protocol: self.place()?.protocol,
             program: wire::ProgramInfo {

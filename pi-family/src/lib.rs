@@ -266,7 +266,6 @@ impl Program for Driver {
                     .with_workspaces(&params.config)
             }),
         });
-        self.changes.picked(self.place()?.protocol);
         if let Ok(store) = self.store() {
             // The harness lists its models from its models file, so the gateway sync comes
             // first. A file that cannot take the gateway is said in the plan.

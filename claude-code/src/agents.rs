@@ -209,11 +209,7 @@ pub fn refusal_of_settled(entry: &Value) -> Option<&'static str> {
         if given == LIMITED {
             return Some(LIMITED);
         }
-        if let Some(word) = refusal::ALL
-            .iter()
-            .chain(refusal::ONLY_23)
-            .find(|word| **word == given)
-        {
+        if let Some(word) = refusal::ALL.iter().find(|word| **word == given) {
             return Some(word);
         }
     }
@@ -248,7 +244,7 @@ pub fn refusal_of(said: &str) -> &'static str {
         || said.contains("in use")
         || said.contains("is open in another Claude Code process")
     {
-        refusal::HARNESS_BUSY
+        refusal::BUSY
     } else {
         refusal::START_FAILED
     }
@@ -545,7 +541,7 @@ mod tests {
             ),
             "Session 0199a1b2 is already running — `claude attach 0199a1b2` to join it",
         ] {
-            assert_eq!(refusal_of(said), refusal::HARNESS_BUSY, "{said}");
+            assert_eq!(refusal_of(said), refusal::BUSY, "{said}");
         }
     }
 

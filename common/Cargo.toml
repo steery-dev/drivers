@@ -11,7 +11,7 @@ default = []
 door-client = ["dep:futures-util", "dep:tokio-tungstenite"]
 
 [dependencies]
-steery-sdk = { git = "https://github.com/steery-dev/sdk", tag = "v28.2.1" }
+steery-sdk = { git = "https://github.com/steery-dev/sdk", tag = "v28.4.1" }
 # A keychain item's `mdat`, a UTC date and time ([`credentials`]).
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 # The hash of an account in `quota` ([`quota`]).

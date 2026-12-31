@@ -668,9 +668,9 @@ async fn open(
                 .and_then(Value::as_str)
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned)
-                .ok_or_else(|| format!("{}: {label}'s {act} named no session", refusal::REFUSED))?;
+                .ok_or_else(|| format!("{}: {label}'s {act} named no session", refusal::UNCLASSIFIED))?;
             if id == Some(session.as_str()) {
-                return Err(format!("{}: {label} returned the original session for a fork", refusal::REFUSED));
+                return Err(format!("{}: {label} returned the original session for a fork", refusal::UNCLASSIFIED));
             }
             (session, opened)
         }
@@ -1431,11 +1431,11 @@ impl Acp {
         let stdin = self
             .stdin
             .as_mut()
-            .ok_or_else(|| format!("{}: {label}'s input is closed", refusal::REFUSED))?;
+            .ok_or_else(|| format!("{}: {label}'s input is closed", refusal::UNCLASSIFIED))?;
         stdin
             .write_all(line.as_bytes())
             .await
-            .map_err(|e| format!("{}: {label} did not take a message: {e}", refusal::REFUSED))?;
+            .map_err(|e| format!("{}: {label} did not take a message: {e}", refusal::UNCLASSIFIED))?;
         Ok(line)
     }
 
@@ -1470,7 +1470,7 @@ impl Acp {
                         .last()
                         .as_deref()
                         .and_then(service_refusal)
-                        .unwrap_or(refusal::REFUSED);
+                        .unwrap_or(refusal::UNCLASSIFIED);
                     let base = match self.stage.as_deref() {
                         Some(stage) => format!(
                             "{refusal_word}: {label} ended before it answered {stage}"
@@ -1482,7 +1482,7 @@ impl Acp {
                 Err(e) => {
                     return Err(self.note_stderr(format!(
                         "{}: {label}'s output did not read: {e}",
-                        refusal::REFUSED
+                        refusal::UNCLASSIFIED
                     )));
                 }
             };
@@ -1617,7 +1617,7 @@ async fn out(line: &str) -> Result<(), String> {
         .write_all(line.as_bytes())
         .await
         .and(stdout.flush().await)
-        .map_err(|e| format!("{}: the turn's output is closed: {e}", refusal::REFUSED))
+        .map_err(|e| format!("{}: the turn's output is closed: {e}", refusal::UNCLASSIFIED))
 }
 
 /// The answer that rejects a permission once: the harness's `reject_once` option, else
@@ -1652,7 +1652,7 @@ fn should_fallback_to_load(err: &str) -> bool {
 /// Reclassify a generic `refused:` error from `session/resume` or `session/load` as `gone:`
 /// when the harness reports that the target session does not exist or cannot be read.
 fn classify_missing_session(err: String) -> String {
-    let prefix = format!("{}: ", refusal::REFUSED);
+    let prefix = format!("{}: ", refusal::UNCLASSIFIED);
     let Some(rest) = err.strip_prefix(&prefix) else {
         return err;
     };
@@ -1730,7 +1730,7 @@ pub(super) fn word(error: &Value) -> &'static str {
     {
         refusal::MODEL_MISSING
     } else {
-        refusal::REFUSED
+        refusal::UNCLASSIFIED
     }
 }
 
@@ -1849,7 +1849,7 @@ mod tests {
         );
         assert_eq!(
             word(&json!({"code": -32000, "message": "auth"})),
-            refusal::REFUSED
+            refusal::UNCLASSIFIED
         );
         assert_eq!(
             word(&json!({

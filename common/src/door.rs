@@ -25,6 +25,11 @@ use tokio::time::Instant;
 
 /// File name of the persistent `0600` local door secret inside Steery's config directory.
 pub const TOKEN_FILE: &str = "door-token";
+/// Door v1 refusal word when a turn runs or words wait while `idle: true` is required.
+/// The runtime's door parser (`attach/door.rs`) matches `"harness-busy"` explicitly.
+pub const HARNESS_BUSY: &str = "harness-busy";
+/// Door v1 catch-all refusal word for an ask the door cannot fulfil.
+pub const REFUSED: &str = "refused";
 
 /// How long a dial, handshake, and welcome may take.
 pub const DIAL_WITHIN: Duration = Duration::from_secs(5);
@@ -346,7 +351,7 @@ impl KeptDoor {
                 self.reply(
                     id,
                     Err((
-                        refusal::REFUSED,
+                        REFUSED,
                         "the copy remembers no say of this id".into(),
                     )),
                 );
@@ -356,7 +361,7 @@ impl KeptDoor {
                 self.reply(
                     id,
                     Err((
-                        refusal::HARNESS_BUSY,
+                        HARNESS_BUSY,
                         format!("{busy_label} runs a turn of the conversation"),
                     )),
                 );
@@ -549,7 +554,7 @@ impl KeptDoor {
         let Some(at) = self.held.iter().position(|(held, _)| *held == say) else {
             let answer = match self.said.get(&say) {
                 Some(Said::Taken(..) | Said::Starting(..)) => Ok(stopped_value(false)),
-                _ => Err((refusal::REFUSED, "no words of that say wait here".into())),
+                _ => Err((REFUSED, "no words of that say wait here".into())),
             };
             self.reply(ask_id, answer);
             return false;

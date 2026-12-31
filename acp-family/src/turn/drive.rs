@@ -242,11 +242,10 @@ pub fn turn_line(label: &str, read: TurnRead) -> TurnLine {
                 .map(|(word, _)| word.trim())
                 .filter(|word| {
                     refusal::ALL.contains(word)
-                        || refusal::ONLY_23.contains(word)
                         || matches!(*word, super::SIGNED_OUT | super::LIMITED)
                 })
                 .map(str::to_owned)
-                .or_else(|| (!read.line.trim().is_empty()).then(|| refusal::REFUSED.to_owned())),
+                .or_else(|| (!read.line.trim().is_empty()).then(|| refusal::UNCLASSIFIED.to_owned())),
             ..TurnLine::default()
         },
         Stream::Stdout => {

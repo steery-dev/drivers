@@ -2107,7 +2107,7 @@ mod tests {
         )
         .await
         .expect_err("a live session holds it");
-        assert_eq!(agents::refusal_of(&error), "harness-busy");
+        assert_eq!(agents::refusal_of(&error), steery_sdk::refusal::BUSY);
         assert!(
             !dir.path().join("launched").exists(),
             "nothing started beside it"
@@ -2127,7 +2127,7 @@ mod tests {
         )
         .await
         .expect_err("a copy is no continue");
-        assert_eq!(agents::refusal_of(&error), "harness-busy");
+        assert_eq!(agents::refusal_of(&error), steery_sdk::refusal::BUSY);
         assert_eq!(
             std::fs::read_to_string(dir.path().join("discarded")).unwrap(),
             "stop 186b32ef\nrm 186b32ef\n",

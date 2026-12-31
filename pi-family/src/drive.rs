@@ -1191,7 +1191,7 @@ fn steery_refused(said: &str) -> Option<&'static str> {
         SIGNED_OUT => SIGNED_OUT,
         LIMITED => LIMITED,
         refusal::NO_PLACE => refusal::NO_PLACE,
-        refusal::NOT_FOUND | refusal::GONE => refusal::GONE,
+        "not-found" | refusal::GONE => refusal::GONE,
         _ => refusal::SELECTION_UNSUPPORTED,
     })
 }

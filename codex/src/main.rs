@@ -295,7 +295,6 @@ impl Program for Codex {
         protocol: u32,
     ) -> Result<wire::Initialized, Error> {
         let protocol = *self.protocol.get_or_init(|| protocol);
-        self.changes.picked(protocol);
         let _ = self.home.set(params.home.clone());
         let _ = self.config.set(params.config.clone());
         let _ = self.place.set(home::root(&params.home).map(|root| {
