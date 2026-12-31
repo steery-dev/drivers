@@ -1694,7 +1694,7 @@ fn should_fallback_to_load(err: &str) -> bool {
     lower.contains("session/load") || lower.contains("failed to read session")
 }
 
-/// Reclassify a generic `refused:` error from `session/resume` or `session/load` as `gone:`
+/// Reclassify a generic `unclassified:` error from `session/resume` or `session/load` as `gone:`
 /// when the harness reports that the target session does not exist or cannot be read.
 fn classify_missing_session(err: String) -> String {
     let prefix = format!("{}: ", refusal::UNCLASSIFIED);
@@ -2093,21 +2093,24 @@ mod tests {
 
     #[test]
     fn resume_load_fallback_and_missing_session_classification() {
-        let agy_resume_err =
-            "refused: Antigravity's session/resume: Failed to read session 3a85d1dc-0122-44d7-a795-7f97a3b408e9; retry, or load it with session/load";
-        assert!(should_fallback_to_load(agy_resume_err));
+        let agy_resume_err = format!(
+            "{}: Antigravity's session/resume: Failed to read session 3a85d1dc-0122-44d7-a795-7f97a3b408e9; retry, or load it with session/load",
+            refusal::UNCLASSIFIED
+        );
+        assert!(should_fallback_to_load(&agy_resume_err));
         assert!(!should_fallback_to_load("signed-out: Antigravity's session/resume: Authentication required"));
         assert!(!should_fallback_to_load("limited: Antigravity's session/resume: Error 429"));
 
-        let classified = classify_missing_session(agy_resume_err.to_owned());
+        let classified = classify_missing_session(agy_resume_err);
         assert!(
             classified.starts_with(&format!("{}: ", refusal::GONE)),
             "expected gone prefix, got: {classified}"
         );
-        assert_eq!(
-            classify_missing_session("refused: Antigravity's session/resume: socket closed".to_owned()),
-            "refused: Antigravity's session/resume: socket closed"
+        let socket_err = format!(
+            "{}: Antigravity's session/resume: socket closed",
+            refusal::UNCLASSIFIED
         );
+        assert_eq!(classify_missing_session(socket_err.clone()), socket_err);
         assert_eq!(
             word(&json!({"code": -32000, "message": "Authentication required"})),
             SIGNED_OUT
