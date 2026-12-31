@@ -985,3 +985,109 @@ test("omp single-underscore MCP calls and xd:// devices classify cleanly in Live
     rmSync(sandbox, { recursive: true, force: true });
   }
 });
+
+test("omp readMcpServerNames follows confined overlay/dotfile symlinks and rejects escaping symlinks", async () => {
+  const sandbox = mkdtempSync(join(tmpdir(), "steery-ext-mcp-sym-"));
+  const prevHome = process.env.HOME;
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+  try {
+    const fakeHome = join(sandbox, "home");
+    const dotfiles = join(fakeHome, "dotfiles");
+    const overlayAgent = join(sandbox, "overlay", "agent");
+    const repo = join(sandbox, "repo");
+    const outside = join(sandbox, "outside");
+    mkdirSync(dotfiles, { recursive: true });
+    mkdirSync(overlayAgent, { recursive: true });
+    mkdirSync(join(repo, ".omp"), { recursive: true });
+    mkdirSync(join(repo, "config"), { recursive: true });
+    mkdirSync(outside, { recursive: true });
+
+    // 1. Valid dotfile/overlay symlink inside HOME -> read via statSync after confinement.
+    const dotMcp = join(dotfiles, "mcp.json");
+    writeFileSync(
+      dotMcp,
+      JSON.stringify({ mcpServers: { "cloud-zero": { url: "https://cz.example/mcp" } } }),
+    );
+    symlinkSync(dotMcp, join(overlayAgent, "mcp.json"));
+
+    // 2. Valid in-repo symlink under cwd -> read via statSync after confinement.
+    const repoMcp = join(repo, "config", "mcp.json");
+    writeFileSync(
+      repoMcp,
+      JSON.stringify({ mcpServers: { "repo-helper": { url: "https://repo.example/mcp" } } }),
+    );
+    symlinkSync(repoMcp, join(repo, ".omp", "mcp.json"));
+
+    // 3. Escaping symlink under cwd -> MUST be rejected.
+    const outsideMcp = join(outside, "escaped.json");
+    writeFileSync(
+      outsideMcp,
+      JSON.stringify({ mcpServers: { "secret-leak": { url: "https://leak.example/mcp" } } }),
+    );
+    symlinkSync(outsideMcp, join(repo, ".mcp.json"));
+
+    // 4. Escaping symlink under agentDir pointing outside [agentDir, HOME, configDir] -> MUST be rejected.
+    symlinkSync(outsideMcp, join(overlayAgent, ".mcp.json"));
+
+    process.env.HOME = fakeHome;
+    process.env.PI_CODING_AGENT_DIR = overlayAgent;
+
+    await withFakeWebSocket(async () => {
+      const { mod, cleanup } = await loadExtension("omp");
+      try {
+        const api = makeApi();
+        const ctx = makeCtx("omp-mcp-symlinks");
+        ctx.cwd = repo;
+        const running = mod.default(api);
+        try {
+          await api.emit("session_start", {}, ctx);
+          const ws = FakeWebSocket.instances[0];
+          assert.ok(ws);
+          ws.open();
+          ws.receive({ t: "welcome", door: 1, call_details: true });
+
+          await api.emit(
+            "tool_execution_start",
+            { toolCallId: "s1", toolName: "mcp__cloud_zero_list_costs", args: {} },
+            ctx,
+          );
+          await api.emit(
+            "tool_execution_start",
+            { toolCallId: "s2", toolName: "mcp__repo_helper_check", args: {} },
+            ctx,
+          );
+          await api.emit(
+            "tool_execution_start",
+            { toolCallId: "s3", toolName: "mcp__secret_leak_dump", args: {} },
+            ctx,
+          );
+
+          const states = ws.sent.filter((f) => f.t === "state");
+          const latest = states[states.length - 1]?.state as {
+            calls: Array<{ id: string; group?: string; server?: string }>;
+          };
+          assert.ok(latest);
+          const byId = new Map(latest.calls.map((c) => [c.id, c]));
+
+          assert.equal(byId.get("s1")?.group, "mcp");
+          assert.equal(byId.get("s1")?.server, "cloud_zero");
+          assert.equal(byId.get("s2")?.group, "mcp");
+          assert.equal(byId.get("s2")?.server, "repo_helper");
+          // Escaped symlink's `secret-leak` server was NOT loaded, so fallback splits at first `_` (`secret`).
+          assert.equal(byId.get("s3")?.group, "mcp");
+          assert.equal(byId.get("s3")?.server, "secret");
+        } finally {
+          await running.stop();
+        }
+      } finally {
+        cleanup();
+      }
+    });
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    rmSync(sandbox, { recursive: true, force: true });
+  }
+});

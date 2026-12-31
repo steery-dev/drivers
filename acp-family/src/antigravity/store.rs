@@ -23,7 +23,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(test)]
+use std::fs::OpenOptions;
 use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -32,6 +34,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use serde_json::Value;
+use steery_driver_common::confine::{
+    LeafKind, canonical_or_self, confined_existing_dir, confined_existing_file, confined_path,
+    ensure_confined_dir, open_confined_write, stamp_dir_non_symlink, stamp_regular,
+};
+#[cfg(test)]
+use steery_driver_common::confine::MAX_ID_LEN;
+pub(super) use steery_driver_common::confine::{
+    SafeId as ConversationId, is_regular_non_symlink, open_regular_ro,
+    safe_id as safe_conversation_id,
+};
 use steery_driver_common::quiet::Stamp;
 use steery_sdk::wire::harness::{
     Event, Events, Execution, Failure, List, Listed, Locate, Located, Read, Sample, Session,
@@ -56,8 +68,6 @@ const DRIVEN: &str = "steery/driven";
 const DRIVEN_SEGMENTS: &[&str] = &["steery", "driven"];
 /// The folder of the liveness locks held by turns this driver is running.
 const RUNNING_SEGMENTS: &[&str] = &["steery", "running"];
-/// Maximum byte length of a valid Antigravity conversation identifier.
-const MAX_ID_LEN: usize = 128;
 /// How many opening transcript lines [`head`] scans past injected hook steps to find the
 /// first prompt or sub-agent task.
 const HEAD_LINES: usize = 32;
@@ -98,253 +108,6 @@ struct StoreInner {
     heads: Mutex<HashMap<PathBuf, KeptHead>>,
     started: Mutex<HashMap<String, KeptStarted>>,
     idle: Mutex<HashMap<String, KeptIdle>>,
-}
-
-/// A validated single-segment Antigravity conversation identifier.
-///
-/// Rejects empty strings, leading dots or dashes, path separators, traversal segments,
-/// control characters, and overly long inputs so callers cannot escape a store root or
-/// inject CLI flags.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ConversationId<'a>(&'a str);
-
-impl<'a> ConversationId<'a> {
-    pub(super) fn parse(id: &'a str) -> Option<Self> {
-        let bytes = id.as_bytes();
-        if bytes.is_empty() || bytes.len() > MAX_ID_LEN {
-            return None;
-        }
-        if !bytes[0].is_ascii_alphanumeric() {
-            return None;
-        }
-        if !bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        {
-            return None;
-        }
-        Some(Self(id))
-    }
-
-    pub(super) fn as_str(self) -> &'a str {
-        self.0
-    }
-}
-
-pub(super) fn safe_conversation_id(id: &str) -> Option<&str> {
-    ConversationId::parse(id).map(ConversationId::as_str)
-}
-
-#[derive(Clone, Copy)]
-enum LeafKind {
-    File,
-    Dir,
-}
-
-fn is_single_normal_segment(seg: &str) -> bool {
-    !seg.is_empty()
-        && seg != "."
-        && seg != ".."
-        && !seg.contains('/')
-        && !seg.contains('\\')
-        && !seg.contains('\0')
-}
-
-/// Build `root/<segments...>` ensuring every segment is a single normal path component and
-/// no existing component strictly below `root` is a symlink or has an unexpected file type.
-/// When `must_exist` is true, every component must exist and the canonical leaf must stay
-/// inside `canonical_or_self(root)`.
-fn confined_path(
-    root: &Path,
-    segments: &[&str],
-    leaf: LeafKind,
-    must_exist: bool,
-) -> Option<PathBuf> {
-    let base = canonical_or_self(root);
-    if must_exist && !std::fs::metadata(&base).ok()?.is_dir() {
-        return None;
-    }
-    let last = segments.len().checked_sub(1)?;
-    let mut cur = base.clone();
-    let mut missing = false;
-    for (i, seg) in segments.iter().enumerate() {
-        if !is_single_normal_segment(seg) {
-            return None;
-        }
-        cur.push(seg);
-        if missing {
-            continue;
-        }
-        match std::fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                let ft = meta.file_type();
-                if ft.is_symlink() {
-                    return None;
-                }
-                if i < last {
-                    if !ft.is_dir() {
-                        return None;
-                    }
-                } else {
-                    match leaf {
-                        LeafKind::File if !ft.is_file() => return None,
-                        LeafKind::Dir if !ft.is_dir() => return None,
-                        _ => {}
-                    }
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                if must_exist {
-                    return None;
-                }
-                missing = true;
-            }
-            Err(_) => return None,
-        }
-    }
-    if must_exist {
-        let canon = cur.canonicalize().ok()?;
-        if !canon.starts_with(&base) {
-            return None;
-        }
-        return Some(canon);
-    }
-    Some(cur)
-}
-
-fn confined_existing_file(root: &Path, segments: &[&str]) -> Option<PathBuf> {
-    confined_path(root, segments, LeafKind::File, true)
-}
-
-fn confined_existing_dir(root: &Path, segments: &[&str]) -> Option<PathBuf> {
-    confined_path(root, segments, LeafKind::Dir, true)
-}
-
-/// Whether `path` exists as a regular non-symlink file.
-pub(super) fn is_regular_non_symlink(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
-}
-
-fn stamp_regular(path: &Path) -> Option<Stamp> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    meta.file_type().is_file().then(|| Stamp::of(&meta))?
-}
-
-fn stamp_dir_non_symlink(path: &Path) -> Option<Stamp> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    meta.file_type().is_dir().then(|| Stamp::of(&meta))?
-}
-
-/// Open `path` read-only without following a final symlink, verifying it is a regular file.
-pub(super) fn open_regular_ro(path: &Path) -> std::io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    #[cfg(not(unix))]
-    {
-        if !is_regular_non_symlink(path) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("refusing non-regular or symlink file {}", path.display()),
-            ));
-        }
-    }
-    let file = opts.open(path)?;
-    if !file.metadata()?.file_type().is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("refusing non-regular file {}", path.display()),
-        ));
-    }
-    Ok(file)
-}
-
-fn ensure_confined_dir(root: &Path, segments: &[&str]) -> std::io::Result<PathBuf> {
-    std::fs::create_dir_all(root)?;
-    let base = canonical_or_self(root);
-    let mut cur = base.clone();
-    for seg in segments {
-        if !is_single_normal_segment(seg) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("invalid Antigravity directory segment `{seg}`"),
-            ));
-        }
-        cur.push(seg);
-        match std::fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if !meta.file_type().is_dir() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("refusing symlink or non-directory {}", cur.display()),
-                    ));
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                match std::fs::create_dir(&cur) {
-                    Ok(()) => {}
-                    Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {
-                        if !std::fs::symlink_metadata(&cur)?.file_type().is_dir() {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidInput,
-                                format!("refusing symlink or non-directory {}", cur.display()),
-                            ));
-                        }
-                    }
-                    Err(create_err) => return Err(create_err),
-                }
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    let canon = cur.canonicalize()?;
-    if !canon.starts_with(&base) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("confined directory escaped root: {}", canon.display()),
-        ));
-    }
-    Ok(canon)
-}
-
-fn open_confined_write(dir: &Path, filename: &str) -> std::io::Result<File> {
-    if !is_single_normal_segment(filename) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("invalid Antigravity filename `{filename}`"),
-        ));
-    }
-    let target = dir.join(filename);
-    let mut opts = OpenOptions::new();
-    opts.create(true).write(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    #[cfg(not(unix))]
-    {
-        if let Ok(meta) = std::fs::symlink_metadata(&target)
-            && !meta.file_type().is_file()
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("refusing symlink or non-regular file {}", target.display()),
-            ));
-        }
-    }
-    let file = opts.open(&target)?;
-    if !file.metadata()?.file_type().is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("refusing non-regular file {}", target.display()),
-        ));
-    }
-    Ok(file)
 }
 
 /// A SQLite database and its WAL file as they stood when read: file metadata plus the
@@ -1598,10 +1361,6 @@ impl Store {
         }
         (typed, true)
     }
-}
-
-fn canonical_or_self(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn row_is_newer(incoming: &Row, existing: &Row) -> bool {

@@ -26,6 +26,7 @@ pub mod bundle_login;
 pub mod bundle_probe;
 pub mod capacity;
 pub mod claude;
+pub mod confine;
 pub mod credentials;
 pub mod door;
 pub mod follow;

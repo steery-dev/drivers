@@ -22,7 +22,6 @@
 //! after it then open a turn of their own. A hook's `AfterAgent` says the turn's end at once.
 
 use std::collections::BTreeSet;
-use std::fs::File;
 use std::io::{BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -139,7 +138,7 @@ pub fn read(path: &Path, cursor: Option<&str>, tail: Option<u64>) -> Result<Even
     let unreadable = |e: std::io::Error| {
         steery_driver_common::outcome::unclassified(format!("cannot read {}: {e}", path.display()))
     };
-    let open = File::open(path).map_err(unreadable)?;
+    let open = steery_driver_common::confine::open_regular_ro(path).map_err(unreadable)?;
     let meta = open.metadata().map_err(unreadable)?;
     let (dev, ino) = identity(&meta);
     let length = meta.len();

@@ -18,6 +18,7 @@ use std::time::{Duration, SystemTime};
 
 use memchr::memmem;
 use serde_json::Value;
+use steery_driver_common::confine;
 use steery_driver_common::follow::Followed;
 use steery_driver_common::lines::RECORD;
 use steery_sdk::wire::harness::{Events, List, Listed, Locate, Located, Read, Session, SubAgent};
@@ -37,16 +38,24 @@ const DEPTH: usize = 4;
 /// marks its conversation as Gemini opens it, before its file can be read.
 const MARK_STAYS: Duration = Duration::from_secs(3_600);
 
-/// Where a turn Steery runs leaves the id of each conversation it opened, one empty file
-/// for each. Gemini reads nothing under its root's `steery`.
-pub(crate) fn started(root: &Path) -> PathBuf {
-    root.join("steery").join("started")
+const STARTED_SEGMENTS: &[&str] = &["steery", "started"];
+
+/// Record that a Steery-managed turn opened `session` under Gemini's `root`, confining the
+/// marker directory and file strictly below `root` without following symlinks.
+pub(crate) fn mark_started(root: &Path, session: &str) -> std::io::Result<()> {
+    let Some(id) = confine::safe_id(session) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Gemini opened a session named `{session}`"),
+        ));
+    };
+    let dir = confine::ensure_confined_dir(root, STARTED_SEGMENTS)?;
+    confine::open_confined_write(&dir, id).map(drop)
 }
 
 /// Gemini's conversations under its root, and what was read of each file.
 pub struct Store {
-    tmp: PathBuf,
-    started: PathBuf,
+    root: PathBuf,
     workspaces: Option<PathBuf>,
     scans: Mutex<HashMap<PathBuf, Scan>>,
     logs: Mutex<HashMap<PathBuf, Logged>>,
@@ -119,8 +128,7 @@ struct Index {
 impl Store {
     pub fn new(root: &Path) -> Self {
         Self {
-            tmp: root.join("tmp"),
-            started: started(root),
+            root: root.to_path_buf(),
             workspaces: None,
             scans: Mutex::default(),
             logs: Mutex::default(),
@@ -140,43 +148,49 @@ impl Store {
             started: BTreeSet::new(),
             complete: true,
         };
-        // A file that is gone is forgotten.
-        lock(&self.scans).retain(|file, _| file.exists());
-        let mut roots = vec![(self.tmp.clone(), self.started.clone())];
+        // A file that is gone or replaced by a symlink is forgotten.
+        lock(&self.scans).retain(|file, _| confine::is_regular_non_symlink(file));
+        let mut roots = vec![self.root.clone()];
         if let Some(config) = &self.workspaces {
             let (ws_roots, whole) =
                 steery_driver_common::isolation::workspace_state_dirs(config, ".gemini");
             index.complete &= whole;
             for ws_root in ws_roots {
-                let pair = (ws_root.join("tmp"), started(&ws_root));
-                if !roots.contains(&pair) {
-                    roots.push(pair);
+                if !roots.contains(&ws_root) {
+                    roots.push(ws_root);
                 }
             }
         }
-        for (tmp_dir, _) in &roots {
-            let folders = std::fs::read_dir(tmp_dir).into_iter().flatten().flatten();
+        for root in &roots {
+            let Some(tmp_dir) = confine::confined_existing_dir(root, &["tmp"]) else {
+                continue;
+            };
+            let folders = std::fs::read_dir(&tmp_dir).into_iter().flatten().flatten();
             for folder in folders
+                .filter(|entry| entry.file_type().is_ok_and(|ft| ft.is_dir()))
                 .map(|entry| entry.path())
-                .filter(|path| path.is_dir())
             {
-                let chats = folder.join(CHATS);
+                let Some(chats) = confine::confined_existing_dir(&folder, &[CHATS]) else {
+                    continue;
+                };
                 let Ok(entries) = std::fs::read_dir(&chats) else {
                     continue;
                 };
-                let typed = self.typed(&folder.join(LOGS));
+                let typed = self.typed(&folder);
                 index.complete &= typed.is_some();
+                let cwd = confine::confined_existing_file(&folder, &[PROJECT_ROOT])
+                    .and_then(|path| confine::read_regular_to_string(&path, Some(4096)).ok())
+                    .map(|root| PathBuf::from(root.trim()))
+                    .filter(|root| root.is_absolute());
                 index.projects.push(Project {
-                    cwd: std::fs::read_to_string(folder.join(PROJECT_ROOT))
-                        .ok()
-                        .map(|root| PathBuf::from(root.trim()))
-                        .filter(|root| root.is_absolute()),
+                    cwd,
                     typed,
                     chats,
                 });
                 let project = index.projects.len() - 1;
                 let mut files: Vec<PathBuf> = entries
                     .flatten()
+                    .filter(|entry| entry.file_type().is_ok_and(|ft| ft.is_file()))
                     .map(|entry| entry.path())
                     .filter(|path| chat_file(path))
                     .collect();
@@ -187,7 +201,8 @@ impl Store {
                         index.complete = false;
                         continue;
                     };
-                    let Some(id) = head.id.clone() else {
+                    let Some(id) = head.id.clone().filter(|id| confine::safe_id(id).is_some())
+                    else {
                         continue;
                     };
                     let changed = events::changed(&file);
@@ -215,31 +230,43 @@ impl Store {
                 }
             }
         }
-        for (_, started_dir) in &roots {
-            self.marks_in(started_dir, &mut index);
+        for root in &roots {
+            self.marks_in(root, &mut index);
         }
         index
     }
 
     /// The marks of the turns Steery ran, into `index`. A mark whose conversation is gone
     /// from a complete index is removed once it is [`MARK_STAYS`] old.
-    fn marks_in(&self, started_dir: &Path, index: &mut Index) {
-        let entries = std::fs::read_dir(started_dir)
+    fn marks_in(&self, root: &Path, index: &mut Index) {
+        let Some(started_dir) = confine::confined_existing_dir(root, STARTED_SEGMENTS) else {
+            return;
+        };
+        let entries = std::fs::read_dir(&started_dir)
             .into_iter()
             .flatten()
             .flatten();
         for entry in entries {
-            let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let Some(id) = entry
+                .file_name()
+                .to_str()
+                .and_then(confine::safe_id)
+                .map(str::to_owned)
+            else {
                 continue;
             };
-            let old = entry
-                .metadata()
-                .and_then(|meta| meta.modified())
+            let path = entry.path();
+            let old = std::fs::symlink_metadata(&path)
                 .ok()
+                .filter(|meta| meta.file_type().is_file())
+                .and_then(|meta| meta.modified().ok())
                 .and_then(|at| SystemTime::now().duration_since(at).ok())
                 .is_some_and(|age| age >= MARK_STAYS);
             if index.complete && old && !index.by_id.contains_key(&id) {
-                let _ = std::fs::remove_file(entry.path());
+                let _ = std::fs::remove_file(&path);
                 continue;
             }
             index.started.insert(id);
@@ -248,7 +275,7 @@ impl Store {
 
     /// What `file` says of its conversation, read on from where the last read stopped.
     fn head(&self, file: &Path) -> Option<Head> {
-        let open = File::open(file).ok()?;
+        let open = confine::open_regular_ro(file).ok()?;
         let mut scans = lock(&self.scans);
         let scan = scans.entry(file.to_owned()).or_default();
         if file
@@ -262,28 +289,45 @@ impl Store {
         Some(scan.head.clone())
     }
 
-    /// The ids in `logs`, read again only when it changed; none where it is too long or
-    /// does not read.
-    fn typed(&self, logs: &Path) -> Option<BTreeSet<String>> {
-        let Ok(meta) = std::fs::metadata(logs) else {
-            return Some(BTreeSet::new());
-        };
+    /// The ids in `folder/logs.json`, read again only when it changed; none where it is a
+    /// symlink, too long, or does not read.
+    fn typed(&self, folder: &Path) -> Option<BTreeSet<String>> {
+        let raw_logs = folder.join(LOGS);
+        match std::fs::symlink_metadata(&raw_logs) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(BTreeSet::new()),
+            Ok(meta) if meta.file_type().is_file() => {}
+            _ => return None,
+        }
+        let logs = confine::confined_existing_file(folder, &[LOGS])?;
+        let open = confine::open_regular_ro(&logs).ok()?;
+        let meta = open.metadata().ok()?;
         let file = file_identity(&meta);
         let mut kept = lock(&self.logs);
-        if let Some(logged) = kept.get(logs).filter(|logged| logged.file == file) {
+        if let Some(logged) = kept.get(&logs).filter(|logged| logged.file == file) {
             return Some(logged.ids.clone());
         }
         if meta.len() > RECORD as u64 {
             return None;
         }
-        let entries: Value = serde_json::from_slice(&std::fs::read(logs).ok()?).ok()?;
+        let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+        std::io::Read::read_to_end(&mut std::io::Read::take(open, (RECORD as u64) + 1), &mut bytes)
+            .ok()?;
+        if bytes.len() > RECORD {
+            return None;
+        }
+        let entries: Value = serde_json::from_slice(&bytes).ok()?;
         let ids: BTreeSet<String> = entries
             .as_array()?
             .iter()
-            .filter_map(|entry| entry["sessionId"].as_str().map(str::to_owned))
+            .filter_map(|entry| {
+                entry["sessionId"]
+                    .as_str()
+                    .and_then(confine::safe_id)
+                    .map(str::to_owned)
+            })
             .collect();
         kept.insert(
-            logs.to_owned(),
+            logs,
             Logged {
                 file,
                 ids: ids.clone(),
@@ -394,24 +438,38 @@ impl Store {
         for _ in 0..DEPTH {
             let mut next = Vec::new();
             for (lead, lead_id, lead_head) in leads {
-                let files = std::fs::read_dir(chats.join(&lead_id))
+                let Some(safe_lead) = confine::safe_id(&lead_id) else {
+                    continue;
+                };
+                let Some(sub_dir) = confine::confined_existing_dir(chats, &[safe_lead]) else {
+                    continue;
+                };
+                let files = std::fs::read_dir(&sub_dir)
                     .into_iter()
                     .flatten()
                     .flatten()
+                    .filter(|entry| entry.file_type().is_ok_and(|ft| ft.is_file()))
                     .map(|entry| entry.path())
                     .filter(|path| {
-                        path.extension()
-                            .is_some_and(|extension| extension == "jsonl")
+                        confine::is_regular_non_symlink(path)
+                            && path
+                                .extension()
+                                .is_some_and(|extension| extension == "jsonl")
                     });
                 for file in files {
                     let Some(head) = self.head(&file) else {
                         continue;
                     };
-                    let Some(id) = head.id.clone().or_else(|| {
-                        file.file_stem()
-                            .and_then(|stem| stem.to_str())
-                            .map(str::to_owned)
-                    }) else {
+                    let Some(id) = head
+                        .id
+                        .clone()
+                        .or_else(|| {
+                            file.file_stem()
+                                .and_then(|stem| stem.to_str())
+                                .map(str::to_owned)
+                        })
+                        .filter(|id| confine::safe_id(id).is_some())
+                    else {
                         continue;
                     };
                     let started = lead_head.started_agents.get(&id);
@@ -455,8 +513,9 @@ impl Index {
 
     /// The conversation `id` names: one that is listed.
     fn conversation(&self, id: &str) -> Result<&Conversation, Error> {
+        let safe = confine::safe_id(id).ok_or_else(|| not_found(id))?;
         self.by_id
-            .get(id)
+            .get(safe)
             .filter(|conversation| conversation.head.person && self.listed(conversation))
             .ok_or_else(|| not_found(id))
     }
@@ -516,7 +575,9 @@ impl Scan {
 impl Head {
     fn metadata(&mut self, meta: &Value) {
         let text = |key: &str| meta[key].as_str().filter(|text| !text.trim().is_empty());
-        self.id = text("sessionId").map(str::to_owned);
+        self.id = text("sessionId")
+            .and_then(confine::safe_id)
+            .map(str::to_owned);
         self.started = text("startTime").and_then(events::millis);
         self.updated = text("lastUpdated").and_then(events::millis);
         self.summary = text("summary").map(title);
@@ -524,7 +585,7 @@ impl Head {
 
     fn record(&mut self, record: &Value) {
         if let Some(set) = record.get("$set") {
-            if let Some(id) = set["sessionId"].as_str() {
+            if let Some(id) = set["sessionId"].as_str().and_then(confine::safe_id) {
                 self.id = Some(id.to_owned());
             }
             if let Some(updated) = set["lastUpdated"].as_str().and_then(events::millis) {
@@ -550,8 +611,10 @@ impl Head {
                     if call["name"] != "invoke_agent" {
                         continue;
                     }
-                    let (Some(agent), Some(id)) = (call["agentId"].as_str(), call["id"].as_str())
-                    else {
+                    let (Some(agent), Some(id)) = (
+                        call["agentId"].as_str().and_then(confine::safe_id),
+                        call["id"].as_str(),
+                    ) else {
                         continue;
                     };
                     self.started_agents.insert(
@@ -584,7 +647,7 @@ fn interesting(line: &[u8], person: bool) -> bool {
 
 /// A chat file of a conversation, not of a sub-agent.
 fn chat_file(path: &Path) -> bool {
-    path.is_file()
+    confine::is_regular_non_symlink(path)
         && path
             .file_name()
             .and_then(|name| name.to_str())
@@ -909,5 +972,95 @@ mod tests {
                 .is_ok()
         );
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_and_events_reject_traversal_ids_and_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "steery-gemini-confine-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join(".gemini");
+        let outside = base.join("outside");
+        let chats = root.join("tmp/proj/chats");
+        std::fs::create_dir_all(&chats).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let secret_chat = outside.join("secret.jsonl");
+        std::fs::write(
+            &secret_chat,
+            "{\"sessionId\":\"secret-1\",\"startTime\":\"2026-12-28T12:00:00Z\",\"lastUpdated\":\"2026-12-28T12:00:10Z\"}\n\
+             {\"id\":\"u1\",\"timestamp\":\"2026-12-28T12:00:01Z\",\"type\":\"user\",\"content\":\"secret prompt\"}\n",
+        )
+        .unwrap();
+
+        // 1. Traversal sessionId in chat file and $set is ignored and never escapes chats/.
+        let traversal_chat = chats.join("session-2026-12-28-bad00001.jsonl");
+        std::fs::write(
+            &traversal_chat,
+            "{\"sessionId\":\"../../../outside\",\"startTime\":\"2026-12-28T12:00:00Z\",\"lastUpdated\":\"2026-12-28T12:00:10Z\"}\n\
+             {\"$set\":{\"sessionId\":\"../../../outside\"}}\n\
+             {\"id\":\"u1\",\"timestamp\":\"2026-12-28T12:00:01Z\",\"type\":\"user\",\"content\":\"bad id\"}\n",
+        )
+        .unwrap();
+
+        // 2. Symlinked chat file inside chats/ is ignored by Store and refused by events::read.
+        let sym_chat = chats.join("session-2026-12-28-sym00001.jsonl");
+        symlink(&secret_chat, &sym_chat).unwrap();
+        assert!(events::read(&sym_chat, None, None).is_err());
+
+        // 3. Valid lead conversation with a symlinked chats/<lead>/ sub-agent directory and a
+        //    symlinked .project_root must not leak outside files or cwd.
+        let lead_id = "11111111-2222-4333-8444-555555555555";
+        let lead_chat = chats.join("session-2026-12-28-11111111.jsonl");
+        std::fs::write(
+            &lead_chat,
+            format!(
+                "{{\"sessionId\":\"{lead_id}\",\"startTime\":\"2026-12-28T12:00:00Z\",\"lastUpdated\":\"2026-12-28T12:00:10Z\"}}\n\
+                 {{\"id\":\"u1\",\"timestamp\":\"2026-12-28T12:00:01Z\",\"type\":\"user\",\"content\":\"hello\"}}\n"
+            ),
+        )
+        .unwrap();
+        symlink(&outside, chats.join(lead_id)).unwrap();
+        let outside_root_file = outside.join("cwd.txt");
+        std::fs::write(&outside_root_file, "/tmp/leaked-cwd\n").unwrap();
+        symlink(&outside_root_file, root.join("tmp/proj/.project_root")).unwrap();
+
+        // Symlinked started mark is ignored; valid confined mark lists only lead_id.
+        let started_dir = root.join("steery/started");
+        std::fs::create_dir_all(&started_dir).unwrap();
+        symlink(&outside_root_file, started_dir.join("secret-1")).unwrap();
+        mark_started(&root, lead_id).unwrap();
+        assert!(mark_started(&root, "../escape").is_err());
+
+        let store = Store::new(&root);
+        let listed = store.list(List::default());
+        let ids: Vec<&str> = listed
+            .sessions
+            .iter()
+            .map(|s| s.external_id.as_str())
+            .collect();
+        assert_eq!(ids, vec![lead_id]);
+        assert!(listed.sessions[0].sub_agents.is_empty());
+        assert_eq!(listed.sessions[0].cwd, None);
+
+        // Symlinked logs.json is refused cleanly (never follows symlink).
+        let outside_logs = outside.join("logs.json");
+        std::fs::write(&outside_logs, r#"[{"sessionId":"secret-1"}]"#).unwrap();
+        symlink(&outside_logs, root.join("tmp/proj/logs.json")).unwrap();
+        let listed_with_sym_logs = store.list(List::default());
+        assert!(!listed_with_sym_logs.complete);
+        assert!(
+            listed_with_sym_logs
+                .sessions
+                .iter()
+                .all(|s| s.external_id != "secret-1")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

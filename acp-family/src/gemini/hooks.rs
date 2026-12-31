@@ -120,7 +120,9 @@ pub fn read(read: HookRead) -> Result<HookMoment, Error> {
 
 fn moment(name: &str, document: &Value) -> Option<Moment> {
     let event = event(name)?;
-    let external_id = text(document, "session_id")?.to_owned();
+    let external_id = text(document, "session_id")
+        .and_then(steery_driver_common::confine::safe_id)?
+        .to_owned();
     let call = match event.kind {
         HookKind::BeforeCall | HookKind::AfterCall => Some(super::events::call(
             "",
