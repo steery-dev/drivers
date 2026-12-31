@@ -12,9 +12,11 @@
 //! `modelProvider` `gemini` in its settings and no `GEMINI_API_KEY`, it says that the variable
 //! is not set. A Google sign-in lives in the system keyring, which no driver reads.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use steery_driver_common::program::{PROBE, helper};
+use steery_driver_common::program::helper;
+use steery_driver_common::quota::WITHIN;
 use steery_sdk::wire::harness::{Access, Model, Models};
 use steery_sdk::Error;
 
@@ -94,7 +96,9 @@ pub async fn list(home: &Path, root: &Path) -> Result<Models, Error> {
     let binary = super::binary(home)
         .ok_or_else(|| Error::refused(steery_sdk::refusal::Word::NoBinary, "agy is not installed here"))?;
     let watch = vec![root.join("settings.json")];
-    if !signed_in(&binary, home)
+    let probe = super::ProbeHome::new(home)
+        .map_err(steery_driver_common::outcome::unclassified)?;
+    if !signed_in(&binary, &probe)
         .await
         .map_err(steery_driver_common::outcome::failed)?
     {
@@ -106,10 +110,17 @@ pub async fn list(home: &Path, root: &Path) -> Result<Models, Error> {
             signed_in_at: None,
         });
     }
+    let gemini_dir = probe.gemini_dir();
+    let acp_args = [
+        OsStr::new("--gemini-dir"),
+        gemini_dir.as_os_str(),
+        OsStr::new("--include-default-customizations=false"),
+    ];
     let opened = listing::open(&listing::Server {
         named: "`agy acp`",
         binary: &binary,
-        env: &[("HOME", home.as_os_str())],
+        args: &acp_args,
+        env: &[("HOME", probe.home().as_os_str())],
         thinking: super::drive::THINKING,
         end: "session/close",
     })
@@ -176,18 +187,19 @@ pub(super) fn said(listed: &[Model], named: Option<&str>) -> (Option<String>, Op
     }
 }
 
-/// Whether `agy models` in `home` lists anything, within [`PROBE`]: not where it says it is
+/// Whether `agy models` in `probe` lists anything, within [`WITHIN`]: not where it says it is
 /// signed out; refused with its last line where it says nothing of that.
-async fn signed_in(binary: &Path, home: &Path) -> Result<bool, String> {
+async fn signed_in(binary: &Path, probe: &super::ProbeHome) -> Result<bool, String> {
     let mut command = helper(binary);
     command
         .arg("models")
-        .env("HOME", home)
+        .env("HOME", probe.home())
+        .current_dir(probe.cwd())
         .stdout(steery_sdk::start::Stdio::null())
         .stderr(steery_sdk::start::Stdio::piped());
-    let output = tokio::time::timeout(PROBE, command.output_async())
+    let output = tokio::time::timeout(WITHIN, command.output_async())
         .await
-        .map_err(|_| format!("agy models did not answer within {} s", PROBE.as_secs()))?
+        .map_err(|_| format!("agy models did not answer within {} s", WITHIN.as_secs()))?
         .map_err(|e| format!("agy models did not start: {e}"))?;
     if output.status.success() {
         return Ok(true);

@@ -89,8 +89,13 @@ pub async fn buckets(home: &Path, listed: &[Model]) -> Result<Option<Vec<Bucket>
 async fn usage(home: &Path) -> Result<Option<Vec<u8>>, Error> {
     let binary = super::binary(home)
         .ok_or_else(|| Error::refused(steery_sdk::refusal::Word::NoBinary, "agy is not installed here"))?;
+    let probe = super::ProbeHome::new(home)
+        .map_err(steery_driver_common::outcome::unclassified)?;
     let mut command = helper(&binary);
-    command.args(["usage", "--json"]).env("HOME", home);
+    command
+        .args(["usage", "--json"])
+        .env("HOME", probe.home())
+        .current_dir(probe.cwd());
     let answer = ask_within(command, WITHIN)
         .await
         .map_err(|why| steery_driver_common::outcome::unclassified(format!("agy usage {why}")))?;
