@@ -174,8 +174,14 @@ async fn bundle_probe(harness: Harness) -> steery_driver_common::bundle_probe::B
             let Some(binary) = antigravity::binary(&home) else {
                 return BundleProbe::default();
             };
+            let Ok(probe_home) = antigravity::ProbeHome::new(&home) else {
+                return BundleProbe::default();
+            };
             let mut command = helper(&binary);
-            command.args(["login", "--status"]).env("HOME", &home);
+            command
+                .args(["login", "--status"])
+                .env("HOME", probe_home.home())
+                .current_dir(probe_home.cwd());
             let (login, usage) = tokio::join!(
                 ask_within(command, PROBE_WITHIN),
                 tokio::time::timeout(PROBE_WITHIN, antigravity::quota::read(&home, &[])),

@@ -6,13 +6,15 @@
 //! the harness keeps nothing of it.
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use steery_sdk::wire::harness::Model;
-use steery_sdk::start::{Command, Stdio};
+use steery_driver_common::program::helper;
 use steery_sdk::Error;
+use steery_sdk::start::Stdio;
+use steery_sdk::wire::harness::Model;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::unix::pipe::{Receiver as ChildStdout, Sender as ChildStdin};
 
@@ -27,11 +29,21 @@ pub struct Server<'a> {
     /// Its command, as a refusal names it: `` `agy acp` ``.
     pub named: &'a str,
     pub binary: &'a Path,
+    /// Extra arguments appended after `acp` (for example `--gemini-dir <isolated>`).
+    pub args: &'a [&'a OsStr],
     pub env: &'a [(&'a str, &'a OsStr)],
     /// Its config option that picks a session's thinking level.
     pub thinking: &'a str,
     /// The request that ends a session: Antigravity's `session/close`.
     pub end: &'a str,
+}
+
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// The server's answer to the new session, and the levels of each model picked in it.
@@ -88,26 +100,28 @@ pub async fn open(server: &Server<'_>) -> Result<Opened, Error> {
 }
 
 async fn opened(server: &Server<'_>) -> Result<Opened, Error> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let failed = |e: std::io::Error| {
         steery_driver_common::outcome::unclassified(format!("{} did not run: {e}", server.named))
     };
     let stem = server.binary.file_stem().unwrap_or(OsStr::new("acp"));
-    let cwd = std::env::temp_dir().join(format!(
-        "steery-{}-models-{}",
+    let cwd = TempDir(std::env::temp_dir().join(format!(
+        "steery-{}-models-{}-{}",
         stem.to_string_lossy(),
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&cwd).map_err(failed)?;
-    let mut child = Command::new(server.binary)
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed),
+    )));
+    steery_driver_common::fs::create_dir_0700(&cwd.0).map_err(failed)?;
+    let mut command = helper(server.binary);
+    command
         .arg("acp")
+        .args(server.args)
         .envs(server.env.iter().copied())
-        .current_dir(&cwd)
+        .current_dir(&cwd.0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn_async()
-        .map_err(failed)?;
+        .stderr(Stdio::null());
+    let mut child = command.spawn_async().map_err(failed)?;
     let mut stdin = child
         .stdin
         .take()
@@ -133,7 +147,7 @@ async fn opened(server: &Server<'_>) -> Result<Opened, Error> {
             .ask(
                 2,
                 "session/new",
-                json!({"cwd": cwd.to_string_lossy(), "mcpServers": []}),
+                json!({"cwd": cwd.0.to_string_lossy(), "mcpServers": []}),
             )
             .await?;
     }
@@ -173,7 +187,6 @@ async fn opened(server: &Server<'_>) -> Result<Opened, Error> {
     drop(acp);
     drop(stdin);
     let _ = child.kill().await;
-    let _ = std::fs::remove_dir_all(&cwd);
     Ok(Opened { answer, levels })
 }
 

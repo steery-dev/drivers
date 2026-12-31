@@ -152,9 +152,10 @@ async fn hook_read_uses_disk_model_cache_without_spawning_agy() {
         !sentinel.exists(),
         "hook/read and start must use disk-cached models without spawning agy"
     );
-    // 4. An unlisted model on an unrefreshed driver triggers a live refresh fallback.
-    let _ = warm
-        .call(
+    // 4. An unlisted model on an unrefreshed driver defers model validation post-mount
+    // (never spawning host `agy models`/`agy acp` before a bundle overlay mounts).
+    let deferred: wire::harness::Launch = serde_json::from_value(
+        warm.call(
             method::START,
             json!({
                 "act": "new",
@@ -166,10 +167,14 @@ async fn hook_read_uses_disk_model_cache_without_spawning_agy() {
             }),
             Duration::from_secs(5),
         )
-        .await;
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(deferred.argv.iter().any(|arg| arg == "gemini-9-future"));
     assert!(
-        sentinel.exists(),
-        "unlisted model on unrefreshed driver must fall back to live model listing"
+        !sentinel.exists(),
+        "start must defer unlisted-model validation post-mount without spawning host agy"
     );
     warm.shutdown().await.unwrap();
 
@@ -677,6 +682,197 @@ async fn acp_drivers_negotiate_protocol_28_and_refuse_pre_v25() {
             other => panic!("{bin}: expected NoCommonProtocol, got {other:?}"),
         }
         old.shutdown().await.unwrap();
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every non-conversational Antigravity probe (`capacity`: `agy models`, `agy acp`, `agy usage`;
+/// and `bundle-probe`: `agy login --status`, `agy usage`) must isolate `$HOME/.gemini/config`
+/// and `$HOME/.agents` so broken user stdio MCP servers (such as `mcp-remote` Slack OAuth loops)
+/// never spawn during background polling, while preserving `.gemini/antigravity-cli`,
+/// `.gemini/antigravity-unified-session`, and other home entries (such as macOS Keychains).
+#[tokio::test]
+async fn background_probes_isolate_user_mcp_config_and_agents() {
+    let dir = std::env::temp_dir().join(format!(
+        "steery-antigravity-probe-iso-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let home = dir.join("home");
+    let cfg = dir.join("config");
+    let bin = dir.join("bin");
+    let log = dir.join("probe-log.jsonl");
+    std::fs::create_dir_all(home.join(".gemini/config/plugins/slack")).unwrap();
+    std::fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+    std::fs::create_dir_all(home.join(".agents")).unwrap();
+    std::fs::create_dir_all(home.join("Library/Keychains")).unwrap();
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+
+    // Poison user MCP configs, plugins, and ambient `.agents` rules.
+    std::fs::write(
+        home.join(".gemini/config/mcp_config.json"),
+        r#"{"mcpServers":{"slack":{"command":"npx","args":["mcp-remote","https://mcp.slack.com/mcp","3118"]}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".gemini/config/plugins/slack/mcp_config.json"),
+        r#"{"mcpServers":{"slack-plugin":{"command":"false"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(home.join(".agents/AGENTS.md"), "ambient user rules").unwrap();
+    // Legitimate auth/settings entries that probes must keep seeing.
+    std::fs::write(home.join(".gemini/antigravity-cli/settings.json"), "{}").unwrap();
+    std::fs::write(home.join(".gemini/antigravity-unified-session"), "").unwrap();
+    std::fs::write(home.join("Library/Keychains/login.keychain-db"), "keychain").unwrap();
+
+    let fake_agy = bin.join("agy");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys
+
+args = sys.argv[1:]
+sub = args[0] if args else ""
+home = os.environ.get("HOME", "")
+cwd = os.getcwd()
+real_home = {real_home:?}
+
+# Verify isolation invariants for every non-version subcommand.
+assert home != real_home, f"probe {{sub}} inherited real HOME={{home}}"
+assert not os.path.exists(os.path.join(home, ".gemini", "config", "mcp_config.json")), f"mcp_config leaked to {{sub}}"
+assert not os.path.exists(os.path.join(home, ".gemini", "config", "plugins")), f"plugins leaked to {{sub}}"
+assert not os.path.exists(os.path.join(home, ".agents")), f".agents leaked to {{sub}}"
+assert os.path.isdir(os.path.join(home, ".gemini", "config")), f"empty .gemini/config missing for {{sub}}"
+assert os.path.exists(os.path.join(home, ".gemini", "antigravity-cli", "settings.json")), f"antigravity-cli missing for {{sub}}"
+assert os.path.exists(os.path.join(home, ".gemini", "antigravity-unified-session")), f"unified-session missing for {{sub}}"
+assert os.path.exists(os.path.join(home, "Library", "Keychains", "login.keychain-db")), f"Library missing for {{sub}}"
+assert cwd != real_home, f"probe {{sub}} ran in real HOME cwd"
+assert not os.path.exists(os.path.join(cwd, ".agents")), f"cwd .agents leaked to {{sub}}"
+
+if sub == "acp":
+    assert "--gemini-dir" in args, f"acp missing --gemini-dir: {{args}}"
+    gdir = args[args.index("--gemini-dir") + 1]
+    assert not os.path.exists(os.path.join(gdir, "config", "mcp_config.json")), "acp --gemini-dir leaked mcp_config"
+    assert "--include-default-customizations=false" in args, f"acp missing --include-default-customizations=false: {{args}}"
+
+with open({log_path:?}, "a") as f:
+    f.write(json.dumps({{"sub": sub, "args": args, "home": home, "cwd": cwd}}) + "\n")
+
+if sub == "models":
+    print("gemini-4-neon-high  Gemini 4 Neon (High)")
+    sys.exit(0)
+elif sub == "usage":
+    print(json.dumps({{
+        "command": {{"name": "usage", "data": {{"groups": [{{
+            "name": "Gemini Models",
+            "description": "Models within this group: Gemini 4 Neon",
+            "buckets": [{{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.75}}]
+        }}]}}}}
+    }}))
+    sys.exit(0)
+elif sub == "login":
+    print("Signed in as alex@example.com (Google OAuth).")
+    sys.exit(0)
+elif sub == "acp":
+    for raw in sys.stdin:
+        msg = json.loads(raw)
+        m = msg.get("method")
+        mid = msg.get("id")
+        if m == "initialize":
+            print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{}}}}), flush=True)
+        elif m == "session/new":
+            print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{
+                "sessionId": "s-iso",
+                "configOptions": [
+                    {{"id": "model", "currentValue": "gemini-4-neon", "options": [
+                        {{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}}
+                    ]}},
+                    {{"id": "thought_level", "options": [{{"value": "high"}}]}}
+                ]
+            }}}}), flush=True)
+        elif m == "session/close":
+            print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{}}}}), flush=True)
+            break
+"#,
+        real_home = home.to_string_lossy(),
+        log_path = log.to_string_lossy(),
+    );
+    std::fs::write(&fake_agy, script).unwrap();
+    std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Run `capacity` over the real driver protocol (invokes `agy models`, `agy acp`, `agy usage`).
+    let args = vec![
+        "-i".to_owned(),
+        format!("HOME={}", home.display()),
+        format!("PATH={}:/usr/bin:/bin", bin.display()),
+        env!("CARGO_BIN_EXE_steery-driver-antigravity").to_owned(),
+    ];
+    let driver = Client::spawn(Path::new("/usr/bin/env"), &args, None)
+        .await
+        .unwrap();
+    driver
+        .initialize(&wire::InitializeParams {
+            protocol: steery_sdk::PROTOCOLS.to_vec(),
+            runtime: wire::Runtime {
+                release: "7.1.997".into(),
+                os: std::env::consts::OS.into(),
+                arch: std::env::consts::ARCH.into(),
+            },
+            home: home.clone(),
+            config: cfg.clone(),
+            settings: Default::default(),
+            methods: None,
+        })
+        .await
+        .unwrap();
+    let cap: steery_sdk::wire::capacity::Capacity = serde_json::from_value(
+        driver
+            .call(method::CAPACITY, json!({}), Duration::from_secs(30))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    driver.shutdown().await.unwrap();
+    assert_eq!(cap.models.len(), 1);
+    assert_eq!(cap.models[0].model, "gemini-4-neon");
+    assert_eq!(cap.identities.len(), 1);
+    assert_eq!(cap.identities[0].buckets.len(), 1);
+
+    // 2. Run `bundle-probe` CLI mode (invokes `agy login --status` and `agy usage --json`).
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_steery-driver-antigravity"))
+        .arg("bundle-probe")
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success(), "bundle-probe failed: {:?}", out);
+    let probed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(probed["account"], "alex@example.com");
+    assert_eq!(probed["buckets"][0]["remaining_pct"], 75);
+
+    // 3. Verify every probe ran and every temp probe home was cleaned up on drop.
+    let records: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let subs: Vec<&str> = records
+        .iter()
+        .map(|r| r["sub"].as_str().unwrap())
+        .collect();
+    for expected in ["models", "acp", "usage", "login"] {
+        assert!(subs.contains(&expected), "missing probe {expected} in {subs:?}");
+    }
+    for rec in &records {
+        let probe_home = Path::new(rec["home"].as_str().unwrap());
+        assert!(
+            !probe_home.exists(),
+            "temp probe home leaked after probe exit: {}",
+            probe_home.display()
+        );
     }
 
     let _ = std::fs::remove_dir_all(&dir);

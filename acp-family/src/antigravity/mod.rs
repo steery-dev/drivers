@@ -70,6 +70,108 @@ pub(crate) fn binary(home: &Path) -> Option<PathBuf> {
     steery_driver_common::program::newest("agy", Some(&home.join(".local/bin")))
 }
 
+/// Isolated `0700` temporary `HOME` and empty working directory for non-conversational
+/// `agy` probes (`agy models`, `agy acp` model listing, `agy usage --json`, `agy login --status`).
+///
+/// Antigravity boots its language server and spawns every stdio MCP server configured in
+/// `$HOME/.gemini/config/mcp_config.json` (plus plugins and `$HOME/.agents`) even for
+/// read-only subcommands like `agy usage --json` and `agy models`. Projecting `HOME` with an
+/// empty `.gemini/config/` and no `.agents` keeps Google Keychain and file-token auth intact
+/// under `.gemini/antigravity-cli` without ever launching user MCP servers or OAuth tabs.
+pub(crate) struct ProbeHome {
+    root: PathBuf,
+    home: PathBuf,
+    cwd: PathBuf,
+}
+
+impl ProbeHome {
+    pub(crate) fn new(real_home: &Path) -> Result<Self, String> {
+        use std::sync::atomic::AtomicU64;
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let root = std::env::temp_dir().join(format!(
+            "steery-agy-probe-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed),
+        ));
+        let home = root.join("home");
+        let cwd = root.join("cwd");
+        let gemini = home.join(".gemini");
+        let config = gemini.join("config");
+
+        let setup = || -> Result<(), String> {
+            let _ = std::fs::remove_dir_all(&root);
+            for dir in [&root, &home, &cwd, &gemini, &config] {
+                steery_driver_common::fs::create_dir_0700(dir)
+                    .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+            }
+            match std::fs::read_dir(real_home) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let entry = entry
+                            .map_err(|e| format!("cannot read {}: {e}", real_home.display()))?;
+                        let name = entry.file_name();
+                        if name == ".gemini" || name == ".agents" {
+                            continue;
+                        }
+                        let src = entry.path();
+                        if src == root {
+                            continue;
+                        }
+                        steery_driver_common::isolation::symlink_replace(&src, &home.join(&name))?;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("cannot read {}: {e}", real_home.display())),
+            }
+            let real_gemini = real_home.join(".gemini");
+            match std::fs::read_dir(&real_gemini) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let entry = entry
+                            .map_err(|e| format!("cannot read {}: {e}", real_gemini.display()))?;
+                        let name = entry.file_name();
+                        if name == "config" {
+                            continue;
+                        }
+                        steery_driver_common::isolation::symlink_replace(
+                            &entry.path(),
+                            &gemini.join(&name),
+                        )?;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("cannot read {}: {e}", real_gemini.display())),
+            }
+            Ok(())
+        };
+
+        if let Err(err) = setup() {
+            let _ = std::fs::remove_dir_all(&root);
+            return Err(format!("cannot prepare isolated Antigravity probe home: {err}"));
+        }
+        Ok(Self { root, home, cwd })
+    }
+
+    pub(crate) fn home(&self) -> &Path {
+        &self.home
+    }
+
+    pub(crate) fn gemini_dir(&self) -> PathBuf {
+        self.home.join(".gemini")
+    }
+
+    pub(crate) fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+}
+
+impl Drop for ProbeHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
 impl Driver {
     pub fn new(notifier: steery_sdk::Notifier) -> Self {
         let listed = Arc::default();

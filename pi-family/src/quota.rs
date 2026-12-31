@@ -231,8 +231,10 @@ async fn usage(harness: Harness, binary: &Path) -> Result<Option<Value>, Error> 
     if harness != Harness::Omp {
         return Ok(None);
     }
+    let probe_dir = models::Private::new()
+        .map_err(|why| steery_driver_common::outcome::unclassified(format!("omp usage {why}")))?;
     let mut command = helper(binary);
-    command.args(["usage", "--json"]);
+    command.current_dir(&probe_dir.0).args(["usage", "--json"]);
     let answer = ask_within(command, WITHIN)
         .await
         .map_err(|why| steery_driver_common::outcome::unclassified(format!("omp usage {why}")))?;
