@@ -224,7 +224,7 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
                     if let Ok(len) = received
                         && let Ok(event) = serde_json::from_slice::<LifecycleEvent>(&lifecycle_buf[..len])
                     {
-                        copy.lifecycle(&mut acp, event).await?;
+                        copy.lifecycle(&mut acp, event).await;
                     }
                 }
                 Some(Ok((id, answer))) = asking.join_next() => {
@@ -246,7 +246,7 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
                 },
                 () = stops => copy.unstopped(),
                 () = live_flush => copy.flush_live(),
-                () = autonomous_settle => copy.settle_autonomous(&mut acp).await?,
+                () = autonomous_settle => copy.settle_autonomous(&mut acp).await,
                 _ = terms.recv() => match ending {
                     Some(_) => break Ok(()),
                     None => {
@@ -370,12 +370,14 @@ struct PendingPick {
 }
 
 /// What became of a say's words.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Said {
     /// Held here since then, for the next prompt.
     Held(u64),
     /// Held since the first time, and taken into a prompt at the second.
     Taken(u64, u64),
+    /// Starting a prompt for these words failed with this reason.
+    Failed(String),
     /// Let go unseen: the conversation was paused, or the turn ended, before they went in.
     Dropped,
 }
@@ -781,7 +783,7 @@ impl<'h, H: Host> Copy<'h, H> {
     }
 
     /// Finish an autonomous wakeup, resolve pending stops, and drain any held words.
-    async fn finish_autonomous(&mut self, acp: &mut Acp, stop: LiveStop) -> Result<(), String> {
+    async fn finish_autonomous(&mut self, acp: &mut Acp, stop: LiveStop) {
         if let Some(mut wake) = self.autonomous.take()
             && self.streams_live()
         {
@@ -803,27 +805,25 @@ impl<'h, H: Host> Copy<'h, H> {
         if self.parked || self.ending {
             self.drop_held();
         } else if !self.held.is_empty() {
-            let held = std::mem::take(&mut self.held);
-            self.prompt(acp, held).await?;
+            let _ = self.start_held(acp).await;
         }
         self.publish();
-        Ok(())
     }
 
     /// Settle a quiet non-hook autonomous wakeup.
-    async fn settle_autonomous(&mut self, acp: &mut Acp) -> Result<(), String> {
+    async fn settle_autonomous(&mut self, acp: &mut Acp) {
         if self.autonomous_settle_at().is_none() {
-            return Ok(());
+            return;
         }
-        self.finish_autonomous(acp, LiveStop::Stop).await
+        self.finish_autonomous(acp, LiveStop::Stop).await;
     }
 
     /// Apply one per-turn hook lifecycle event (`PreInvocation` or `Stop`).
-    async fn lifecycle(&mut self, acp: &mut Acp, event: LifecycleEvent) -> Result<(), String> {
+    async fn lifecycle(&mut self, acp: &mut Acp, event: LifecycleEvent) {
         match event {
             LifecycleEvent::Invoked { session } => {
                 if session != self.session {
-                    return Ok(());
+                    return;
                 }
                 self.background_waiting = false;
                 if self.turn.is_none() {
@@ -853,7 +853,7 @@ impl<'h, H: Host> Copy<'h, H> {
                 fully_idle,
             } => {
                 if session != self.session {
-                    return Ok(());
+                    return;
                 }
                 if !fully_idle {
                     self.background_waiting = true;
@@ -877,14 +877,13 @@ impl<'h, H: Host> Copy<'h, H> {
                         } else {
                             LiveStop::Stop
                         };
-                        self.finish_autonomous(acp, stop).await?;
+                        self.finish_autonomous(acp, stop).await;
                     } else {
                         self.publish();
                     }
                 }
             }
         }
-        Ok(())
     }
 
     /// Prompt the harness with the words of `says`, held or new, joined.
@@ -894,11 +893,12 @@ impl<'h, H: Host> Copy<'h, H> {
             .map(|(_, words)| words.as_str())
             .collect::<Vec<_>>()
             .join("\n\n");
-        let words = match self.pending_system.take() {
-            Some(system) => super::wrap_bare_system(&system, &joined),
+        let words = match &self.pending_system {
+            Some(system) => super::wrap_bare_system(system, &joined),
             None => joined,
         };
         let prompt = acp.prompt(&self.session, &words).await?;
+        self.pending_system = None;
         let at = super::drive::now();
         let ids: Vec<String> = says.into_iter().map(|(id, _)| id).collect();
         for id in &ids {
@@ -948,27 +948,82 @@ impl<'h, H: Host> Copy<'h, H> {
         Ok(())
     }
 
+    fn fail_says(&mut self, ids: &[String], error: &str) {
+        for id in ids {
+            self.said
+                .insert(id.clone(), Said::Failed(error.to_owned()));
+        }
+        let aliases = &self.aliases;
+        self.steers.retain(|(ask, _)| {
+            let key = aliases.get(ask).map_or(ask.as_str(), String::as_str);
+            !ids.iter().any(|id| id == key)
+        });
+        self.throws.retain(|_, say| !ids.contains(say));
+        self.aliases.retain(|_, say| !ids.contains(say));
+        for (ask, say) in std::mem::take(&mut self.owed) {
+            if ids.contains(&say) {
+                self.reply(&ask, Err((refusal::START_FAILED, error.to_owned())));
+            } else {
+                self.owed.push((ask, say));
+            }
+        }
+    }
+
+    async fn start_held(&mut self, acp: &mut Acp) -> Result<(), String> {
+        let held = std::mem::take(&mut self.held);
+        let ids: Vec<String> = held.iter().map(|(id, _)| id.clone()).collect();
+        if let Err(why) = self.prompt(acp, held).await {
+            self.fail_says(&ids, &why);
+            self.publish();
+            return Err(why);
+        }
+        Ok(())
+    }
+
+    fn fail_cancel(&mut self, why: &str) {
+        for (ask, _) in std::mem::take(&mut self.stops) {
+            self.reply(&ask, Err((refusal::NO_ANSWER, why.to_owned())));
+        }
+        let held_ids: Vec<String> = std::mem::take(&mut self.held)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        if !held_ids.is_empty() {
+            self.fail_says(&held_ids, why);
+        }
+        self.publish();
+    }
+
     /// Ask the harness to cancel the running turn or autonomous wakeup, once; true where it asked now.
     async fn cancel(&mut self, acp: &mut Acp) -> Result<bool, String> {
         if let Some(turn) = self.turn.as_mut().filter(|turn| !turn.cancelled) {
             turn.cancelled = true;
-            acp.cancel(&self.session).await?;
+            if let Err(why) = acp.cancel(&self.session).await {
+                self.fail_cancel(&why);
+                return Err(why);
+            }
             return Ok(true);
         }
         if let Some(wake) = self.autonomous.as_mut().filter(|wake| !wake.cancelled) {
             wake.cancelled = true;
             let hook_driven = wake.hook_driven;
-            acp.cancel(&self.session).await?;
+            if let Err(why) = acp.cancel(&self.session).await {
+                self.fail_cancel(&why);
+                return Err(why);
+            }
             if !hook_driven {
                 self.background_waiting = false;
-                self.finish_autonomous(acp, LiveStop::Aborted).await?;
+                self.finish_autonomous(acp, LiveStop::Aborted).await;
             }
             return Ok(true);
         }
         if self.background_waiting {
             self.background_waiting = false;
-            acp.cancel(&self.session).await?;
-            self.finish_autonomous(acp, LiveStop::Aborted).await?;
+            if let Err(why) = acp.cancel(&self.session).await {
+                self.fail_cancel(&why);
+                return Err(why);
+            }
+            self.finish_autonomous(acp, LiveStop::Aborted).await;
             return Ok(true);
         }
         Ok(false)
@@ -1010,7 +1065,7 @@ impl<'h, H: Host> Copy<'h, H> {
         if let Some(id) = id
             && self.turn.as_ref().is_some_and(|turn| turn.prompt == id)
         {
-            self.turn_ended(acp, &message).await?;
+            self.turn_ended(acp, &message).await;
             return Ok(false);
         }
         if let Some(pending) = id.and_then(|id| self.picks.remove(&id)) {
@@ -1069,7 +1124,13 @@ impl<'h, H: Host> Copy<'h, H> {
                     return Ok(false);
                 }
                 let (method, params) = self.host.pick(&self.session, self.host.thinking(), &level);
-                let request = acp.request(method, params).await?;
+                let request = match acp.request(method, params).await {
+                    Ok(request) => request,
+                    Err(why) => {
+                        self.reply(&pending.ask, Err((refusal::UNAVAILABLE, why.clone())));
+                        return Err(why);
+                    }
+                };
                 self.picks.insert(
                     request,
                     PendingPick {
@@ -1088,7 +1149,13 @@ impl<'h, H: Host> Copy<'h, H> {
                 && self.thinking_options.contains(&prev)
             {
                 let (method, params) = self.host.pick(&self.session, self.host.thinking(), &prev);
-                let request = acp.request(method, params).await?;
+                let request = match acp.request(method, params).await {
+                    Ok(request) => request,
+                    Err(why) => {
+                        self.reply(&pending.ask, Err((refusal::UNAVAILABLE, why.clone())));
+                        return Err(why);
+                    }
+                };
                 self.picks.insert(
                     request,
                     PendingPick {
@@ -1123,9 +1190,9 @@ impl<'h, H: Host> Copy<'h, H> {
 
     /// The harness answered the running turn's prompt: the turn settled. Held words go in
     /// as the next prompt, unless the person paused the conversation or it ends.
-    async fn turn_ended(&mut self, acp: &mut Acp, answer: &Value) -> Result<(), String> {
+    async fn turn_ended(&mut self, acp: &mut Acp, answer: &Value) {
         let Some(mut turn) = self.turn.take() else {
-            return Ok(());
+            return;
         };
         let label = self.host.harness().label();
         let (failed, error, stop) = if turn.cancelled {
@@ -1188,11 +1255,9 @@ impl<'h, H: Host> Copy<'h, H> {
         if self.parked || self.ending {
             self.drop_held();
         } else if !self.held.is_empty() {
-            let held = std::mem::take(&mut self.held);
-            self.prompt(acp, held).await?;
+            let _ = self.start_held(acp).await;
         }
         self.publish();
-        Ok(())
     }
 
     /// Stops whose turn still runs past [`STOP_WITHIN`] hear `no-answer`, and immediate steers
@@ -1214,7 +1279,7 @@ impl<'h, H: Host> Copy<'h, H> {
         self.steers = wait_steers;
         for (ask, _) in late_steers {
             self.owed.retain(|(owed_ask, _)| owed_ask != &ask);
-            if let Some(Said::Held(at)) = self.said.get(self.say(&ask)).copied() {
+            if let Some(Said::Held(at)) = self.said.get(self.say(&ask)).cloned() {
                 let held = DoorSaid {
                     queued_at: Some(at),
                     taken_at: None,
@@ -1455,11 +1520,14 @@ impl<'h, H: Host> Copy<'h, H> {
                     self.aliases.insert(id.clone(), first.clone());
                 }
                 let say = self.say(&id).to_owned();
-                match self.said.get(&say).copied() {
+                match self.said.get(&say).cloned() {
                     Some(Said::Taken(queued, taken)) => {
                         self.reply(&id, Ok(Self::taken(queued, taken)));
                     }
                     Some(Said::Held(_)) => self.owed.push((id, say)),
+                    Some(Said::Failed(why)) if words.is_empty() => {
+                        self.reply(&id, Err((refusal::START_FAILED, why)));
+                    }
                     Some(Said::Dropped) => {
                         let line = "the conversation let the words go before they went in";
                         self.reply(&id, Err((door::refusal::NOT_TAKEN, line.into())));
@@ -1468,18 +1536,28 @@ impl<'h, H: Host> Copy<'h, H> {
                         let line = "the copy remembers no say of this id".to_owned();
                         self.reply(&id, Err((refusal::REFUSED, line)));
                     }
-                    None if idle && !self.idle() => {
+                    None | Some(Said::Failed(_)) if idle && !self.idle() => {
                         let line = format!("{label} runs a turn of the conversation");
                         self.reply(&id, Err((refusal::HARNESS_BUSY, line)));
                     }
-                    None => {
+                    None | Some(Said::Failed(_)) => {
                         if let Some(throw) = throw {
                             self.throws.insert(throw, id.clone());
                         }
                         if self.turn.is_none() && self.autonomous.is_none() {
-                            self.prompt(acp, vec![(id.clone(), words)]).await?;
-                            if let Some(Said::Taken(queued, taken)) = self.said.get(&id).copied() {
-                                self.reply(&id, Ok(Self::taken(queued, taken)));
+                            match self.prompt(acp, vec![(id.clone(), words)]).await {
+                                Ok(()) => {
+                                    if let Some(Said::Taken(queued, taken)) =
+                                        self.said.get(&id).cloned()
+                                    {
+                                        self.reply(&id, Ok(Self::taken(queued, taken)));
+                                    }
+                                }
+                                Err(why) => {
+                                    self.fail_says(std::slice::from_ref(&id), &why);
+                                    self.reply(&id, Err((refusal::START_FAILED, why)));
+                                    self.publish();
+                                }
                             }
                         } else if mode == DoorSayMode::Steer {
                             // Force-steer immediately: cancel whatever turn or tool runs and feed
@@ -1541,7 +1619,13 @@ impl<'h, H: Host> Copy<'h, H> {
                         let preserve_thinking =
                             thinking.is_none().then(|| self.thinking.clone()).flatten();
                         let (method, params) = self.host.pick(&self.session, "model", &model);
-                        let request = acp.request(method, params).await?;
+                        let request = match acp.request(method, params).await {
+                            Ok(request) => request,
+                            Err(why) => {
+                                self.reply(&id, Err((refusal::UNAVAILABLE, why.clone())));
+                                return Err(why);
+                            }
+                        };
                         self.picks.insert(
                             request,
                             PendingPick {
@@ -1565,7 +1649,13 @@ impl<'h, H: Host> Copy<'h, H> {
                         }
                         let (method, params) =
                             self.host.pick(&self.session, self.host.thinking(), &level);
-                        let request = acp.request(method, params).await?;
+                        let request = match acp.request(method, params).await {
+                            Ok(request) => request,
+                            Err(why) => {
+                                self.reply(&id, Err((refusal::UNAVAILABLE, why.clone())));
+                                return Err(why);
+                            }
+                        };
                         self.picks.insert(
                             request,
                             PendingPick {
@@ -1632,8 +1722,10 @@ impl<'h, H: Host> Copy<'h, H> {
                 self.held.insert(0, forced);
                 self.parked = false;
                 if self.turn.is_none() && self.autonomous.is_none() {
-                    let held = std::mem::take(&mut self.held);
-                    self.prompt(acp, held).await?;
+                    if let Err(why) = self.start_held(acp).await {
+                        self.reply(&id, Err((refusal::START_FAILED, why)));
+                        return Ok(false);
+                    }
                     let stopped = DoorStopped {
                         stopped: false,
                         running: Vec::new(),
@@ -2308,6 +2400,300 @@ mod tests {
         let methods = std::fs::read_to_string(&log).unwrap();
         assert!(methods.lines().any(|m| m == "session/cancel"), "expected session/cancel: {methods}");
         assert!(!methods.lines().any(|m| m == "session/prompt"), "must not send concurrent session/prompt: {methods}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn prompt_failures_reply_start_failed_without_crashing_copy() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("acp-door-prompt-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-acp-prompt-fail");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             while IFS= read -r line; do\n\
+               id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n\
+               case \"$line\" in\n\
+                 *'\"initialize\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":1}}\\n' \"$id\"\n\
+                   ;;\n\
+               esac\n\
+             done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let host = TestHost;
+        let asked = Asked {
+            binary: script,
+            act: "new".into(),
+            ..Asked::default()
+        };
+        let mut acp = Acp::open(&host, &asked, None).await.unwrap();
+        // Close stdin deterministically so every acp.prompt() write fails cleanly.
+        acp.stdin = None;
+
+        let (out, mut outgoing) = mpsc::unbounded_channel();
+        let (state_tx, _state_rx) = watch::channel(LiveState::default());
+        let mut copy = Copy::new(
+            &host,
+            "ses-fail".into(),
+            None,
+            Some("bare system prompt".into()),
+            Arc::new(AtomicBool::new(false)),
+            false,
+            &json!({}),
+            1_000,
+            out,
+            state_tx,
+        );
+
+        let next_answer = |outgoing: &mut mpsc::UnboundedReceiver<String>| -> (String, Option<String>) {
+            let text = outgoing.try_recv().expect("expected answer frame");
+            match serde_json::from_str::<PluginFrame>(&text).unwrap() {
+                PluginFrame::Answer { id, refused, .. } => (id, refused),
+                other => panic!("expected Answer frame, got {other:?}"),
+            }
+        };
+
+        // 1. Ask::Say idle site catches prompt error, replies START_FAILED, preserves bare system prompt.
+        let cancelled = copy
+            .ask(
+                &mut acp,
+                Ask::Say {
+                    id: "say-idle".into(),
+                    words: "hello".into(),
+                    mode: DoorSayMode::Queue,
+                    idle: false,
+                    throw: Some("t1".into()),
+                },
+            )
+            .await
+            .expect("idle Ask::Say prompt error must not crash keep()");
+        assert!(!cancelled);
+        assert_eq!(
+            next_answer(&mut outgoing),
+            ("say-idle".into(), Some(refusal::START_FAILED.into()))
+        );
+        assert_eq!(
+            copy.pending_system.as_deref(),
+            Some("bare system prompt"),
+            "failed prompt must not lose bare system prompt"
+        );
+        // Empty-word poll of the failed say returns START_FAILED.
+        copy.ask(
+            &mut acp,
+            Ask::Say {
+                id: "say-idle".into(),
+                words: String::new(),
+                mode: DoorSayMode::Queue,
+                idle: false,
+                throw: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            next_answer(&mut outgoing),
+            ("say-idle".into(), Some(refusal::START_FAILED.into()))
+        );
+
+        // 2. Ask::Force idle site catches start_held error and replies START_FAILED to both force & owed say.
+        copy.held.push(("say-force".into(), "force me".into()));
+        copy.said.insert("say-force".into(), Said::Held(1_100));
+        copy.owed.push(("say-force-ask".into(), "say-force".into()));
+        let cancelled = copy
+            .ask(
+                &mut acp,
+                Ask::Force {
+                    id: "force-idle".into(),
+                    say: "say-force".into(),
+                },
+            )
+            .await
+            .expect("idle Ask::Force prompt error must not crash keep()");
+        assert!(!cancelled);
+        assert_eq!(
+            next_answer(&mut outgoing),
+            ("say-force-ask".into(), Some(refusal::START_FAILED.into()))
+        );
+        assert_eq!(
+            next_answer(&mut outgoing),
+            ("force-idle".into(), Some(refusal::START_FAILED.into()))
+        );
+
+        // 3. turn_ended() draining held words catches start_held error without crashing.
+        copy.turn = Some(Turn {
+            prompt: 99,
+            began_at: 1_200,
+            says: vec!["prev".into()],
+            cancelled: false,
+            answering: Answering::default(),
+            live_seq: 0,
+            live: LiveStream::new("acp-99"),
+        });
+        copy.held.push(("say-after-turn".into(), "next".into()));
+        copy.said.insert("say-after-turn".into(), Said::Held(1_250));
+        copy.owed
+            .push(("say-after-turn".into(), "say-after-turn".into()));
+        copy.turn_ended(&mut acp, &json!({"id": 99, "result": {"stopReason": "end_turn"}}))
+            .await;
+        assert_eq!(
+            next_answer(&mut outgoing),
+            ("say-after-turn".into(), Some(refusal::START_FAILED.into()))
+        );
+        assert!(copy.turn.is_none());
+
+        // 4. finish_autonomous() draining held words catches start_held error without crashing.
+        copy.autonomous = Some(Autonomous {
+            began_at: 1_300,
+            hook_driven: true,
+            last_activity: Instant::now(),
+            cancelled: false,
+            live_seq: 0,
+            live: LiveStream::new("acp-wake-1300"),
+        });
+        copy.held.push(("say-after-auto".into(), "followup".into()));
+        copy.said.insert("say-after-auto".into(), Said::Held(1_350));
+        copy.owed
+            .push(("say-after-auto".into(), "say-after-auto".into()));
+        copy.finish_autonomous(&mut acp, LiveStop::Stop).await;
+        assert_eq!(
+            next_answer(&mut outgoing),
+            ("say-after-auto".into(), Some(refusal::START_FAILED.into()))
+        );
+        assert!(copy.autonomous.is_none());
+
+        acp.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancel_wire_failure_answers_pending_stops_and_owed_steers() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("acp-door-cancel-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-acp-cancel-fail");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             while IFS= read -r line; do\n\
+               id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n\
+               case \"$line\" in\n\
+                 *'\"initialize\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":1}}\\n' \"$id\"\n\
+                   ;;\n\
+               esac\n\
+             done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let host = TestHost;
+        let asked = Asked {
+            binary: script,
+            act: "new".into(),
+            ..Asked::default()
+        };
+        let mut acp = Acp::open(&host, &asked, None).await.unwrap();
+        acp.stdin = None;
+
+        let (out, mut outgoing) = mpsc::unbounded_channel();
+        let (state_tx, _state_rx) = watch::channel(LiveState::default());
+        let mut copy = Copy::new(
+            &host,
+            "ses-cancel".into(),
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            false,
+            &json!({}),
+            1_000,
+            out,
+            state_tx,
+        );
+
+        let drain_answers = |outgoing: &mut mpsc::UnboundedReceiver<String>| -> Vec<(String, Option<String>)> {
+            let mut got = Vec::new();
+            while let Ok(text) = outgoing.try_recv() {
+                if let PluginFrame::Answer { id, refused, .. } = serde_json::from_str(&text).unwrap()
+                {
+                    got.push((id, refused));
+                }
+            }
+            got
+        };
+
+        // 1. Force-steer while turn runs: cancel wire failure refuses owed steer with START_FAILED.
+        copy.turn = Some(Turn {
+            prompt: 7,
+            began_at: 1_100,
+            says: vec!["orig".into()],
+            cancelled: false,
+            answering: Answering::default(),
+            live_seq: 0,
+            live: LiveStream::new("acp-7"),
+        });
+        let err = copy
+            .ask(
+                &mut acp,
+                Ask::Say {
+                    id: "steer-1".into(),
+                    words: "change course".into(),
+                    mode: DoorSayMode::Steer,
+                    idle: false,
+                    throw: None,
+                },
+            )
+            .await;
+        assert!(err.is_err(), "broken cancel pipe returns Err to exit keep()");
+        assert_eq!(
+            drain_answers(&mut outgoing),
+            vec![("steer-1".into(), Some(refusal::START_FAILED.into()))]
+        );
+        assert!(copy.held.is_empty());
+        assert!(copy.owed.is_empty());
+        assert!(copy.steers.is_empty());
+
+        // 2. Ask::Stop while autonomous runs: cancel wire failure answers stop with NO_ANSWER
+        //    and fails any queued held say with START_FAILED.
+        copy.turn = None;
+        copy.autonomous = Some(Autonomous {
+            began_at: 1_200,
+            hook_driven: true,
+            last_activity: Instant::now(),
+            cancelled: false,
+            live_seq: 0,
+            live: LiveStream::new("acp-wake-1200"),
+        });
+        copy.held.push(("queued-1".into(), "later".into()));
+        copy.said.insert("queued-1".into(), Said::Held(1_250));
+        copy.owed.push(("queued-1".into(), "queued-1".into()));
+        let err = copy
+            .ask(
+                &mut acp,
+                Ask::Stop {
+                    id: "stop-1".into(),
+                    say: None,
+                },
+            )
+            .await;
+        assert!(err.is_err());
+        assert_eq!(
+            drain_answers(&mut outgoing),
+            vec![
+                ("stop-1".into(), Some(refusal::NO_ANSWER.into())),
+                ("queued-1".into(), Some(refusal::START_FAILED.into())),
+            ]
+        );
+        assert!(copy.stops.is_empty());
+
+        acp.close().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

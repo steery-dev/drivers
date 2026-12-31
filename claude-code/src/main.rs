@@ -118,7 +118,9 @@ fn main() -> std::process::ExitCode {
 
 /// Declarative AI bundle mount spec emitted by `steery-driver-claude-code bundle-spec`.
 fn bundle_spec() -> Value {
-    use steery_driver_common::isolation::{exclude_globs, shield_home_paths};
+    use steery_driver_common::isolation::{
+        ANTHROPIC_SCRUB_ENV, exclude_globs, scrub_env, shield_home_paths,
+    };
 
     serde_json::json!({
         "provider_setup_url": "https://code.claude.com/docs/en/setup",
@@ -186,13 +188,7 @@ fn bundle_spec() -> Value {
                 "*.db-shm",
                 "*.tmp"
             ]),
-            "scrub_env": [
-                "CLAUDE_SECURESTORAGE_CONFIG_DIR",
-                "ANTHROPIC_API_KEY",
-                "CLAUDE_CODE_OAUTH_TOKEN",
-                "ANTHROPIC_AUTH_TOKEN",
-                "ANTHROPIC_BASE_URL"
-            ],
+            "scrub_env": scrub_env(ANTHROPIC_SCRUB_ENV, &["CLAUDE_SECURESTORAGE_CONFIG_DIR"]),
             "login_command": ["claude", "auth", "login"],
             "expiry_hints": [
                 {"path": "claude/.credentials.json", "json_path": "claudeAiOauth.expiresAt"}
@@ -713,6 +709,40 @@ mod tests {
             ".mcp.json",
         ] {
             assert!(excludes.contains(&glob), "missing exclude {glob}");
+        }
+        let scrubbed: Vec<&str> = spec["mount"]["scrub_env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for var in [
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_OAUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_CUSTOM_HEADERS",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "ANTHROPIC_BEDROCK_BASE_URL",
+            "AWS_BEARER_TOKEN_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "ANTHROPIC_VERTEX_BASE_URL",
+            "ANTHROPIC_VERTEX_PROJECT_ID",
+            "CLOUD_ML_REGION",
+            "CLAUDE_CODE_USE_FOUNDRY",
+            "ANTHROPIC_FOUNDRY_API_KEY",
+            "ANTHROPIC_FOUNDRY_BASE_URL",
+            "ANTHROPIC_FOUNDRY_RESOURCE",
+            "FOUNDRY_BASE_URL",
+            "CLAUDE_CODE_CLIENT_CERT",
+            "CLAUDE_CODE_CLIENT_KEY",
+        ] {
+            assert!(
+                scrubbed.contains(&var),
+                "claude-code missing scrubbed env var {var}"
+            );
         }
     }
 

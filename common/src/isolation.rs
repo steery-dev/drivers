@@ -30,41 +30,78 @@ pub const AMBIENT_EXCLUDE_GLOBS: &[&str] = &[
     "mcp-cache.json",
 ];
 
-/// Host AI-provider API keys, auth tokens, base-URL overrides, and built-in search/tool provider
-/// keys scrubbed on bundled turns for multi-provider harnesses (`omp`, `pi`).
+/// Host Anthropic / Claude Code API keys, OAuth tokens, base-URL, Bedrock/Vertex/Foundry,
+/// custom-header, and client-certificate overrides scrubbed on isolated bundle turns.
 ///
-/// Omits general developer/cloud CLI variables (`PATH`, `HOME`, `AWS_ACCESS_KEY_ID`,
-/// `AWS_SECRET_ACCESS_KEY`, `AWS_PROFILE`, `GH_TOKEN`, `GITHUB_TOKEN`, `STEERY_*`) so other
-/// tools and non-AI bundles continue to work normally.
-pub const MULTI_PROVIDER_SCRUB_ENV: &[&str] = &[
-    // Core Anthropic / OpenAI / Google / OpenRouter / xAI keys, tokens, and endpoint overrides
+/// Omits general developer/cloud CLI variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
+/// `AWS_PROFILE`, `AWS_REGION`, `AWS_DEFAULT_REGION`) so non-AI AWS tools keep working.
+pub const ANTHROPIC_SCRUB_ENV: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_OAUTH_TOKEN",
     "ANTHROPIC_BASE_URL",
     "ANTHROPIC_CUSTOM_HEADERS",
-    "ANTHROPIC_FOUNDRY_API_KEY",
-    "FOUNDRY_BASE_URL",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "ANTHROPIC_VERTEX_BASE_URL",
+    "ANTHROPIC_VERTEX_PROJECT_ID",
+    "CLOUD_ML_REGION",
     "CLAUDE_CODE_USE_FOUNDRY",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+    "ANTHROPIC_FOUNDRY_BASE_URL",
+    "ANTHROPIC_FOUNDRY_RESOURCE",
+    "FOUNDRY_BASE_URL",
     "CLAUDE_CODE_CLIENT_CERT",
     "CLAUDE_CODE_CLIENT_KEY",
+];
+
+/// Host OpenAI / Codex / Azure OpenAI API keys, organization/project routing, and endpoint
+/// overrides scrubbed on isolated bundle turns.
+pub const OPENAI_SCRUB_ENV: &[&str] = &[
     "OPENAI_API_KEY",
     "OPENAI_BASE_URL",
     "OPENAI_ORG_ID",
     "OPENAI_PROJECT",
+    "AZURE_OPENAI_API_KEY",
+    "AZURE_OPENAI_BASE_URL",
+    "AZURE_OPENAI_ENDPOINT",
+    "AZURE_OPENAI_API_VERSION",
+];
+
+/// Host Google / Gemini / Vertex AI keys, tokens, base-URL, and cloud project/location routing
+/// overrides scrubbed on isolated bundle turns.
+pub const GOOGLE_SCRUB_ENV: &[&str] = &[
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
+    "GOOGLE_GEMINI_BASE_URL",
+    "GOOGLE_VERTEX_BASE_URL",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "GOOGLE_GENAI_USE_GCA",
     "GOOGLE_CLOUD_API_KEY",
     "GOOGLE_CLOUD_ACCESS_TOKEN",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_PROJECT_ID",
+    "GOOGLE_CLOUD_LOCATION",
+    "CODE_ASSIST_ENDPOINT",
+    "GEMINI_CLI_USE_COMPUTE_ADC",
+];
+
+/// Additional host AI-provider API keys, base-URL overrides, and built-in search/tool provider
+/// keys scrubbed on bundled turns for multi-provider harnesses (`omp`, `pi`) alongside
+/// [`ANTHROPIC_SCRUB_ENV`], [`OPENAI_SCRUB_ENV`], and [`GOOGLE_SCRUB_ENV`].
+///
+/// Omits general developer/cloud CLI variables (`PATH`, `HOME`, `AWS_ACCESS_KEY_ID`,
+/// `AWS_SECRET_ACCESS_KEY`, `AWS_PROFILE`, `GH_TOKEN`, `GITHUB_TOKEN`, `STEERY_*`) so other
+/// tools and non-AI bundles continue to work normally.
+pub const MULTI_PROVIDER_SCRUB_ENV: &[&str] = &[
+    // OpenRouter / xAI / Copilot / HuggingFace / major native multi-provider LLM keys & base URLs
     "OPENROUTER_API_KEY",
     "OPENROUTER_BASE_URL",
     "XAI_API_KEY",
     "XAI_BASE_URL",
-    // Azure / Bedrock / Copilot / HuggingFace / major native multi-provider LLM keys & base URLs
-    "AZURE_OPENAI_API_KEY",
-    "AZURE_OPENAI_BASE_URL",
-    "AZURE_OPENAI_ENDPOINT",
-    "AWS_BEARER_TOKEN_BEDROCK",
     "COPILOT_GITHUB_TOKEN",
     "GROQ_API_KEY",
     "CEREBRAS_API_KEY",
@@ -157,12 +194,23 @@ pub const MULTI_PROVIDER_SCRUB_ENV: &[&str] = &[
     "PARALLEL_API_KEY",
 ];
 
-/// Combine [`MULTI_PROVIDER_SCRUB_ENV`] with harness-specific env vars to scrub on bundled turns,
+/// Combine a shared per-provider `scrub_env` slice (such as [`ANTHROPIC_SCRUB_ENV`],
+/// [`OPENAI_SCRUB_ENV`], or [`GOOGLE_SCRUB_ENV`]) with harness-specific env vars to scrub on
+/// bundled turns, preserving order and removing duplicates.
+pub fn scrub_env(provider_vars: &[&str], driver_vars: &[&str]) -> Vec<String> {
+    dedup_strings(provider_vars.iter().chain(driver_vars.iter()).copied())
+}
+
+/// Combine [`ANTHROPIC_SCRUB_ENV`], [`OPENAI_SCRUB_ENV`], [`GOOGLE_SCRUB_ENV`], and
+/// [`MULTI_PROVIDER_SCRUB_ENV`] with harness-specific env vars to scrub on bundled turns,
 /// preserving order and removing duplicates.
 pub fn multi_provider_scrub_env(driver_vars: &[&str]) -> Vec<String> {
     dedup_strings(
-        MULTI_PROVIDER_SCRUB_ENV
+        ANTHROPIC_SCRUB_ENV
             .iter()
+            .chain(OPENAI_SCRUB_ENV.iter())
+            .chain(GOOGLE_SCRUB_ENV.iter())
+            .chain(MULTI_PROVIDER_SCRUB_ENV.iter())
             .chain(driver_vars.iter())
             .copied(),
     )
@@ -391,15 +439,32 @@ mod tests {
             "ANTHROPIC_AUTH_TOKEN",
             "ANTHROPIC_OAUTH_TOKEN",
             "ANTHROPIC_BASE_URL",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "ANTHROPIC_BEDROCK_BASE_URL",
+            "CLAUDE_CODE_USE_VERTEX",
+            "ANTHROPIC_VERTEX_BASE_URL",
+            "CLAUDE_CODE_USE_FOUNDRY",
+            "ANTHROPIC_FOUNDRY_BASE_URL",
             "OPENAI_API_KEY",
             "OPENAI_BASE_URL",
+            "OPENAI_ORG_ID",
+            "OPENAI_PROJECT",
+            "AZURE_OPENAI_API_KEY",
+            "AZURE_OPENAI_BASE_URL",
+            "AZURE_OPENAI_ENDPOINT",
             "GEMINI_API_KEY",
             "GOOGLE_API_KEY",
+            "GOOGLE_GEMINI_BASE_URL",
+            "GOOGLE_VERTEX_BASE_URL",
+            "GOOGLE_GENAI_USE_VERTEXAI",
+            "GOOGLE_CLOUD_API_KEY",
+            "GOOGLE_CLOUD_ACCESS_TOKEN",
+            "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_LOCATION",
             "XAI_API_KEY",
             "GROQ_API_KEY",
             "MISTRAL_API_KEY",
             "CEREBRAS_API_KEY",
-            "AZURE_OPENAI_API_KEY",
             "PI_CONFIG_DIR",
         ] {
             assert!(
@@ -415,19 +480,33 @@ mod tests {
             1,
             "duplicate scrub_env entries are collapsed"
         );
-        assert!(
-            scrubbed.iter().all(|v| {
-                !v.is_empty()
-                    && v.bytes()
-                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-            }),
-            "every scrub_env name must be a valid uppercase env var"
-        );
-        for preserved in ["PI_CODING_AGENT_DIR", "HOME", "PATH", "GITHUB_TOKEN"] {
+        for slice in [
+            scrub_env(ANTHROPIC_SCRUB_ENV, &["CLAUDE_SECURESTORAGE_CONFIG_DIR"]),
+            scrub_env(OPENAI_SCRUB_ENV, &["CODEX_API_KEY"]),
+            scrub_env(GOOGLE_SCRUB_ENV, &[]),
+            scrubbed.clone(),
+        ] {
             assert!(
-                !scrubbed.iter().any(|v| v == preserved),
-                "must not scrub {preserved}"
+                slice.iter().all(|v| {
+                    !v.is_empty()
+                        && v.bytes()
+                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                }),
+                "every scrub_env name must be a valid uppercase env var"
             );
+            for preserved in [
+                "PI_CODING_AGENT_DIR",
+                "HOME",
+                "PATH",
+                "GITHUB_TOKEN",
+                "AWS_ACCESS_KEY_ID",
+                "AWS_PROFILE",
+            ] {
+                assert!(
+                    !slice.iter().any(|v| v == preserved),
+                    "must not scrub {preserved}"
+                );
+            }
         }
     }
 

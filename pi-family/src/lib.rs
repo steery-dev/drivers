@@ -139,46 +139,54 @@ pub async fn serve(harness: Harness) -> std::io::Result<()> {
         return Ok(());
     }
     if std::env::args().nth(1).as_deref() == Some("bundle-probe") {
-        use steery_driver_common::bundle_probe::{
-            BundleProbe, PROBE_WITHIN, omp_report, parse_omp_usage,
-        };
-        use steery_driver_common::program::{ask_within, helper};
-
         let probe = match harness {
             Harness::Omp => match harness.binary() {
-                Some(binary) => {
-                    let mut command = helper(&binary);
-                    if std::env::var_os("PI_CODING_AGENT_DIR").is_some_and(|v| !v.is_empty()) {
-                        for var in bundle_scrub_env() {
-                            command.env_remove(&var);
-                        }
-                    }
-                    command.args(["usage", "--json"]);
-                    match ask_within(command, PROBE_WITHIN).await {
-                        Ok(answer) if answer.code == Some(0) => {
-                            serde_json::from_slice::<Value>(&answer.stdout)
-                                .map(|val| {
-                                    let mut probe = parse_omp_usage(&val);
-                                    if let Some(report) = omp_report(&val) {
-                                        for group in quota::from_report(report, &[]) {
-                                            probe.add_quota_group(group);
-                                        }
-                                    }
-                                    probe
-                                })
-                                .unwrap_or_default()
-                        }
-                        _ => BundleProbe::default(),
-                    }
-                }
-                None => BundleProbe::default(),
+                Some(binary) => probe_omp_bundle(&binary).await,
+                None => steery_driver_common::bundle_probe::BundleProbe::default(),
             },
-            Harness::Pi => BundleProbe::default(),
+            Harness::Pi => steery_driver_common::bundle_probe::BundleProbe::default(),
         };
         println!("{}", probe.to_json());
         return Ok(());
     }
     steery_sdk::serve(move |_notifier| Driver::new(harness)).await
+}
+
+/// Run `omp usage --json` inside a clean `0700` [`models::Private`] probe directory, scrubbing
+/// host provider env vars whenever `PI_CODING_AGENT_DIR` points at a mounted bundle overlay.
+async fn probe_omp_bundle(
+    binary: &std::path::Path,
+) -> steery_driver_common::bundle_probe::BundleProbe {
+    use steery_driver_common::bundle_probe::{
+        BundleProbe, PROBE_WITHIN, omp_report, parse_omp_usage,
+    };
+    use steery_driver_common::program::{ask_within, helper};
+
+    let Ok(probe_dir) = models::Private::new() else {
+        return BundleProbe::default();
+    };
+    let mut command = helper(binary);
+    if std::env::var_os("PI_CODING_AGENT_DIR").is_some_and(|v| !v.is_empty()) {
+        for var in bundle_scrub_env() {
+            command.env_remove(&var);
+        }
+    }
+    command.current_dir(&probe_dir.0);
+    command.args(["usage", "--json"]);
+    match ask_within(command, PROBE_WITHIN).await {
+        Ok(answer) if answer.code == Some(0) => serde_json::from_slice::<Value>(&answer.stdout)
+            .map(|val| {
+                let mut probe = parse_omp_usage(&val);
+                if let Some(report) = omp_report(&val) {
+                    for group in quota::from_report(report, &[]) {
+                        probe.add_quota_group(group);
+                    }
+                }
+                probe
+            })
+            .unwrap_or_default(),
+        _ => BundleProbe::default(),
+    }
 }
 
 /// The driver: the harness it speaks for, where that keeps everything, from
@@ -600,5 +608,56 @@ mod tests {
                 "{harness:?} must not scrub PI_CODING_AGENT_DIR"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn omp_bundle_probe_runs_in_confined_private_0700_probe_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("omp-bundle-probe-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd_log = dir.join("cwd.log");
+        let mode_log = dir.join("mode.log");
+        let fake_omp = dir.join("fake-omp");
+        std::fs::write(
+            &fake_omp,
+            format!(
+                "#!/bin/sh\n\
+                 pwd -P >> {cwd_log:?}\n\
+                 stat -f '%Lp' . >> {mode_log:?} 2>/dev/null || stat -c '%a' . >> {mode_log:?}\n\
+                 printf '{{}}\\n'\n",
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_omp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let caller_cwd = std::env::current_dir()
+            .unwrap()
+            .canonicalize()
+            .unwrap();
+        let _probe = super::probe_omp_bundle(&fake_omp).await;
+
+        let probe_cwd = std::path::PathBuf::from(std::fs::read_to_string(&cwd_log).unwrap().trim());
+        assert_ne!(
+            probe_cwd, caller_cwd,
+            "omp bundle-probe must not run in caller cwd"
+        );
+        assert!(
+            probe_cwd
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("steery-pi-")),
+            "expected Private probe dir, got {}",
+            probe_cwd.display()
+        );
+        assert_eq!(std::fs::read_to_string(&mode_log).unwrap().trim(), "700");
+        assert!(
+            !probe_cwd.exists(),
+            "Private probe dir must be removed after bundle-probe returns"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

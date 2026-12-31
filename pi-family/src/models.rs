@@ -251,14 +251,21 @@ async fn ask(harness: Harness, root: &Path) -> Result<Vec<Model>, String> {
 /// `omp`'s catalog: `omp models --json`, falling back to `omp models refresh --json`
 /// when Steery's company gateway is configured and missing from the cached list.
 ///
-/// omp 19+ disables `!command` config value resolution in `omp models --json`, so the
-/// gateway's `!printenv STEERY_OMP_GATEWAY_KEY` provider lists no models until
-/// `omp models refresh --json` runs with command credentials enabled.
+/// Always runs inside a clean `0700` [`Private`] probe directory so host/repo workspace files
+/// are never discovered during model listing. omp 19+ disables `!command` config value
+/// resolution in `omp models --json`, so the gateway's `!printenv STEERY_OMP_GATEWAY_KEY`
+/// provider lists no models until `omp models refresh --json` runs with command credentials
+/// enabled.
 async fn omp_models(binary: &Path, gateway_configured: bool) -> Result<Vec<Model>, String> {
+    let folder = Private::new()?;
     let models = omp_offers(
-        &said(
+        &said_in(
             binary,
             &["models", "--json", "--no-extensions"],
+            None,
+            None,
+            Some(&folder.0),
+            &[],
             LISTED_WITHIN,
         )
         .await?,
@@ -271,9 +278,13 @@ async fn omp_models(binary: &Path, gateway_configured: bool) -> Result<Vec<Model
     });
     if gateway_configured
         && !has_gateway
-        && let Ok(refreshed) = said(
+        && let Ok(refreshed) = said_in(
             binary,
             &["models", "refresh", "--json", "--no-extensions"],
+            None,
+            None,
+            Some(&folder.0),
+            &[],
             LISTED_WITHIN,
         )
         .await
@@ -285,14 +296,9 @@ async fn omp_models(binary: &Path, gateway_configured: bool) -> Result<Vec<Model
     Ok(models)
 }
 
-/// What the harness prints on standard output for `args`, within `within`; an error
-/// where it did not exit well.
-async fn said(binary: &Path, args: &[&str], within: Duration) -> Result<Vec<u8>, String> {
-    said_in(binary, args, None, None, None, &[], within).await
-}
-
-/// Like [`said`], optionally overriding `PI_CODING_AGENT_DIR`, `HOME`, and working directory,
-/// and scrubbing host provider env vars for isolated per-turn / bundle model resolution.
+/// What the harness prints on standard output for `args`, optionally overriding
+/// `PI_CODING_AGENT_DIR`, `HOME`, and working directory, and scrubbing host provider env vars
+/// for isolated per-turn / bundle model resolution.
 async fn said_in(
     binary: &Path,
     args: &[&str],
@@ -2122,5 +2128,57 @@ enabledModels:
                 None => std::env::remove_var("XAI_API_KEY"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn omp_models_runs_in_confined_private_0700_probe_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("omp-models-probe-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd_log = dir.join("cwd.log");
+        let mode_log = dir.join("mode.log");
+        let fake_omp = dir.join("fake-omp");
+        std::fs::write(
+            &fake_omp,
+            format!(
+                "#!/bin/sh\n\
+                 pwd -P >> {cwd_log:?}\n\
+                 stat -f '%Lp' . >> {mode_log:?} 2>/dev/null || stat -c '%a' . >> {mode_log:?}\n\
+                 printf '{{\"models\":[{{\"provider\":\"anthropic\",\"id\":\"claude-sonnet-5\",\"selector\":\"anthropic/claude-sonnet-5\",\"name\":\"Claude Sonnet 5\",\"thinking\":[\"low\",\"high\"]}}]}}\\n'\n",
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_omp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let caller_cwd = std::env::current_dir()
+            .unwrap()
+            .canonicalize()
+            .unwrap();
+        let models = omp_models(&fake_omp, false).await.unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].model, "anthropic/claude-sonnet-5");
+
+        let probe_cwd = PathBuf::from(std::fs::read_to_string(&cwd_log).unwrap().trim());
+        assert_ne!(
+            probe_cwd, caller_cwd,
+            "omp_models must not run in caller cwd"
+        );
+        assert!(
+            probe_cwd
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("steery-pi-")),
+            "expected Private probe dir, got {}",
+            probe_cwd.display()
+        );
+        assert_eq!(std::fs::read_to_string(&mode_log).unwrap().trim(), "700");
+        assert!(
+            !probe_cwd.exists(),
+            "Private probe dir must be removed after omp_models returns"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

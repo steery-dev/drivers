@@ -15,7 +15,9 @@ pub use harness::Harness;
 
 /// Declarative AI bundle mount preset emitted by `<driver> bundle-spec`.
 pub fn bundle_spec(harness: Harness) -> serde_json::Value {
-    use steery_driver_common::isolation::{exclude_globs, shield_home_paths};
+    use steery_driver_common::isolation::{
+        GOOGLE_SCRUB_ENV, exclude_globs, scrub_env, shield_home_paths,
+    };
 
     match harness {
         Harness::Gemini => serde_json::json!({
@@ -47,7 +49,7 @@ pub fn bundle_spec(harness: Harness) -> serde_json::Value {
                     "*.db-wal",
                     "*.db-shm"
                 ]),
-                "scrub_env": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+                "scrub_env": scrub_env(GOOGLE_SCRUB_ENV, &[]),
                 "login_command": ["gemini"]
             }
         }),
@@ -117,21 +119,22 @@ pub fn bundle_spec(harness: Harness) -> serde_json::Value {
                 "static_env": {
                     "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1"
                 },
-                "scrub_env": [
-                    "GEMINI_API_KEY",
-                    "GOOGLE_API_KEY",
-                    "ANTIGRAVITY_AGENT",
-                    "ANTIGRAVITY_AGENTAPI_EXE",
-                    "ANTIGRAVITY_APP_DATA_DIR",
-                    "ANTIGRAVITY_CONVERSATION_ID",
-                    "ANTIGRAVITY_CSRF_TOKEN",
-                    "ANTIGRAVITY_LS_ADDRESS",
-                    "ANTIGRAVITY_LS_VERSION",
-                    "ANTIGRAVITY_PROJECT_ID",
-                    "ANTIGRAVITY_ROOT_CONVERSATION_ID",
-                    "ANTIGRAVITY_SOURCE_METADATA",
-                    "ANTIGRAVITY_TRAJECTORY_ID"
-                ],
+                "scrub_env": scrub_env(
+                    GOOGLE_SCRUB_ENV,
+                    &[
+                        "ANTIGRAVITY_AGENT",
+                        "ANTIGRAVITY_AGENTAPI_EXE",
+                        "ANTIGRAVITY_APP_DATA_DIR",
+                        "ANTIGRAVITY_CONVERSATION_ID",
+                        "ANTIGRAVITY_CSRF_TOKEN",
+                        "ANTIGRAVITY_LS_ADDRESS",
+                        "ANTIGRAVITY_LS_VERSION",
+                        "ANTIGRAVITY_PROJECT_ID",
+                        "ANTIGRAVITY_ROOT_CONVERSATION_ID",
+                        "ANTIGRAVITY_SOURCE_METADATA",
+                        "ANTIGRAVITY_TRAJECTORY_ID",
+                    ],
+                ),
                 "login_command": ["agy", "login"]
             }
         }),
@@ -309,6 +312,29 @@ mod tests {
             assert!(gemini_excludes.contains(&glob), "gemini missing exclude {glob}");
         }
 
+        let gemini_scrubbed: Vec<&str> = gemini_spec["mount"]["scrub_env"]
+            .as_array()
+            .expect("gemini scrub_env array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for var in [
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_GEMINI_BASE_URL",
+            "GOOGLE_VERTEX_BASE_URL",
+            "GOOGLE_GENAI_USE_VERTEXAI",
+            "GOOGLE_CLOUD_API_KEY",
+            "GOOGLE_CLOUD_ACCESS_TOKEN",
+            "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_LOCATION",
+        ] {
+            assert!(
+                gemini_scrubbed.contains(&var),
+                "gemini missing scrubbed env var {var}"
+            );
+        }
+
         let scrubbed: Vec<&str> = mount["scrub_env"]
             .as_array()
             .expect("scrub_env array")
@@ -318,6 +344,13 @@ mod tests {
         for var in [
             "GEMINI_API_KEY",
             "GOOGLE_API_KEY",
+            "GOOGLE_GEMINI_BASE_URL",
+            "GOOGLE_VERTEX_BASE_URL",
+            "GOOGLE_GENAI_USE_VERTEXAI",
+            "GOOGLE_CLOUD_API_KEY",
+            "GOOGLE_CLOUD_ACCESS_TOKEN",
+            "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_LOCATION",
             "ANTIGRAVITY_AGENT",
             "ANTIGRAVITY_AGENTAPI_EXE",
             "ANTIGRAVITY_APP_DATA_DIR",

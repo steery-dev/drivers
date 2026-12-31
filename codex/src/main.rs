@@ -135,7 +135,9 @@ async fn main() -> std::io::Result<()> {
 
 /// Declarative AI bundle mount spec emitted by `steery-driver-codex bundle-spec`.
 fn bundle_spec() -> Value {
-    use steery_driver_common::isolation::{exclude_globs, shield_home_paths};
+    use steery_driver_common::isolation::{
+        OPENAI_SCRUB_ENV, exclude_globs, scrub_env, shield_home_paths,
+    };
 
     serde_json::json!({
         "provider_setup_url": "https://developers.openai.com/codex/cli/",
@@ -197,11 +199,7 @@ fn bundle_spec() -> Value {
                 "*.tmp",
                 "*.tmp-*"
             ]),
-            "scrub_env": [
-                "OPENAI_API_KEY",
-                "CODEX_API_KEY",
-                "OPENAI_BASE_URL"
-            ],
+            "scrub_env": scrub_env(OPENAI_SCRUB_ENV, &["CODEX_API_KEY"]),
             "login_command": ["codex", "login"],
             "expiry_hints": [
                 {"path": "codex/auth.json", "json_path": "tokens.expires_at"},
@@ -560,6 +558,25 @@ mod tests {
             .collect();
         for glob in ["skills/", "prompts/", "AGENTS.md", "mcp.json", ".mcp.json"] {
             assert!(excludes.contains(&glob), "missing exclude {glob}");
+        }
+        let scrubbed: Vec<&str> = spec["mount"]["scrub_env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for var in [
+            "OPENAI_API_KEY",
+            "CODEX_API_KEY",
+            "OPENAI_BASE_URL",
+            "OPENAI_ORG_ID",
+            "OPENAI_PROJECT",
+            "AZURE_OPENAI_API_KEY",
+            "AZURE_OPENAI_BASE_URL",
+            "AZURE_OPENAI_ENDPOINT",
+            "AZURE_OPENAI_API_VERSION",
+        ] {
+            assert!(scrubbed.contains(&var), "codex missing scrubbed env var {var}");
         }
     }
 
