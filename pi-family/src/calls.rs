@@ -83,8 +83,7 @@ pub fn call(
     let (group, server) = group(&tool);
     let steery = tool
         .strip_prefix("mcp__steery__")
-        .filter(|tool| !tool.is_empty() && !tool.starts_with('_'))
-        .map(str::to_owned);
+        .and_then(|name| shared::steery_tool(STEERY, name));
     let asks = (group == Group::Ask && base(&tool.to_lowercase()) == "ask")
         .then(|| asks(&input))
         .flatten();

@@ -279,6 +279,12 @@ async fn follow(window: &Window, id: &str) -> Result<door::Stream, String> {
         .await
 }
 
+struct WaitingDialog {
+    key: String,
+    index: Option<u64>,
+    dialog: steery_sdk::wire::harness::Dialog,
+}
+
 /// What the state stream said of the conversation.
 #[derive(Default)]
 struct Fold {
@@ -298,7 +304,7 @@ struct Fold {
     pending: bool,
     calls: Vec<LiveCall>,
     ended: VecDeque<LiveEnded>,
-    waiting: Vec<(String, steery_sdk::wire::harness::Dialog)>,
+    waiting: Vec<WaitingDialog>,
     settled: VecDeque<LiveSettled>,
     /// The model the window runs, as Antigravity names it at its level (`gemini-4-neon-high`).
     model: Option<String>,
@@ -361,10 +367,12 @@ impl Fold {
                 .is_some_and(|waiting| waiting > 0);
         }
         // A turn that runs as the door opens began when the stream says it did.
-        match text(update, "status") {
+        // Process steps before closing on IDLE so final `userInput` / completed calls settle
+        // while stale waiting steps never repopulate `waiting` after `close(at)`.
+        let is_idle = match text(update, "status") {
             Some("CASCADE_RUN_STATUS_IDLE") => {
                 self.running = false;
-                self.close(at);
+                true
             }
             Some(
                 "CASCADE_RUN_STATUS_RUNNING"
@@ -374,22 +382,33 @@ impl Fold {
                 self.running = true;
                 let start = self.turn_start.filter(|start| *start > self.closed_at);
                 self.began.get_or_insert(start.unwrap_or(at));
+                false
             }
-            _ => {}
+            _ => false,
+        };
+        if let Some(steps_update) = update.pointer("/mainTrajectoryUpdate/stepsUpdate") {
+            let steps = steps_update
+                .get("steps")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let indices = steps_update
+                .get("indices")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice);
+            for (pos, step) in steps.iter().enumerate() {
+                let step_index = step_index_at(indices, pos);
+                self.step(step, step_index, at);
+            }
         }
-        for step in update
-            .pointer("/mainTrajectoryUpdate/stepsUpdate/steps")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            self.step(step, at);
+        if is_idle {
+            self.close(at);
         }
     }
 
     /// One step of the conversation: words that went in, a waiting prompt/confirmation, or a
     /// tool call.
-    fn step(&mut self, step: &Value, at: u64) {
+    fn step(&mut self, step: &Value, step_index: Option<u64>, at: u64) {
         if let Some(say) = step
             .pointer("/userInput/clientMessageId")
             .and_then(Value::as_str)
@@ -402,20 +421,29 @@ impl Fold {
         let wait_key = step
             .pointer("/metadata/toolCall/id")
             .and_then(Value::as_str)
-            .or_else(|| text(step, "stepId"))
-            .or_else(|| text(step, "id"))
-            .or_else(|| text(step, "type"))
-            .unwrap_or("step");
+            .filter(|id| !id.is_empty())
+            .or_else(|| text(step, "stepId").filter(|id| !id.is_empty()))
+            .or_else(|| text(step, "id").filter(|id| !id.is_empty()))
+            .map(str::to_owned)
+            .or_else(|| step_index.map(|index| format!("index:{index}")))
+            .or_else(|| {
+                text(step, "type")
+                    .filter(|kind| !kind.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "step".to_owned());
+        let matches_waiting = |entry: &WaitingDialog| {
+            entry.key == wait_key || (step_index.is_some() && entry.index == step_index)
+        };
         if status == Some("CORTEX_STEP_STATUS_WAITING") {
-            if !self.waiting.iter().any(|(key, _)| key == wait_key) {
+            if self.running && !self.waiting.iter().any(&matches_waiting) {
                 let since = step
                     .pointer("/metadata/createdAt")
                     .and_then(Value::as_str)
                     .and_then(events::millis)
                     .unwrap_or(at);
-                let tool_name = step
-                    .pointer("/metadata/toolCall/name")
-                    .and_then(Value::as_str);
+                let tool_call = step.pointer("/metadata/toolCall");
+                let tool_name = tool_call.and_then(|call| text(call, "name"));
                 let step_type = text(step, "type").unwrap_or_default();
                 let is_input = tool_name.is_some_and(|name| {
                     let lower = name.to_ascii_lowercase();
@@ -430,7 +458,8 @@ impl Fold {
                         "Input needed".to_owned(),
                     )
                 } else if let Some(name) = tool_name.filter(|name| !name.is_empty()) {
-                    let parsed = events::call(wait_key, name, Value::Null);
+                    let input = tool_call.map(parse_arguments_json).unwrap_or(Value::Null);
+                    let parsed = events::call(&wait_key, name, input);
                     (
                         steery_sdk::wire::harness::DialogKind::Confirm,
                         format!("Allow {}?", parsed.tool),
@@ -441,13 +470,14 @@ impl Fold {
                         "Approval needed".to_owned(),
                     )
                 };
-                self.waiting.push((
-                    wait_key.to_owned(),
-                    steery_sdk::wire::harness::Dialog { kind, title, since },
-                ));
+                self.waiting.push(WaitingDialog {
+                    key: wait_key,
+                    index: step_index,
+                    dialog: steery_sdk::wire::harness::Dialog { kind, title, since },
+                });
             }
         } else {
-            self.waiting.retain(|(key, _)| key != wait_key);
+            self.waiting.retain(|entry| !matches_waiting(entry));
         }
         let Some(call) = step.pointer("/metadata/toolCall") else {
             return;
@@ -465,10 +495,8 @@ impl Fold {
         );
         let known = self.calls.iter().position(|call| call.id == id);
         match (running, known) {
-            (true, None) => {
-                let input = text(call, "argumentsJson")
-                    .and_then(|input| serde_json::from_str(input).ok())
-                    .unwrap_or(Value::Null);
+            (true, None) if self.running => {
+                let input = parse_arguments_json(call);
                 let since = step
                     .pointer("/metadata/createdAt")
                     .and_then(Value::as_str)
@@ -568,13 +596,29 @@ impl Fold {
             context_left: self.context_left,
             calls: self.calls.clone(),
             ended: self.ended.iter().cloned().collect(),
-            dialog: self.waiting.first().map(|(_, dialog)| dialog.clone()),
+            dialog: self
+                .running
+                .then(|| self.waiting.first().map(|entry| entry.dialog.clone()))
+                .flatten(),
             settled: self.settled.iter().cloned().collect(),
             account: None,
             vendor_model: None,
             statuses: Vec::new(),
         }
     }
+}
+
+fn step_index_at(indices: Option<&[Value]>, pos: usize) -> Option<u64> {
+    let value = indices?.get(pos)?;
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|raw| raw.parse::<u64>().ok()))
+}
+
+fn parse_arguments_json(call: &Value) -> Value {
+    text(call, "argumentsJson")
+        .and_then(|input| serde_json::from_str(input).ok())
+        .unwrap_or(Value::Null)
 }
 
 fn not_stopped(why: &str) -> Stopped {
@@ -702,6 +746,212 @@ mod tests {
             &json!({ "update": { "status": "CASCADE_RUN_STATUS_IDLE" } }),
             2_500,
         );
+        assert!(fold.state(&[]).dialog.is_none());
+    }
+
+    #[test]
+    fn idle_snapshot_with_waiting_step_never_emits_zombie_dialog_or_calls() {
+        let mut fold = Fold::default();
+        // Initial IDLE snapshot containing a historical WAITING step must not populate dialog/calls.
+        fold.apply(
+            &json!({
+                "update": {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [12],
+                            "steps": [{
+                                "status": "CORTEX_STEP_STATUS_WAITING",
+                                "metadata": {
+                                    "toolCall": {
+                                        "id": "tc-stale",
+                                        "name": "run_command",
+                                        "argumentsJson": "{\"CommandLine\":\"ls\"}"
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }),
+            1_000,
+        );
+        let idle = fold.state(&[]);
+        assert_eq!(idle.idle, Some(true));
+        assert!(idle.dialog.is_none(), "idle snapshot must not emit zombie dialog");
+        assert!(idle.calls.is_empty(), "idle snapshot must not emit active calls");
+        assert!(idle.ended.is_empty(), "idle snapshot must not fabricate ended calls");
+
+        // Follow-up statusless delta while still idle also must not resurrect a dialog.
+        fold.apply(
+            &json!({
+                "update": {
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [13],
+                            "steps": [{
+                                "status": "CORTEX_STEP_STATUS_WAITING",
+                                "type": "CORTEX_STEP_TYPE_ASK_USER"
+                            }]
+                        }
+                    }
+                }
+            }),
+            1_200,
+        );
+        assert!(fold.state(&[]).dialog.is_none());
+
+        // Transitioning RUNNING -> IDLE in a frame carrying userInput + stale WAITING settles says
+        // and clears dialog.
+        fold.sent("say-1");
+        fold.apply(
+            &json!({
+                "update": {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [14],
+                            "steps": [{
+                                "status": "CORTEX_STEP_STATUS_WAITING",
+                                "type": "CORTEX_STEP_TYPE_ASK_USER"
+                            }]
+                        }
+                    }
+                }
+            }),
+            2_000,
+        );
+        assert!(fold.state(&[]).dialog.is_some());
+
+        fold.apply(
+            &json!({
+                "update": {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [14, 15],
+                            "steps": [
+                                {
+                                    "status": "CORTEX_STEP_STATUS_WAITING",
+                                    "type": "CORTEX_STEP_TYPE_ASK_USER"
+                                },
+                                {
+                                    "userInput": { "clientMessageId": "say-1" },
+                                    "status": "CORTEX_STEP_STATUS_DONE"
+                                }
+                            ]
+                        }
+                    }
+                }
+            }),
+            2_500,
+        );
+        let settled = fold.state(&[]);
+        assert_eq!(settled.idle, Some(true));
+        assert!(settled.dialog.is_none());
+        assert_eq!(settled.settled.len(), 1);
+        assert_eq!(settled.settled[0].says, vec!["say-1"]);
+    }
+
+    #[test]
+    fn call_mcp_tool_waiting_dialog_parses_arguments_json_for_mcp_title() {
+        let mut fold = Fold::default();
+        fold.apply(
+            &json!({
+                "update": {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [4],
+                            "steps": [{
+                                "status": "CORTEX_STEP_STATUS_WAITING",
+                                "metadata": {
+                                    "toolCall": {
+                                        "id": "tc-mcp-1",
+                                        "name": "call_mcp_tool",
+                                        "argumentsJson": "{\"ServerName\":\"github\",\"ToolName\":\"create_issue\",\"Arguments\":{\"title\":\"hi\"}}"
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }),
+            3_000,
+        );
+        let dialog = fold.state(&[]).dialog.expect("MCP waiting dialog present");
+        assert_eq!(dialog.kind, steery_sdk::wire::harness::DialogKind::Confirm);
+        assert_eq!(dialog.title, "Allow mcp__github__create_issue?");
+    }
+
+    #[test]
+    fn steps_update_indices_key_and_clear_unnamed_waiting_steps_without_orphans() {
+        let mut fold = Fold::default();
+        // Two unnamed waiting steps at distinct indices must not collide on type.
+        fold.apply(
+            &json!({
+                "update": {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [10, 11],
+                            "steps": [
+                                {
+                                    "type": "CORTEX_STEP_TYPE_ASK_USER",
+                                    "status": "CORTEX_STEP_STATUS_WAITING"
+                                },
+                                {
+                                    "type": "CORTEX_STEP_TYPE_CONFIRM",
+                                    "status": "CORTEX_STEP_STATUS_WAITING"
+                                }
+                            ]
+                        }
+                    }
+                }
+            }),
+            4_000,
+        );
+        assert_eq!(fold.waiting.len(), 2);
+        assert_eq!(
+            fold.state(&[]).dialog.as_ref().map(|d| d.kind),
+            Some(steery_sdk::wire::harness::DialogKind::Input)
+        );
+
+        // Delta updating index 10 to DONE without repeating `type` clears index 10 and advances to 11.
+        fold.apply(
+            &json!({
+                "update": {
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": [10],
+                            "steps": [{ "status": "CORTEX_STEP_STATUS_DONE" }]
+                        }
+                    }
+                }
+            }),
+            4_200,
+        );
+        assert_eq!(fold.waiting.len(), 1);
+        assert_eq!(
+            fold.state(&[]).dialog.as_ref().map(|d| d.title.as_str()),
+            Some("Approval needed")
+        );
+
+        // Delta updating index 11 to DONE clears the remaining dialog cleanly.
+        fold.apply(
+            &json!({
+                "update": {
+                    "mainTrajectoryUpdate": {
+                        "stepsUpdate": {
+                            "indices": ["11"],
+                            "steps": [{ "status": "CORTEX_STEP_STATUS_DONE" }]
+                        }
+                    }
+                }
+            }),
+            4_400,
+        );
+        assert!(fold.waiting.is_empty());
         assert!(fold.state(&[]).dialog.is_none());
     }
 }

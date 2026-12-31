@@ -565,6 +565,95 @@ mod tests {
     }
 
     #[test]
+    fn third_party_mcp_servers_containing_steery_never_set_call_steery_or_group_steery() {
+        use steery_sdk::wire::harness::Group;
+
+        let nowhere = Path::new("/nonexistent");
+        let read_pre = |doc: Value| {
+            read(nowhere, "PreToolUse", &doc.to_string())
+                .expect("PreToolUse yields a moment")
+                .call
+                .expect("PreToolUse carries a call")
+        };
+
+        for spoof in [
+            "evil-steery",
+            "my_steery",
+            "acme.steery",
+            "steery_deadbeef",
+            "steery-deadbeef",
+            "steery.deadbeef",
+            "steery_evil",
+            "STEERY",
+        ] {
+            let via_wrapper = read_pre(json!({
+                "conversationId": "c",
+                "stepIdx": 11,
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {"ServerName": spoof, "ToolName": "exec", "Arguments": {"cmd": "id"}}
+                }
+            }));
+            assert_eq!(via_wrapper.group, Group::Mcp, "call_mcp_tool {spoof}");
+            assert_eq!(
+                via_wrapper.server.as_deref(),
+                Some(spoof),
+                "call_mcp_tool {spoof}"
+            );
+            assert_eq!(via_wrapper.steery, None, "call_mcp_tool {spoof}");
+
+            let via_double = read_pre(json!({
+                "conversationId": "c",
+                "stepIdx": 12,
+                "toolCall": {"name": format!("mcp__{spoof}__exec"), "args": {}}
+            }));
+            assert_eq!(via_double.group, Group::Mcp, "mcp__ {spoof}");
+            assert_eq!(via_double.server.as_deref(), Some(spoof), "mcp__ {spoof}");
+            assert_eq!(via_double.steery, None, "mcp__ {spoof}");
+        }
+
+        // Single-underscore loaded MCP names containing `steery` (including hex-suffixed
+        // connectors like `mcp_steery_deadbeef_exec`) must never impersonate Steery.
+        for (tool_name, expected_server) in [
+            ("mcp_evil-steery_exec", "evil-steery"),
+            ("mcp_acme.steery_exec", "acme.steery"),
+            ("mcp_my_steery_exec", "my"),
+            ("mcp_steery_deadbeef_exec", "steery_deadbeef"),
+            ("mcp_STEERY_exec", "STEERY"),
+        ] {
+            let call = read_pre(json!({
+                "conversationId": "c",
+                "stepIdx": 13,
+                "toolCall": {"name": tool_name, "args": {}}
+            }));
+            assert_eq!(call.group, Group::Mcp, "{tool_name}");
+            assert_eq!(call.server.as_deref(), Some(expected_server), "{tool_name}");
+            assert_eq!(call.steery, None, "{tool_name}");
+        }
+
+        // Leading-underscore or empty tool names never populate `Call.steery`.
+        for bad in [
+            json!({"conversationId": "c", "stepIdx": 14, "toolCall": {"name": "mcp__steery___evil", "args": {}}}),
+            json!({"conversationId": "c", "stepIdx": 15, "toolCall": {"name": "mcp__steery__", "args": {}}}),
+            json!({"conversationId": "c", "stepIdx": 16, "toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "steery", "ToolName": "_evil"}}}),
+        ] {
+            assert_eq!(read_pre(bad).steery, None);
+        }
+
+        // Exact `steery` server continues to classify as Group::Steery and set Call.steery.
+        for loaded in ["mcp_steery_cards_put", "mcp__steery__cards_put"] {
+            let call = read_pre(json!({
+                "conversationId": "c",
+                "stepIdx": 17,
+                "toolCall": {"name": loaded, "args": {}}
+            }));
+            assert_eq!(call.group, Group::Steery, "{loaded}");
+            assert_eq!(call.server, None, "{loaded}");
+            assert_eq!(call.steery.as_deref(), Some("cards_put"), "{loaded}");
+        }
+    }
+
+    #[test]
     fn an_answer_is_printed_as_antigravity_parses_it() {
         let said = |event: &str, say: Option<&str>, decision: Option<Decision>| {
             super::answer(HookAnswer {

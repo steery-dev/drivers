@@ -119,14 +119,19 @@ pub fn plain(name: &str) -> Group {
 }
 
 /// Match a normalized lowercased MCP server name against [`KINDS`] and optional
-/// harness-internal server names (`Group::Harness`).
+/// harness-internal server names (`Group::Harness`). `Group::Steery` requires an exact
+/// `"steery"` match and never matches `_`-delimited words inside another server's name.
 pub fn kind(server: &str, harness_servers: &[&str]) -> Option<Group> {
+    if server == "steery" {
+        return Some(Group::Steery);
+    }
     let find = |word: &str| {
         if harness_servers.contains(&word) {
             return Some(Group::Harness);
         }
         KINDS
             .iter()
+            .filter(|(group, _)| *group != Group::Steery)
             .find(|(_, names)| names.contains(&word))
             .map(|(group, _)| *group)
     };
@@ -136,6 +141,12 @@ pub fn kind(server: &str, harness_servers: &[&str]) -> Option<Group> {
             .filter(|word| !word.is_empty())
             .find_map(find)
     })
+}
+
+/// Extract Steery's own MCP tool name only when the server is literally `"steery"`
+/// (exact case-sensitive match) and `tool` is a non-empty tool name not starting with `_`.
+pub fn steery_tool(server: &str, tool: &str) -> Option<String> {
+    (server == "steery" && !tool.is_empty() && !tool.starts_with('_')).then(|| tool.to_owned())
 }
 
 /// Classify an MCP server tool from its lowercased `server`, lowercased `tool`, original
@@ -149,6 +160,13 @@ pub fn served_with(
     harness_servers: &[&str],
     resolve_harness_tool: impl FnOnce(&str) -> Option<Group>,
 ) -> (Group, Option<String>) {
+    // Only the exact case-sensitive `"steery"` MCP server belongs to `Group::Steery`;
+    // third-party servers with uppercase spelling, hex connector suffixes, or embedded
+    // `steery` words (e.g. `STEERY`, `steery_deadbeef`, `evil-steery`, `acme.steery`)
+    // must never impersonate Steery or hide their server name.
+    if server == "steery" && named == "steery" {
+        return (Group::Steery, None);
+    }
     let server = server.replace(['-', '.'], "_");
     // A connector's name with an opaque hex id appended (`notes_e03a32f3eb8c`).
     let bare = match server.rsplit_once('_') {
@@ -162,6 +180,7 @@ pub fn served_with(
         return (Group::Mcp, Some(named.to_owned()));
     }
     match kind(bare, harness_servers) {
+        Some(Group::Steery) => (Group::Mcp, Some(named.to_owned())),
         Some(Group::Harness) => (resolve_harness_tool(tool).unwrap_or(Group::Harness), None),
         Some(group) => (group, None),
         None => (Group::Mcp, Some(named.to_owned())),
@@ -179,13 +198,26 @@ pub fn served(
 }
 
 /// Split the suffix after `mcp_` or `mcp__` when a harness joins `<server>` and `<tool>`
-/// with a single `_`. Prefers the longest matching known server name from `KINDS`,
-/// `harness_servers`, or an `<name>_<8+ hex id>_<tool>` connector prefix before falling back
-/// to the first `_`.
+/// with a single `_`. Preserves `<name>_<8+ hex id>_<tool>` connector prefixes before
+/// matching known server names from `KINDS` or `harness_servers`, then falls back to the
+/// first `_`.
 pub fn split_single_underscore_mcp<'a>(
     rest: &'a str,
     harness_servers: &[&str],
 ) -> (&'a str, &'a str) {
+    // Preserve `<connector>_<opaque_hex_id>` server names before `<tool>` (e.g.
+    // `notes_e03a32f3eb8c_find` -> `("notes_e03a32f3eb8c", "find")` and
+    // `steery_deadbeef_exec` -> `("steery_deadbeef", "exec")`, never splitting `steery`
+    // off an opaque-suffixed third-party connector).
+    let mut parts = rest.match_indices('_');
+    if let Some((first_sep, _)) = parts.next()
+        && let Some((second_sep, _)) = parts.next()
+    {
+        let maybe_id = &rest[first_sep + 1..second_sep];
+        if opaque(maybe_id) && second_sep + 1 < rest.len() {
+            return (&rest[..second_sep], &rest[second_sep + 1..]);
+        }
+    }
     let known = KINDS
         .iter()
         .flat_map(|(_, names)| names.iter().copied())
@@ -197,17 +229,6 @@ pub fn split_single_underscore_mcp<'a>(
         .max_by_key(|known| known.len());
     if let Some(known) = known {
         return (&rest[..known.len()], &rest[known.len() + 1..]);
-    }
-    // Preserve `<connector>_<opaque_hex_id>` server names before `<tool>` (e.g.
-    // `notes_e03a32f3eb8c_find` -> `("notes_e03a32f3eb8c", "find")`).
-    let mut parts = rest.match_indices('_');
-    if let Some((first_sep, _)) = parts.next()
-        && let Some((second_sep, _)) = parts.next()
-    {
-        let maybe_id = &rest[first_sep + 1..second_sep];
-        if opaque(maybe_id) && second_sep + 1 < rest.len() {
-            return (&rest[..second_sep], &rest[second_sep + 1..]);
-        }
     }
     rest.split_once('_').unwrap_or((rest, ""))
 }
@@ -312,9 +333,49 @@ mod tests {
             ("steery", "cards_put")
         );
         assert_eq!(
+            split_single_underscore_mcp("steery_deadbeef_exec", &[]),
+            ("steery_deadbeef", "exec")
+        );
+        assert_eq!(
             split_single_underscore_mcp("linear_list_issues", &[]),
             ("linear", "list_issues")
         );
+    }
+
+    #[test]
+    fn group_steery_and_steery_tool_require_exact_steery_server() {
+        assert_eq!(kind("steery", &[]), Some(Group::Steery));
+        assert_eq!(served("steery", "cards_put", "steery", &[]), (Group::Steery, None));
+        assert_eq!(steery_tool("steery", "cards_put").as_deref(), Some("cards_put"));
+        assert_eq!(steery_tool("steery", ""), None);
+        assert_eq!(steery_tool("steery", "_internal"), None);
+
+        for spoof in [
+            "evil-steery",
+            "my_steery",
+            "acme.steery",
+            "steery_deadbeef",
+            "steery-deadbeef",
+            "steery.deadbeef",
+            "steery_evil",
+            "STEERY",
+            "Steery",
+        ] {
+            let lowered = spoof.to_lowercase();
+            assert_eq!(
+                served(&lowered, "exec", spoof, &[]),
+                (Group::Mcp, Some(spoof.to_owned())),
+                "third-party server {spoof} must not classify as Group::Steery"
+            );
+            assert_eq!(
+                steery_tool(spoof, "exec"),
+                None,
+                "third-party server {spoof} must not populate Call.steery"
+            );
+        }
+        for spoof_word in ["evil_steery", "my_steery", "acme_steery", "steery_deadbeef", "STEERY"] {
+            assert_eq!(kind(spoof_word, &[]), None, "kind({spoof_word})");
+        }
     }
 
     #[test]

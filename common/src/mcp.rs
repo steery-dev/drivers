@@ -8,10 +8,67 @@
 //! "timeout": ...}}}`) shared by every harness driver.
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 use steery_sdk::wire::harness::{McpServer, McpServers};
+
+/// Atomically write sensitive per-turn MCP configuration bytes to `path` with owner-only `0600`
+/// permissions (and `0700` parent directories on Unix), tightening any pre-existing looser mode.
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    #[cfg(unix)]
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        #[cfg(unix)]
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("mcp");
+    let tmp_name = format!(".{file_name}.tmp-{}-{seq}", std::process::id());
+    let tmp = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
+
+    let write_res: std::io::Result<()> = (|| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut file = opts.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {err}", path.display()));
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {err}", path.display()));
+    }
+    Ok(())
+}
 
 /// Environment variable set by the Steery runtime pointing at a turn-scoped JSON file
 /// declaring only the Steery gateway MCP server (`mcpServers.steery`).
@@ -600,5 +657,39 @@ mod tests {
                 {"name": "Steery-Harness", "value": "antigravity"}
             ])
         );
+    }
+
+    #[test]
+    fn write_private_file_writes_0600_and_tightens_existing_file() {
+        let dir = std::env::temp_dir().join(format!("steery-private-mcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let nested = dir.join("omp-pkg").join(".mcp.json");
+
+        write_private_file(&nested, br#"{"mcpServers":{"steery":{"url":"http://127.0.0.1:7777/mcp"}}}"#)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&nested).unwrap(),
+            r#"{"mcpServers":{"steery":{"url":"http://127.0.0.1:7777/mcp"}}}"#
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let file_mode = std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600, "private MCP file must be mode 0600");
+            let dir_mode = std::fs::metadata(nested.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700, "created parent dir must be mode 0700");
+
+            // Pre-existing 0644 file is atomically replaced and tightened back to 0600.
+            std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o644)).unwrap();
+            write_private_file(&nested, br#"{"mcpServers":{}}"#).unwrap();
+            let tightened = std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+            assert_eq!(tightened, 0o600, "existing looser file must tighten to 0600");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

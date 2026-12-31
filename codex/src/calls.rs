@@ -54,8 +54,7 @@ pub fn call(id: &str, tool: &str, input: Value) -> Call {
     let (group, server) = group(&tool);
     let steery = tool
         .strip_prefix("mcp__steery__")
-        .filter(|tool| !tool.is_empty() && !tool.starts_with('_'))
-        .map(str::to_owned);
+        .and_then(|name| shared::steery_tool("steery", name));
     let asks = asks(&tool, &input);
     Call {
         id: id.to_owned(),
@@ -82,11 +81,12 @@ fn group(tool: &str) -> (Group, Option<String>) {
         from += "mcp__".len();
     }
     // `mcp__<server>__<tool>`, a Codex server spelled `<server>.<family>` included.
-    let (server, inner) = match rest.split_once("__") {
-        Some((server, inner)) => (server.split('.').next().unwrap_or(server), inner),
+    let (full_server, inner) = match rest.split_once("__") {
+        Some((server, inner)) => (server, inner),
         None => rest.split_once('.').unwrap_or((rest, "")),
     };
-    let named = shared::original_server(tool, from, server);
+    let named = shared::original_server(tool, from, full_server);
+    let server = full_server.split('.').next().unwrap_or(full_server);
     shared::served(server, inner, named, HARNESS_SERVERS)
 }
 
@@ -163,6 +163,21 @@ mod tests {
             call("c7", "apply_patch", json!("*** Begin Patch")).input,
             json!("*** Begin Patch")
         );
+        for (tool, expected_server) in [
+            ("mcp__evil-steery__exec", "evil-steery"),
+            ("mcp__my_steery__exec", "my_steery"),
+            ("mcp__acme.steery__exec", "acme.steery"),
+            ("mcp__steery.evil__exec", "steery.evil"),
+            ("mcp__steery_deadbeef__exec", "steery_deadbeef"),
+            ("mcp__STEERY__exec", "STEERY"),
+        ] {
+            let spoof = call("s", tool, Value::Null);
+            assert_eq!(
+                (spoof.group, spoof.server.as_deref(), spoof.steery.as_deref()),
+                (Group::Mcp, Some(expected_server), None),
+                "{tool}"
+            );
+        }
     }
 
     #[test]

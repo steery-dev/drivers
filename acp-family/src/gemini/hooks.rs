@@ -392,6 +392,78 @@ mod tests {
     }
 
     #[test]
+    fn third_party_mcp_servers_containing_steery_never_set_call_steery_or_group_steery() {
+        use steery_sdk::wire::harness::Group;
+
+        let read_before = |doc: Value| {
+            super::read(HookRead {
+                event: "BeforeTool".into(),
+                document: doc.to_string(),
+                env: Default::default(),
+            })
+            .unwrap()
+            .moment
+            .expect("BeforeTool yields a moment")
+            .call
+            .expect("BeforeTool carries a call")
+        };
+
+        for spoof in [
+            "evil-steery",
+            "my_steery",
+            "acme.steery",
+            "steery_deadbeef",
+            "steery-deadbeef",
+            "steery_evil",
+            "STEERY",
+        ] {
+            let call = read_before(json!({
+                "session_id": "s",
+                "tool_name": format!("mcp_{spoof}_exec"),
+                "tool_input": {},
+                "mcp_context": {"server_name": spoof}
+            }));
+            assert_eq!(call.group, Group::Mcp, "mcp_context {spoof}");
+            assert_eq!(call.server.as_deref(), Some(spoof), "mcp_context {spoof}");
+            assert_eq!(call.steery, None, "mcp_context {spoof}");
+        }
+
+        for (tool_name, expected_server) in [
+            ("mcp_evil-steery_exec", "evil-steery"),
+            ("mcp_acme.steery_exec", "acme.steery"),
+            ("mcp_my_steery_exec", "my"),
+            ("mcp_steery_deadbeef_exec", "steery_deadbeef"),
+            ("mcp_STEERY_exec", "STEERY"),
+        ] {
+            let call = read_before(json!({
+                "session_id": "s",
+                "tool_name": tool_name,
+                "tool_input": {}
+            }));
+            assert_eq!(call.group, Group::Mcp, "{tool_name}");
+            assert_eq!(call.server.as_deref(), Some(expected_server), "{tool_name}");
+            assert_eq!(call.steery, None, "{tool_name}");
+        }
+
+        let underscore = read_before(json!({
+            "session_id": "s",
+            "tool_name": "mcp_steery__evil",
+            "tool_input": {}
+        }));
+        assert_eq!(underscore.steery, None);
+
+        let real = read_before(json!({
+            "session_id": "s",
+            "tool_name": "mcp_steery_cards_put",
+            "tool_input": {},
+            "mcp_context": {"server_name": "steery"}
+        }));
+        assert_eq!(real.group, Group::Steery);
+        assert_eq!(real.server, None);
+        assert_eq!(real.steery.as_deref(), Some("cards_put"));
+    }
+
+    #[test]
     fn an_answer_is_printed_as_gemini_parses_it() {
         let said = |event: &str, say: Option<&str>, decision: Option<Decision>| {
             super::answer(HookAnswer {
