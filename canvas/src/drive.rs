@@ -433,9 +433,7 @@ pub fn terminal(root: &Path, terminal: Terminal) -> Result<TerminalCommand, Erro
 }
 
 /// One literal POSIX shell word.
-fn quoted(word: &str) -> String {
-    format!("'{}'", word.replace('\'', "'\\''"))
-}
+use steery_driver_common::program::shell_quote as quoted;
 
 #[cfg(test)]
 mod tests {

@@ -7,11 +7,7 @@ use std::path::Path;
 
 /// When `file` last changed; none where it is not here.
 pub fn file_written(file: &Path) -> Option<u64> {
-    let at = std::fs::metadata(file)
-        .and_then(|meta| meta.modified())
-        .ok()?;
-    let since = at.duration_since(std::time::UNIX_EPOCH).ok()?;
-    u64::try_from(since.as_millis()).ok()
+    crate::time::modified_ms(file)
 }
 
 /// When the macOS keychain's generic password of `service`, and of `account` where named, was

@@ -173,9 +173,7 @@ impl Waiting {
                 *held = None;
             }
         });
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let now = crate::time::now_ms();
         now.saturating_add(u64::try_from(KEPT.as_millis()).unwrap_or(u64::MAX))
     }
 

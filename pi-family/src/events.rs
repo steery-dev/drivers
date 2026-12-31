@@ -1317,10 +1317,7 @@ pub fn text<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
 }
 
 /// An RFC 3339 time in milliseconds since 1970.
-pub fn millis(at: &str) -> Option<u64> {
-    let at = chrono::DateTime::parse_from_rfc3339(at).ok()?;
-    u64::try_from(at.timestamp_millis()).ok()
-}
+pub use steery_driver_common::time::millis;
 
 /// omp's blob store for a transcript: `blobs` beside the `sessions` folder it is filed
 /// under, else beside omp's own.

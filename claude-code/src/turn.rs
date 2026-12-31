@@ -927,7 +927,7 @@ fn delivery(words: &str) -> Option<String> {
 
 /// Now, in milliseconds since 1970.
 fn now() -> u64 {
-    u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default()
+    steery_driver_common::time::now_ms()
 }
 
 /// The background job Claude Code keeps for the conversation a `continue` goes on in:

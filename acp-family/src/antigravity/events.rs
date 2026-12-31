@@ -30,7 +30,7 @@
 use std::collections::HashMap;
 use std::io::{BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -782,6 +782,8 @@ fn mcp_arguments(value: Option<&Value>) -> Value {
 /// `mcp_<server>_<tool>`, and calls one it did not load through `call_mcp_tool` with its
 /// `ServerName`, `ToolName` and inner `Arguments`.
 pub(super) fn call(id: &str, name: &str, input: Value) -> Call {
+    use steery_driver_common::calls as shared;
+
     let (served, input) = if name == CALL_MCP_TOOL {
         let found = mcp_field_str(&input["ServerName"]).zip(mcp_field_str(&input["ToolName"]));
         let unwrapped = if found.is_some() {
@@ -790,26 +792,43 @@ pub(super) fn call(id: &str, name: &str, input: Value) -> Call {
             input
         };
         (found, unwrapped)
-    } else {
-        let found = name
-            .strip_prefix("mcp_")
-            .and_then(|rest| rest.split_once('_'))
-            .map(|(server, tool)| (server.to_owned(), tool.to_owned()));
+    } else if let Some(rest) = name.strip_prefix("mcp__") {
+        let (server, tool) = match rest.split_once("__") {
+            Some((server, tool)) => (server.to_owned(), tool.to_owned()),
+            None => {
+                let lowered = rest.to_lowercase();
+                let (server_l, _) = shared::split_single_underscore_mcp(&lowered, &[]);
+                let named = shared::original_server(rest, 0, server_l);
+                let tail = rest
+                    .get(named.len()..)
+                    .and_then(|s| s.strip_prefix('_'))
+                    .unwrap_or("");
+                (named.to_owned(), tail.to_owned())
+            }
+        };
+        (Some((server, tool)), input)
+    } else if let Some(rest) = name.strip_prefix("mcp_") {
+        let lowered = rest.to_lowercase();
+        let (server_l, _) = shared::split_single_underscore_mcp(&lowered, &[]);
+        let named = shared::original_server(rest, 0, server_l);
+        let tail = rest
+            .get(named.len()..)
+            .and_then(|s| s.strip_prefix('_'))
+            .unwrap_or("");
+        let found = (!named.is_empty() && !tail.is_empty())
+            .then(|| (named.to_owned(), tail.to_owned()));
         (found, input)
+    } else {
+        (None, input)
     };
     let (tool, group, server, steery) = match served {
-        Some((server, tool)) if server == "steery" => (
-            format!("mcp__steery__{tool}"),
-            Group::Steery,
-            None,
-            Some(tool),
-        ),
-        Some((server, tool)) => (
-            format!("mcp__{server}__{tool}"),
-            Group::Mcp,
-            Some(server),
-            None,
-        ),
+        Some((server, tool)) => {
+            let server_l = server.to_lowercase();
+            let tool_l = tool.to_lowercase();
+            let (group, named_server) = shared::served(&server_l, &tool_l, &server, &[]);
+            let steery = (group == Group::Steery && !tool.is_empty()).then(|| tool.clone());
+            (format!("mcp__{server}__{tool}"), group, named_server, steery)
+        }
         None => (name.to_owned(), group(name), None, None),
     };
     Call {
@@ -825,47 +844,15 @@ pub(super) fn call(id: &str, name: &str, input: Value) -> Call {
     }
 }
 
-/// The group of one of Antigravity's own tools, as 1.5.5's stream-json `init` and current
-/// tool declarations list them.
+/// The group of one of Antigravity's own tools via [`steery_driver_common::calls::plain`],
+/// stripping any `namespace:` prefix and keeping Antigravity's `*_browser_*` pixel tools.
 fn group(name: &str) -> Group {
-    let name = name.rsplit_once(':').map_or(name, |(_, rest)| rest);
-    match name {
-        "run_command" | "command_status" | "send_command_input" => Group::Shell,
-        "view_file" | "read_file" | "list_dir" | "find_by_name" => Group::FilesRead,
-        "write_file"
-        | "edit_file"
-        | "write_to_file"
-        | "replace_file_content"
-        | "multi_replace_file_content"
-        | "sed_file"
-        | "notebook_edit" => Group::FilesEdit,
-        "grep_search" => Group::Search,
-        "search_web" | "read_url_content" => Group::Web,
-        "invoke_subagent" | "define_subagent" | "manage_subagents" | "send_message" | "swarm" => {
-            Group::Agents
-        }
-        "ask_question" | "ask_permission" | "ask_custom_permission" => Group::Ask,
-        "delete_knowledge" => Group::Memory,
-        "generate_image" => Group::Media,
-        "notebook_execution" => Group::Code,
-        "manage_task" | "schedule" | "run_workflow" | "update_steps" => Group::Plan,
-        "list_resources"
-        | "read_resource"
-        | "list_permissions"
-        | "list_plugin_accounts"
-        | "search_marketplace"
-        | "manage_inbox"
-        | "wait"
-        | "wait_5_seconds"
-        | "finish" => Group::Harness,
-        name if name.starts_with("browser_")
-            || name.contains("_browser_")
-            || name.ends_with("_browser_pixel") =>
-        {
-            Group::Browser
-        }
-        _ => Group::Custom,
+    let bare = name.rsplit_once(':').map_or(name, |(_, rest)| rest);
+    let lowered = bare.to_lowercase();
+    if lowered.contains("_browser_") || lowered.ends_with("_browser_pixel") {
+        return Group::Browser;
     }
+    steery_driver_common::calls::plain(&lowered)
 }
 
 /// The last 8 lines of a result.
@@ -876,10 +863,7 @@ fn tail(text: &str) -> Option<String> {
 }
 
 /// Milliseconds since 1970 of an RFC 3339 time.
-pub fn millis(at: &str) -> Option<u64> {
-    let at = chrono::DateTime::parse_from_rfc3339(at).ok()?;
-    u64::try_from(at.timestamp_millis()).ok()
-}
+pub use steery_driver_common::time::millis;
 
 /// Cap pending `Call.input` payloads before serializing `Cursor.st.calls` so incremental
 /// cursors stay bounded across batches even when `write_file` or `edit_file` calls carry
@@ -994,11 +978,4 @@ fn compact_object_fields(value: &Value, limit: usize) -> Value {
 }
 
 /// Milliseconds since 1970 of a file's last change.
-pub fn changed(path: &Path) -> Option<u64> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    let at = meta.modified().ok()?;
-    u64::try_from(at.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
-}
+pub use steery_driver_common::time::file_modified_ms as changed;

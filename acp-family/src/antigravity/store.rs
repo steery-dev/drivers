@@ -763,12 +763,7 @@ impl Store {
             }
             out
         } else {
-            let cutoff = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .ok()
-                .and_then(|d| u64::try_from(d.as_millis()).ok())
-                .unwrap_or_default()
-                .saturating_sub(RECENT_LEAD_MS);
+            let cutoff = steery_driver_common::time::now_ms().saturating_sub(RECENT_LEAD_MS);
             let mut set: HashSet<&str> = HashSet::new();
             for id in &index.typed {
                 if safe_conversation_id(id).is_some() {

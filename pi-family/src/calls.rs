@@ -12,14 +12,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 use serde_json::Value;
+use steery_driver_common::calls as shared;
 use steery_driver_common::quiet::Stamp;
-use steery_sdk::wire::harness::{Asks, Call, Choice, Group, Question};
+use steery_sdk::wire::harness::{Asks, Call, Group, Question};
 
 /// Steery's MCP server, as setup names it in omp's `mcp.json`.
 const STEERY: &str = "steery";
 
-static SERVERS_CACHE: LazyLock<Mutex<HashMap<PathBuf, (Option<Stamp>, Vec<String>)>>> =
-    LazyLock::new(Default::default);
+type ServersCache = HashMap<PathBuf, (Option<Stamp>, Vec<String>)>;
+
+static SERVERS_CACHE: LazyLock<Mutex<ServersCache>> = LazyLock::new(Default::default);
 
 /// The MCP servers omp's own `mcp.json` names: where omp's `mcp__<server>_<tool>` ends its
 /// server's name, which nothing in the tool's name marks. Cached per `mcp.json` file stamp
@@ -138,11 +140,10 @@ fn spelled(name: &str, servers: &[String]) -> String {
 /// The group of the tool a call invokes, and its MCP server where the group is `mcp`.
 fn group(tool: &str) -> (Group, Option<String>) {
     let lowered = tool.to_lowercase();
-    let Some(rest) = lowered.strip_prefix("mcp__") else {
+    let Some(mut rest) = lowered.strip_prefix("mcp__") else {
         return (plain(&lowered), None);
     };
     let mut from = lowered.len() - rest.len();
-    let mut rest = rest;
     while let Some(inner) = rest.strip_prefix("mcp__") {
         rest = inner;
         from += "mcp__".len();
@@ -152,85 +153,32 @@ fn group(tool: &str) -> (Group, Option<String>) {
         Some((server, inner)) => (server, inner),
         // omp's `mcp__<server>_<tool>` of a server its `mcp.json` does not name: a kind
         // Steery knows by name, else up to the first `_`.
-        None => KINDS
-            .iter()
-            .flat_map(|(_, names)| names.iter())
-            .filter(|known| {
-                rest.strip_prefix(**known)
-                    .is_some_and(|tail| tail.starts_with('_'))
-            })
-            .max_by_key(|known| known.len())
-            .map(|known| (&rest[..known.len()], &rest[known.len() + 1..]))
-            .unwrap_or_else(|| rest.split_once('_').unwrap_or((rest, ""))),
+        None => shared::split_single_underscore_mcp(rest, &[]),
     };
-    let named = tool
-        .get(from..from + server.len())
-        .filter(|named| named.eq_ignore_ascii_case(server))
-        .unwrap_or(server);
-    served(server, inner, named)
-}
-
-/// A tool an MCP server offers, by the server's lowercased name and the tool's; `named` is
-/// the server as omp spells it.
-fn served(server: &str, tool: &str, named: &str) -> (Group, Option<String>) {
-    let server = server.replace(['-', '.'], "_");
-    // A connector's name with the id a harness appends to it (`notes_e03a32f3eb8c`).
-    let bare = match server.rsplit_once('_') {
-        Some((name, id)) if opaque(id) && !opaque(name) => name,
-        _ => server.as_str(),
-    };
-    if bare.is_empty() {
-        return (Group::Custom, None);
-    }
-    if opaque(bare) {
-        return (Group::Mcp, Some(named.to_owned()));
-    }
-    match kind(bare) {
-        Some(Group::Harness) => (own(tool).unwrap_or(Group::Harness), None),
-        Some(group) => (group, None),
-        None => (Group::Mcp, Some(named.to_owned())),
-    }
-}
-
-/// Whether a server's name is an id rather than a word: its first part a run of at least
-/// eight hex digits.
-fn opaque(name: &str) -> bool {
-    name.split('_')
-        .next()
-        .is_some_and(|head| head.len() >= 8 && head.chars().all(|c| c.is_ascii_hexdigit()))
+    let named = shared::original_server(tool, from, server);
+    shared::served_with(server, inner, named, &[], own)
 }
 
 /// A tool no MCP server offers, by its lowercased name.
 fn plain(name: &str) -> Group {
-    builtin(name)
+    shared::builtin(name)
         .or_else(|| name.starts_with("steery_").then_some(Group::Steery))
         .or_else(|| own(name))
-        .or_else(|| {
-            let first = name.split(['_', '-', '.']).next().unwrap_or(name);
-            BROWSER_WORDS.contains(&first).then_some(Group::Browser)
-        })
-        .unwrap_or(Group::Custom)
+        .unwrap_or_else(|| shared::plain(name))
 }
 
 /// A harness's own tool, renamed or not, by its lowercased name.
 fn own(name: &str) -> Option<Group> {
-    builtin(name).or_else(|| renamed(name).and_then(builtin))
+    shared::builtin(name).or_else(|| renamed(name).and_then(shared::builtin))
 }
 
 /// The tool a lowercased name is, a per-conversation rename read as what it renames.
 fn base(name: &str) -> &str {
-    if builtin(name).is_some() {
+    if shared::builtin(name).is_some() {
         name
     } else {
         renamed(name).unwrap_or(name)
     }
-}
-
-fn builtin(name: &str) -> Option<Group> {
-    BUILTINS
-        .iter()
-        .find(|(_, tools)| tools.contains(&name))
-        .map(|(group, _)| *group)
 }
 
 /// Whether a lowercased tool's name is `builtin`, or a rename of it.
@@ -243,22 +191,6 @@ fn renames(tool: &str, builtin: &str) -> bool {
 fn renamed(tool: &str) -> Option<&str> {
     let (word, rest) = tool.split_once('_')?;
     (word.len() >= 4 && word.chars().all(|c| c.is_ascii_lowercase())).then_some(rest)
-}
-
-/// The group a lowercased MCP server's name says: the whole of it, else one of its words.
-fn kind(server: &str) -> Option<Group> {
-    let find = |word: &str| {
-        KINDS
-            .iter()
-            .find(|(_, names)| names.contains(&word))
-            .map(|(group, _)| *group)
-    };
-    find(server).or_else(|| {
-        server
-            .split('_')
-            .filter(|word| !word.is_empty())
-            .find_map(find)
-    })
 }
 
 /// omp's `ask`: `{questions: [{id, question, options, multi}]}` (the array as JSON text
@@ -275,118 +207,13 @@ fn asks(input: &Value) -> Option<Asks> {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(question)
+        .filter_map(|asked| shared::question(asked, true, false))
         .collect();
     if questions.is_empty() {
-        questions.extend(question(input));
+        questions.extend(shared::question(input, true, false));
     }
     (!questions.is_empty()).then_some(Asks::Questions(questions))
 }
-
-fn question(asked: &Value) -> Option<Question> {
-    let question = asked.get("question")?.as_str()?.to_owned();
-    let options = asked
-        .get("options")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|option| match option {
-            Value::String(label) => Some(Choice {
-                label: label.clone(),
-                description: None,
-                preview: None,
-            }),
-            Value::Object(fields) => Some(Choice {
-                label: fields.get("label")?.as_str()?.to_owned(),
-                description: fields
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                preview: None,
-            }),
-            _ => None,
-        })
-        .collect();
-    Some(Question {
-        question,
-        header: None,
-        multiple: asked.get("multi").and_then(Value::as_bool) == Some(true),
-        options,
-    })
-}
-
-/// The harnesses' own tools by name, lowercased, each with its group (`steery-types`
-/// `calls::BUILTINS`).
-#[rustfmt::skip]
-const BUILTINS: &[(Group, &[&str])] = &[
-    (Group::Shell, &[
-        "bash", "shell", "exec", "exec_command", "write_stdin", "connect_write_stdin",
-        "local_shell", "powershell", "bashoutput", "killshell", "killbash", "hub", "monitor",
-        "run_in_terminal", "read_terminal", "list_terminal_tabs",
-    ]),
-    (Group::FilesRead, &[
-        "read", "read_file", "readfile", "readmediafile", "view", "notebookread", "view_image",
-    ]),
-    (Group::FilesEdit, &[
-        "edit", "write", "multiedit", "notebookedit", "apply_patch", "write_file", "writefile",
-        "edit_file", "create_file", "strreplacefile", "str_replace_editor", "ast_edit",
-        "artifact",
-    ]),
-    (Group::Search, &[
-        "grep", "glob", "find", "ast_grep", "search", "ls", "list_dir", "list_directory",
-        "codebase_search", "file_search", "lsp", "security_scan",
-    ]),
-    (Group::Web, &[
-        "web_search", "websearch", "web_fetch", "webfetch", "fetch", "fetchurl", "searchweb",
-        "web",
-    ]),
-    (Group::Browser, &["browser", "computer"]),
-    (Group::Code, &["eval", "codemode", "js", "repl", "python", "debug"]),
-    (Group::Agents, &[
-        "task", "agent", "spawn_agent", "wait_agent", "send_input", "send_message",
-        "sendmessage", "close_agent", "resume_agent", "interrupt_agent", "followup_task",
-        "list_agents", "listagents", "wait", "taskoutput", "taskstop", "workflow", "advise",
-        "irc", "vibe_spawn", "vibe_send", "vibe_wait", "vibe_kill", "vibe_list",
-        "list_threads", "list_archived_threads", "read_thread", "send_message_to_thread",
-        "wait_threads", "spawn_task", "dismiss_task", "list_sessions", "list_events",
-    ]),
-    (Group::Plan, &[
-        "todo", "todowrite", "todoread", "update_plan", "goal", "get_goal", "create_goal",
-        "update_goal", "enterplanmode", "exitplanmode", "exit_plan_mode", "think",
-        "mark_chapter",
-    ]),
-    (Group::Ask, &[
-        "ask", "askuserquestion", "request_user_input", "request_user_input_async",
-        "pushnotification", "senduserfile",
-    ]),
-    (Group::Memory, &[
-        "learn", "memory", "memory_edit", "retain", "recall", "reflect", "manage_skill", "skill",
-    ]),
-    (Group::Harness, &[
-        "yield", "toolsearch", "structuredoutput", "schedulewakeup", "enterworktree",
-        "exitworktree", "list_mcp_resources", "list_mcp_resource_templates",
-        "read_mcp_resource", "resolve", "reject", "report_issue", "checkpoint", "rewind",
-        "sleep", "readnotifications",
-    ]),
-    (Group::Media, &["generate_image", "image_gen", "tts"]),
-];
-
-/// Kinds of MCP server, matched against a server's whole name or one word of it
-/// (`steery-types` `calls::KINDS`). A server of `harness` is one a harness ships for itself.
-#[rustfmt::skip]
-const KINDS: &[(Group, &[&str])] = &[
-    (Group::Steery, &["steery"]),
-    (Group::Browser, &[
-        "chrome", "chrome_devtools", "claude_browser", "browser", "cua_repl", "cua", "playwright",
-        "puppeteer",
-    ]),
-    (Group::Code, &["node_repl", "js_repl", "python", "visualize", "jupyter"]),
-    (Group::Shell, &["terminal"]),
-    (Group::Harness, &["codex_app", "ccd_session", "ccd_session_mgmt", "ccd_view", "ccd_host"]),
-];
-
-/// The first words that say a tool no MCP server offers drives a browser.
-const BROWSER_WORDS: &[&str] = &["browser", "chrome", "playwright", "puppeteer"];
 
 #[cfg(test)]
 mod tests {
@@ -431,5 +258,13 @@ mod tests {
         assert_eq!(file.tool, "write");
         assert_eq!(file.input["path"], "/tmp/a.rs");
         assert_eq!(file.group, Group::FilesEdit);
+
+        // Stale harness-specific servers from Claude/Codex are treated as ordinary MCP servers in pi-family.
+        let ccd = call("c4", "mcp__ccd_session__mark_chapter", Value::Null, None, &servers);
+        assert_eq!(ccd.group, Group::Mcp);
+        assert_eq!(ccd.server.as_deref(), Some("ccd_session"));
+        let codex = call("c5", "mcp__codex_app__exec_command", Value::Null, None, &servers);
+        assert_eq!(codex.group, Group::Mcp);
+        assert_eq!(codex.server.as_deref(), Some("codex_app"));
     }
 }

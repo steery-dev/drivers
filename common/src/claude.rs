@@ -198,7 +198,7 @@ impl Browser {
         ));
         std::fs::DirBuilder::new().mode(0o700).create(&folder)?;
         let browser = Self(folder);
-        let at = quoted(&browser.0);
+        let at = crate::program::shell_quote_path(&browser.0);
         // Written whole, then moved, so it is never read half written.
         std::fs::write(
             browser.program(),
@@ -225,11 +225,6 @@ impl Drop for Browser {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
-}
-
-/// `path` as one word of a shell's.
-fn quoted(path: &Path) -> String {
-    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
 }
 
 /// The gateway's way, `about` who uses it.

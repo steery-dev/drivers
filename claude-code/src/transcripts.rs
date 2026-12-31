@@ -17,7 +17,6 @@ use std::fs::{File, Metadata};
 use std::io::{BufRead as _, BufReader, Read as _, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::UNIX_EPOCH;
 
 use serde_json::Value;
 use steery_driver_common::lines::{Line, RECORD, capped, consumed, first_whole};
@@ -529,14 +528,7 @@ impl Store {
         let mut open = File::open(file).ok()?;
         let meta = open.metadata().ok()?;
         let stamp = Stamp::of(&meta)?;
-        let updated_at = u64::try_from(
-            meta.modified()
-                .ok()?
-                .duration_since(UNIX_EPOCH)
-                .ok()?
-                .as_millis(),
-        )
-        .ok()?;
+        let updated_at = steery_driver_common::time::system_ms(meta.modified().ok()?)?;
         let mut heads = lock(&self.heads);
         let kept = heads.remove(file).filter(|kept| {
             kept.stamp.file() == stamp.file() && kept.value.through <= stamp.length()

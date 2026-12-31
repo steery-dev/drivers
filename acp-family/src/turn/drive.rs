@@ -79,6 +79,7 @@ pub fn hook(file: &Path) -> Option<String> {
 /// (`directory`), so a continue whose folder is gone is refused. Without a `hook`, a
 /// permission the harness asks for is rejected. With a `door`, Steery's plugin door, the turn
 /// is kept past its words (`Stdin::Held`) and takes every word through that door.
+#[allow(clippy::too_many_arguments)]
 pub fn launch(
     label: &str,
     binary: Option<&Path>,
@@ -344,9 +345,7 @@ fn ended(label: &str, answer: &Value) -> Option<Ended> {
 
 /// Now, in milliseconds since 1970.
 pub fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
+    steery_driver_common::time::now_ms()
 }
 
 #[cfg(test)]

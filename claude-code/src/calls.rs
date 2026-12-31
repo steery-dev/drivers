@@ -6,9 +6,13 @@
 //! Claude Code always spells `mcp__<server>__<tool>`, by its server.
 
 use serde_json::Value;
-use steery_sdk::wire::harness::{Asks, Call, Choice, Group, Question};
+use steery_driver_common::calls as shared;
+use steery_sdk::wire::harness::{Asks, Call, Group};
 
 use crate::STEERY;
+
+/// MCP servers shipped for Claude Code's own app shell (`ccd_*`).
+const HARNESS_SERVERS: &[&str] = &["ccd_session", "ccd_session_mgmt", "ccd_view", "ccd_host"];
 
 /// One call as Claude Code names it: a `tool_use` block's `id`, `name` and `input` in a
 /// transcript, or a hook document's `tool_use_id`, `tool_name` and `tool_input`. Its
@@ -46,7 +50,7 @@ fn asks(tool: &str, input: &Value) -> Option<Asks> {
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .map(question)
+                .filter_map(|asked| shared::question(asked, false, false))
                 .collect(),
         )),
         "ExitPlanMode" => Some(Asks::Plan(
@@ -60,189 +64,22 @@ fn asks(tool: &str, input: &Value) -> Option<Asks> {
     }
 }
 
-/// One of `AskUserQuestion`'s questions: `{question, header, multiSelect, options}`, each
-/// option `{label, description, preview}`. A question without `multiSelect` asks for one.
-fn question(asked: &Value) -> Question {
-    let said =
-        |value: &Value, name: &str| value.get(name).and_then(Value::as_str).map(str::to_owned);
-    Question {
-        question: said(asked, "question").unwrap_or_default(),
-        header: said(asked, "header")
-            .map(|header| header.trim().to_owned())
-            .filter(|header| !header.is_empty()),
-        multiple: asked.get("multiSelect").and_then(Value::as_bool) == Some(true),
-        options: asked
-            .get("options")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .map(|option| Choice {
-                label: said(option, "label").unwrap_or_default(),
-                description: said(option, "description"),
-                preview: said(option, "preview"),
-            })
-            .collect(),
-    }
-}
-
 /// The group of a tool, and its MCP server as Claude Code spells it where the group is
 /// `mcp`.
 fn group(tool: &str) -> (Group, Option<String>) {
     let lowered = tool.to_lowercase();
     let Some(rest) = lowered.strip_prefix("mcp__") else {
-        return (plain(&lowered), None);
+        return (shared::plain(&lowered), None);
     };
     let (server, inner) = rest.split_once("__").unwrap_or((rest, ""));
-    let from = "mcp__".len();
-    let named = tool
-        .get(from..from + server.len())
-        .filter(|named| named.eq_ignore_ascii_case(server))
-        .unwrap_or(server);
-    served(server, inner, named)
+    let named = shared::original_server(tool, "mcp__".len(), server);
+    shared::served(server, inner, named, HARNESS_SERVERS)
 }
-
-/// A tool an MCP server offers, by the server's lowercased name and the tool's; `named` is
-/// the server as Claude Code spells it.
-fn served(server: &str, tool: &str, named: &str) -> (Group, Option<String>) {
-    let server = server.replace(['-', '.'], "_");
-    // A connector's name with the id appended to it (`notes_e03a32f3eb8c`).
-    let bare = match server.rsplit_once('_') {
-        Some((name, id)) if opaque(id) && !opaque(name) => name,
-        _ => server.as_str(),
-    };
-    if bare.is_empty() {
-        return (Group::Custom, None);
-    }
-    if opaque(bare) {
-        return (Group::Mcp, Some(named.to_owned()));
-    }
-    match kind(bare) {
-        Some(Group::Harness) => (builtin(tool).unwrap_or(Group::Harness), None),
-        Some(group) => (group, None),
-        None => (Group::Mcp, Some(named.to_owned())),
-    }
-}
-
-/// Whether a server's name is an id rather than a word: its first part a run of at least
-/// eight hex digits.
-fn opaque(name: &str) -> bool {
-    name.split('_')
-        .next()
-        .is_some_and(|head| head.len() >= 8 && head.chars().all(|c| c.is_ascii_hexdigit()))
-}
-
-/// A tool no MCP server offers, by its lowercased name: one of the harnesses' own, else
-/// one whose first word names a browser, else one its person defined.
-fn plain(name: &str) -> Group {
-    builtin(name)
-        .or_else(|| {
-            let first = name.split(['_', '-', '.']).next().unwrap_or(name);
-            BROWSER_WORDS.contains(&first).then_some(Group::Browser)
-        })
-        .unwrap_or(Group::Custom)
-}
-
-fn builtin(name: &str) -> Option<Group> {
-    BUILTINS
-        .iter()
-        .find(|(_, tools)| tools.contains(&name))
-        .map(|(group, _)| *group)
-}
-
-/// The group a lowercased MCP server's name says: the whole of it, else one of its words.
-fn kind(server: &str) -> Option<Group> {
-    let find = |word: &str| {
-        KINDS
-            .iter()
-            .find(|(_, names)| names.contains(&word))
-            .map(|(group, _)| *group)
-    };
-    find(server).or_else(|| {
-        server
-            .split('_')
-            .filter(|word| !word.is_empty())
-            .find_map(find)
-    })
-}
-
-/// The harnesses' own tools by name, lowercased, each with its group (`steery-types`
-/// `calls::BUILTINS`): Claude Code's `Bash`, `Read`, `Edit`, `Task`, `AskUserQuestion` and
-/// the rest among them.
-#[rustfmt::skip]
-const BUILTINS: &[(Group, &[&str])] = &[
-    (Group::Shell, &[
-        "bash", "shell", "exec", "exec_command", "write_stdin", "connect_write_stdin",
-        "local_shell", "powershell", "bashoutput", "killshell", "killbash", "hub", "monitor",
-        "run_in_terminal", "read_terminal", "list_terminal_tabs",
-    ]),
-    (Group::FilesRead, &[
-        "read", "read_file", "readfile", "readmediafile", "view", "notebookread", "view_image",
-    ]),
-    (Group::FilesEdit, &[
-        "edit", "write", "multiedit", "notebookedit", "apply_patch", "write_file", "writefile",
-        "edit_file", "create_file", "strreplacefile", "str_replace_editor", "ast_edit",
-        "artifact",
-    ]),
-    (Group::Search, &[
-        "grep", "glob", "find", "ast_grep", "search", "ls", "list_dir", "list_directory",
-        "codebase_search", "file_search", "lsp", "security_scan",
-    ]),
-    (Group::Web, &[
-        "web_search", "websearch", "web_fetch", "webfetch", "fetch", "fetchurl", "searchweb",
-        "web",
-    ]),
-    (Group::Browser, &["browser", "computer"]),
-    (Group::Code, &["eval", "codemode", "js", "repl", "python", "debug"]),
-    (Group::Agents, &[
-        "task", "agent", "spawn_agent", "wait_agent", "send_input", "send_message",
-        "sendmessage", "close_agent", "resume_agent", "interrupt_agent", "followup_task",
-        "list_agents", "listagents", "wait", "taskoutput", "taskstop", "workflow", "advise",
-        "irc", "vibe_spawn", "vibe_send", "vibe_wait", "vibe_kill", "vibe_list",
-        "list_threads", "list_archived_threads", "read_thread", "send_message_to_thread",
-        "wait_threads", "spawn_task", "dismiss_task", "list_sessions", "list_events",
-    ]),
-    (Group::Plan, &[
-        "todo", "todowrite", "todoread", "update_plan", "goal", "get_goal", "create_goal",
-        "update_goal", "enterplanmode", "exitplanmode", "exit_plan_mode", "think",
-        "mark_chapter",
-    ]),
-    (Group::Ask, &[
-        "ask", "askuserquestion", "request_user_input", "request_user_input_async",
-        "pushnotification", "senduserfile",
-    ]),
-    (Group::Memory, &[
-        "learn", "memory", "memory_edit", "retain", "recall", "reflect", "manage_skill", "skill",
-    ]),
-    (Group::Harness, &[
-        "yield", "toolsearch", "structuredoutput", "schedulewakeup", "enterworktree",
-        "exitworktree", "list_mcp_resources", "list_mcp_resource_templates",
-        "read_mcp_resource", "resolve", "reject", "report_issue", "checkpoint", "rewind",
-        "sleep", "readnotifications",
-    ]),
-    (Group::Media, &["generate_image", "image_gen", "tts"]),
-];
-
-/// Kinds of MCP server, matched against a server's whole name or one word of it
-/// (`steery-types` `calls::KINDS`). A server of `harness` is one shipped for the harness
-/// itself: the Claude app's `ccd_*` servers in a session it started.
-#[rustfmt::skip]
-const KINDS: &[(Group, &[&str])] = &[
-    (Group::Steery, &["steery"]),
-    (Group::Browser, &[
-        "chrome", "chrome_devtools", "claude_browser", "browser", "cua_repl", "cua", "playwright",
-        "puppeteer",
-    ]),
-    (Group::Code, &["node_repl", "js_repl", "python", "visualize", "jupyter"]),
-    (Group::Shell, &["terminal"]),
-    (Group::Harness, &["ccd_session", "ccd_session_mgmt", "ccd_view", "ccd_host"]),
-];
-
-/// The first words that say a tool no MCP server offers drives a browser.
-const BROWSER_WORDS: &[&str] = &["browser", "chrome", "playwright", "puppeteer"];
 
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use steery_sdk::wire::harness::{Choice, Question};
 
     use super::*;
 

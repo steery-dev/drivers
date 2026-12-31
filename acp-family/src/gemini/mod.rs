@@ -46,7 +46,6 @@ pub struct Driver {
 /// The person's home, Gemini's root, Steery's config folder, negotiated protocol, and
 /// what was read of Gemini's chat files.
 pub(crate) struct Place {
-    pub home: PathBuf,
     pub root: PathBuf,
     pub config: PathBuf,
     pub protocol: u32,
@@ -173,7 +172,6 @@ impl Program for Driver {
     ) -> Result<wire::Initialized, Error> {
         let root = root(&params.home);
         let _ = self.place.set(Place {
-            home: params.home.clone(),
             config: params.config.clone(),
             protocol,
             store: store::Store::new(&root).with_workspaces(&params.config),
@@ -216,7 +214,6 @@ impl Program for Driver {
             method::MCP_LIST => {
                 let place = self.place()?;
                 result(mcp::list(
-                    &place.home,
                     &place.root,
                     &place.config,
                     steery_sdk::params(params)?,
@@ -264,7 +261,6 @@ impl Program for Driver {
             method::START => {
                 let place = self.place()?;
                 result(drive::start(
-                    &place.root,
                     &place.config,
                     &place.store,
                     steery_sdk::params(params)?,

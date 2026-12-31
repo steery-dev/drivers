@@ -1727,9 +1727,7 @@ const LOOK_TAKEN: &[&str] = &[
 ];
 
 /// One literal POSIX shell word.
-fn quoted(word: &str) -> String {
-    format!("'{}'", word.replace('\'', "'\\''"))
-}
+use steery_driver_common::program::shell_quote as quoted;
 
 #[cfg(test)]
 mod tests {

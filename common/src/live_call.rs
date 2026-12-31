@@ -17,7 +17,7 @@ pub const OUTPUT_MAX: usize = 2_000;
 pub fn cap_chars(text: &str, max_chars: usize) -> String {
     let trimmed = text.trim();
     match trimmed.char_indices().nth(max_chars) {
-        Some((byte, _)) => format!("{}…", &trimmed[..byte].trim_end()),
+        Some((byte, _)) => format!("{}…", trimmed[..byte].trim_end()),
         None => trimmed.to_owned(),
     }
 }
@@ -237,63 +237,45 @@ pub fn extract_about(
 
 /// Fallback tool classification into protocol `Group` and optional MCP server name.
 pub fn classify_tool(tool: &str) -> (Option<Group>, Option<String>) {
-    if let Some(mut rest) = tool.strip_prefix("mcp__") {
+    let lower = tool.to_ascii_lowercase();
+    if let Some(mut rest) = lower.strip_prefix("mcp__") {
+        let mut from = "mcp__".len();
         while let Some(inner) = rest.strip_prefix("mcp__") {
             rest = inner;
+            from += "mcp__".len();
         }
-        let server = if let Some((server, _)) = rest.split_once("__") {
-            (!server.is_empty()).then(|| server.to_owned())
-        } else if rest.eq_ignore_ascii_case("steery")
-            || rest
-                .get(..7)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("steery_"))
-        {
-            return (Some(Group::Steery), None);
-        } else {
-            let head = rest.split_once('_').map_or(rest, |(server, _)| server);
-            (!head.is_empty()).then(|| head.to_owned())
+        let (server, inner) = match rest.split_once("__") {
+            Some((server, inner)) => (server, inner),
+            None => crate::calls::split_single_underscore_mcp(rest, &[]),
         };
-        if server
-            .as_deref()
-            .is_some_and(|s| s.eq_ignore_ascii_case("steery"))
-        {
-            return (Some(Group::Steery), None);
+        if server.is_empty() {
+            return (Some(Group::Mcp), None);
         }
-        return (Some(Group::Mcp), server);
+        let named = crate::calls::original_server(tool, from, server);
+        let (group, server) = crate::calls::served(server, inner, named, &[]);
+        return (Some(group), server);
     }
-    let lower = tool.to_ascii_lowercase();
-    let group = match lower.as_str() {
-        "bash" | "shell" | "sh" | "zsh" | "powershell" | "run_command" | "exec_command"
-        | "local_shell" | "terminal" | "commandexecution" | "command_execution" => Group::Shell,
-        "read" | "read_file" | "view_file" | "view_file_outline" | "view_code_item"
-        | "list_dir" | "read_resource" | "list_resources" => Group::FilesRead,
-        "edit" | "write" | "write_file" | "edit_file" | "multiedit" | "apply_patch"
-        | "notebookedit" | "replace_file_content" | "multi_replace_file_content"
-        | "write_to_file" | "filechange" | "file_change" => Group::FilesEdit,
-        "grep" | "glob" | "find" | "grep_search" | "find_by_name" | "search" => Group::Search,
-        "webfetch" | "websearch" | "search_web" | "read_url_content" | "web_search" => Group::Web,
-        "browser" | "browser_subagent" | "playwright" => Group::Browser,
-        "task" | "agent" | "spawn_agent" | "invoke_subagent" | "send_message"
-        | "manage_subagents" | "subagent" => Group::Agents,
-        "todowrite" | "update_steps" | "update_plan" | "plan" => Group::Plan,
-        "askuserquestion" | "ask_question" => Group::Ask,
-        _ if lower.contains("command") || lower.contains("shell") || lower.contains("bash") => {
-            Group::Shell
-        }
-        _ if lower.contains("search") || lower.contains("grep") || lower.contains("glob") => {
-            Group::Search
-        }
-        _ if lower.contains("edit") || lower.contains("write") || lower.contains("patch") => {
-            Group::FilesEdit
-        }
-        _ if lower.contains("read") || lower.contains("view") || lower.contains("list") => {
-            Group::FilesRead
-        }
-        _ if lower.contains("web") || lower.contains("fetch") || lower.contains("http") => {
-            Group::Web
-        }
-        _ if lower.contains("mcp") => Group::Mcp,
-        _ => return (None, None),
+    if let Some(group) = crate::calls::builtin(&lower) {
+        return (Some(group), None);
+    }
+    let first = lower.split(['_', '-', '.']).next().unwrap_or(&lower);
+    if crate::calls::BROWSER_WORDS.contains(&first) {
+        return (Some(Group::Browser), None);
+    }
+    let group = if lower.contains("command") || lower.contains("shell") || lower.contains("bash") {
+        Group::Shell
+    } else if lower.contains("search") || lower.contains("grep") || lower.contains("glob") {
+        Group::Search
+    } else if lower.contains("edit") || lower.contains("write") || lower.contains("patch") {
+        Group::FilesEdit
+    } else if lower.contains("read") || lower.contains("view") || lower.contains("list") {
+        Group::FilesRead
+    } else if lower.contains("web") || lower.contains("fetch") || lower.contains("http") {
+        Group::Web
+    } else if lower.contains("mcp") {
+        Group::Mcp
+    } else {
+        return (None, None);
     };
     (Some(group), None)
 }

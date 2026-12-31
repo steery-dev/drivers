@@ -27,7 +27,7 @@ use crate::jsonc::jsonc;
 
 /// The servers a conversation of Gemini, whose root is `root`, starts in `asked.cwd`; asked
 /// of no folder, the person's own servers, as no project and no trust limit them.
-pub fn list(_home: &Path, root: &Path, config: &Path, asked: McpList) -> Result<McpServers, Error> {
+pub fn list(root: &Path, config: &Path, asked: McpList) -> Result<McpServers, Error> {
     Ok(servers(root, config, asked.cwd.as_deref(), &Places::here(root)))
 }
 

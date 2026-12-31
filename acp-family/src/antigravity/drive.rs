@@ -514,9 +514,7 @@ pub fn terminal(place: &Place, terminal: &Terminal) -> Result<TerminalCommand, E
 }
 
 /// One literal POSIX shell word.
-fn quoted(word: &str) -> String {
-    format!("'{}'", word.replace('\'', "'\\''"))
-}
+use steery_driver_common::program::shell_quote as quoted;
 
 #[cfg(test)]
 mod tests {
@@ -921,6 +919,23 @@ mod tests {
             super::super::events::call("4", "swarm", serde_json::Value::Null).group,
             Group::Agents
         );
+        // Single-underscore MCP names with multi-word server kinds and opaque connector IDs.
+        let devtools = super::super::events::call(
+            "5",
+            "mcp_chrome_devtools_navigate",
+            serde_json::Value::Null,
+        );
+        assert_eq!(devtools.tool, "mcp__chrome_devtools__navigate");
+        assert_eq!(devtools.group, Group::Browser);
+        assert_eq!(devtools.server, None);
+        let connector = super::super::events::call(
+            "6",
+            "mcp_notes_e03a32f3eb8c_find",
+            serde_json::Value::Null,
+        );
+        assert_eq!(connector.tool, "mcp__notes_e03a32f3eb8c__find");
+        assert_eq!(connector.group, Group::Mcp);
+        assert_eq!(connector.server.as_deref(), Some("notes_e03a32f3eb8c"));
     }
 
     #[test]

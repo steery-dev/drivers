@@ -13,37 +13,33 @@
 //! Steery's: it answers `compact` with what it would keep. Steery's own hooks of the harness
 //! make a turn go on at its end, so the copy sends no `settle`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use steery_driver_common::door::{
+    DIAL_WITHIN, Heard, Hello, KeptDoor, Said, SayCheck, ask_id, compacted_value, link,
+    picked_value, stopped_value, taken_value,
+};
 use steery_driver_common::live::LiveStream;
 use steery_driver_common::live_call;
 use steery_sdk::refusal;
 use steery_sdk::wire::door::{
-    self, Ask, DoorCompacted, DoorMode, DoorSaid, DoorSayMode, DoorStopped, LiveStop, PluginFrame,
-    RuntimeFrame,
+    self, Ask, DoorCompacted, DoorSayMode, LiveStop, PluginFrame, RuntimeFrame,
 };
 use steery_sdk::wire::harness::{
     BareTools, Dialog, DialogKind, Group, LiveCall, LiveEnded, LiveSettled, LiveState, LiveTurn,
-    Picked, Voice,
+    Voice,
 };
-use tokio::net::TcpStream;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
-use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::protocol::CloseFrame;
-use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 use super::{
     Acp, Answering, Asked, CANCELLED, CANCELLED_WITHIN, Host, LifecycleEvent, abandon, ask,
@@ -59,20 +55,6 @@ const AUTONOMOUS_QUIET: Duration = Duration::from_secs(15);
 /// Grace window after a hook `Stop(fullyIdle: true)` during which trailing stdout-buffered
 /// chunks or usage frames from the just-ended wakeup do not open a spurious non-hook wakeup.
 const POST_STOP_DRAIN: Duration = Duration::from_millis(500);
-/// How long a dial and its handshake, and then the runtime's welcome, may take.
-const DIAL_WITHIN: Duration = Duration::from_secs(5);
-/// The shortest time between two `state` frames.
-const STATE_EVERY: Duration = Duration::from_millis(15);
-/// The first wait before a redial after a drop, and the longest.
-const REDIAL_FIRST: Duration = Duration::from_millis(250);
-const REDIAL_MOST: Duration = Duration::from_secs(2);
-/// The wait before a redial to a runtime that does not speak the door yet (4409).
-const REDIAL_OLD: Duration = Duration::from_secs(5);
-/// How many answers the copy keeps to answer an ask asked again.
-const ANSWERS_KEPT: usize = 256;
-/// How many settled turns and ended calls the state carries.
-const SETTLED_KEPT: usize = 16;
-const ENDED_KEPT: usize = 64;
 
 /// Keep the turn: open the conversation, be its copy behind the door until the runtime
 /// signals the end; the error is the line for standard error.
@@ -174,12 +156,7 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
                     }
                 }
             }
-            let stopping = copy
-                .stops
-                .iter()
-                .chain(copy.steers.iter())
-                .map(|(_, at)| *at)
-                .min();
+            let stopping = copy.door.next_wait_deadline();
             let stops = async {
                 match stopping {
                     Some(at) => tokio::time::sleep_until(at).await,
@@ -244,7 +221,7 @@ pub async fn keep(host: &impl Host, asked: Asked) -> Result<(), String> {
                     }
                     None => break Err(format!("{}: the door's link ended", refusal::REFUSED)),
                 },
-                () = stops => copy.unstopped(),
+                () = stops => copy.door.expire_waits(),
                 () = live_flush => copy.flush_live(),
                 () = autonomous_settle => copy.settle_autonomous(&mut acp).await,
                 _ = terms.recv() => match ending {
@@ -369,22 +346,6 @@ struct PendingPick {
     preserve_thinking: Option<String>,
 }
 
-/// What became of a say's words.
-#[derive(Clone)]
-enum Said {
-    /// Held here since then, for the next prompt.
-    Held(u64),
-    /// Held since the first time, and taken into a prompt at the second.
-    Taken(u64, u64),
-    /// Starting a prompt for these words failed with this reason.
-    Failed(String),
-    /// Let go unseen: the conversation was paused, or the turn ended, before they went in.
-    Dropped,
-}
-
-/// A refusal: the word, and the harness's or the copy's own line.
-type Refusal = (&'static str, String);
-
 /// The conversation's copy: what runs, what waits, and what the door was answered.
 struct Copy<'h, H: Host> {
     host: &'h H,
@@ -392,7 +353,6 @@ struct Copy<'h, H: Host> {
     hook: Option<String>,
     /// Bare system prompt prepended once to the first prompt of a new bare session.
     pending_system: Option<String>,
-    live_welcomed: Arc<AtomicBool>,
     /// The models the harness offered when it opened the session; empty where it named none.
     models: Vec<String>,
     model: Option<String>,
@@ -418,37 +378,16 @@ struct Copy<'h, H: Host> {
     /// Instant of the last `Stop(fullyIdle: true)` lifecycle hook, suppressing spurious wakeups
     /// from trailing stdout-buffered chunks of the just-ended turn.
     last_hook_stop: Option<Instant>,
-    /// Words said while a turn runs, oldest first, by their say ids.
-    held: Vec<(String, String)>,
-    said: HashMap<String, Said>,
-    /// The say that first carried each throw; a later say of the same throw is that say.
-    throws: HashMap<String, String>,
-    aliases: HashMap<String, String>,
-    /// Says asked again while their words are held, answered once they are taken: the ask
-    /// id and the say.
-    owed: Vec<(String, String)>,
-    /// Stops that wait for the turn to end, and until when.
-    stops: Vec<(String, Instant)>,
-    /// Immediate steers waiting for the cancelled turn to end, and until when.
-    steers: Vec<(String, Instant)>,
     /// Picks that wait for the harness's answer, by the request id.
     picks: HashMap<u64, PendingPick>,
-    /// The answers kept for asks asked again, newest last.
-    answers: VecDeque<(String, PluginFrame)>,
-    calls: Vec<LiveCall>,
-    ended: VecDeque<LiveEnded>,
     /// Open ACP `session/request_permission` prompts awaiting a hook answer, oldest first.
     dialogs: Vec<(Value, Dialog)>,
-    settled: VecDeque<LiveSettled>,
     context_left: Option<f64>,
-    /// The person paused the conversation: words held for it are let go at the turn's end.
-    parked: bool,
-    ending: bool,
-    out: mpsc::UnboundedSender<String>,
-    state: watch::Sender<LiveState>,
+    door: KeptDoor,
 }
 
 impl<'h, H: Host> Copy<'h, H> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         host: &'h H,
         session: String,
@@ -466,7 +405,6 @@ impl<'h, H: Host> Copy<'h, H> {
             session,
             hook,
             pending_system,
-            live_welcomed,
             models: Vec::new(),
             model: None,
             thinking: None,
@@ -480,24 +418,10 @@ impl<'h, H: Host> Copy<'h, H> {
             ever_prompted: false,
             lifecycle_attached,
             last_hook_stop: None,
-            held: Vec::new(),
-            said: HashMap::new(),
-            throws: HashMap::new(),
-            aliases: HashMap::new(),
-            owed: Vec::new(),
-            stops: Vec::new(),
-            steers: Vec::new(),
             picks: HashMap::new(),
-            answers: VecDeque::new(),
-            calls: Vec::new(),
-            ended: VecDeque::new(),
             dialogs: Vec::new(),
-            settled: VecDeque::new(),
             context_left: None,
-            parked: false,
-            ending: false,
-            out,
-            state,
+            door: KeptDoor::new(live_welcomed, out, state),
         };
         if let Some(options) = opened.get("configOptions")
             && copy.apply_config_options(options)
@@ -577,18 +501,13 @@ impl<'h, H: Host> Copy<'h, H> {
         self.turn.is_none()
             && self.autonomous.is_none()
             && !self.background_waiting
-            && self.calls.is_empty()
-            && self.held.is_empty()
+            && self.door.calls.is_empty()
+            && self.door.held.is_empty()
     }
 
     fn is_cancelled(&self) -> bool {
         self.turn.as_ref().is_some_and(|turn| turn.cancelled)
             || self.autonomous.as_ref().is_some_and(|wake| wake.cancelled)
-    }
-
-    /// The say that `id` names: the first say of its throw.
-    fn say<'a>(&'a self, id: &'a str) -> &'a str {
-        self.aliases.get(id).map_or(id, String::as_str)
     }
 
     fn open_dialog(&mut self, id: Value, params: &Value) {
@@ -614,7 +533,7 @@ impl<'h, H: Host> Copy<'h, H> {
         }
     }
 
-    /// Send the state where it changed; the link sends it at most every [`STATE_EVERY`].
+    /// Send the state where it changed; the link sends it at most every `STATE_EVERY`.
     fn publish(&self) {
         let turn = self
             .turn
@@ -632,84 +551,25 @@ impl<'h, H: Host> Copy<'h, H> {
         let state = LiveState {
             turn,
             idle: Some(self.idle()),
-            pending: (!self.held.is_empty()).then_some(true),
+            pending: (!self.door.held.is_empty()).then_some(true),
             typing: Some(false),
             jobs: u32::from(self.background_waiting),
             model: self.model.clone(),
             thinking: self.thinking.clone(),
             context_left: self.context_left,
-            calls: self.calls.clone(),
-            ended: self.ended.iter().cloned().collect(),
+            calls: self.door.calls.clone(),
+            ended: self.door.ended.iter().cloned().collect(),
             dialog: self.dialogs.first().map(|(_, dialog)| dialog.clone()),
-            settled: self.settled.iter().cloned().collect(),
+            settled: self.door.settled.iter().cloned().collect(),
             ..LiveState::default()
         };
-        self.state.send_if_modified(|sent| {
-            let changed = *sent != state;
-            *sent = state;
-            changed
-        });
-    }
-
-    /// Answer the ask `id`; `kept` keeps the answer for the same id asked again.
-    fn reply(&mut self, id: &str, answer: Result<Value, Refusal>) {
-        let kept = match &answer {
-            Ok(_) => true,
-            Err((word, _)) => *word == refusal::NO_ANSWER,
-        };
-        let frame = match answer {
-            Ok(ok) => PluginFrame::Answer {
-                id: id.to_owned(),
-                ok: Some(ok),
-                refused: None,
-                error: None,
-            },
-            Err((word, line)) => PluginFrame::Answer {
-                id: id.to_owned(),
-                ok: None,
-                refused: Some(word.to_owned()),
-                error: Some(line),
-            },
-        };
-        if let Ok(text) = serde_json::to_string(&frame) {
-            let _ = self.out.send(text);
-        }
-        if kept {
-            self.answers.push_back((id.to_owned(), frame));
-            if self.answers.len() > ANSWERS_KEPT {
-                self.answers.pop_front();
-            }
-        }
-    }
-
-    /// The answer to a say whose words went into a prompt.
-    fn taken(queued: u64, taken: u64) -> Value {
-        json!(DoorSaid {
-            queued_at: Some(queued),
-            taken_at: Some(taken),
-        })
-    }
-
-    fn streams_live(&self) -> bool {
-        self.live_welcomed.load(Ordering::Relaxed)
-    }
-
-    fn send_frame(&self, frame: PluginFrame) {
-        if let Ok(text) = serde_json::to_string(&frame) {
-            let _ = self.out.send(text);
-        }
-    }
-
-    fn send_frames(&self, frames: Vec<PluginFrame>) {
-        for frame in frames {
-            self.send_frame(frame);
-        }
+        self.door.publish(state);
     }
 
     /// Close the active live stream segment at a tool-call boundary (`LiveStop::ToolUse`) and
     /// open the next segment so thinking/text before and after tool calls stay separated.
     fn rotate_live_for_tool(&mut self, at: u64) {
-        if !self.streams_live() {
+        if !self.door.streams_live() {
             return;
         }
         let now = std::time::Instant::now();
@@ -735,11 +595,12 @@ impl<'h, H: Host> Copy<'h, H> {
         } else {
             Vec::new()
         };
-        self.send_frames(frames);
+        self.door.send_frames(frames);
     }
 
     fn live_flush_at(&self) -> Option<Instant> {
-        self.streams_live()
+        self.door
+            .streams_live()
             .then(|| {
                 self.turn
                     .as_ref()
@@ -755,7 +616,7 @@ impl<'h, H: Host> Copy<'h, H> {
     }
 
     fn flush_live(&mut self) {
-        if !self.streams_live() {
+        if !self.door.streams_live() {
             return;
         }
         let now_ms = super::drive::now();
@@ -768,14 +629,14 @@ impl<'h, H: Host> Copy<'h, H> {
             None
         };
         if let Some(frame) = frame {
-            self.send_frame(frame);
+            self.door.send_frame(frame);
         }
     }
 
     /// When a non-hook autonomous wakeup (inferred solely from ACP `session/update`) settles
     /// once no calls remain in flight.
     fn autonomous_settle_at(&self) -> Option<Instant> {
-        if self.turn.is_some() || self.background_waiting || !self.calls.is_empty() {
+        if self.turn.is_some() || self.background_waiting || !self.door.calls.is_empty() {
             return None;
         }
         let wake = self.autonomous.as_ref()?;
@@ -785,26 +646,20 @@ impl<'h, H: Host> Copy<'h, H> {
     /// Finish an autonomous wakeup, resolve pending stops, and drain any held words.
     async fn finish_autonomous(&mut self, acp: &mut Acp, stop: LiveStop) {
         if let Some(mut wake) = self.autonomous.take()
-            && self.streams_live()
+            && self.door.streams_live()
         {
-            self.send_frames(wake.live.finish_all(
+            self.door.send_frames(wake.live.finish_all(
                 stop,
                 super::drive::now(),
                 std::time::Instant::now(),
             ));
         }
-        self.calls.clear();
+        self.door.calls.clear();
         self.dialogs.clear();
-        let stopped = json!(DoorStopped {
-            stopped: true,
-            running: Vec::new(),
-        });
-        for (ask, _) in std::mem::take(&mut self.stops) {
-            self.reply(&ask, Ok(stopped.clone()));
-        }
-        if self.parked || self.ending {
-            self.drop_held();
-        } else if !self.held.is_empty() {
+        self.door.resolve_stops(true);
+        if self.door.parked || self.door.ending {
+            self.door.drop_held();
+        } else if !self.door.held.is_empty() {
             let _ = self.start_held(acp).await;
         }
         self.publish();
@@ -859,9 +714,9 @@ impl<'h, H: Host> Copy<'h, H> {
                     self.background_waiting = true;
                     if self.turn.is_none()
                         && let Some(mut wake) = self.autonomous.take()
-                        && self.streams_live()
+                        && self.door.streams_live()
                     {
-                        self.send_frames(wake.live.finish_all(
+                        self.door.send_frames(wake.live.finish_all(
                             LiveStop::Stop,
                             super::drive::now(),
                             std::time::Instant::now(),
@@ -901,32 +756,11 @@ impl<'h, H: Host> Copy<'h, H> {
         self.pending_system = None;
         let at = super::drive::now();
         let ids: Vec<String> = says.into_iter().map(|(id, _)| id).collect();
-        for id in &ids {
-            let queued = match self.said.get(id) {
-                Some(Said::Held(queued)) => *queued,
-                _ => at,
-            };
-            self.said.insert(id.clone(), Said::Taken(queued, at));
-        }
-        for (ask, say) in std::mem::take(&mut self.owed) {
-            match self.said.get(&say) {
-                Some(Said::Taken(queued, taken)) => {
-                    let answer = Self::taken(*queued, *taken);
-                    self.reply(&ask, Ok(answer));
-                }
-                _ => self.owed.push((ask, say)),
-            }
-        }
-        let aliases = &self.aliases;
-        let said = &self.said;
-        self.steers.retain(|(ask, _)| {
-            let key = aliases.get(ask).map_or(ask.as_str(), String::as_str);
-            !matches!(said.get(key), Some(Said::Taken(..)))
-        });
+        self.door.mark_taken(&ids, at);
         if let Some(mut wake) = self.autonomous.take()
-            && self.streams_live()
+            && self.door.streams_live()
         {
-            self.send_frames(wake.live.finish_all(
+            self.door.send_frames(wake.live.finish_all(
                 LiveStop::Aborted,
                 at,
                 std::time::Instant::now(),
@@ -943,37 +777,15 @@ impl<'h, H: Host> Copy<'h, H> {
             live_seq: 0,
             live: LiveStream::new(format!("acp-{prompt}")),
         });
-        self.parked = false;
+        self.door.parked = false;
         self.publish();
         Ok(())
     }
 
-    fn fail_says(&mut self, ids: &[String], error: &str) {
-        for id in ids {
-            self.said
-                .insert(id.clone(), Said::Failed(error.to_owned()));
-        }
-        let aliases = &self.aliases;
-        self.steers.retain(|(ask, _)| {
-            let key = aliases.get(ask).map_or(ask.as_str(), String::as_str);
-            !ids.iter().any(|id| id == key)
-        });
-        self.throws.retain(|_, say| !ids.contains(say));
-        self.aliases.retain(|_, say| !ids.contains(say));
-        for (ask, say) in std::mem::take(&mut self.owed) {
-            if ids.contains(&say) {
-                self.reply(&ask, Err((refusal::START_FAILED, error.to_owned())));
-            } else {
-                self.owed.push((ask, say));
-            }
-        }
-    }
-
     async fn start_held(&mut self, acp: &mut Acp) -> Result<(), String> {
-        let held = std::mem::take(&mut self.held);
-        let ids: Vec<String> = held.iter().map(|(id, _)| id.clone()).collect();
+        let (held, ids) = self.door.take_held();
         if let Err(why) = self.prompt(acp, held).await {
-            self.fail_says(&ids, &why);
+            self.door.fail_says(&ids, &why);
             self.publish();
             return Err(why);
         }
@@ -981,16 +793,7 @@ impl<'h, H: Host> Copy<'h, H> {
     }
 
     fn fail_cancel(&mut self, why: &str) {
-        for (ask, _) in std::mem::take(&mut self.stops) {
-            self.reply(&ask, Err((refusal::NO_ANSWER, why.to_owned())));
-        }
-        let held_ids: Vec<String> = std::mem::take(&mut self.held)
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
-        if !held_ids.is_empty() {
-            self.fail_says(&held_ids, why);
-        }
+        self.door.fail_cancel(why);
         self.publish();
     }
 
@@ -1029,31 +832,11 @@ impl<'h, H: Host> Copy<'h, H> {
         Ok(false)
     }
 
-    /// Let the held words go unseen: re-asks of them hear `not-taken`.
-    fn drop_held(&mut self) {
-        for (id, _) in std::mem::take(&mut self.held) {
-            self.said.insert(id, Said::Dropped);
-        }
-        for (ask, say) in std::mem::take(&mut self.owed) {
-            let line = "the conversation let the words go before they went in".to_owned();
-            match self.said.get(&say) {
-                Some(Said::Dropped) => self.reply(&ask, Err((door::refusal::NOT_TAKEN, line))),
-                _ => self.owed.push((ask, say)),
-            }
-        }
-        let aliases = &self.aliases;
-        let said = &self.said;
-        self.steers.retain(|(ask, _)| {
-            let key = aliases.get(ask).map_or(ask.as_str(), String::as_str);
-            !matches!(said.get(key), Some(Said::Dropped))
-        });
-    }
-
     /// The runtime ends the copy: from here on every ask is answered `ending`, held words are
     /// let go, and a running turn is cancelled; true where it was cancelled now.
     async fn end(&mut self, acp: &mut Acp) -> Result<bool, String> {
-        self.ending = true;
-        self.drop_held();
+        self.door.ending = true;
+        self.door.drop_held();
         self.publish();
         self.cancel(acp).await
     }
@@ -1070,7 +853,7 @@ impl<'h, H: Host> Copy<'h, H> {
         }
         if let Some(pending) = id.and_then(|id| self.picks.remove(&id)) {
             if let Some(error) = message.get("error") {
-                self.reply(&pending.ask, Err((word(error), said(error))));
+                self.door.reply(&pending.ask, Err((word(error), said(error))));
                 return Ok(false);
             }
             let returned_options = message.pointer("/result/configOptions");
@@ -1094,7 +877,8 @@ impl<'h, H: Host> Copy<'h, H> {
                                 pending.value
                             );
                             self.publish();
-                            self.reply(&pending.ask, Err((refusal::MODEL_MISSING, line)));
+                            self.door
+                                .reply(&pending.ask, Err((refusal::MODEL_MISSING, line)));
                             return Ok(false);
                         }
                     }
@@ -1108,7 +892,8 @@ impl<'h, H: Host> Copy<'h, H> {
                                 pending.value
                             );
                             self.publish();
-                            self.reply(&pending.ask, Err((refusal::SELECTION_UNSUPPORTED, line)));
+                            self.door
+                                .reply(&pending.ask, Err((refusal::SELECTION_UNSUPPORTED, line)));
                             return Ok(false);
                         }
                     }
@@ -1120,14 +905,16 @@ impl<'h, H: Host> Copy<'h, H> {
                     let model = self.model.as_deref().unwrap_or("this model");
                     let line = format!("{label}'s {model} has no thinking level {level}");
                     self.publish();
-                    self.reply(&pending.ask, Err((refusal::SELECTION_UNSUPPORTED, line)));
+                    self.door
+                        .reply(&pending.ask, Err((refusal::SELECTION_UNSUPPORTED, line)));
                     return Ok(false);
                 }
                 let (method, params) = self.host.pick(&self.session, self.host.thinking(), &level);
                 let request = match acp.request(method, params).await {
                     Ok(request) => request,
                     Err(why) => {
-                        self.reply(&pending.ask, Err((refusal::UNAVAILABLE, why.clone())));
+                        self.door
+                            .reply(&pending.ask, Err((refusal::UNAVAILABLE, why.clone())));
                         return Err(why);
                     }
                 };
@@ -1152,7 +939,8 @@ impl<'h, H: Host> Copy<'h, H> {
                 let request = match acp.request(method, params).await {
                     Ok(request) => request,
                     Err(why) => {
-                        self.reply(&pending.ask, Err((refusal::UNAVAILABLE, why.clone())));
+                        self.door
+                            .reply(&pending.ask, Err((refusal::UNAVAILABLE, why.clone())));
                         return Err(why);
                     }
                 };
@@ -1169,12 +957,9 @@ impl<'h, H: Host> Copy<'h, H> {
                 return Ok(false);
             }
             self.publish();
-            self.reply(
+            self.door.reply(
                 &pending.ask,
-                Ok(json!(Picked {
-                    model: self.model.clone(),
-                    thinking: self.thinking.clone(),
-                })),
+                Ok(picked_value(self.model.clone(), self.thinking.clone())),
             );
             return Ok(false);
         }
@@ -1223,70 +1008,32 @@ impl<'h, H: Host> Copy<'h, H> {
             }
         };
         let now_ms = super::drive::now();
-        if self.streams_live() {
-            self.send_frames(turn.live.finish_all(
+        if self.door.streams_live() {
+            self.door.send_frames(turn.live.finish_all(
                 stop,
                 now_ms,
                 std::time::Instant::now(),
             ));
         }
-        self.settled.push_back(LiveSettled {
+        self.door.push_settled(LiveSettled {
             began_at: turn.began_at,
             at: now_ms,
             says: turn.says,
             failed,
             error,
         });
-        if self.settled.len() > SETTLED_KEPT {
-            self.settled.pop_front();
-        }
         if matches!(stop, LiveStop::Aborted) {
             self.background_waiting = false;
         }
-        self.calls.clear();
+        self.door.calls.clear();
         self.dialogs.clear();
-        let stopped = json!(DoorStopped {
-            stopped: true,
-            running: Vec::new(),
-        });
-        for (ask, _) in std::mem::take(&mut self.stops) {
-            self.reply(&ask, Ok(stopped.clone()));
-        }
-        if self.parked || self.ending {
-            self.drop_held();
-        } else if !self.held.is_empty() {
+        self.door.resolve_stops(true);
+        if self.door.parked || self.door.ending {
+            self.door.drop_held();
+        } else if !self.door.held.is_empty() {
             let _ = self.start_held(acp).await;
         }
         self.publish();
-    }
-
-    /// Stops whose turn still runs past [`STOP_WITHIN`] hear `no-answer`, and immediate steers
-    /// whose cancel did not settle within [`STEER_CANCEL_WITHIN`] answer held so the runtime can
-    /// escalate instead of timing out.
-    fn unstopped(&mut self) {
-        let now = Instant::now();
-        let (late, waits): (Vec<_>, Vec<_>) = std::mem::take(&mut self.stops)
-            .into_iter()
-            .partition(|(_, at)| *at <= now);
-        self.stops = waits;
-        for (ask, _) in late {
-            let line = "a turn still runs".to_owned();
-            self.reply(&ask, Err((refusal::NO_ANSWER, line)));
-        }
-        let (late_steers, wait_steers): (Vec<_>, Vec<_>) = std::mem::take(&mut self.steers)
-            .into_iter()
-            .partition(|(_, at)| *at <= now);
-        self.steers = wait_steers;
-        for (ask, _) in late_steers {
-            self.owed.retain(|(owed_ask, _)| owed_ask != &ask);
-            if let Some(Said::Held(at)) = self.said.get(self.say(&ask)).cloned() {
-                let held = DoorSaid {
-                    queued_at: Some(at),
-                    taken_at: None,
-                };
-                self.reply(&ask, Ok(json!(held)));
-            }
-        }
     }
 
     /// A `session/update` of the session: live text chunks, the calls that run and end,
@@ -1341,7 +1088,7 @@ impl<'h, H: Host> Copy<'h, H> {
                 }
             }
         }
-        let streams = self.streams_live();
+        let streams = self.door.streams_live();
         let mut live_frame = None;
         let voice = match kind {
             Some("agent_message_chunk") => Some(Voice::Agent),
@@ -1374,7 +1121,7 @@ impl<'h, H: Host> Copy<'h, H> {
             );
         }
         if let Some(frame) = live_frame {
-            self.send_frame(frame);
+            self.door.send_frame(frame);
         }
         match kind {
             Some("tool_call" | "tool_call_update") => {
@@ -1384,21 +1131,18 @@ impl<'h, H: Host> Copy<'h, H> {
                     }
                     return;
                 };
-                let running = self.calls.iter().position(|call| call.id == id);
+                let running = self.door.calls.iter().position(|call| call.id == id);
                 let now_ms = super::drive::now();
                 let raw_input = update.get("rawInput").unwrap_or(&Value::Null);
                 let title = text("title");
                 let acp_kind = text("kind");
                 match (text("status"), running) {
                     (Some("completed" | "failed"), Some(at)) => {
-                        self.calls.remove(at);
-                        self.ended.push_back(LiveEnded {
+                        self.door.calls.remove(at);
+                        self.door.push_ended(LiveEnded {
                             id: id.to_owned(),
                             at: now_ms,
                         });
-                        if self.ended.len() > ENDED_KEPT {
-                            self.ended.pop_front();
-                        }
                         publish = true;
                     }
                     (Some("pending" | "in_progress"), None) => {
@@ -1410,7 +1154,7 @@ impl<'h, H: Host> Copy<'h, H> {
                             live_call::extract_about(&tool, raw_input, title, detail.as_deref());
                         let output = acp_call_output(update);
                         let output_at = output.as_ref().map(|_| now_ms);
-                        self.calls.push(LiveCall {
+                        self.door.calls.push(LiveCall {
                             id: id.to_owned(),
                             tool,
                             since: now_ms,
@@ -1427,7 +1171,7 @@ impl<'h, H: Host> Copy<'h, H> {
                     }
                     (Some("pending" | "in_progress") | None, Some(at)) => {
                         let refined = self.host.tool(id, update);
-                        let call = &mut self.calls[at];
+                        let call = &mut self.door.calls[at];
                         if refined != "other" && call.tool != refined {
                             call.tool = refined;
                             publish = true;
@@ -1485,24 +1229,8 @@ impl<'h, H: Host> Copy<'h, H> {
 
     /// One ask of the runtime; true where the copy cancelled the turn on it.
     async fn ask(&mut self, acp: &mut Acp, ask: Ask) -> Result<bool, String> {
-        let id = match &ask {
-            Ask::Say { id, .. }
-            | Ask::Pick { id, .. }
-            | Ask::Stop { id, .. }
-            | Ask::Force { id, .. }
-            | Ask::Compact { id, .. } => id.clone(),
-        };
-        if !matches!(ask, Ask::Say { .. })
-            && let Some((_, frame)) = self.answers.iter().find(|(kept, _)| *kept == id)
-        {
-            if let Ok(text) = serde_json::to_string(frame) {
-                let _ = self.out.send(text);
-            }
-            return Ok(false);
-        }
-        if self.ending {
-            let line = "the copy lets the conversation go".to_owned();
-            self.reply(&id, Err((door::refusal::ENDING, line)));
+        let id = ask_id(&ask).to_owned();
+        if self.door.replay_cached(&ask) || self.door.check_ending(&id) {
             return Ok(false);
         }
         let label = self.host.harness().label();
@@ -1514,76 +1242,47 @@ impl<'h, H: Host> Copy<'h, H> {
                 throw,
                 ..
             } => {
-                if let Some(first) = throw.as_ref().and_then(|throw| self.throws.get(throw))
-                    && *first != id
+                if self.door.check_say(
+                    &id,
+                    &words,
+                    idle,
+                    self.idle(),
+                    label,
+                    throw.as_deref(),
+                ) == SayCheck::Handled
                 {
-                    self.aliases.insert(id.clone(), first.clone());
+                    return Ok(false);
                 }
-                let say = self.say(&id).to_owned();
-                match self.said.get(&say).cloned() {
-                    Some(Said::Taken(queued, taken)) => {
-                        self.reply(&id, Ok(Self::taken(queued, taken)));
-                    }
-                    Some(Said::Held(_)) => self.owed.push((id, say)),
-                    Some(Said::Failed(why)) if words.is_empty() => {
-                        self.reply(&id, Err((refusal::START_FAILED, why)));
-                    }
-                    Some(Said::Dropped) => {
-                        let line = "the conversation let the words go before they went in";
-                        self.reply(&id, Err((door::refusal::NOT_TAKEN, line.into())));
-                    }
-                    None if words.is_empty() => {
-                        let line = "the copy remembers no say of this id".to_owned();
-                        self.reply(&id, Err((refusal::REFUSED, line)));
-                    }
-                    None | Some(Said::Failed(_)) if idle && !self.idle() => {
-                        let line = format!("{label} runs a turn of the conversation");
-                        self.reply(&id, Err((refusal::HARNESS_BUSY, line)));
-                    }
-                    None | Some(Said::Failed(_)) => {
-                        if let Some(throw) = throw {
-                            self.throws.insert(throw, id.clone());
-                        }
-                        if self.turn.is_none() && self.autonomous.is_none() {
-                            match self.prompt(acp, vec![(id.clone(), words)]).await {
-                                Ok(()) => {
-                                    if let Some(Said::Taken(queued, taken)) =
-                                        self.said.get(&id).cloned()
-                                    {
-                                        self.reply(&id, Ok(Self::taken(queued, taken)));
-                                    }
-                                }
-                                Err(why) => {
-                                    self.fail_says(std::slice::from_ref(&id), &why);
-                                    self.reply(&id, Err((refusal::START_FAILED, why)));
-                                    self.publish();
-                                }
+                if self.turn.is_none() && self.autonomous.is_none() {
+                    match self.prompt(acp, vec![(id.clone(), words)]).await {
+                        Ok(()) => {
+                            if let Some(Said::Taken(queued, taken)) =
+                                self.door.said.get(&id).cloned()
+                            {
+                                self.door.reply(&id, Ok(taken_value(queued, taken)));
                             }
-                        } else if mode == DoorSayMode::Steer {
-                            // Force-steer immediately: cancel whatever turn or tool runs and feed
-                            // the words as soon as the harness settles (measured ~16 ms on agy acp).
-                            let at = super::drive::now();
-                            self.held.push((id.clone(), words));
-                            self.said.insert(id.clone(), Said::Held(at));
-                            self.owed.push((id.clone(), id.clone()));
-                            self.steers
-                                .push((id.clone(), Instant::now() + STEER_CANCEL_WITHIN));
-                            self.parked = false;
-                            let cancelled = self.cancel(acp).await?;
-                            self.publish();
-                            return Ok(cancelled);
-                        } else {
-                            let at = super::drive::now();
-                            self.held.push((id.clone(), words));
-                            self.said.insert(id.clone(), Said::Held(at));
-                            let held = DoorSaid {
-                                queued_at: Some(at),
-                                taken_at: None,
-                            };
-                            self.reply(&id, Ok(json!(held)));
+                        }
+                        Err(why) => {
+                            self.door.fail_says(std::slice::from_ref(&id), &why);
+                            self.door.reply(&id, Err((refusal::START_FAILED, why)));
                             self.publish();
                         }
                     }
+                } else if mode == DoorSayMode::Steer {
+                    // Force-steer immediately: cancel whatever turn or tool runs and feed
+                    // the words as soon as the harness settles (measured ~16 ms on agy acp).
+                    self.door.hold_steer(
+                        id,
+                        words,
+                        super::drive::now(),
+                        Some(Instant::now() + STEER_CANCEL_WITHIN),
+                    );
+                    let cancelled = self.cancel(acp).await?;
+                    self.publish();
+                    return Ok(cancelled);
+                } else {
+                    self.door.queue_say(id, words, super::drive::now());
+                    self.publish();
                 }
                 Ok(false)
             }
@@ -1593,27 +1292,27 @@ impl<'h, H: Host> Copy<'h, H> {
                 let (model, thinking) = self.normalize_pick(model, thinking);
                 if (model.is_some() || thinking.is_some()) && self.model_catalog_missing {
                     let line = format!("{label} opened the session without a model catalog");
-                    self.reply(&id, Err((refusal::UNAVAILABLE, line)));
+                    self.door.reply(&id, Err((refusal::UNAVAILABLE, line)));
                     return Ok(false);
                 }
                 if thinking.is_some() && !self.config_options {
                     let line = format!("{label} takes no thinking level from its ACP client");
-                    self.reply(&id, Err((refusal::SELECTION_UNSUPPORTED, line)));
+                    self.door
+                        .reply(&id, Err((refusal::SELECTION_UNSUPPORTED, line)));
                     return Ok(false);
                 }
                 match (model, thinking) {
                     (None, None) => {
-                        let picked = Picked {
-                            model: self.model.clone(),
-                            thinking: self.thinking.clone(),
-                        };
-                        self.reply(&id, Ok(json!(picked)));
+                        self.door.reply(
+                            &id,
+                            Ok(picked_value(self.model.clone(), self.thinking.clone())),
+                        );
                         Ok(false)
                     }
                     (Some(model), thinking) => {
                         if !self.models.is_empty() && !self.models.contains(&model) {
                             let line = format!("{label} offers no model {model} here");
-                            self.reply(&id, Err((refusal::MODEL_MISSING, line)));
+                            self.door.reply(&id, Err((refusal::MODEL_MISSING, line)));
                             return Ok(false);
                         }
                         let preserve_thinking =
@@ -1622,7 +1321,7 @@ impl<'h, H: Host> Copy<'h, H> {
                         let request = match acp.request(method, params).await {
                             Ok(request) => request,
                             Err(why) => {
-                                self.reply(&id, Err((refusal::UNAVAILABLE, why.clone())));
+                                self.door.reply(&id, Err((refusal::UNAVAILABLE, why.clone())));
                                 return Err(why);
                             }
                         };
@@ -1644,7 +1343,8 @@ impl<'h, H: Host> Copy<'h, H> {
                         {
                             let model = self.model.as_deref().unwrap_or("this model");
                             let line = format!("{label}'s {model} has no thinking level {level}");
-                            self.reply(&id, Err((refusal::SELECTION_UNSUPPORTED, line)));
+                            self.door
+                                .reply(&id, Err((refusal::SELECTION_UNSUPPORTED, line)));
                             return Ok(false);
                         }
                         let (method, params) =
@@ -1652,7 +1352,7 @@ impl<'h, H: Host> Copy<'h, H> {
                         let request = match acp.request(method, params).await {
                             Ok(request) => request,
                             Err(why) => {
-                                self.reply(&id, Err((refusal::UNAVAILABLE, why.clone())));
+                                self.door.reply(&id, Err((refusal::UNAVAILABLE, why.clone())));
                                 return Err(why);
                             }
                         };
@@ -1673,67 +1373,44 @@ impl<'h, H: Host> Copy<'h, H> {
             Ask::Stop { say, .. } => {
                 if let Some(turn) = &self.turn {
                     if let Some(say) = &say
-                        && !turn.says.iter().any(|began| began == self.say(say))
+                        && !turn.says.iter().any(|began| began == self.door.say(say))
                     {
                         let line = "the running turn is not one that the say began".to_owned();
-                        self.reply(&id, Err((refusal::OTHER_TURN, line)));
+                        self.door.reply(&id, Err((refusal::OTHER_TURN, line)));
                         return Ok(false);
                     }
                     if say.is_none() {
-                        self.parked = true;
+                        self.door.parked = true;
                     }
-                    self.stops.push((id, Instant::now() + STOP_WITHIN));
+                    self.door.stops.push((id, Instant::now() + STOP_WITHIN));
                     return self.cancel(acp).await;
                 }
                 if self.autonomous.is_some() || self.background_waiting {
                     if say.is_some() {
                         let line = "the running turn is not one that the say began".to_owned();
-                        self.reply(&id, Err((refusal::OTHER_TURN, line)));
+                        self.door.reply(&id, Err((refusal::OTHER_TURN, line)));
                         return Ok(false);
                     }
-                    self.parked = true;
-                    self.stops.push((id, Instant::now() + STOP_WITHIN));
+                    self.door.parked = true;
+                    self.door.stops.push((id, Instant::now() + STOP_WITHIN));
                     return self.cancel(acp).await;
                 }
-                let stopped = DoorStopped {
-                    stopped: false,
-                    running: Vec::new(),
-                };
-                self.reply(&id, Ok(json!(stopped)));
+                self.door.reply(&id, Ok(stopped_value(false)));
                 Ok(false)
             }
             Ask::Force { say, .. } => {
-                let say = self.say(&say).to_owned();
-                let Some(at) = self.held.iter().position(|(held, _)| *held == say) else {
-                    let answer = match self.said.get(&say) {
-                        Some(Said::Taken(..)) => Ok(json!(DoorStopped {
-                            stopped: false,
-                            running: Vec::new(),
-                        })),
-                        _ => Err((
-                            refusal::REFUSED,
-                            "no words of that say wait here".to_owned(),
-                        )),
-                    };
-                    self.reply(&id, answer);
-                    return Ok(false);
-                };
-                let forced = self.held.remove(at);
-                self.held.insert(0, forced);
-                self.parked = false;
-                if self.turn.is_none() && self.autonomous.is_none() {
-                    if let Err(why) = self.start_held(acp).await {
-                        self.reply(&id, Err((refusal::START_FAILED, why)));
-                        return Ok(false);
-                    }
-                    let stopped = DoorStopped {
-                        stopped: false,
-                        running: Vec::new(),
-                    };
-                    self.reply(&id, Ok(json!(stopped)));
+                if !self.door.promote_forced(&id, &say) {
                     return Ok(false);
                 }
-                self.stops.push((id, Instant::now() + STOP_WITHIN));
+                if self.turn.is_none() && self.autonomous.is_none() {
+                    if let Err(why) = self.start_held(acp).await {
+                        self.door.reply(&id, Err((refusal::START_FAILED, why)));
+                        return Ok(false);
+                    }
+                    self.door.reply(&id, Ok(stopped_value(false)));
+                    return Ok(false);
+                }
+                self.door.stops.push((id, Instant::now() + STOP_WITHIN));
                 self.cancel(acp).await
             }
             Ask::Compact { .. } => {
@@ -1742,12 +1419,9 @@ impl<'h, H: Host> Copy<'h, H> {
                         refusal::HARNESS_BUSY,
                         format!("{label} runs a turn of the conversation"),
                     )),
-                    None => Ok(json!(DoorCompacted {
-                        from: self.began,
-                        forgot: 0,
-                    })),
+                    None => Ok(compacted_value(self.began)),
                 };
-                self.reply(&id, answer);
+                self.door.reply(&id, answer);
                 Ok(false)
             }
         }
@@ -1768,257 +1442,6 @@ fn config_option<'a>(options: &'a Value, id: &str) -> Option<&'a Value> {
         .as_array()?
         .iter()
         .find(|option| option.get("id").and_then(Value::as_str) == Some(id))
-}
-
-/// What the link heard from the door.
-enum Heard {
-    Ask(Ask),
-    /// The runtime closed the door for good: it will not take this copy again.
-    Gone(String),
-}
-
-/// Who the copy says it is in its hello.
-struct Hello {
-    harness: String,
-    session: String,
-    cwd: PathBuf,
-}
-
-/// How one connection ended.
-enum Closed {
-    /// The copy closed it: the turn ends.
-    Ours,
-    /// The runtime will not take this copy again (4400, 4410).
-    Never(String),
-    /// The runtime does not speak the door yet (4409).
-    Later,
-    /// Any other drop, after a welcome or before one.
-    Dropped { welcomed: bool },
-}
-
-/// Hold the door to the runtime at `url` for the copy: dial, say hello, pass asks in and
-/// frames out, and redial after a drop as PROTOCOL.md §4.4 says. It ends once the copy drops
-/// `outgoing`.
-async fn link(
-    url: String,
-    steery_config: Option<PathBuf>,
-    hello: Hello,
-    mut state: watch::Receiver<LiveState>,
-    mut outgoing: mpsc::UnboundedReceiver<String>,
-    told: mpsc::UnboundedSender<Heard>,
-    live_welcomed: Arc<AtomicBool>,
-) {
-    let mut wait = REDIAL_FIRST;
-    loop {
-        if let Some(socket) = dial(&url, steery_config.as_deref()).await {
-            match talk(
-                socket,
-                &hello,
-                &mut state,
-                &mut outgoing,
-                &told,
-                &live_welcomed,
-            )
-            .await
-            {
-                Closed::Ours => return,
-                Closed::Never(why) => {
-                    let _ = told.send(Heard::Gone(why));
-                    return;
-                }
-                Closed::Later => wait = REDIAL_OLD,
-                Closed::Dropped { welcomed: true } => wait = REDIAL_FIRST,
-                Closed::Dropped { welcomed: false } => {}
-            }
-        }
-        // Frames meant for a connection that dropped go nowhere: the runtime asks again.
-        let pause = tokio::time::sleep(wait);
-        tokio::pin!(pause);
-        loop {
-            tokio::select! {
-                () = &mut pause => break,
-                frame = outgoing.recv() => if frame.is_none() {
-                    return;
-                },
-            }
-        }
-        if wait != REDIAL_OLD {
-            wait = (wait * 2).min(REDIAL_MOST);
-        } else {
-            wait = REDIAL_FIRST;
-        }
-    }
-}
-
-/// A connection to the door at `url`, a `ws://` address on the loopback.
-async fn dial(url: &str, steery_config: Option<&Path>) -> Option<WebSocketStream<TcpStream>> {
-    let authority = url.strip_prefix("ws://")?.split('/').next()?;
-    let mut request = url.into_client_request().ok()?;
-    if !url.contains("/t/")
-        && let Some(bearer) = steery_driver_common::door::bearer_header(steery_config)
-        && let Ok(value) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&bearer)
-    {
-        request
-            .headers_mut()
-            .insert(tokio_tungstenite::tungstenite::http::header::AUTHORIZATION, value);
-    }
-    let stream = tokio::time::timeout(DIAL_WITHIN, TcpStream::connect(authority))
-        .await
-        .ok()?
-        .ok()?;
-    let _ = stream.set_nodelay(true);
-    let (socket, _) = tokio::time::timeout(
-        DIAL_WITHIN,
-        tokio_tungstenite::client_async(request, stream),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    Some(socket)
-}
-
-/// How the runtime closed the door, by its code.
-fn closed(frame: Option<CloseFrame>, welcomed: bool) -> Closed {
-    match frame.map(|frame| (u16::from(frame.code), frame.reason.to_string())) {
-        Some((4400, why)) => Closed::Never(format!("4400 {why}")),
-        Some((4410, why)) => Closed::Never(format!("4410 {why}")),
-        Some((4409, _)) => Closed::Later,
-        _ => Closed::Dropped { welcomed },
-    }
-}
-
-/// Speak the door on one connection until it ends.
-async fn talk(
-    socket: WebSocketStream<TcpStream>,
-    hello: &Hello,
-    state: &mut watch::Receiver<LiveState>,
-    outgoing: &mut mpsc::UnboundedReceiver<String>,
-    told: &mpsc::UnboundedSender<Heard>,
-    live_welcomed: &AtomicBool,
-) -> Closed {
-    let (mut sink, mut source) = socket.split();
-    let mut hello_state = state.borrow_and_update().clone();
-    hello_state.strip_call_details();
-    let frame = PluginFrame::Hello {
-        door: door::DOOR,
-        harness: hello.harness.clone(),
-        pid: std::process::id(),
-        session_id: hello.session.clone(),
-        mode: DoorMode::Rpc,
-        lead: None,
-        state: Some(hello_state),
-        cwd: Some(hello.cwd.clone()),
-    };
-    if send(&mut sink, &frame).await.is_err() {
-        return Closed::Dropped { welcomed: false };
-    }
-    // The runtime's welcome; a welcome to another door version leaves the copy silent
-    // until the runtime closes.
-    let welcome = tokio::time::timeout(DIAL_WITHIN, async {
-        loop {
-            match source.next().await {
-                Some(Ok(Message::Text(text))) => {
-                    if let Ok(RuntimeFrame::Welcome {
-                        door,
-                        entries,
-                        live,
-                        call_details,
-                        ..
-                    }) = serde_json::from_str::<RuntimeFrame>(text.as_str())
-                    {
-                        return Ok((door == door::DOOR, entries.is_some(), live, call_details));
-                    }
-                }
-                Some(Ok(Message::Close(frame))) => return Err(closed(frame, false)),
-                Some(Ok(_)) => {}
-                _ => return Err(Closed::Dropped { welcomed: false }),
-            }
-        }
-    })
-    .await;
-    let (speaks, entries, live, call_details) = match welcome {
-        Ok(Ok(welcomed)) => welcomed,
-        Ok(Err(closed)) => return closed,
-        Err(_) => return Closed::Dropped { welcomed: false },
-    };
-    live_welcomed.store(speaks && live, Ordering::Relaxed);
-    if speaks && entries {
-        let lost = PluginFrame::Lost {
-            why: "the copy keeps no records: the harness's transcript has them".into(),
-        };
-        if send(&mut sink, &lost).await.is_err() {
-            return Closed::Dropped { welcomed: true };
-        }
-    }
-    let mut sent_at: Option<Instant> = None;
-    let mut state_dirty = speaks;
-    let mut watching = speaks;
-    if speaks {
-        state.mark_changed();
-    }
-    loop {
-        let state_due = async {
-            match (state_dirty, sent_at) {
-                (true, Some(at)) => tokio::time::sleep_until(at + STATE_EVERY).await,
-                (true, None) => {}
-                (false, _) => std::future::pending().await,
-            }
-        };
-        tokio::select! {
-            biased;
-            frame = outgoing.recv() => match frame {
-                Some(text) if speaks => {
-                    if sink.send(Message::text(text)).await.is_err() {
-                        return Closed::Dropped { welcomed: true };
-                    }
-                }
-                Some(_) => {}
-                None => {
-                    let close = CloseFrame {
-                        code: CloseCode::Normal,
-                        reason: "".into(),
-                    };
-                    let _ = sink.send(Message::Close(Some(close))).await;
-                    let _ = sink.close().await;
-                    return Closed::Ours;
-                }
-            },
-            message = source.next() => match message {
-                Some(Ok(Message::Text(text))) if speaks => {
-                    if let Ok(RuntimeFrame::Ask(ask)) = serde_json::from_str::<RuntimeFrame>(text.as_str()) {
-                        let _ = told.send(Heard::Ask(ask));
-                    }
-                }
-                Some(Ok(Message::Close(frame))) => return closed(frame, true),
-                Some(Ok(_)) => {}
-                _ => return Closed::Dropped { welcomed: true },
-            },
-            changed = state.changed(), if watching && !state_dirty => {
-                if changed.is_err() {
-                    watching = false;
-                    continue;
-                }
-                state_dirty = true;
-            }
-            () = state_due => {
-                state_dirty = false;
-                while let Ok(text) = outgoing.try_recv() {
-                    if speaks && sink.send(Message::text(text)).await.is_err() {
-                        return Closed::Dropped { welcomed: true };
-                    }
-                }
-                let mut next_state = state.borrow_and_update().clone();
-                if !call_details {
-                    next_state.strip_call_details();
-                }
-                let frame = PluginFrame::State { state: next_state };
-                if send(&mut sink, &frame).await.is_err() {
-                    return Closed::Dropped { welcomed: true };
-                }
-                sent_at = Some(Instant::now());
-            }
-        }
-    }
 }
 
 fn acp_call_group(
@@ -2117,15 +1540,6 @@ fn dialog_from_permission(params: &Value, since: u64) -> Dialog {
         title,
         since,
     }
-}
-
-/// Send one frame.
-async fn send(
-    sink: &mut futures_util::stream::SplitSink<WebSocketStream<TcpStream>, Message>,
-    frame: &PluginFrame,
-) -> Result<(), ()> {
-    let text = serde_json::to_string(frame).map_err(drop)?;
-    sink.send(Message::text(text)).await.map_err(drop)
 }
 
 #[cfg(test)]
@@ -2379,8 +1793,8 @@ mod tests {
             live_seq: 0,
             live: LiveStream::new("acp-wake-1500"),
         });
-        copy.held.push(("s1".into(), "override".into()));
-        copy.said.insert("s1".into(), Said::Held(1_600));
+        copy.door.held.push(("s1".into(), "override".into()));
+        copy.door.said.insert("s1".into(), Said::Held(1_600));
 
         let cancelled = copy
             .ask(
@@ -2394,7 +1808,7 @@ mod tests {
             .unwrap();
         assert!(cancelled, "Ask::Force during autonomous wakeup must cancel");
         assert!(copy.turn.is_none(), "must not start a concurrent prompt while autonomous runs");
-        assert_eq!(copy.held.len(), 1, "held say waits for autonomous cancel to settle");
+        assert_eq!(copy.door.held.len(), 1, "held say waits for autonomous cancel to settle");
         acp.close().await;
 
         let methods = std::fs::read_to_string(&log).unwrap();
@@ -2502,9 +1916,9 @@ mod tests {
         );
 
         // 2. Ask::Force idle site catches start_held error and replies START_FAILED to both force & owed say.
-        copy.held.push(("say-force".into(), "force me".into()));
-        copy.said.insert("say-force".into(), Said::Held(1_100));
-        copy.owed.push(("say-force-ask".into(), "say-force".into()));
+        copy.door.held.push(("say-force".into(), "force me".into()));
+        copy.door.said.insert("say-force".into(), Said::Held(1_100));
+        copy.door.owed.push(("say-force-ask".into(), "say-force".into()));
         let cancelled = copy
             .ask(
                 &mut acp,
@@ -2535,9 +1949,10 @@ mod tests {
             live_seq: 0,
             live: LiveStream::new("acp-99"),
         });
-        copy.held.push(("say-after-turn".into(), "next".into()));
-        copy.said.insert("say-after-turn".into(), Said::Held(1_250));
-        copy.owed
+        copy.door.held.push(("say-after-turn".into(), "next".into()));
+        copy.door.said.insert("say-after-turn".into(), Said::Held(1_250));
+        copy.door
+            .owed
             .push(("say-after-turn".into(), "say-after-turn".into()));
         copy.turn_ended(&mut acp, &json!({"id": 99, "result": {"stopReason": "end_turn"}}))
             .await;
@@ -2556,9 +1971,10 @@ mod tests {
             live_seq: 0,
             live: LiveStream::new("acp-wake-1300"),
         });
-        copy.held.push(("say-after-auto".into(), "followup".into()));
-        copy.said.insert("say-after-auto".into(), Said::Held(1_350));
-        copy.owed
+        copy.door.held.push(("say-after-auto".into(), "followup".into()));
+        copy.door.said.insert("say-after-auto".into(), Said::Held(1_350));
+        copy.door
+            .owed
             .push(("say-after-auto".into(), "say-after-auto".into()));
         copy.finish_autonomous(&mut acp, LiveStop::Stop).await;
         assert_eq!(
@@ -2656,9 +2072,9 @@ mod tests {
             drain_answers(&mut outgoing),
             vec![("steer-1".into(), Some(refusal::START_FAILED.into()))]
         );
-        assert!(copy.held.is_empty());
-        assert!(copy.owed.is_empty());
-        assert!(copy.steers.is_empty());
+        assert!(copy.door.held.is_empty());
+        assert!(copy.door.owed.is_empty());
+        assert!(copy.door.steers.is_empty());
 
         // 2. Ask::Stop while autonomous runs: cancel wire failure answers stop with NO_ANSWER
         //    and fails any queued held say with START_FAILED.
@@ -2671,9 +2087,9 @@ mod tests {
             live_seq: 0,
             live: LiveStream::new("acp-wake-1200"),
         });
-        copy.held.push(("queued-1".into(), "later".into()));
-        copy.said.insert("queued-1".into(), Said::Held(1_250));
-        copy.owed.push(("queued-1".into(), "queued-1".into()));
+        copy.door.held.push(("queued-1".into(), "later".into()));
+        copy.door.said.insert("queued-1".into(), Said::Held(1_250));
+        copy.door.owed.push(("queued-1".into(), "queued-1".into()));
         let err = copy
             .ask(
                 &mut acp,
@@ -2691,7 +2107,7 @@ mod tests {
                 ("queued-1".into(), Some(refusal::START_FAILED.into())),
             ]
         );
-        assert!(copy.stops.is_empty());
+        assert!(copy.door.stops.is_empty());
 
         acp.close().await;
         let _ = std::fs::remove_dir_all(&dir);

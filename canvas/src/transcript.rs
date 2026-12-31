@@ -472,16 +472,12 @@ fn seal(open: &File, n: u64) -> io::Result<String> {
 /// When the file last changed, in milliseconds since 1970.
 pub fn modified(path: &Path) -> io::Result<u64> {
     let modified = std::fs::metadata(path)?.modified()?;
-    Ok(modified
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)))
+    Ok(steery_driver_common::time::system_ms(modified).unwrap_or(0))
 }
 
 /// Now, in milliseconds since 1970.
 pub fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    steery_driver_common::time::now_ms()
 }
 
 /// Whether a record is the person's words carrying `marker`, for a receipt.

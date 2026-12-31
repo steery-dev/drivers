@@ -5,7 +5,7 @@
 //! the windows make, and the newest refusal for quota that a driver saw ([`Refusals`]).
 
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use steery_sdk::wire::harness::{Event, Failure, FailureKind, QuotaState, QuotaWindow};
@@ -67,11 +67,7 @@ pub fn resets(windows: &[QuotaWindow]) -> Option<u64> {
 
 /// The time now, in milliseconds since 1970.
 pub fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|since| u64::try_from(since.as_millis()).ok())
-        .unwrap_or_default()
+    crate::time::now_ms()
 }
 
 /// A refusal for quota: when the group takes work again, and whose it is as the harness said.

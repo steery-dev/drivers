@@ -15,7 +15,6 @@ use std::io::{BufReader, Read as _, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::UNIX_EPOCH;
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -643,8 +642,8 @@ impl Store {
         let modified = meta
             .modified()
             .ok()
-            .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |at| at.as_millis() as u64);
+            .and_then(steery_driver_common::time::system_ms)
+            .unwrap_or(0);
         let filed = Filed {
             file: file.to_owned(),
             modified,

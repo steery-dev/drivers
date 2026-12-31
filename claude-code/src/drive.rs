@@ -54,7 +54,7 @@ fn app_url(id: &str) -> String {
 
 /// Now, in milliseconds since 1970.
 fn now() -> u64 {
-    u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default()
+    steery_driver_common::time::now_ms()
 }
 
 /// `held`: the process Claude Code's registry names in the conversation holds it,
@@ -1172,9 +1172,7 @@ fn plain_job(job: &str) -> bool {
 }
 
 /// One literal POSIX shell word.
-pub(crate) fn quoted(word: &str) -> String {
-    format!("'{}'", word.replace('\'', "'\\''"))
-}
+pub(crate) use steery_driver_common::program::shell_quote as quoted;
 
 /// `reader`: `claude --print`, the words on standard input, on the model given, else the
 /// one this machine chose in Claude Code's settings, at the `--effort` given, with nothing

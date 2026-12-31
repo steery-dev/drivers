@@ -546,12 +546,14 @@ name = "steery-driver-common"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "futures-util",
  "libc",
  "serde",
  "serde_json",
  "sha2",
  "steery-sdk",
  "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]

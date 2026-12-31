@@ -215,7 +215,6 @@ pub fn idle(store: &Store, held: &Held) -> Sampled {
 /// so workspace Model Pool bundle overlays run on signed-out or cross-account pool machines.
 /// Steery's staged `settings.json` is passed per launch through `GEMINI_CLI_SYSTEM_DEFAULTS_PATH`.
 pub fn start(
-    _root: &Path,
     config: &Path,
     store: &Store,
     start: Start,
@@ -596,9 +595,7 @@ pub fn permission(store: &Store, read: &HookRead) -> Result<HookMoment, Error> {
 }
 
 /// One literal POSIX shell word.
-fn quoted(word: &str) -> String {
-    format!("'{}'", word.replace('\'', "'\\''"))
-}
+use steery_driver_common::program::shell_quote as quoted;
 
 #[cfg(test)]
 mod tests {
@@ -798,7 +795,6 @@ mod tests {
         }
         let store = Store::new(&root);
         let launched = start(
-            &root,
             &config,
             &store,
             Start {

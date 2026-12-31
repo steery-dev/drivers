@@ -74,7 +74,5 @@ pub(crate) fn install() -> Result<steery_sdk::wire::harness::Install, String> {
 
 /// Now, in milliseconds since 1970.
 pub(crate) fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
+    steery_driver_common::time::now_ms()
 }

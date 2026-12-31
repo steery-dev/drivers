@@ -17,7 +17,7 @@ use std::io::{self, BufReader};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use memchr::memmem;
 use serde_json::Value;
@@ -144,7 +144,7 @@ impl Store {
                 .and_then(|file| *file)
                 .is_some_and(|file| at.len() == 1 && &at[0] == file)
         });
-        for (id, _) in &filed.by_id {
+        for id in filed.by_id.keys() {
             // Unresolved duplicate transcripts name one id ambiguously: neither is read.
             let Some(file) = resolved.get(id.as_str()).and_then(|file| *file) else {
                 complete = false;
@@ -1301,7 +1301,7 @@ pub fn head(file: &Path) -> Head {
 
 /// A file's change time, in milliseconds since 1970.
 fn millis_of(at: SystemTime) -> Option<u64> {
-    u64::try_from(at.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
+    steery_driver_common::time::system_ms(at)
 }
 
 /// A title as a person reads it: trimmed, and only where it is one short line. A harness

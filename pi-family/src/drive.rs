@@ -56,11 +56,7 @@ pub fn held(store: &Store, held: Held) -> HeldBy {
 /// door, and the runtime reads the door itself. Without one, a conversation on disk is
 /// idle exactly where no process holds it (and, in pi, no stray runs).
 pub fn idle(store: &Store, held: Held) -> Sampled {
-    let observed_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|now| u64::try_from(now.as_millis()).ok())
-        .unwrap_or_default();
+    let observed_at = steery_driver_common::time::now_ms();
     Sampled {
         sample: (!store.transcripts(&held.external_id).is_empty()).then_some(Sample {
             state: Execution::Finished,
@@ -1418,9 +1414,7 @@ pub fn terminal(home: &Path, store: &Store, terminal: Terminal) -> Result<Termin
 }
 
 /// One literal POSIX shell word.
-fn quoted(word: &str) -> String {
-    format!("'{}'", word.replace('\'', "'\\''"))
-}
+use steery_driver_common::program::shell_quote as quoted;
 
 /// Whether a conversation's id is one plain word a command takes as it is, and the
 /// harness cannot read as a flag.

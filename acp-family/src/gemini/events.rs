@@ -24,7 +24,7 @@
 use std::collections::BTreeSet;
 use std::io::{BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -743,32 +743,36 @@ fn output(recorded: &Value) -> String {
 }
 
 /// The call named `name`, with its group. Gemini names an MCP tool `mcp_<server>_<tool>`;
-/// where `server` is not given, the server is the part up to the next `_`.
+/// where `server` is not given, known server names are matched before falling back to `_`.
 pub(super) fn call(id: &str, name: &str, input: Value, server: Option<&str>) -> Call {
+    use steery_driver_common::calls as shared;
+
     let served = match server {
         Some(server) => name
             .strip_prefix("mcp_")
             .and_then(|rest| rest.strip_prefix(server))
             .and_then(|rest| rest.strip_prefix('_'))
-            .map(|tool| (server, tool))
-            .or(Some((server, name))),
-        None => name
-            .strip_prefix("mcp_")
-            .and_then(|rest| rest.split_once('_')),
+            .map(|tool| (server.to_owned(), tool.to_owned()))
+            .or_else(|| Some((server.to_owned(), name.to_owned()))),
+        None => name.strip_prefix("mcp_").and_then(|rest| {
+            let lowered = rest.to_lowercase();
+            let (server_l, _) = shared::split_single_underscore_mcp(&lowered, &[]);
+            let named = shared::original_server(rest, 0, server_l);
+            let tail = rest
+                .get(named.len()..)
+                .and_then(|s| s.strip_prefix('_'))
+                .unwrap_or("");
+            (!named.is_empty() && !tail.is_empty()).then(|| (named.to_owned(), tail.to_owned()))
+        }),
     };
     let (tool, group, server, steery) = match served {
-        Some(("steery", tool)) => (
-            format!("mcp__steery__{tool}"),
-            Group::Steery,
-            None,
-            Some(tool.to_owned()),
-        ),
-        Some((server, tool)) => (
-            format!("mcp__{server}__{tool}"),
-            Group::Mcp,
-            Some(server.to_owned()),
-            None,
-        ),
+        Some((server, tool)) => {
+            let server_l = server.to_lowercase();
+            let tool_l = tool.to_lowercase();
+            let (group, named_server) = shared::served(&server_l, &tool_l, &server, &[]);
+            let steery = (group == Group::Steery && !tool.is_empty()).then(|| tool.clone());
+            (format!("mcp__{server}__{tool}"), group, named_server, steery)
+        }
         None => (name.to_owned(), group(name), None, None),
     };
     Call {
@@ -784,25 +788,13 @@ pub(super) fn call(id: &str, name: &str, input: Value, server: Option<&str>) -> 
     }
 }
 
-/// The group of one of Gemini's own tools (`tool-names.ts`).
+/// The group of one of Gemini's own tools (`tool-names.ts`) via [`steery_driver_common::calls::plain`].
 fn group(name: &str) -> Group {
-    match name {
-        "run_shell_command" => Group::Shell,
-        "read_file" | "read_many_files" | "list_directory" | "glob" => Group::FilesRead,
-        "write_file" | "replace" => Group::FilesEdit,
-        "grep_search" | "search_file_content" => Group::Search,
-        "google_web_search" | "web_fetch" => Group::Web,
-        "invoke_agent" | COMPLETE_TASK => Group::Agents,
-        "enter_plan_mode" | "exit_plan_mode" | "write_todos" | "update_topic" => Group::Plan,
-        "ask_user" => Group::Ask,
-        "save_memory" => Group::Memory,
-        "take_snapshot" => Group::Browser,
-        "activate_skill" | "get_internal_docs" | "list_mcp_resources" | "read_mcp_resource" => {
-            Group::Harness
-        }
-        name if name.starts_with("tracker_") => Group::Plan,
-        _ => Group::Custom,
+    let lowered = name.to_lowercase();
+    if lowered.starts_with("tracker_") {
+        return Group::Plan;
     }
+    steery_driver_common::calls::plain(&lowered)
 }
 
 /// The last 8 lines of a result.
@@ -824,13 +816,7 @@ fn execution(status: &str) -> Option<Execution> {
 }
 
 /// Milliseconds since 1970 of an RFC 3339 time.
-pub fn millis(at: &str) -> Option<u64> {
-    let at = chrono::DateTime::parse_from_rfc3339(at).ok()?;
-    u64::try_from(at.timestamp_millis()).ok()
-}
+pub use steery_driver_common::time::millis;
 
 /// Milliseconds since 1970 of a file's last change.
-pub fn changed(path: &Path) -> Option<u64> {
-    let at = std::fs::metadata(path).ok()?.modified().ok()?;
-    u64::try_from(at.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
-}
+pub use steery_driver_common::time::modified_ms as changed;

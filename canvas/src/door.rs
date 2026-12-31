@@ -18,12 +18,17 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use steery_driver_common::door::{
+    ANSWERS_KEPT, DIAL_WITHIN as WELCOMED_WITHIN, REDIAL_FIRST as REDIAL_MIN,
+    REDIAL_MOST as REDIAL_MAX, REDIAL_OLD as VERSION_WAIT, answer_frame, ask_id, queued_value,
+    stopped_value, taken_value,
+};
 use steery_sdk::refusal;
 use steery_sdk::wire::door::refusal::{ENDING, NOT_TAKEN};
 use steery_sdk::wire::door::{
-    Ask, DOOR, DoorMode, DoorSaid, DoorStopped, LIVE_EVERY_MS, Live, LiveEnd, LivePart, LiveStop,
-    PluginFrame, RECORDS_MAX, RuntimeFrame, close,
+    Ask, DOOR, DoorMode, LIVE_EVERY_MS, Live, LiveEnd, LivePart, LiveStop, PluginFrame,
+    RECORDS_MAX, RuntimeFrame, close,
 };
 use steery_sdk::wire::harness::{LiveState, Record, TurnState, Voice};
 use tokio::sync::Notify;
@@ -38,16 +43,9 @@ const LIVE_EVERY: Duration = Duration::from_millis(LIVE_EVERY_MS);
 const POLL: Duration = Duration::from_millis(2);
 /// Longer poll interval while idle with no pending notes or live texts.
 const POLL_IDLE: Duration = Duration::from_millis(10);
-/// How long the runtime has to welcome a hello.
-const WELCOMED_WITHIN: Duration = Duration::from_secs(5);
-/// Redials after a drop: from 250 ms, doubling to 2 s; 5 s after 4409.
-const REDIAL_MIN: Duration = Duration::from_millis(250);
-const REDIAL_MAX: Duration = Duration::from_secs(2);
-const VERSION_WAIT: Duration = Duration::from_secs(5);
 /// How long a settle waits for its answer, and the close for the runtime's.
 const SETTLE_WAIT: Duration = Duration::from_secs(1);
 const CLOSED_WITHIN: Duration = Duration::from_millis(500);
-const ANSWERS_KEPT: usize = 256;
 
 /// The door that `steery.json` in `root` names, where it names one.
 pub fn url(root: &Path) -> Option<String> {
@@ -130,11 +128,7 @@ impl Said {
     /// The answer under `ask` to a say of these words: `None` while they are held.
     fn answer(&self, ask: &str) -> Option<String> {
         if let Some(taken_at) = self.taken_at {
-            let said = DoorSaid {
-                queued_at: Some(self.queued_at),
-                taken_at: Some(taken_at),
-            };
-            return Some(ok(ask, json!(said)));
+            return Some(ok(ask, taken_value(self.queued_at, taken_at)));
         }
         self.let_go.then(|| {
             refused(
@@ -814,18 +808,15 @@ impl Conn {
 /// `force` cuts the drawing for held words, picks and compactions are refused. An id asked
 /// again gets its first answer.
 fn asked(shared: &Shared, io: &mut Io, ask: Ask) -> Option<String> {
-    let (id, op) = match &ask {
+    let id = ask_id(&ask).to_owned();
+    let op = match &ask {
         Ask::Say {
-            id,
-            words,
-            idle,
-            throw,
-            ..
-        } => return say(shared, io, id, words, *idle, throw.as_deref()),
-        Ask::Pick { id, .. } => (id.clone(), "pick"),
-        Ask::Stop { id, .. } => (id.clone(), "stop"),
-        Ask::Force { id, .. } => (id.clone(), "force"),
-        Ask::Compact { id, .. } => (id.clone(), "compact"),
+            words, idle, throw, ..
+        } => return say(shared, io, &id, words, *idle, throw.as_deref()),
+        Ask::Pick { .. } => "pick",
+        Ask::Stop { .. } => "stop",
+        Ask::Force { .. } => "force",
+        Ask::Compact { .. } => "compact",
     };
     if let Some(answer) = io.answers.get(&id) {
         return Some(answer.clone());
@@ -833,7 +824,7 @@ fn asked(shared: &Shared, io: &mut Io, ask: Ask) -> Option<String> {
     let answer = match ask {
         Ask::Stop { .. } => {
             shared.stop.notify_one();
-            ok(&id, json!({"stopped": true, "running": []}))
+            ok(&id, stopped_value(true))
         }
         Ask::Force { say, .. } => force(shared, &id, &say),
         _ => refused(
@@ -907,11 +898,7 @@ fn say(
         let_go: false,
     });
     inner.restate();
-    let held = DoorSaid {
-        queued_at: Some(queued_at),
-        taken_at: None,
-    };
-    Some(ok(id, json!(held)))
+    Some(ok(id, queued_value(queued_at)))
 }
 
 /// `force` of the say `say`: its held words cut the drawing in hand and go in next.
@@ -930,27 +917,13 @@ fn force(shared: &Shared, id: &str, say: &str) -> String {
     if held {
         shared.forced.notify_one();
     }
-    let stopped = DoorStopped {
-        stopped: held,
-        running: Vec::new(),
-    };
-    ok(id, json!(stopped))
+    ok(id, stopped_value(held))
 }
 
 fn ok(id: &str, ok: Value) -> String {
-    frame(&PluginFrame::Answer {
-        id: id.to_owned(),
-        ok: Some(ok),
-        refused: None,
-        error: None,
-    })
+    frame(&answer_frame(id, Ok(ok)))
 }
 
-fn refused(id: &str, word: &str, line: &str) -> String {
-    frame(&PluginFrame::Answer {
-        id: id.to_owned(),
-        ok: None,
-        refused: Some(word.to_owned()),
-        error: Some(line.to_owned()),
-    })
+fn refused(id: &str, word: &'static str, line: &str) -> String {
+    frame(&answer_frame(id, Err((word, line.to_owned()))))
 }

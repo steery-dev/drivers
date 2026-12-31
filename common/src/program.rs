@@ -19,6 +19,16 @@ pub const PROBE_RETRY: Duration = Duration::from_secs(2);
 /// Upper bound on the retry delay when a copy keeps failing `--version` probes.
 const PROBE_RETRY_MAX: Duration = Duration::from_secs(60);
 
+/// Single-quote `word` for POSIX shells (`'foo'\''bar'`).
+pub fn shell_quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', "'\\''"))
+}
+
+/// Single-quote `path` for POSIX shells.
+pub fn shell_quote_path(path: &Path) -> String {
+    shell_quote(&path.to_string_lossy())
+}
+
 /// The first executable named `name` on `PATH`.
 pub fn on_path(name: &str) -> Option<PathBuf> {
     on_path_in(

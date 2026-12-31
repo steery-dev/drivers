@@ -413,11 +413,7 @@ for raw in sys.stdin:
                 .expect("ws read error");
             if let Message::Text(text) = next {
                 match serde_json::from_str::<PluginFrame>(text.as_str()).unwrap() {
-                    PluginFrame::State { state } => {
-                        if pred(&state) {
-                            return state;
-                        }
-                    }
+                    PluginFrame::State { state } if pred(&state) => return state,
                     other @ PluginFrame::Answer { .. } => answers.push(other),
                     _ => {}
                 }
