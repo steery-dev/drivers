@@ -2880,6 +2880,7 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let leaked_vars = [
             "GOOGLE_API_KEY",
+            "GOOGLE_APPLICATION_CREDENTIALS",
             "XAI_API_KEY",
             "GROQ_API_KEY",
             "MISTRAL_API_KEY",
@@ -2890,6 +2891,12 @@ mod tests {
             "OPENAI_BASE_URL",
             "PI_CONFIG_DIR",
             "PI_CODING_AGENT_SESSION_DIR",
+            "STEERY_OMP_GATEWAY_KEY",
+            "STEERY_OMP_GATEWAY_URL",
+            "STEERY_OMP_GATEWAY_HEADER",
+            "STEERY_PI_GATEWAY_KEY",
+            "STEERY_PI_GATEWAY_URL",
+            "STEERY_PI_GATEWAY_HEADER",
         ];
         let saved: Vec<(&str, Option<std::ffi::OsString>)> = leaked_vars
             .iter()

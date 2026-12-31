@@ -71,11 +71,12 @@ pub const OPENAI_SCRUB_ENV: &[&str] = &[
     "AZURE_OPENAI_API_VERSION",
 ];
 
-/// Host Google / Gemini / Vertex AI keys, tokens, base-URL, and cloud project/location routing
-/// overrides scrubbed on isolated bundle turns.
+/// Host Google / Gemini / Vertex AI keys, tokens, ADC credential paths, base-URL, and cloud
+/// project/location routing overrides scrubbed on isolated bundle turns.
 pub const GOOGLE_SCRUB_ENV: &[&str] = &[
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
     "GOOGLE_GEMINI_BASE_URL",
     "GOOGLE_VERTEX_BASE_URL",
     "GOOGLE_GENAI_USE_VERTEXAI",
@@ -89,13 +90,25 @@ pub const GOOGLE_SCRUB_ENV: &[&str] = &[
     "GEMINI_CLI_USE_COMPUTE_ADC",
 ];
 
+/// Host Steery company-gateway credentials and endpoint overrides scrubbed on every isolated
+/// bundle turn across all harness drivers, while keeping non-secret runtime markers
+/// (`STEERY_STARTED`, `STEERY_CONFIG_DIR`, etc.) intact.
+pub const SHARED_SCRUB_ENV: &[&str] = &[
+    "STEERY_OMP_GATEWAY_KEY",
+    "STEERY_OMP_GATEWAY_URL",
+    "STEERY_OMP_GATEWAY_HEADER",
+    "STEERY_PI_GATEWAY_KEY",
+    "STEERY_PI_GATEWAY_URL",
+    "STEERY_PI_GATEWAY_HEADER",
+];
+
 /// Additional host AI-provider API keys, base-URL overrides, and built-in search/tool provider
 /// keys scrubbed on bundled turns for multi-provider harnesses (`omp`, `pi`) alongside
-/// [`ANTHROPIC_SCRUB_ENV`], [`OPENAI_SCRUB_ENV`], and [`GOOGLE_SCRUB_ENV`].
+/// [`ANTHROPIC_SCRUB_ENV`], [`OPENAI_SCRUB_ENV`], [`GOOGLE_SCRUB_ENV`], and [`SHARED_SCRUB_ENV`].
 ///
 /// Omits general developer/cloud CLI variables (`PATH`, `HOME`, `AWS_ACCESS_KEY_ID`,
-/// `AWS_SECRET_ACCESS_KEY`, `AWS_PROFILE`, `GH_TOKEN`, `GITHUB_TOKEN`, `STEERY_*`) so other
-/// tools and non-AI bundles continue to work normally.
+/// `AWS_SECRET_ACCESS_KEY`, `AWS_PROFILE`, `GH_TOKEN`, `GITHUB_TOKEN`) and non-credential
+/// `STEERY_*` runtime markers so other tools and non-AI bundles continue to work normally.
 pub const MULTI_PROVIDER_SCRUB_ENV: &[&str] = &[
     // OpenRouter / xAI / Copilot / HuggingFace / major native multi-provider LLM keys & base URLs
     "OPENROUTER_API_KEY",
@@ -194,20 +207,28 @@ pub const MULTI_PROVIDER_SCRUB_ENV: &[&str] = &[
     "PARALLEL_API_KEY",
 ];
 
-/// Combine a shared per-provider `scrub_env` slice (such as [`ANTHROPIC_SCRUB_ENV`],
-/// [`OPENAI_SCRUB_ENV`], or [`GOOGLE_SCRUB_ENV`]) with harness-specific env vars to scrub on
-/// bundled turns, preserving order and removing duplicates.
+/// Combine [`SHARED_SCRUB_ENV`] and a per-provider `scrub_env` slice (such as
+/// [`ANTHROPIC_SCRUB_ENV`], [`OPENAI_SCRUB_ENV`], or [`GOOGLE_SCRUB_ENV`]) with
+/// harness-specific env vars to scrub on bundled turns, preserving order and removing
+/// duplicates.
 pub fn scrub_env(provider_vars: &[&str], driver_vars: &[&str]) -> Vec<String> {
-    dedup_strings(provider_vars.iter().chain(driver_vars.iter()).copied())
+    dedup_strings(
+        SHARED_SCRUB_ENV
+            .iter()
+            .chain(provider_vars.iter())
+            .chain(driver_vars.iter())
+            .copied(),
+    )
 }
 
-/// Combine [`ANTHROPIC_SCRUB_ENV`], [`OPENAI_SCRUB_ENV`], [`GOOGLE_SCRUB_ENV`], and
-/// [`MULTI_PROVIDER_SCRUB_ENV`] with harness-specific env vars to scrub on bundled turns,
-/// preserving order and removing duplicates.
+/// Combine [`SHARED_SCRUB_ENV`], [`ANTHROPIC_SCRUB_ENV`], [`OPENAI_SCRUB_ENV`],
+/// [`GOOGLE_SCRUB_ENV`], and [`MULTI_PROVIDER_SCRUB_ENV`] with harness-specific env vars to
+/// scrub on bundled turns, preserving order and removing duplicates.
 pub fn multi_provider_scrub_env(driver_vars: &[&str]) -> Vec<String> {
     dedup_strings(
-        ANTHROPIC_SCRUB_ENV
+        SHARED_SCRUB_ENV
             .iter()
+            .chain(ANTHROPIC_SCRUB_ENV.iter())
             .chain(OPENAI_SCRUB_ENV.iter())
             .chain(GOOGLE_SCRUB_ENV.iter())
             .chain(MULTI_PROVIDER_SCRUB_ENV.iter())
@@ -454,6 +475,7 @@ mod tests {
             "AZURE_OPENAI_ENDPOINT",
             "GEMINI_API_KEY",
             "GOOGLE_API_KEY",
+            "GOOGLE_APPLICATION_CREDENTIALS",
             "GOOGLE_GEMINI_BASE_URL",
             "GOOGLE_VERTEX_BASE_URL",
             "GOOGLE_GENAI_USE_VERTEXAI",
@@ -461,6 +483,12 @@ mod tests {
             "GOOGLE_CLOUD_ACCESS_TOKEN",
             "GOOGLE_CLOUD_PROJECT",
             "GOOGLE_CLOUD_LOCATION",
+            "STEERY_OMP_GATEWAY_KEY",
+            "STEERY_OMP_GATEWAY_URL",
+            "STEERY_OMP_GATEWAY_HEADER",
+            "STEERY_PI_GATEWAY_KEY",
+            "STEERY_PI_GATEWAY_URL",
+            "STEERY_PI_GATEWAY_HEADER",
             "XAI_API_KEY",
             "GROQ_API_KEY",
             "MISTRAL_API_KEY",
@@ -494,6 +522,12 @@ mod tests {
                 }),
                 "every scrub_env name must be a valid uppercase env var"
             );
+            for shared in SHARED_SCRUB_ENV {
+                assert!(
+                    slice.iter().any(|v| v == shared),
+                    "every bundle scrub_env must include {shared}"
+                );
+            }
             for preserved in [
                 "PI_CODING_AGENT_DIR",
                 "HOME",
@@ -501,6 +535,8 @@ mod tests {
                 "GITHUB_TOKEN",
                 "AWS_ACCESS_KEY_ID",
                 "AWS_PROFILE",
+                "STEERY_STARTED",
+                "STEERY_CONFIG_DIR",
             ] {
                 assert!(
                     !slice.iter().any(|v| v == preserved),

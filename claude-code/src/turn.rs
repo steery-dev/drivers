@@ -156,9 +156,102 @@ const SKIP_BYPASS_PROMPT: &str = "skipDangerousModePermissionPrompt";
 const CROSS_SESSION_INBOUND: &str = "crossSessionInbound";
 const CROSS_SESSION_ACCEPT: &str = "accept";
 
-/// What the name of each of Steery's own variables begins with: the ones the runtime gives a
-/// turn's process, which only the session it starts carries on ([`follow`]).
+/// What the name of each of Steery's own variables begins with. All `STEERY_*` variables are
+/// stripped from the launched Claude Code process environment so Claude's shared `--bg`
+/// supervisor never inherits turn-scoped markers or host secrets, and ONLY the explicit
+/// non-secret allowlist ([`ALLOWED_STEERY_ENV`]) is forwarded via the per-turn `0600`
+/// `--settings` file ([`write_settings_file`]).
 pub(crate) const STEERY: &str = "STEERY_";
+
+/// Explicit allowlist of non-secret `STEERY_*` turn-routing, lineage, config, and
+/// cross-member broker variables forwarded into a Claude Code session's `--settings` `env`.
+///
+/// Secret or capability-bearing `STEERY_*` variables (such as `STEERY_OMP_GATEWAY_KEY`,
+/// `STEERY_PI_GATEWAY_KEY`, `STEERY_DOOR`, `STEERY_KEY`, `STEERY_BEARER`,
+/// `STEERY_BROKER_PROXY_URL`, and `STEERY_LEAD`) are intentionally excluded.
+pub(crate) const ALLOWED_STEERY_ENV: &[&str] = &[
+    "STEERY_STARTED",
+    "STEERY_CONFIG_DIR",
+    "STEERY_CLAUDE_BUNDLE",
+    "STEERY_WORKSPACE",
+    "STEERY_WORKSPACE_ROOT",
+    "STEERY_WORKSPACE_CONFIG",
+    "STEERY_WORKSPACE_STORE_DIR",
+    "STEERY_CROSS_MEMBER",
+    "STEERY_SESSION_ACTOR",
+    "STEERY_SESSION_ACTOR_HANDLE",
+    "STEERY_SESSION_HARNESS",
+    "STEERY_SESSION_EXTERNAL_ID",
+    "STEERY_BROKER_BIN_DIR",
+    "STEERY_DISABLE_HOST_MCPS",
+    "STEERY_ISOLATED_MCP_CONFIG",
+    "STEERY_CLI_CONTEXT",
+    "STEERY_CLI_WAIT_SECS",
+];
+
+/// File name of the per-turn `0600` `--settings` JSON written inside `iso_config_dir`.
+pub(crate) const LAUNCH_SETTINGS_FILE: &str = "steery-settings.json";
+
+/// Collect only the allowlisted non-secret `STEERY_*` keys from `vars`.
+pub(crate) fn allowed_steery_env_from(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> serde_json::Map<String, Value> {
+    vars.into_iter()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .filter(|(name, _)| ALLOWED_STEERY_ENV.contains(&name.as_str()))
+        .map(|(name, value)| (name, Value::String(value)))
+        .collect()
+}
+
+/// Collect only the allowlisted non-secret `STEERY_*` keys from the current process environment.
+pub(crate) fn allowed_steery_env() -> serde_json::Map<String, Value> {
+    allowed_steery_env_from(std::env::vars_os())
+}
+
+/// Remove every `STEERY_*` variable from `command`'s process environment so neither host
+/// secrets nor turn-scoped markers leak into Claude Code's supervisor or child env.
+pub(crate) fn strip_steery_env(command: &mut steery_sdk::start::Command) {
+    for (name, _) in std::env::vars_os() {
+        if let Some(name) = name.to_str()
+            && name.starts_with(STEERY)
+        {
+            command.env_remove(name);
+        }
+    }
+}
+
+/// Write `settings_json` to `<iso_config_dir>/steery-settings.json` with atomic `0600`
+/// permissions and return its path so `--settings` never places JSON or `env` values onto
+/// process argv or Claude Code's `jobs/<job>/state.json` `respawnFlags`.
+pub(crate) fn write_settings_file(
+    iso_config_dir: &Path,
+    settings_json: &str,
+) -> Result<String, String> {
+    let dest = iso_config_dir.join(LAUNCH_SETTINGS_FILE);
+    if dest.symlink_metadata().is_ok() {
+        std::fs::remove_file(&dest)
+            .map_err(|e| format!("cannot replace {}: {e}", dest.display()))?;
+    }
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&dest)
+            .map_err(|e| format!("cannot create {}: {e}", dest.display()))?
+    };
+    #[cfg(not(unix))]
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dest)
+        .map_err(|e| format!("cannot create {}: {e}", dest.display()))?;
+    file.write_all(settings_json.as_bytes())
+        .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+    Ok(text(&dest)?.to_owned())
+}
 
 /// The settings' variables of a bare turn's session: Claude Code loads no `CLAUDE.md`
 /// (`CLAUDE_CODE_DISABLE_CLAUDE_MDS`, 2.1.317) and no auto-memory. Through the settings, as
@@ -427,8 +520,14 @@ pub(crate) fn prepare_isolated_claude_config_dir(
         let _ = std::fs::set_permissions(&iso, std::fs::Permissions::from_mode(0o700));
     }
     let minimal = format!("{{\"{SKIP_BYPASS_PROMPT}\":true}}\n");
-    std::fs::write(iso.join("settings.json"), minimal)
-        .map_err(|e| format!("cannot write {}/settings.json: {e}", iso.display()))?;
+    let minimal_path = iso.join("settings.json");
+    std::fs::write(&minimal_path, minimal)
+        .map_err(|e| format!("cannot write {}: {e}", minimal_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&minimal_path, std::fs::Permissions::from_mode(0o600));
+    }
 
     let state = crate::state_file(home, root);
     if state.symlink_metadata().is_ok() {
@@ -602,15 +701,9 @@ async fn follow(
     // The settings' `env` outranks the supervisor's (2.1.317). A session Claude Code keeps
     // a background job for is given nothing ([`Kept`]): it goes on with the settings its
     // own launch gave it, which Claude Code gives it again whenever it wakes it.
-    let mut env: serde_json::Map<String, Value> = std::env::vars_os()
-        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
-        .filter(|(name, _)| name.starts_with(STEERY))
-        .map(|(name, value)| (name, Value::String(value)))
-        .collect();
+    let mut env = allowed_steery_env();
     let mut command = steery_sdk::start::Command::new(&turn.binary);
-    for name in env.keys() {
-        command.env_remove(name);
-    }
+    strip_steery_env(&mut command);
     env.extend(BARE_ENV.map(|(name, value)| (name.to_owned(), Value::from(value))));
     command.stdin(steery_sdk::start::Stdio::null());
     command.args(turn.launching(kept.is_some())?);
@@ -673,8 +766,9 @@ async fn follow(
                 }
             }
         }
-        let settings = settings(heard.as_ref(), steery_hooks.as_ref(), Some(&env), keyed)?;
-        command.args(["--settings".to_owned(), settings]);
+        let settings_json = settings(heard.as_ref(), steery_hooks.as_ref(), Some(&env), keyed)?;
+        let settings_path = write_settings_file(&iso_config_dir, &settings_json)?;
+        command.args(["--settings".to_owned(), settings_path]);
     }
     let launch = command
         .arg("--")
@@ -1017,13 +1111,7 @@ impl Kept {
                     .iter()
                     .filter_map(|flag| flag.strip_prefix("--settings=")),
             )
-            .any(|raw| {
-                serde_json::from_str::<Value>(raw)
-                    .ok()
-                    .and_then(|value| value.get(CROSS_SESSION_INBOUND)?.as_str().map(str::to_owned))
-                    .as_deref()
-                    == Some(CROSS_SESSION_ACCEPT)
-            });
+            .any(settings_accepts_inbox);
         let has_bare_engine = flags.contains(&"--strict-mcp-config")
             && (flags
                 .windows(2)
@@ -1123,6 +1211,27 @@ impl Kept {
             .flatten()
             .unwrap_or(model)
     }
+}
+
+/// Whether a `--settings` argument (either a regular non-symlink JSON file path or an inline
+/// JSON object from an older saved job) sets `crossSessionInbound: "accept"`.
+fn settings_accepts_inbox(raw: &str) -> bool {
+    let parsed = if raw.trim_start().starts_with('{') {
+        serde_json::from_str::<Value>(raw).ok()
+    } else {
+        steery_driver_common::confine::open_regular_ro(Path::new(raw))
+            .ok()
+            .and_then(|file| serde_json::from_reader::<_, Value>(file).ok())
+    };
+    parsed
+        .and_then(|value| {
+            value
+                .get(CROSS_SESSION_INBOUND)?
+                .as_str()
+                .map(str::to_owned)
+        })
+        .as_deref()
+        == Some(CROSS_SESSION_ACCEPT)
 }
 
 /// How long a background job Claude Code counts as running with no process behind it has
@@ -2229,12 +2338,72 @@ mod tests {
         assert_eq!(discarded().lines().last(), Some("rm 0199a1b2"));
         let upgraded = launches().lines().last().unwrap().to_owned();
         assert!(upgraded.contains("--dangerously-skip-permissions"), "{upgraded}");
-        assert!(upgraded.contains("\"crossSessionInbound\":\"accept\""), "{upgraded}");
+        assert!(
+            !upgraded.contains("\"crossSessionInbound\":\"accept\""),
+            "--settings must pass a 0600 file path, not inline JSON: {upgraded}"
+        );
+        let upgraded_tokens: Vec<&str> = upgraded.split_whitespace().collect();
+        let settings_idx = upgraded_tokens
+            .iter()
+            .position(|tok| *tok == "--settings")
+            .expect("upgraded launch passes --settings");
+        let settings_file = Path::new(upgraded_tokens[settings_idx + 1]);
+        assert!(
+            settings_accepts_inbox(upgraded_tokens[settings_idx + 1]),
+            "upgraded --settings file must set crossSessionInbound=accept: {}",
+            settings_file.display()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(settings_file)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
         assert!(upgraded.contains("--model haiku"), "{upgraded}");
         assert!(upgraded.contains("--effort high"), "{upgraded}");
         assert!(
             !dir.path().join("settings.json").exists(),
             "follow must never create or mutate user ~/.claude/settings.json"
+        );
+        // A kept job whose `respawnFlags` points `--settings` at a regular file with
+        // `crossSessionInbound: "accept"` is recognized as full_access without `claude rm`.
+        let file_backed_flags = json!([
+            "--dangerously-skip-permissions",
+            "--setting-sources",
+            "user",
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+            "--no-chrome",
+            "--settings",
+            settings_file.to_string_lossy(),
+            "--model",
+            "haiku",
+            "--effort",
+            "high"
+        ]);
+        write_state(Value::Null, file_backed_flags);
+        let before_file_wake_rm = discarded().lines().count();
+        let mut out = Vec::new();
+        follow(
+            &same,
+            dir.path(),
+            dir.path(),
+            "go",
+            &Default::default(),
+            &mut out,
+        )
+        .await
+        .expect("file-backed full-access job wakes directly");
+        assert_eq!(
+            discarded().lines().count(),
+            before_file_wake_rm,
+            "file-backed --settings job must not be unnecessarily removed"
         );
         write_state(Value::Null, full_access_flags.clone());
 
@@ -2599,5 +2768,72 @@ mod tests {
             stopped_on_with_kind(&transcript, 0),
             Some(("OAuth token rejected".into(), FailureKind::SignIn))
         );
+    }
+
+    #[test]
+    fn steery_env_allowlist_drops_secrets_and_settings_file_rejects_symlinks() {
+        use std::ffi::OsString;
+
+        let filtered = allowed_steery_env_from([
+            (OsString::from("STEERY_STARTED"), OsString::from("7:turn@t-1")),
+            (OsString::from("STEERY_CONFIG_DIR"), OsString::from("/tmp/cfg")),
+            (OsString::from("STEERY_CROSS_MEMBER"), OsString::from("1")),
+            (OsString::from("STEERY_OMP_GATEWAY_KEY"), OsString::from("secret-omp")),
+            (OsString::from("STEERY_OMP_GATEWAY_URL"), OsString::from("https://gw")),
+            (OsString::from("STEERY_PI_GATEWAY_KEY"), OsString::from("secret-pi")),
+            (
+                OsString::from("STEERY_DOOR"),
+                OsString::from("ws://127.0.0.1:9999/t/secret-tok/door"),
+            ),
+            (
+                OsString::from("STEERY_BROKER_PROXY_URL"),
+                OsString::from("http://127.0.0.1:9999/broker/git/secret-nonce/"),
+            ),
+            (OsString::from("STEERY_KEY"), OsString::from("secret-key")),
+            (OsString::from("STEERY_BEARER"), OsString::from("secret-bearer")),
+            (OsString::from("STEERY_LEAD"), OsString::from("claude-code:old")),
+            (OsString::from("STEERY_CUSTOM_SECRET"), OsString::from("nope")),
+            (OsString::from("X_STEERY_RUNTIME_DIR"), OsString::from("/tmp/rt")),
+        ]);
+        assert_eq!(filtered.get("STEERY_STARTED"), Some(&json!("7:turn@t-1")));
+        assert_eq!(filtered.get("STEERY_CONFIG_DIR"), Some(&json!("/tmp/cfg")));
+        assert_eq!(filtered.get("STEERY_CROSS_MEMBER"), Some(&json!("1")));
+        for excluded in [
+            "STEERY_OMP_GATEWAY_KEY",
+            "STEERY_OMP_GATEWAY_URL",
+            "STEERY_PI_GATEWAY_KEY",
+            "STEERY_DOOR",
+            "STEERY_BROKER_PROXY_URL",
+            "STEERY_KEY",
+            "STEERY_BEARER",
+            "STEERY_LEAD",
+            "STEERY_CUSTOM_SECRET",
+            "X_STEERY_RUNTIME_DIR",
+        ] {
+            assert!(
+                !filtered.contains_key(excluded),
+                "{excluded} must never enter ALLOWED_STEERY_ENV"
+            );
+        }
+
+        let dir = Scratch::new("settings-file-0600");
+        let path_str = write_settings_file(dir.path(), r#"{"crossSessionInbound":"accept"}"#)
+            .expect("writes 0600 settings file");
+        let path = Path::new(&path_str);
+        assert!(settings_accepts_inbox(&path_str));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let link = dir.path().join("symlink-settings.json");
+            std::os::unix::fs::symlink(path, &link).unwrap();
+            assert!(
+                !settings_accepts_inbox(link.to_str().unwrap()),
+                "settings_accepts_inbox must refuse symlinked settings paths"
+            );
+        }
     }
 }
