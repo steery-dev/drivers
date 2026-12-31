@@ -176,7 +176,7 @@ fn entries(_config: &Path, root: &Path, steery_config: &Path, setup: &Setup) -> 
         path: door_file(steery_config),
         format: Format::Text,
         at: None,
-        value: json!(setup.door),
+        value: json!(steery_driver_common::door::strip_url_token(&setup.door)),
         carries: vec![Part::Plugin],
     });
     // Antigravity's terminal asks whether to trust a folder before it opens a conversation

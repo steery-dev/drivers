@@ -66,11 +66,12 @@ fn main() -> ExitCode {
     }
 }
 
-/// The driver: the protocol it picked and the person's home, both from `initialize`, and
-/// the sign-in that waits for its person.
+/// The driver: the protocol it picked, the person's home, and Steery's config folder, all from
+/// `initialize`, plus the sign-in that waits for its person.
 struct Canvas {
     protocol: OnceLock<u32>,
     home: OnceLock<PathBuf>,
+    config: OnceLock<PathBuf>,
     sign_ins: sign_in::SignIns,
 }
 
@@ -79,12 +80,19 @@ impl Canvas {
         Self {
             protocol: OnceLock::new(),
             home: OnceLock::new(),
+            config: OnceLock::new(),
             sign_ins: sign_in::SignIns::default(),
         }
     }
 
     fn home(&self) -> Result<&PathBuf, Error> {
         self.home
+            .get()
+            .ok_or_else(|| Error::invalid("`initialize` must come first"))
+    }
+
+    fn config(&self) -> Result<&PathBuf, Error> {
+        self.config
             .get()
             .ok_or_else(|| Error::invalid("`initialize` must come first"))
     }
@@ -110,6 +118,7 @@ impl Program for Canvas {
     ) -> Result<wire::Initialized, Error> {
         let protocol = *self.protocol.get_or_init(|| protocol);
         let _ = self.home.set(params.home.clone());
+        let _ = self.config.set(params.config.clone());
         Ok(wire::Initialized {
             protocol,
             program: wire::ProgramInfo {
@@ -157,7 +166,11 @@ impl Program for Canvas {
                 let _: wire::Empty = steery_sdk::params(params)?;
                 result(models::capacity().await)
             }
-            method::START => result(drive::start(&self.root()?, steery_sdk::params(params)?)?),
+            method::START => result(drive::start(
+                &self.root()?,
+                Some(self.config()?.as_path()),
+                steery_sdk::params(params)?,
+            )?),
             method::TURN_READ => {
                 let read: harness::TurnRead = steery_sdk::params(params)?;
                 let (line, failure) = drive::read(&read);

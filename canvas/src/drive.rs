@@ -38,7 +38,11 @@ fn me() -> Result<PathBuf, Error> {
 
 /// `start`: the plan of this driver's turn mode in `cwd`. The canvas picks each model by its
 /// role: a start may name the one model `models` lists, and no other model or thinking level.
-pub fn start(root: &Path, start: Start) -> Result<Launch, Error> {
+pub fn start(
+    root: &Path,
+    steery_config: Option<&Path>,
+    start: Start,
+) -> Result<Launch, Error> {
     if !start.cwd.is_absolute() {
         return Err(Error::invalid("the folder is not an absolute path"));
     }
@@ -88,6 +92,9 @@ pub fn start(root: &Path, start: Start) -> Result<Launch, Error> {
         }
     }
     run.extend(["--cwd".into(), text_of(start.cwd.clone())?]);
+    if let Some(config) = steery_config {
+        run.extend(["--steery-config".into(), text_of(config.to_path_buf())?]);
+    }
     let mut argv = vec![text_of(me()?)?];
     argv.extend(run);
     Ok(Launch {

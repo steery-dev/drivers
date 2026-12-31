@@ -4,7 +4,6 @@
 //! carries emails), `bundle-probe` runs locally inside a single bundle's isolated overlay and emits
 //! only display metadata and counted quota windows for the owner's Settings list.
 
-use std::path::Path;
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -706,52 +705,6 @@ async fn refresh_codex_auth_at(auth: &Value, url: &str) -> RefreshOutcome {
         root.insert("last_refresh".into(), Value::String(utc(now)));
     }
     RefreshOutcome::Refreshed(updated)
-}
-
-/// Atomically write refreshed credentials JSON to `path` with owner-only `0600` permissions.
-pub fn write_json_0600(path: &Path, value: &Value) -> std::io::Result<()> {
-    use std::io::Write as _;
-    #[cfg(unix)]
-    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        #[cfg(unix)]
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)?;
-        #[cfg(not(unix))]
-        std::fs::create_dir_all(parent)?;
-    }
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
-    let bytes = serde_json::to_vec_pretty(value)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-
-    let write_res: std::io::Result<()> = (|| {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        opts.mode(0o600);
-        let mut file = opts.open(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
-    Ok(())
 }
 
 fn classify_oauth_http_error(

@@ -47,14 +47,15 @@ const POLL_IDLE: Duration = Duration::from_millis(10);
 const SETTLE_WAIT: Duration = Duration::from_secs(1);
 const CLOSED_WITHIN: Duration = Duration::from_millis(500);
 
-/// The door that `steery.json` in `root` names, where it names one.
+/// The door that `steery.json` in `root` names, where it names one, with any `/t/<token>`
+/// segment stripped so authentication always uses the `0600` `door-token` bearer header.
 pub fn url(root: &Path) -> Option<String> {
     let text = std::fs::read_to_string(root.join("steery.json")).ok()?;
     let json: Value = serde_json::from_str(&text).ok()?;
     json["door"]
         .as_str()
         .filter(|door| !door.is_empty())
-        .map(str::to_owned)
+        .map(steery_driver_common::door::strip_url_token)
 }
 
 /// What the turn hands the door, in its order.
@@ -143,6 +144,7 @@ impl Said {
 struct Shared {
     inner: Mutex<Inner>,
     url: String,
+    steery_config: Option<PathBuf>,
     session: String,
     cwd: PathBuf,
     /// The runtime's `stop`.
@@ -166,6 +168,7 @@ impl Door {
     /// the runtime's `stop` notifies `stop`.
     pub fn open(
         url: String,
+        steery_config: Option<PathBuf>,
         session: String,
         cwd: PathBuf,
         records: Vec<Value>,
@@ -182,6 +185,7 @@ impl Door {
                 settle: None,
             }),
             url,
+            steery_config,
             session,
             cwd,
             stop,
@@ -464,11 +468,13 @@ fn dial(shared: &Shared, io: &mut Io) -> Result<Conn, String> {
         .set_read_timeout(Some(WELCOMED_WITHIN))
         .map_err(|e| e.to_string())?;
     let _ = stream.set_nodelay(true);
-    let mut request = tungstenite::client::IntoClientRequest::into_client_request(shared.url.as_str())
-        .map_err(|e| format!("door request: {e}"))?;
-    if !shared.url.contains("/t/")
-        && let Some(bearer) = steery_driver_common::door::bearer_header(None)
-        && let Ok(value) = tungstenite::http::HeaderValue::from_str(&bearer)
+    let mut request =
+        tungstenite::client::IntoClientRequest::into_client_request(shared.url.as_str())
+            .map_err(|e| format!("door request: {e}"))?;
+    if let Some(bearer) = steery_driver_common::door::bearer_header_for_url(
+        &shared.url,
+        shared.steery_config.as_deref(),
+    ) && let Ok(value) = tungstenite::http::HeaderValue::from_str(&bearer)
     {
         request
             .headers_mut()
@@ -926,4 +932,87 @@ fn ok(id: &str, ok: Value) -> String {
 
 fn refused(id: &str, word: &'static str, line: &str) -> String {
     frame(&answer_frame(id, Err((word, line.to_owned()))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read as _;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "steery-canvas-door-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn url_strips_embedded_token_segment() {
+        let root = temp_dir("url");
+        std::fs::write(
+            root.join("steery.json"),
+            r#"{"door":"ws://127.0.0.1:53127/t/secret123/door"}"#,
+        )
+        .unwrap();
+        assert_eq!(url(&root).as_deref(), Some("ws://127.0.0.1:53127/door"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dial_sends_bearer_header_from_steery_config() {
+        let cfg = temp_dir("cfg");
+        std::fs::write(cfg.join("door-token"), "  canvas-secret-42 \n").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+
+        let shared = Shared {
+            inner: Mutex::new(Inner {
+                records: Vec::new(),
+                notes: VecDeque::new(),
+                state: LiveState::default(),
+                said: Vec::new(),
+                closing: false,
+                settle: None,
+            }),
+            url: format!("ws://{addr}/door"),
+            steery_config: Some(cfg.clone()),
+            session: "s1".into(),
+            cwd: PathBuf::from("/tmp"),
+            stop: Arc::new(Notify::new()),
+            forced: Notify::new(),
+        };
+        let mut io = Io {
+            texts: Vec::new(),
+            answers: HashMap::new(),
+            order: VecDeque::new(),
+            owed: Vec::new(),
+            mute: false,
+        };
+        let _ = dial(&shared, &mut io);
+        let req = server.join().unwrap();
+        assert!(
+            req.lines()
+                .any(|line| line.eq_ignore_ascii_case("authorization: Bearer canvas-secret-42")),
+            "expected Authorization Bearer header in upgrade request, got:\n{req}"
+        );
+
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
 }

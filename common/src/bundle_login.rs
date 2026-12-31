@@ -20,8 +20,9 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::bundle_probe::{
     CLAUDE_CLIENT_ID, CLAUDE_OAUTH_SCOPE, CLAUDE_REFRESH_URL, CODEX_CLIENT_ID, CODEX_REFRESH_URL,
-    decode_jwt_payload, form_encode, https_json, https_post_status, utc, write_json_0600,
+    decode_jwt_payload, form_encode, https_json, https_post_status, utc,
 };
+use crate::fs::write_json_0600;
 
 const CODEX_AUTH_URL: &str = "https://auth.openai.com/oauth/authorize";
 const CODEX_CALLBACK_PORT: u16 = 1455;

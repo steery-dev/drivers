@@ -87,6 +87,15 @@ pub fn bearer_header(steery_config: Option<&Path>) -> Option<String> {
     read_token(steery_config).map(|token| format!("Bearer {token}"))
 }
 
+/// Format `Authorization: Bearer <token>` for a WebSocket door `url` unless `url` already carries
+/// an embedded `/t/<token>` path segment. Single source of truth for all Rust door dialers.
+pub fn bearer_header_for_url(url: &str, steery_config: Option<&Path>) -> Option<String> {
+    if url.contains("/t/") {
+        return None;
+    }
+    bearer_header(steery_config)
+}
+
 /// A refusal: the refusal word and a plain-language reason.
 pub type Refusal = (&'static str, String);
 
@@ -627,7 +636,9 @@ mod client {
     use tokio_tungstenite::tungstenite::protocol::CloseFrame;
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
-    use super::{DIAL_WITHIN, REDIAL_FIRST, REDIAL_MOST, REDIAL_OLD, STATE_EVERY, bearer_header};
+    use super::{
+        DIAL_WITHIN, REDIAL_FIRST, REDIAL_MOST, REDIAL_OLD, STATE_EVERY, bearer_header_for_url,
+    };
 
     /// What the WebSocket link heard from the runtime over the door.
     pub enum Heard {
@@ -715,8 +726,7 @@ mod client {
     ) -> Option<WebSocketStream<TcpStream>> {
         let authority = url.strip_prefix("ws://")?.split('/').next()?;
         let mut request = url.into_client_request().ok()?;
-        if !url.contains("/t/")
-            && let Some(bearer) = bearer_header(steery_config)
+        if let Some(bearer) = bearer_header_for_url(url, steery_config)
             && let Ok(value) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&bearer)
         {
             request.headers_mut().insert(
@@ -924,6 +934,14 @@ mod tests {
         assert_eq!(
             bearer_header(Some(&dir)).as_deref(),
             Some("Bearer abc123def")
+        );
+        assert_eq!(
+            bearer_header_for_url("ws://127.0.0.1:53127/door", Some(&dir)).as_deref(),
+            Some("Bearer abc123def")
+        );
+        assert_eq!(
+            bearer_header_for_url("ws://127.0.0.1:53127/t/old/door", Some(&dir)),
+            None
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

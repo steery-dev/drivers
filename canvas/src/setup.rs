@@ -65,7 +65,7 @@ pub async fn plan(home: &Path, root: &Path, setup: Setup) -> Planned {
             path: root.join("steery.json"),
             format: Format::Json,
             at: Some("/door".into()),
-            value: json!(setup.door),
+            value: json!(steery_driver_common::door::strip_url_token(&setup.door)),
             carries: vec![Part::Plugin],
         }],
         notes: vec![

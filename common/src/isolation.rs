@@ -293,13 +293,8 @@ pub fn project_home_always_without_agents(
     {
         return Ok(None);
     }
-    std::fs::create_dir_all(target_home)
+    crate::fs::create_dir_0700(target_home)
         .map_err(|e| format!("cannot create isolated home {}: {e}", target_home.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(target_home, std::fs::Permissions::from_mode(0o700));
-    }
     // Remove any stale shielded entry if retrying into an existing turn folder.
     for shielded in UNBUNDLED_SHIELDED_HOME_ENTRIES {
         let path = target_home.join(shielded);

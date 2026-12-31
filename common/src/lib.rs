@@ -31,6 +31,7 @@ pub mod confine;
 pub mod credentials;
 pub mod door;
 pub mod follow;
+pub mod fs;
 pub mod gateway;
 pub mod isolation;
 pub mod kernel;

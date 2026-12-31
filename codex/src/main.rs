@@ -93,8 +93,8 @@ async fn main() -> std::io::Result<()> {
         Some("bundle-refresh") => {
             use steery_driver_common::bundle_probe::{
                 REFRESH_EXIT_PERMANENT, REFRESH_EXIT_TRANSIENT, RefreshOutcome, refresh_codex_auth,
-                write_json_0600,
             };
+            use steery_driver_common::fs::write_json_0600;
             let Some(auth_path) = std::env::var_os("CODEX_HOME")
                 .map(PathBuf::from)
                 .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))

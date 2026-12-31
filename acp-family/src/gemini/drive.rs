@@ -285,19 +285,8 @@ fn enforce_gemini_isolation_policy(obj: &mut serde_json::Map<String, Value>, all
 }
 
 fn write_settings_file_0600(path: &Path, doc: &Value) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-    }
-    let bytes = serde_json::to_vec_pretty(doc)
-        .map_err(|e| format!("cannot serialize {}: {e}", path.display()))?;
-    std::fs::write(path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    steery_driver_common::fs::write_json_0600(path, doc)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 /// Environment for a bare Gemini CLI turn: overrides both `GEMINI_CLI_SYSTEM_SETTINGS_PATH` and
@@ -421,15 +410,11 @@ fn prepare_isolated_gemini_home(real_root: &Path, turn_folder: &Path) -> Result<
         std::fs::remove_dir_all(&iso_home)
             .map_err(|e| format!("cannot reset {}: {e}", iso_home.display()))?;
     }
+    steery_driver_common::fs::create_dir_0700(&iso_home)
+        .map_err(|e| format!("cannot create {}: {e}", iso_home.display()))?;
     let iso_gemini = iso_home.join(".gemini");
-    std::fs::create_dir_all(&iso_gemini)
+    steery_driver_common::fs::create_dir_0700(&iso_gemini)
         .map_err(|e| format!("cannot create {}: {e}", iso_gemini.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&iso_home, std::fs::Permissions::from_mode(0o700));
-        let _ = std::fs::set_permissions(&iso_gemini, std::fs::Permissions::from_mode(0o700));
-    }
     for name in GEMINI_ALLOWED_ENTRIES {
         let src = real_root.join(name);
         if src.symlink_metadata().is_ok() {

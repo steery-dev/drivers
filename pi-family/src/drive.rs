@@ -414,13 +414,8 @@ fn prepare_probe_cwd(turn_dir: &Path) -> Result<PathBuf, String> {
             .or_else(|_| std::fs::remove_file(&probe))
             .map_err(|e| format!("cannot reset {}: {e}", probe.display()))?;
     }
-    std::fs::create_dir_all(&probe)
+    steery_driver_common::fs::create_dir_0700(&probe)
         .map_err(|e| format!("cannot create {}: {e}", probe.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700));
-    }
     Ok(probe)
 }
 

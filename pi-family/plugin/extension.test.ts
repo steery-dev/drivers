@@ -139,6 +139,8 @@ function makeApi(): FakeApi {
 
 class FakeWebSocket {
   static instances: FakeWebSocket[] = [];
+  url: string;
+  options?: { headers?: Record<string, string> };
   readyState = 0;
   sent: Record<string, unknown>[] = [];
   onopen?: () => void;
@@ -146,7 +148,9 @@ class FakeWebSocket {
   onclose?: (event: { code: number }) => void;
   onerror?: () => void;
 
-  constructor(_url: string) {
+  constructor(url: string, options?: { headers?: Record<string, string> }) {
+    this.url = url;
+    this.options = options;
     FakeWebSocket.instances.push(this);
   }
 
@@ -172,13 +176,13 @@ class FakeWebSocket {
 
 async function loadExtension(
   harness: "pi" | "omp",
-  opts: { skill?: string } = {},
+  opts: { skill?: string; door?: string } = {},
 ): Promise<{ mod: ExtensionModule; cleanup: () => void }> {
   const dir = mkdtempSync(join(tmpdir(), `steery-ext-${harness}-`));
   const file = join(dir, `${harness}.ts`);
   const rendered = SOURCE.replaceAll("__STEERY_HARNESS__", harness)
     .replaceAll("__STEERY_SKILL__", opts.skill ?? "")
-    .replaceAll("__STEERY_DOOR__", "ws://127.0.0.1:1/door")
+    .replaceAll("__STEERY_DOOR__", opts.door ?? "ws://127.0.0.1:1/door")
     .replaceAll("__STEERY_MCP__", "{}");
   writeFileSync(file, rendered, "utf8");
   const mod = (await import(pathToFileURL(file).href)) as ExtensionModule;
@@ -1088,6 +1092,173 @@ test("omp readMcpServerNames follows confined overlay/dotfile symlinks and rejec
     else process.env.HOME = prevHome;
     if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+test("doorToken discovers 0600 door-token from SKILL, STEERY_CONFIG_DIR, XDG, and HOME and skips /t/ URLs", async () => {
+  const sandbox = mkdtempSync(join(tmpdir(), "steery-door-token-"));
+  const prevConfigDir = process.env.STEERY_CONFIG_DIR;
+  const prevXdg = process.env.XDG_CONFIG_HOME;
+  const prevHome = process.env.HOME;
+  const restoreEnv = () => {
+    if (prevConfigDir === undefined) delete process.env.STEERY_CONFIG_DIR;
+    else process.env.STEERY_CONFIG_DIR = prevConfigDir;
+    if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevXdg;
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+  };
+
+  try {
+    const skillConfig = join(sandbox, "skill-cfg");
+    const skillFile = join(skillConfig, "extension", "SKILL.md");
+    mkdirSync(join(skillConfig, "extension"), { recursive: true });
+    writeFileSync(skillFile, "---\nname: steery\n---\n");
+    writeFileSync(join(skillConfig, "door-token"), "  skill-secret-1  \n", { mode: 0o600 });
+
+    const envConfig = join(sandbox, "env-cfg");
+    mkdirSync(envConfig, { recursive: true });
+    writeFileSync(join(envConfig, "door-token"), "env-secret-2\n", { mode: 0o600 });
+
+    const xdgHome = join(sandbox, "xdg");
+    mkdirSync(join(xdgHome, "steery"), { recursive: true });
+    writeFileSync(join(xdgHome, "steery", "door-token"), "xdg-secret-3\n", { mode: 0o600 });
+
+    const fakeHome = join(sandbox, "home");
+    mkdirSync(join(fakeHome, ".config", "steery"), { recursive: true });
+    writeFileSync(join(fakeHome, ".config", "steery", "door-token"), "home-secret-4\n", {
+      mode: 0o600,
+    });
+
+    process.env.STEERY_CONFIG_DIR = envConfig;
+    process.env.XDG_CONFIG_HOME = xdgHome;
+    process.env.HOME = fakeHome;
+
+    // 1. SKILL-relative door-token wins over env vars and attaches Authorization Bearer header.
+    await withFakeWebSocket(async () => {
+      const { mod, cleanup } = await loadExtension("pi", { skill: skillFile });
+      try {
+        const api = makeApi();
+        const running = mod.default(api);
+        try {
+          await api.emit("session_start", {}, makeCtx("door-token-skill"));
+          const ws = FakeWebSocket.instances[0];
+          assert.ok(ws);
+          assert.equal(ws.url, "ws://127.0.0.1:1/door");
+          assert.deepEqual(ws.options, { headers: { Authorization: "Bearer skill-secret-1" } });
+        } finally {
+          await running.stop();
+        }
+      } finally {
+        cleanup();
+      }
+    });
+
+    // 2. Falls back to STEERY_CONFIG_DIR when SKILL is empty (and skips whitespace-only files).
+    await withFakeWebSocket(async () => {
+      const { mod, cleanup } = await loadExtension("omp");
+      try {
+        const api = makeApi();
+        const running = mod.default(api);
+        try {
+          await api.emit("session_start", {}, makeCtx("door-token-env"));
+          const ws = FakeWebSocket.instances[0];
+          assert.ok(ws);
+          assert.deepEqual(ws.options, { headers: { Authorization: "Bearer env-secret-2" } });
+        } finally {
+          await running.stop();
+        }
+      } finally {
+        cleanup();
+      }
+    });
+
+    // 3. Falls back to XDG_CONFIG_HOME when STEERY_CONFIG_DIR has an empty token file.
+    writeFileSync(join(envConfig, "door-token"), "   \n", { mode: 0o600 });
+    await withFakeWebSocket(async () => {
+      const { mod, cleanup } = await loadExtension("pi");
+      try {
+        const api = makeApi();
+        const running = mod.default(api);
+        try {
+          await api.emit("session_start", {}, makeCtx("door-token-xdg"));
+          const ws = FakeWebSocket.instances[0];
+          assert.ok(ws);
+          assert.deepEqual(ws.options, { headers: { Authorization: "Bearer xdg-secret-3" } });
+        } finally {
+          await running.stop();
+        }
+      } finally {
+        cleanup();
+      }
+    });
+
+    // 4. Falls back to HOME/.config/steery when XDG_CONFIG_HOME is unset.
+    delete process.env.STEERY_CONFIG_DIR;
+    delete process.env.XDG_CONFIG_HOME;
+    await withFakeWebSocket(async () => {
+      const { mod, cleanup } = await loadExtension("pi");
+      try {
+        const api = makeApi();
+        const running = mod.default(api);
+        try {
+          await api.emit("session_start", {}, makeCtx("door-token-home"));
+          const ws = FakeWebSocket.instances[0];
+          assert.ok(ws);
+          assert.deepEqual(ws.options, { headers: { Authorization: "Bearer home-secret-4" } });
+        } finally {
+          await running.stop();
+        }
+      } finally {
+        cleanup();
+      }
+    });
+
+    // 5. Skips Authorization header when DOOR already embeds /t/<token>.
+    await withFakeWebSocket(async () => {
+      const { mod, cleanup } = await loadExtension("pi", {
+        skill: skillFile,
+        door: "ws://127.0.0.1:1/t/legacy/door",
+      });
+      try {
+        const api = makeApi();
+        const running = mod.default(api);
+        try {
+          await api.emit("session_start", {}, makeCtx("door-token-legacy"));
+          const ws = FakeWebSocket.instances[0];
+          assert.ok(ws);
+          assert.equal(ws.url, "ws://127.0.0.1:1/t/legacy/door");
+          assert.equal(ws.options, undefined);
+        } finally {
+          await running.stop();
+        }
+      } finally {
+        cleanup();
+      }
+    });
+
+    // 6. Omits Authorization header when no door-token exists anywhere.
+    process.env.HOME = join(sandbox, "empty-home");
+    await withFakeWebSocket(async () => {
+      const { mod, cleanup } = await loadExtension("pi");
+      try {
+        const api = makeApi();
+        const running = mod.default(api);
+        try {
+          await api.emit("session_start", {}, makeCtx("door-token-none"));
+          const ws = FakeWebSocket.instances[0];
+          assert.ok(ws);
+          assert.equal(ws.options, undefined);
+        } finally {
+          await running.stop();
+        }
+      } finally {
+        cleanup();
+      }
+    });
+  } finally {
+    restoreEnv();
     rmSync(sandbox, { recursive: true, force: true });
   }
 });

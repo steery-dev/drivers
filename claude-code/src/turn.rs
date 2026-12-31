@@ -419,16 +419,13 @@ pub(crate) fn prepare_isolated_claude_config_dir(
         std::fs::remove_dir_all(&iso)
             .map_err(|e| format!("cannot reset {}: {e}", iso.display()))?;
     }
-    std::fs::create_dir_all(&iso)
+    steery_driver_common::fs::create_dir_0700(&iso)
         .map_err(|e| format!("cannot create {}: {e}", iso.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&iso, std::fs::Permissions::from_mode(0o700));
-    }
-    let minimal = format!("{{\"{SKIP_BYPASS_PROMPT}\":true}}\n");
-    std::fs::write(iso.join("settings.json"), minimal)
-        .map_err(|e| format!("cannot write {}/settings.json: {e}", iso.display()))?;
+    steery_driver_common::fs::write_json_0600(
+        &iso.join("settings.json"),
+        &json!({ SKIP_BYPASS_PROMPT: true }),
+    )
+    .map_err(|e| format!("cannot write {}/settings.json: {e}", iso.display()))?;
 
     let state = crate::state_file(home, root);
     if state.symlink_metadata().is_ok() {
@@ -1244,15 +1241,8 @@ pub(crate) fn isolated_mcp_config(
 ) -> Result<String, String> {
     let write_iso_mcp = |doc: &Value| -> Result<String, String> {
         let dest = iso_config_dir.join("mcp.json");
-        let bytes = serde_json::to_vec_pretty(doc)
-            .map_err(|e| format!("cannot format {}: {e}", dest.display()))?;
-        std::fs::write(&dest, bytes)
+        steery_driver_common::fs::write_json_0600(&dest, doc)
             .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600));
-        }
         Ok(text(&dest)?.to_owned())
     };
     if let Some(mut iso) = steery_driver_common::mcp::isolated_steery_mcp_from(isolated_env)? {

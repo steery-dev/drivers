@@ -1,5 +1,5 @@
 //! The canvas's headless harness: one turn, run by this driver's own binary in its turn mode
-//! (API.md §8.2 to §8.4), `steery-driver-canvas turn [--session <id>] [--cwd <dir>]`.
+//! (API.md §8.2 to §8.4), `steery-driver-canvas turn [--session <id>] [--cwd <dir>] [--steery-config <dir>]`.
 //!
 //! The message on standard input goes to the sketcher, then to the plotter with the sketch's
 //! lines ([`crate::access`]). Every non-empty line of a drawer's text that is not a `#`
@@ -69,14 +69,17 @@ fn say(line: &Value) {
 
 /// The turn mode, `args` after its own word.
 pub async fn run(args: impl Iterator<Item = String>) -> ExitCode {
-    let (mut session, mut cwd) = (None, None);
+    let (mut session, mut cwd, mut steery_config) = (None, None, None);
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match (arg.as_str(), args.next()) {
             ("--session", Some(id)) => session = Some(id),
             ("--cwd", Some(dir)) => cwd = Some(PathBuf::from(dir)),
+            ("--steery-config", Some(dir)) => steery_config = Some(PathBuf::from(dir)),
             _ => {
-                eprintln!("usage: steery-driver-canvas turn [--session <id>] [--cwd <dir>]");
+                eprintln!(
+                    "usage: steery-driver-canvas turn [--session <id>] [--cwd <dir>] [--steery-config <dir>]"
+                );
                 return ExitCode::from(2);
             }
         }
@@ -106,7 +109,9 @@ pub async fn run(args: impl Iterator<Item = String>) -> ExitCode {
     if let Err(e) = std::fs::write(&holder, std::process::id().to_string()) {
         return refused(&format!("cannot write {}: {e}", holder.display()));
     }
-    let code = Turn::new(id, cwd, &root, transcript).run().await;
+    let code = Turn::new(id, cwd, &root, transcript, steery_config)
+        .run()
+        .await;
     let _ = std::fs::remove_file(&holder);
     ExitCode::from(code)
 }
@@ -154,7 +159,13 @@ struct Turn {
 }
 
 impl Turn {
-    fn new(id: String, cwd: PathBuf, root: &Path, transcript: PathBuf) -> Self {
+    fn new(
+        id: String,
+        cwd: PathBuf,
+        root: &Path,
+        transcript: PathBuf,
+        steery_config: Option<PathBuf>,
+    ) -> Self {
         let began_at = transcript::now();
         let access = Access::read();
         let plotter = PLOTTER.model(&access);
@@ -168,6 +179,7 @@ impl Turn {
                 .collect();
             Door::open(
                 url,
+                steery_config,
                 id,
                 cwd.clone(),
                 records,

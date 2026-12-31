@@ -150,7 +150,7 @@ fn entries(root: &Path, steery_config: &Path, setup: &Setup) -> Vec<Entry> {
             path: staged_door_file(steery_config),
             format: Format::Text,
             at: None,
-            value: json!(setup.door),
+            value: json!(steery_driver_common::door::strip_url_token(&setup.door)),
             carries: vec![Part::Plugin],
         },
     ];

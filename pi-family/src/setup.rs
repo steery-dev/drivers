@@ -241,7 +241,7 @@ fn pi_entry(setup: &Setup) -> Value {
 /// address; the MCP entry the extension registers, none in omp, which reads Steery's
 /// from its own `mcp.json`; and the skill's file, which goes into every turn's system prompt.
 fn extension(harness: Harness, setup: &Setup, skill: &Path) -> Result<String, Error> {
-    let door = setup.door.as_str();
+    let door = steery_driver_common::door::strip_url_token(&setup.door);
     if door.is_empty() || door.contains(['"', '\\', '\n', '\r']) {
         return Err(Error::invalid(format!(
             "this door cannot be written into a string literal: {door}"
@@ -255,7 +255,7 @@ fn extension(harness: Harness, setup: &Setup, skill: &Path) -> Result<String, Er
     let mcp = mcp.replace('\\', "\\\\").replace('"', "\\\"");
     Ok(EXTENSION
         .replace("__STEERY_HARNESS__", harness.id())
-        .replace("__STEERY_DOOR__", door)
+        .replace("__STEERY_DOOR__", &door)
         .replace("__STEERY_MCP__", &mcp)
         .replace("__STEERY_SKILL__", literal(skill)?))
 }
@@ -620,5 +620,20 @@ pub(crate) mod tests {
             }
         }
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn extension_strips_embedded_door_token_from_url() {
+        let mut setup = given();
+        setup.door = "ws://127.0.0.1:7777/t/secret-door-token/door".into();
+        let rendered = extension(Harness::Pi, &setup, Path::new("/tmp/steery/SKILL.md")).unwrap();
+        assert!(
+            rendered.contains("ws://127.0.0.1:7777/door"),
+            "rendered extension should carry the clean /door URL"
+        );
+        assert!(
+            !rendered.contains("secret-door-token"),
+            "rendered extension must not persist /t/<token> on disk"
+        );
     }
 }

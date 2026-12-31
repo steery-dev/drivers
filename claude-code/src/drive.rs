@@ -877,8 +877,8 @@ pub(crate) async fn bundle_probe() -> steery_driver_common::bundle_probe::Bundle
 pub(crate) async fn bundle_refresh() -> Result<(), (u8, String)> {
     use steery_driver_common::bundle_probe::{
         REFRESH_EXIT_PERMANENT, REFRESH_EXIT_TRANSIENT, RefreshOutcome, refresh_claude_credentials,
-        write_json_0600,
     };
+    use steery_driver_common::fs::write_json_0600;
 
     let Some((root, doc)) = bundle_credentials_json() else {
         return Err((
