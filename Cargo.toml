@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+members = [
+  "common",
+  "acp-family",
+  "canvas",
+  "claude-code",
+  "codex",
+  "pi-family",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+steery-sdk = { git = "https://github.com/steery-dev/sdk", tag = "v28.4.1" }
+steery-driver-common = { path = "common" }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+dotenvy = "0.15"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+jsonc-parser = { version = "0.34", features = ["serde"] }
+libc = "0.2"
+listeners = "0.6"
+memchr = "2"
+quick-xml = { version = "0.38", features = ["serialize"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+sha2 = "0.10"
+tokio = "1"
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+toml = "1"
+tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+uuid = "1"
+
+[profile.ship]
+inherits = "release"
+lto = false
+codegen-units = 256
+incremental = true

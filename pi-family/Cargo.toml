@@ -1,8 +1,8 @@
 [package]
 name = "steery-driver-pi-family"
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 description = "Steery's drivers for omp and pi: they read the harness's conversations, plan its setup, read its moments, and say how to start, read and resume a turn."
 
 [[bin]]
@@ -14,25 +14,16 @@ name = "steery-driver-pi"
 path = "src/bin/pi.rs"
 
 [dependencies]
-steery-sdk = { git = "https://github.com/steery-dev/sdk", tag = "v28.4.1" }
-steery-driver-common = { path = "../common" }
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+steery-sdk.workspace = true
+steery-driver-common.workspace = true
+chrono.workspace = true
 # omp's `.env` files: the proxy its turns go through.
-dotenvy = "0.15"
-memchr = "2"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+dotenvy.workspace = true
+memchr.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 # omp's `models.yml`, with its merge keys: whose road each provider is.
-serde_yaml_ng = "0.10"
-sha2 = "0.10"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "io-util", "sync"] }
-uuid = "1"
-
-# Its own workspace, so it builds alone.
-[workspace]
-
-[profile.ship]
-inherits = "release"
-lto = false
-codegen-units = 256
-incremental = true
+serde_yaml_ng.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "io-util", "sync"] }
+uuid.workspace = true

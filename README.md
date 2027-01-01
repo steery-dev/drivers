@@ -78,7 +78,7 @@ flowchart LR
 
 ### Repository & Crate Layout
 
-Every driver crate is an **independent Cargo workspace** with its own `Cargo.lock`, so any crate builds and tests in isolation. Shared primitives live in [`common`](common/) (`steery-driver-common`), referenced by relative path (`../common`).
+All driver crates share one **root Cargo workspace** (`Cargo.toml` + `Cargo.lock`) with `[workspace.dependencies]`, so `steery-sdk` bumps edit one manifest and one lockfile while any member crate still builds and tests via `-p <pkg>` or from its folder. Shared primitives live in [`common`](common/) (`steery-driver-common`).
 
 | Path | Role | Contents |
 |---|---|---|
