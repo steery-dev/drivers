@@ -225,13 +225,19 @@ pub fn refusal_of_settled(entry: &Value) -> Option<&'static str> {
 
 /// The refusal word Claude Code's own words for what it would not start mean.
 pub fn refusal_of(said: &str) -> &'static str {
+    let lower = said.to_ascii_lowercase();
     if said
         .trim_start()
         .strip_prefix(refusal::MODEL_MISSING)
         .is_some_and(|rest| rest.starts_with(':'))
     {
         refusal::MODEL_MISSING
-    } else if said.contains("No conversation found") {
+    } else if lower.contains("no conversation found")
+        || lower.contains("session not found")
+        || lower.contains("no such session")
+        || lower.contains("failed to read session")
+        || lower.contains("failed to load session")
+    {
         refusal::GONE
     } else if said.contains("not trusted") {
         refusal::UNTRUSTED
@@ -521,6 +527,14 @@ mod tests {
             refusal_of_settled(&json!({"state": "failed", "refusal": "limited", "error": "429"})),
             Some(LIMITED)
         );
+        for gone in [
+            "No conversation found with session ID: 0199a1b2",
+            "Claude Code exited: no conversation found for session",
+            "Session not found: 0199a1b2",
+            "Failed to load session 0199a1b2",
+        ] {
+            assert_eq!(refusal_of(gone), refusal::GONE, "{gone}");
+        }
     }
 
     /// A conversation a session is already in is never resumed beside it, whichever way

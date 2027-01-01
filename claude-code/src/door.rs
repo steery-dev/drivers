@@ -464,7 +464,8 @@ impl Copy {
     async fn start_held(&mut self) -> Result<(), String> {
         let (held, ids) = self.door.take_held();
         if let Err(why) = self.start_turn(held).await {
-            self.door.fail_says(&ids, &why);
+            let word = crate::agents::refusal_of(&why);
+            self.door.fail_says_with(&ids, word, &why);
             self.publish();
             return Err(why);
         }
@@ -985,7 +986,8 @@ impl Copy {
         }
         if !failed_starts.is_empty() {
             let reason = error.as_deref().unwrap_or("the turn failed");
-            self.door.fail_says(&failed_starts, reason);
+            let word = crate::agents::refusal_of(reason);
+            self.door.fail_says_with(&failed_starts, word, reason);
             self.door.calls.clear();
         } else {
             let stop = if turn.cancelled {
@@ -1045,7 +1047,8 @@ impl Copy {
                 }
             }
             if !failed_starts.is_empty() {
-                self.door.fail_says(&failed_starts, &error);
+                let word = crate::agents::refusal_of(&error);
+                self.door.fail_says_with(&failed_starts, word, &error);
                 self.door.calls.clear();
             } else {
                 let at = now_ms();
@@ -1109,8 +1112,10 @@ impl Copy {
                             _ => {}
                         },
                         Err(why) => {
-                            self.door.fail_says(std::slice::from_ref(&id), &why);
-                            self.door.reply(&id, Err((refusal::START_FAILED, why)));
+                            let word = crate::agents::refusal_of(&why);
+                            self.door
+                                .fail_says_with(std::slice::from_ref(&id), word, &why);
+                            self.door.reply(&id, Err((word, why)));
                         }
                     }
                 } else if mode == DoorSayMode::Steer {
@@ -1199,7 +1204,8 @@ impl Copy {
                             self.spec.thinking = prev_thinking;
                             self.child_dirty = prev_dirty;
                             self.publish();
-                            self.door.reply(&id, Err((refusal::START_FAILED, why)));
+                            let word = crate::agents::refusal_of(&why);
+                            self.door.reply(&id, Err((word, why)));
                             return Ok(());
                         }
                     } else {
@@ -1244,7 +1250,8 @@ impl Copy {
                 }
                 if self.turn.is_none() {
                     if let Err(why) = self.start_held().await {
-                        self.door.reply(&id, Err((refusal::START_FAILED, why)));
+                        let word = crate::agents::refusal_of(&why);
+                        self.door.reply(&id, Err((word, why)));
                         return Ok(());
                     }
                     self.door.reply(&id, Ok(stopped_value(false)));

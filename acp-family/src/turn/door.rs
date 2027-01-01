@@ -781,7 +781,8 @@ impl<'h, H: Host> Copy<'h, H> {
     async fn start_held(&mut self, acp: &mut Acp) -> Result<(), String> {
         let (held, ids) = self.door.take_held();
         if let Err(why) = self.prompt(acp, held).await {
-            self.door.fail_says(&ids, &why);
+            let word = super::door_refusal(&why);
+            self.door.fail_says_with(&ids, word, &why);
             self.publish();
             return Err(why);
         }
@@ -1259,8 +1260,10 @@ impl<'h, H: Host> Copy<'h, H> {
                             }
                         }
                         Err(why) => {
-                            self.door.fail_says(std::slice::from_ref(&id), &why);
-                            self.door.reply(&id, Err((refusal::START_FAILED, why)));
+                            let word = super::door_refusal(&why);
+                            self.door
+                                .fail_says_with(std::slice::from_ref(&id), word, &why);
+                            self.door.reply(&id, Err((word, why)));
                             self.publish();
                         }
                     }
@@ -1400,7 +1403,8 @@ impl<'h, H: Host> Copy<'h, H> {
                 }
                 if self.turn.is_none() && self.autonomous.is_none() {
                     if let Err(why) = self.start_held(acp).await {
-                        self.door.reply(&id, Err((refusal::START_FAILED, why)));
+                        let word = super::door_refusal(&why);
+                        self.door.reply(&id, Err((word, why)));
                         return Ok(false);
                     }
                     self.door.reply(&id, Ok(stopped_value(false)));

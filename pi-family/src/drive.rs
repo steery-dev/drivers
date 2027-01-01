@@ -1188,6 +1188,17 @@ fn steery_refused(said: &str) -> Option<&'static str> {
     })
 }
 
+/// Shared missing/unreadable backing session diagnostics emitted by pi-family harnesses.
+fn missing_session(said: &str) -> bool {
+    let lower = said.to_ascii_lowercase();
+    lower.contains("failed to read session")
+        || lower.contains("failed to load session")
+        || lower.contains("session not found")
+        || lower.contains("no such session")
+        || (lower.contains("session ")
+            && (lower.contains("not found") || lower.contains("does not exist")))
+}
+
 /// omp 18.4.12's own lines: a `--resume` conversation whose folder is gone; `Session
 /// "<id>" not found.` for an id it has no conversation for; `Model "<pick>" not found`;
 /// and no model or a provider it does not know, where the run exits before the words go
@@ -1214,7 +1225,7 @@ fn omp_refused(said: &str) -> Option<&'static str> {
         Some(SIGNED_OUT)
     } else if says(MODEL) || NO_MODEL.iter().any(|line| said.contains(line)) {
         Some(refusal::MODEL_MISSING)
-    } else if says(SESSION) {
+    } else if says(SESSION) || missing_session(said) {
         Some(refusal::GONE)
     } else {
         None
@@ -1234,7 +1245,7 @@ fn pi_refused(said: &str) -> Option<&'static str> {
         Some(refusal::NO_PLACE)
     } else if NO_SIGN_IN.iter().any(|line| said.contains(line)) {
         Some(SIGNED_OUT)
-    } else if said.contains("Cannot fork: source session ") {
+    } else if said.contains("Cannot fork: source session ") || missing_session(said) {
         Some(refusal::GONE)
     } else if said.contains("\" not found. Use --list-models")
         || said.contains("\" is ambiguous across providers: ")
@@ -1784,6 +1795,14 @@ mod tests {
         );
         assert_eq!(
             refused_by(Harness::Omp, "Session \"abc\" not found."),
+            Some(refusal::GONE)
+        );
+        assert_eq!(
+            refused_by(Harness::Pi, "Error: Session file /tmp/abc.jsonl does not exist"),
+            Some(refusal::GONE)
+        );
+        assert_eq!(
+            refused_by(Harness::Omp, "Error: Failed to load session abc"),
             Some(refusal::GONE)
         );
         assert_eq!(

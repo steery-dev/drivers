@@ -1694,23 +1694,55 @@ fn should_fallback_to_load(err: &str) -> bool {
     lower.contains("session/load") || lower.contains("failed to read session")
 }
 
-/// Reclassify a generic `unclassified:` error from `session/resume` or `session/load` as `gone:`
-/// when the harness reports that the target session does not exist or cannot be read.
-fn classify_missing_session(err: String) -> String {
-    let prefix = format!("{}: ", refusal::UNCLASSIFIED);
-    let Some(rest) = err.strip_prefix(&prefix) else {
-        return err;
-    };
-    let lower = rest.to_ascii_lowercase();
-    let missing = lower.contains("failed to read session")
+fn looks_like_missing_session(said: &str) -> bool {
+    let lower = said.to_ascii_lowercase();
+    lower.contains("failed to read session")
+        || lower.contains("failed to load session")
         || lower.contains("session not found")
         || lower.contains("no such session")
         || lower.contains("no conversation")
-        || lower.contains("does not exist");
-    if missing {
+        || lower.contains("invalid paginated history lineage")
+        || lower.contains("does not exist")
+}
+
+/// Reclassify a generic `unclassified:` or `start-failed:` error from `session/resume` or
+/// `session/load` as `gone:` when the harness reports that the target session does not exist
+/// or cannot be read.
+fn classify_missing_session(err: String) -> String {
+    let rest = err
+        .strip_prefix(&format!("{}: ", refusal::UNCLASSIFIED))
+        .or_else(|| err.strip_prefix(&format!("{}: ", refusal::START_FAILED)));
+    let Some(rest) = rest else {
+        return err;
+    };
+    if looks_like_missing_session(rest) {
         format!("{}: {rest}", refusal::GONE)
     } else {
         err
+    }
+}
+
+/// Refusal word for kept-door prompt failures: preserves canonical ACP refusal prefixes and
+/// classifies missing-session errors as `gone`, falling back to `start-failed`.
+pub(super) fn door_refusal(why: &str) -> &'static str {
+    for word in [
+        refusal::GONE,
+        SIGNED_OUT,
+        LIMITED,
+        refusal::MODEL_MISSING,
+        refusal::SELECTION_UNSUPPORTED,
+    ] {
+        if why
+            .strip_prefix(word)
+            .is_some_and(|rest| rest.starts_with(':'))
+        {
+            return word;
+        }
+    }
+    if looks_like_missing_session(why) {
+        refusal::GONE
+    } else {
+        refusal::START_FAILED
     }
 }
 
@@ -2106,6 +2138,26 @@ mod tests {
             classified.starts_with(&format!("{}: ", refusal::GONE)),
             "expected gone prefix, got: {classified}"
         );
+        let load_err = format!(
+            "{}: Antigravity's session/load: Failed to load session s1",
+            refusal::START_FAILED
+        );
+        assert!(
+            classify_missing_session(load_err).starts_with(&format!("{}: ", refusal::GONE))
+        );
+        let lineage_err = format!(
+            "{}: invalid paginated history lineage for s1",
+            refusal::UNCLASSIFIED
+        );
+        assert!(
+            classify_missing_session(lineage_err).starts_with(&format!("{}: ", refusal::GONE))
+        );
+        assert_eq!(door_refusal("gone: session missing"), refusal::GONE);
+        assert_eq!(
+            door_refusal("session/prompt: Failed to load session s1"),
+            refusal::GONE
+        );
+        assert_eq!(door_refusal("socket closed"), refusal::START_FAILED);
         let socket_err = format!(
             "{}: Antigravity's session/resume: socket closed",
             refusal::UNCLASSIFIED

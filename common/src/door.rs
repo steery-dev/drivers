@@ -113,8 +113,8 @@ pub enum Said {
     Starting(u64),
     /// Taken into a turn at `(queued_at, taken_at)`.
     Taken(u64, u64),
-    /// Starting a turn for these words failed with this reason.
-    Failed(String),
+    /// Starting a turn for these words failed with this refusal word and reason.
+    Failed(&'static str, String),
     /// Let go unseen before going into a turn.
     Dropped,
 }
@@ -348,8 +348,8 @@ impl KeptDoor {
                 self.owed.push((id.to_owned(), say));
                 SayCheck::Handled
             }
-            Some(Said::Failed(why)) if words.is_empty() => {
-                self.reply(id, Err((refusal::START_FAILED, why)));
+            Some(Said::Failed(word, why)) if words.is_empty() => {
+                self.reply(id, Err((word, why)));
                 SayCheck::Handled
             }
             Some(Said::Dropped) => {
@@ -366,7 +366,7 @@ impl KeptDoor {
                 );
                 SayCheck::Handled
             }
-            None | Some(Said::Failed(_)) if idle && !is_idle => {
+            None | Some(Said::Failed(..)) if idle && !is_idle => {
                 self.reply(
                     id,
                     Err((
@@ -376,7 +376,7 @@ impl KeptDoor {
                 );
                 SayCheck::Handled
             }
-            None | Some(Said::Failed(_)) => {
+            None | Some(Said::Failed(..)) => {
                 if let Some(throw) = throw {
                     self.throws.insert(throw.to_owned(), id.to_owned());
                 }
@@ -471,9 +471,15 @@ impl KeptDoor {
     /// Mark `ids` as failed with `error`, clear their throw/alias/steer records, and answer
     /// all matching `owed` re-asks with `start-failed`.
     pub fn fail_says(&mut self, ids: &[String], error: &str) {
+        self.fail_says_with(ids, refusal::START_FAILED, error);
+    }
+
+    /// Mark `ids` as failed with refusal `word` and `error`, clear their throw/alias/steer
+    /// records, and answer all matching `owed` re-asks with `word`.
+    pub fn fail_says_with(&mut self, ids: &[String], word: &'static str, error: &str) {
         for id in ids {
             self.said
-                .insert(id.clone(), Said::Failed(error.to_owned()));
+                .insert(id.clone(), Said::Failed(word, error.to_owned()));
         }
         let aliases = &self.aliases;
         self.steers.retain(|(ask, _)| {
@@ -484,7 +490,7 @@ impl KeptDoor {
         self.aliases.retain(|_, say| !ids.contains(say));
         for (ask, say) in std::mem::take(&mut self.owed) {
             if ids.contains(&say) {
-                self.reply(&ask, Err((refusal::START_FAILED, error.to_owned())));
+                self.reply(&ask, Err((word, error.to_owned())));
             } else {
                 self.owed.push((ask, say));
             }
@@ -973,7 +979,10 @@ mod tests {
         assert!(door.throws.is_empty());
         assert!(door.aliases.is_empty());
         assert!(door.owed.is_empty());
-        assert_eq!(door.said.get("s1"), Some(&Said::Failed("boom".to_owned())));
+        assert_eq!(
+            door.said.get("s1"),
+            Some(&Said::Failed(refusal::START_FAILED, "boom".to_owned()))
+        );
 
         let mut replies = Vec::new();
         while let Ok(raw) = out_rx.try_recv() {
@@ -986,6 +995,23 @@ mod tests {
             };
             assert_eq!(refused.as_deref(), Some(refusal::START_FAILED));
             assert_eq!(error.as_deref(), Some("boom"));
+        }
+
+        // Classifying a failure as `gone` preserves `refusal::GONE` for both owed waiters
+        // and subsequent status re-asks (`words.is_empty()`).
+        door.hold_steer("s3".into(), "again".into(), 200, None);
+        door.fail_says_with(&["s3".to_owned()], refusal::GONE, "session not found");
+        assert_eq!(
+            door.check_say("s3", "", false, true, "Codex", None),
+            SayCheck::Handled
+        );
+        for _ in 0..2 {
+            let frame: PluginFrame = serde_json::from_str(&out_rx.try_recv().unwrap()).unwrap();
+            let PluginFrame::Answer { refused, error, .. } = frame else {
+                panic!("expected gone answer");
+            };
+            assert_eq!(refused.as_deref(), Some(refusal::GONE));
+            assert_eq!(error.as_deref(), Some("session not found"));
         }
     }
 

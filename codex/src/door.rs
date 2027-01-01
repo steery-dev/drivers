@@ -214,7 +214,8 @@ impl Copy {
     async fn start_held(&mut self, server: &mut AppServer) -> Result<(), String> {
         let (held, ids) = self.door.take_held();
         if let Err(why) = self.start_turn(server, held).await {
-            self.door.fail_says(&ids, &why);
+            let word = crate::drive::door_refusal(&why);
+            self.door.fail_says_with(&ids, word, &why);
             self.publish();
             return Err(why);
         }
@@ -478,8 +479,10 @@ impl Copy {
                             }
                         }
                         Err(why) => {
-                            self.door.fail_says(std::slice::from_ref(&id), &why);
-                            self.door.reply(&id, Err((refusal::START_FAILED, why)));
+                            let word = crate::drive::door_refusal(&why);
+                            self.door
+                                .fail_says_with(std::slice::from_ref(&id), word, &why);
+                            self.door.reply(&id, Err((word, why)));
                             self.publish();
                         }
                     }
@@ -569,7 +572,8 @@ impl Copy {
                 }
                 if self.turn.is_none() {
                     if let Err(why) = self.start_held(server).await {
-                        self.door.reply(&id, Err((refusal::START_FAILED, why)));
+                        let word = crate::drive::door_refusal(&why);
+                        self.door.reply(&id, Err((word, why)));
                         return Ok(());
                     }
                     self.door.reply(&id, Ok(stopped_value(false)));

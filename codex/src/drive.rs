@@ -1492,14 +1492,33 @@ fn ended(line: &Value) -> Option<Ended> {
 }
 
 /// The refusal word a turn's line of standard error means: the app server refusing a
-/// resume beside a live writer, a thread it cannot find, or anything else.
-fn refused(said: &str) -> &'static str {
-    if said.contains("active writer") {
+/// resume beside a live writer, a thread/rollout it cannot find or read, or anything else.
+pub(crate) fn refused(said: &str) -> &'static str {
+    let lower = said.to_ascii_lowercase();
+    if lower.contains("active writer") {
         refusal::BUSY
-    } else if said.contains("not found") || said.contains("no rollout") {
+    } else if lower.contains("model not found") || lower.contains("model_not_found") {
+        refusal::MODEL_MISSING
+    } else if lower.contains("not found")
+        || lower.contains("no rollout")
+        || lower.contains("no such session")
+        || lower.contains("failed to read session")
+        || lower.contains("failed to load session")
+        || lower.contains("invalid paginated history lineage")
+        || lower.contains("does not exist")
+    {
         refusal::GONE
     } else {
         refusal::UNCLASSIFIED
+    }
+}
+
+/// Refusal word for kept-door RPC failures: preserves canonical missing-backing (`gone`),
+/// `harness-busy`, and `model-missing` classifications while falling back to `start-failed`.
+pub(crate) fn door_refusal(said: &str) -> &'static str {
+    match refused(said) {
+        refusal::UNCLASSIFIED => refusal::START_FAILED,
+        other => other,
     }
 }
 
@@ -1886,6 +1905,25 @@ mod tests {
                 .as_deref(),
             Some(refusal::GONE)
         );
+        assert_eq!(
+            line(
+                Stream::Stderr,
+                "thread/turns/list: invalid paginated history lineage for thr-1",
+                None
+            )
+            .refused
+            .as_deref(),
+            Some(refusal::GONE)
+        );
+        assert_eq!(
+            door_refusal("thread/resume: no rollout found"),
+            refusal::GONE
+        );
+        assert_eq!(
+            door_refusal("thread/resume: thread already has an active writer"),
+            refusal::BUSY
+        );
+        assert_eq!(door_refusal("codex app-server timed out"), refusal::START_FAILED);
         assert_eq!(line(Stream::Stdout, "not json", None), TurnLine::default());
 
         // Codex 0.163's own lines, cut down: each event under the id its rollout gives the
