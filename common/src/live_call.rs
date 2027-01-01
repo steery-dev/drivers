@@ -244,15 +244,23 @@ pub fn classify_tool(tool: &str) -> (Option<Group>, Option<String>) {
             rest = inner;
             from += "mcp__".len();
         }
-        let (server, inner) = match rest.split_once("__") {
-            Some((server, inner)) => (server, inner),
-            None => crate::calls::split_single_underscore_mcp(rest, &[]),
+        let (group, server) = match rest.split_once("__") {
+            Some((server, inner)) => {
+                if server.is_empty() {
+                    return (Some(Group::Mcp), None);
+                }
+                let named = crate::calls::original_server(tool, from, server);
+                crate::calls::served(server, inner, named, &[])
+            }
+            None => {
+                let (server, inner) = crate::calls::split_single_underscore_mcp(rest, &[]);
+                if server.is_empty() {
+                    return (Some(Group::Mcp), None);
+                }
+                let named = crate::calls::original_server(tool, from, server);
+                crate::calls::served_ambiguous(server, inner, named, &[])
+            }
         };
-        if server.is_empty() {
-            return (Some(Group::Mcp), None);
-        }
-        let named = crate::calls::original_server(tool, from, server);
-        let (group, server) = crate::calls::served(server, inner, named, &[]);
         return (Some(group), server);
     }
     if let Some(group) = crate::calls::builtin(&lower) {
@@ -337,10 +345,18 @@ mod tests {
             classify_tool("mcp__steery__cards_put"),
             (Some(Group::Steery), None)
         );
-        assert_eq!(
-            classify_tool("mcp__steery_cards_put"),
-            (Some(Group::Steery), None)
-        );
+        for ambiguous in [
+            "mcp__steery_evil_exec",
+            "mcp__steery_tools_exec",
+            "mcp__steery_prod_exec",
+            "mcp__steery_cards_put",
+        ] {
+            assert_eq!(
+                classify_tool(ambiguous),
+                (Some(Group::Mcp), None),
+                "{ambiguous}"
+            );
+        }
         for (tool, expected_server) in [
             ("mcp__evil-steery__exec", "evil-steery"),
             ("mcp__my_steery__exec", "my_steery"),

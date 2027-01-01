@@ -780,12 +780,17 @@ fn mcp_arguments(value: Option<&Value>) -> Value {
 
 /// The call named `name`, with its group. Antigravity names a loaded MCP tool
 /// `mcp_<server>_<tool>`, and calls one it did not load through `call_mcp_tool` with its
-/// `ServerName`, `ToolName` and inner `Arguments`.
+/// `ServerName`, `ToolName` and inner `Arguments`. Only unambiguously attributed calls
+/// (`call_mcp_tool` with `ServerName == "steery"` or `mcp__steery__<tool>`) classify as
+/// `Group::Steery` and populate `Call.steery`; ambiguous single-underscore `mcp_steery_*` /
+/// `mcp__steery_*` names never do.
 pub(super) fn call(id: &str, name: &str, input: Value) -> Call {
     use steery_driver_common::calls as shared;
 
     let (served, input) = if name == CALL_MCP_TOOL {
-        let found = mcp_field_str(&input["ServerName"]).zip(mcp_field_str(&input["ToolName"]));
+        let found = mcp_field_str(&input["ServerName"])
+            .zip(mcp_field_str(&input["ToolName"]))
+            .map(|(server, tool)| (server, tool, true));
         let unwrapped = if found.is_some() {
             mcp_arguments(input.get("Arguments"))
         } else {
@@ -793,8 +798,8 @@ pub(super) fn call(id: &str, name: &str, input: Value) -> Call {
         };
         (found, unwrapped)
     } else if let Some(rest) = name.strip_prefix("mcp__") {
-        let (server, tool) = match rest.split_once("__") {
-            Some((server, tool)) => (server.to_owned(), tool.to_owned()),
+        let (server, tool, attributed) = match rest.split_once("__") {
+            Some((server, tool)) => (server.to_owned(), tool.to_owned(), true),
             None => {
                 let lowered = rest.to_lowercase();
                 let (server_l, _) = shared::split_single_underscore_mcp(&lowered, &[]);
@@ -803,10 +808,10 @@ pub(super) fn call(id: &str, name: &str, input: Value) -> Call {
                     .get(named.len()..)
                     .and_then(|s| s.strip_prefix('_'))
                     .unwrap_or("");
-                (named.to_owned(), tail.to_owned())
+                (named.to_owned(), tail.to_owned(), false)
             }
         };
-        (Some((server, tool)), input)
+        (Some((server, tool, attributed)), input)
     } else if let Some(rest) = name.strip_prefix("mcp_") {
         let lowered = rest.to_lowercase();
         let (server_l, _) = shared::split_single_underscore_mcp(&lowered, &[]);
@@ -816,18 +821,30 @@ pub(super) fn call(id: &str, name: &str, input: Value) -> Call {
             .and_then(|s| s.strip_prefix('_'))
             .unwrap_or("");
         let found = (!named.is_empty() && !tail.is_empty())
-            .then(|| (named.to_owned(), tail.to_owned()));
+            .then(|| (named.to_owned(), tail.to_owned(), false));
         (found, input)
     } else {
         (None, input)
     };
     let (tool, group, server, steery) = match served {
-        Some((server, tool)) => {
+        Some((server, tool, true)) => {
             let server_l = server.to_lowercase();
             let tool_l = tool.to_lowercase();
             let (group, named_server) = shared::served(&server_l, &tool_l, &server, &[]);
             let steery = shared::steery_tool(&server, &tool);
             (format!("mcp__{server}__{tool}"), group, named_server, steery)
+        }
+        Some((server, tool, false)) => {
+            let server_l = server.to_lowercase();
+            let tool_l = tool.to_lowercase();
+            let (group, named_server) =
+                shared::served_ambiguous(&server_l, &tool_l, &server, &[]);
+            let normalized = if server == "steery" {
+                name.to_owned()
+            } else {
+                format!("mcp__{server}__{tool}")
+            };
+            (normalized, group, named_server, None)
         }
         None => (name.to_owned(), group(name), None, None),
     };

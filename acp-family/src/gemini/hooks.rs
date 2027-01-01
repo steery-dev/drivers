@@ -445,6 +445,25 @@ mod tests {
             assert_eq!(call.steery, None, "{tool_name}");
         }
 
+        for ambiguous in [
+            "mcp_steery_evil_exec",
+            "mcp__steery_evil_exec",
+            "mcp_steery_tools_exec",
+            "mcp_steery_prod_exec",
+            "mcp_steery_cards_put",
+            "mcp__steery_cards_put",
+        ] {
+            let call = read_before(json!({
+                "session_id": "s",
+                "tool_name": ambiguous,
+                "tool_input": {}
+            }));
+            assert_eq!(call.group, Group::Mcp, "{ambiguous}");
+            assert_eq!(call.server, None, "{ambiguous}");
+            assert_eq!(call.steery, None, "{ambiguous}");
+            assert_eq!(call.tool, ambiguous, "{ambiguous}");
+        }
+
         let underscore = read_before(json!({
             "session_id": "s",
             "tool_name": "mcp_steery__evil",

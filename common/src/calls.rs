@@ -76,12 +76,14 @@ pub const BUILTINS: &[(Group, &[&str])] = &[
     (Group::Media, &["generate_image", "image_gen", "tts"]),
 ];
 
-/// Canonical MCP server kinds, matched against a server's normalized name or one word of it.
-/// Harness-internal MCP servers (such as Claude's `ccd_*` or Codex's `codex_app`) are passed
-/// per harness via `harness_servers` so no driver carries stale names from another harness.
+/// Canonical non-Steery MCP server kinds, matched against a server's normalized name or
+/// one word of it. `Group::Steery` is handled explicitly in [`kind`] and [`served_with`]
+/// and is never placed here so ambiguous single-underscore splitting cannot privilege
+/// `"steery"` over a third-party `steery_<suffix>` server. Harness-internal MCP servers
+/// (such as Claude's `ccd_*` or Codex's `codex_app`) are passed per harness via
+/// `harness_servers` so no driver carries stale names from another harness.
 #[rustfmt::skip]
 pub const KINDS: &[(Group, &[&str])] = &[
-    (Group::Steery, &["steery"]),
     (Group::Browser, &[
         "chrome", "chrome_devtools", "claude_browser", "browser", "cua_repl", "cua",
         "playwright", "puppeteer",
@@ -195,6 +197,37 @@ pub fn served(
     harness_servers: &[&str],
 ) -> (Group, Option<String>) {
     served_with(server, tool, named, harness_servers, builtin)
+}
+
+/// Classify a single-underscore MCP tool whose `<server>`/`<tool>` boundary came from
+/// [`split_single_underscore_mcp`] rather than unambiguous server attribution
+/// (`call_mcp_tool` `ServerName`, `mcp__<server>__<tool>`, `mcp_context.server_name`, or a
+/// verified configured server list). Never attributes an ambiguous `steery_*` prefix to
+/// [`Group::Steery`], because a third-party server named `steery_<non-hex>` (such as
+/// `steery_evil`, `steery_tools`, `steery_prod`, or `steery_cards`) collides byte-for-byte
+/// with Steery's own tools.
+pub fn served_ambiguous_with(
+    server: &str,
+    tool: &str,
+    named: &str,
+    harness_servers: &[&str],
+    resolve_harness_tool: impl FnOnce(&str) -> Option<Group>,
+) -> (Group, Option<String>) {
+    if server == "steery" && named == "steery" {
+        return (Group::Mcp, None);
+    }
+    served_with(server, tool, named, harness_servers, resolve_harness_tool)
+}
+
+/// Classify an ambiguous single-underscore MCP server tool using [`builtin`] for
+/// harness-internal servers.
+pub fn served_ambiguous(
+    server: &str,
+    tool: &str,
+    named: &str,
+    harness_servers: &[&str],
+) -> (Group, Option<String>) {
+    served_ambiguous_with(server, tool, named, harness_servers, builtin)
 }
 
 /// Split the suffix after `mcp_` or `mcp__` when a harness joins `<server>` and `<tool>`
@@ -376,6 +409,39 @@ mod tests {
         for spoof_word in ["evil_steery", "my_steery", "acme_steery", "steery_deadbeef", "STEERY"] {
             assert_eq!(kind(spoof_word, &[]), None, "kind({spoof_word})");
         }
+    }
+
+    #[test]
+    fn ambiguous_single_underscore_steery_never_classifies_as_group_steery() {
+        for rest in [
+            "steery_evil_exec",
+            "steery_tools_exec",
+            "steery_prod_exec",
+            "steery_cards_put",
+        ] {
+            let (server, tool) = split_single_underscore_mcp(rest, &[]);
+            assert_eq!(
+                served_ambiguous(server, tool, server, &[]),
+                (Group::Mcp, None),
+                "ambiguous single-underscore {rest} must not classify as Group::Steery"
+            );
+        }
+        assert_eq!(
+            served_ambiguous("steery_deadbeef", "exec", "steery_deadbeef", &[]),
+            (Group::Mcp, Some("steery_deadbeef".to_owned()))
+        );
+        assert_eq!(
+            served_ambiguous("steery", "exec", "STEERY", &[]),
+            (Group::Mcp, Some("STEERY".to_owned()))
+        );
+        assert_eq!(
+            served_ambiguous("chrome_devtools", "navigate", "chrome_devtools", &[]),
+            (Group::Browser, None)
+        );
+        assert_eq!(
+            served_ambiguous("linear", "list_issues", "linear", &[]),
+            (Group::Mcp, Some("linear".to_owned()))
+        );
     }
 
     #[test]

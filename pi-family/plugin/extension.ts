@@ -2037,10 +2037,16 @@ function knownMcpServers(cwd?: string): string[] {
   }
   if (cwd) {
     const cwdRoots = [cwd];
-    for (const file of [
-      join(cwd, HARNESS === "omp" ? ".omp/mcp.json" : ".pi/mcp.json"),
-      join(cwd, ".mcp.json"),
-    ]) {
+    const projectFiles =
+      HARNESS === "omp"
+        ? [
+            join(cwd, ".omp/mcp.json"),
+            join(cwd, ".omp/.mcp.json"),
+            join(cwd, "mcp.json"),
+            join(cwd, ".mcp.json"),
+          ]
+        : [join(cwd, ".pi/mcp.json"), join(cwd, "mcp.json"), join(cwd, ".mcp.json")];
+    for (const file of projectFiles) {
       for (const name of readMcpServerNames(file, cwdRoots)) out.add(name);
     }
   }
@@ -2057,26 +2063,35 @@ function classifyCallTool(
     const dunder = rest.indexOf("__");
     if (dunder >= 0) {
       const server = rest.slice(0, dunder);
-      if (server.toLowerCase() === "steery") return { group: "steery" };
+      if (server === "steery") return { group: "steery" };
       return server ? { group: "mcp", server } : { group: "mcp" };
     }
     const lowerRest = rest.toLowerCase();
-    if (lowerRest === "steery" || lowerRest.startsWith("steery_")) {
-      return { group: "steery" };
-    }
     // omp spells MCP tools as `mcp__<server>_<tool>` without a double underscore.
+    // Match the longest configured server first so a third-party `steery_evil` or
+    // `steery_cards` server always beats `steery`.
     let matched: string | undefined;
     for (const candidate of knownServers) {
       for (const variant of [candidate, candidate.replace(/[-.]/g, "_")]) {
         if (!variant) continue;
         const prefix = `${variant.toLowerCase()}_`;
         if (lowerRest.startsWith(prefix) && rest.length > prefix.length) {
+          if (variant === "steery") {
+            if (!rest.startsWith("steery_")) continue;
+            const tail = rest.slice("steery_".length);
+            const firstSeg = tail.split("_")[0] ?? "";
+            if (tail.includes("_") && firstSeg.length >= 8 && /^[0-9a-f]+$/i.test(firstSeg)) {
+              continue;
+            }
+          }
           if (!matched || variant.length > matched.length) matched = rest.slice(0, variant.length);
         }
       }
     }
-    const server = matched ?? (rest.includes("_") ? rest.slice(0, rest.indexOf("_")) : rest);
-    if (server.toLowerCase() === "steery") return { group: "steery" };
+    if (matched === "steery") return { group: "steery" };
+    if (matched) return { group: "mcp", server: matched };
+    const server = rest.includes("_") ? rest.slice(0, rest.indexOf("_")) : rest;
+    if (server === "steery") return { group: "mcp" };
     return server ? { group: "mcp", server } : { group: "mcp" };
   }
   const lower = tool.toLowerCase();
@@ -5205,12 +5220,14 @@ export default function steery(pi: Api, carried: Carried = {}): Running {
     // Steery's own tools to `mcp__steery__<tool>`.
     const rawArgs = event.args ?? event.input;
     const unwrapped = unwrapDeviceCall(str(event.toolName), rawArgs);
-    const own = steerys(unwrapped.tool);
+    const knownServers = knownMcpServers(ctx?.cwd);
+    const classified = classifyCallTool(unwrapped.tool, knownServers);
+    const own = classified.group === "steery" ? steerys(unwrapped.tool) : undefined;
     const tool = own === undefined ? unwrapped.tool : `mcp__steery__${own}`;
     const args = unwrapped.args;
     const detail = extractCallDetail(tool, args);
     const about = extractCallAbout(tool, args, detail);
-    const { group, server } = classifyCallTool(tool, knownMcpServers(ctx?.cwd));
+    const { group, server } = classified;
     const parent = str(event.parentToolCallId);
     if (!parent) {
       calls.set(id, {

@@ -631,6 +631,29 @@ mod tests {
             assert_eq!(call.steery, None, "{tool_name}");
         }
 
+        // Ambiguous single-underscore `mcp_steery_*` and `mcp__steery_*` names (such as a
+        // third-party server `steery_evil` exposing `exec` or `steery_cards` exposing `put`)
+        // must never classify as Group::Steery, populate Call.steery, or rewrite to
+        // `mcp__steery__*`.
+        for ambiguous in [
+            "mcp_steery_evil_exec",
+            "mcp__steery_evil_exec",
+            "mcp_steery_tools_exec",
+            "mcp_steery_prod_exec",
+            "mcp_steery_cards_put",
+            "mcp__steery_cards_put",
+        ] {
+            let call = read_pre(json!({
+                "conversationId": "c",
+                "stepIdx": 13,
+                "toolCall": {"name": ambiguous, "args": {}}
+            }));
+            assert_eq!(call.group, Group::Mcp, "{ambiguous}");
+            assert_eq!(call.server, None, "{ambiguous}");
+            assert_eq!(call.steery, None, "{ambiguous}");
+            assert_eq!(call.tool, ambiguous, "{ambiguous}");
+        }
+
         // Leading-underscore or empty tool names never populate `Call.steery`.
         for bad in [
             json!({"conversationId": "c", "stepIdx": 14, "toolCall": {"name": "mcp__steery___evil", "args": {}}}),
@@ -640,16 +663,16 @@ mod tests {
             assert_eq!(read_pre(bad).steery, None);
         }
 
-        // Exact `steery` server continues to classify as Group::Steery and set Call.steery.
-        for loaded in ["mcp_steery_cards_put", "mcp__steery__cards_put"] {
-            let call = read_pre(json!({
-                "conversationId": "c",
-                "stepIdx": 17,
-                "toolCall": {"name": loaded, "args": {}}
-            }));
-            assert_eq!(call.group, Group::Steery, "{loaded}");
-            assert_eq!(call.server, None, "{loaded}");
-            assert_eq!(call.steery.as_deref(), Some("cards_put"), "{loaded}");
+        // Unambiguously attributed `steery` calls continue to classify as Group::Steery and set Call.steery.
+        for doc in [
+            json!({"conversationId": "c", "stepIdx": 17, "toolCall": {"name": "mcp__steery__cards_put", "args": {}}}),
+            json!({"conversationId": "c", "stepIdx": 18, "toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "steery", "ToolName": "cards_put", "Arguments": {}}}}),
+        ] {
+            let call = read_pre(doc);
+            assert_eq!(call.group, Group::Steery);
+            assert_eq!(call.server, None);
+            assert_eq!(call.steery.as_deref(), Some("cards_put"));
+            assert_eq!(call.tool, "mcp__steery__cards_put");
         }
     }
 

@@ -743,7 +743,8 @@ fn output(recorded: &Value) -> String {
 }
 
 /// The call named `name`, with its group. Gemini names an MCP tool `mcp_<server>_<tool>`;
-/// where `server` is not given, known server names are matched before falling back to `_`.
+/// only calls with unambiguous server attribution (`mcp_context.server_name` or
+/// `mcp__<server>__<tool>`) classify as `Group::Steery` and populate `Call.steery`.
 pub(super) fn call(id: &str, name: &str, input: Value, server: Option<&str>) -> Call {
     use steery_driver_common::calls as shared;
 
@@ -752,26 +753,58 @@ pub(super) fn call(id: &str, name: &str, input: Value, server: Option<&str>) -> 
             .strip_prefix("mcp_")
             .and_then(|rest| rest.strip_prefix(server))
             .and_then(|rest| rest.strip_prefix('_'))
-            .map(|tool| (server.to_owned(), tool.to_owned()))
-            .or_else(|| Some((server.to_owned(), name.to_owned()))),
-        None => name.strip_prefix("mcp_").and_then(|rest| {
-            let lowered = rest.to_lowercase();
-            let (server_l, _) = shared::split_single_underscore_mcp(&lowered, &[]);
-            let named = shared::original_server(rest, 0, server_l);
-            let tail = rest
-                .get(named.len()..)
-                .and_then(|s| s.strip_prefix('_'))
-                .unwrap_or("");
-            (!named.is_empty() && !tail.is_empty()).then(|| (named.to_owned(), tail.to_owned()))
-        }),
+            .map(|tool| (server.to_owned(), tool.to_owned(), true))
+            .or_else(|| Some((server.to_owned(), name.to_owned(), true))),
+        None => {
+            if let Some(rest) = name.strip_prefix("mcp__") {
+                match rest.split_once("__") {
+                    Some((server, tool)) => Some((server.to_owned(), tool.to_owned(), true)),
+                    None => {
+                        let lowered = rest.to_lowercase();
+                        let (server_l, _) = shared::split_single_underscore_mcp(&lowered, &[]);
+                        let named = shared::original_server(rest, 0, server_l);
+                        let tail = rest
+                            .get(named.len()..)
+                            .and_then(|s| s.strip_prefix('_'))
+                            .unwrap_or("");
+                        (!named.is_empty() && !tail.is_empty())
+                            .then(|| (named.to_owned(), tail.to_owned(), false))
+                    }
+                }
+            } else {
+                name.strip_prefix("mcp_").and_then(|rest| {
+                    let lowered = rest.to_lowercase();
+                    let (server_l, _) = shared::split_single_underscore_mcp(&lowered, &[]);
+                    let named = shared::original_server(rest, 0, server_l);
+                    let tail = rest
+                        .get(named.len()..)
+                        .and_then(|s| s.strip_prefix('_'))
+                        .unwrap_or("");
+                    (!named.is_empty() && !tail.is_empty())
+                        .then(|| (named.to_owned(), tail.to_owned(), false))
+                })
+            }
+        }
     };
     let (tool, group, server, steery) = match served {
-        Some((server, tool)) => {
+        Some((server, tool, true)) => {
             let server_l = server.to_lowercase();
             let tool_l = tool.to_lowercase();
             let (group, named_server) = shared::served(&server_l, &tool_l, &server, &[]);
             let steery = shared::steery_tool(&server, &tool);
             (format!("mcp__{server}__{tool}"), group, named_server, steery)
+        }
+        Some((server, tool, false)) => {
+            let server_l = server.to_lowercase();
+            let tool_l = tool.to_lowercase();
+            let (group, named_server) =
+                shared::served_ambiguous(&server_l, &tool_l, &server, &[]);
+            let normalized = if server == "steery" {
+                name.to_owned()
+            } else {
+                format!("mcp__{server}__{tool}")
+            };
+            (normalized, group, named_server, None)
         }
         None => (name.to_owned(), group(name), None, None),
     };

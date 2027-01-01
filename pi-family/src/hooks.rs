@@ -44,6 +44,9 @@ fn moment(store: &Store, event: &str, document: &Value) -> Option<Moment> {
             .filter(|value| !value.is_empty())
     };
     let external_id = said("session_id")?.to_owned();
+    let cwd = said("cwd")
+        .map(PathBuf::from)
+        .filter(|cwd| cwd.is_absolute());
     let call = match event {
         "PreToolUse" | "PostToolUse" => {
             let (id, tool) = (said("tool_use_id")?, said("tool_name")?);
@@ -53,7 +56,7 @@ fn moment(store: &Store, event: &str, document: &Value) -> Option<Moment> {
                 tool,
                 input,
                 None,
-                &crate::calls::servers(store.root()),
+                &crate::calls::servers(harness, store.root(), cwd.as_deref()),
             ))
         }
         _ => None,
@@ -62,9 +65,7 @@ fn moment(store: &Store, event: &str, document: &Value) -> Option<Moment> {
         event: event.to_owned(),
         sub_agent: said("agent_id").map(str::to_owned),
         at: document.get("at").and_then(Value::as_u64),
-        cwd: said("cwd")
-            .map(PathBuf::from)
-            .filter(|cwd| cwd.is_absolute()),
+        cwd,
         transcript: said("transcript_path")
             .map(PathBuf::from)
             .filter(|file| names(file, &external_id)),
