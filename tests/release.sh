@@ -69,16 +69,20 @@ if [[ "${CARGO_FAIL:-0}" == "1" ]]; then
 fi
 target=""
 profile="release"
+pkg=""
 prev=""
 for a in "$@"; do
   if [[ "$prev" == "--target" ]]; then
     target=${a%.2.30}
   elif [[ "$prev" == "--profile" ]]; then
     profile=$a
+  elif [[ "$prev" == "-p" ]]; then
+    pkg=$a
   fi
   prev=$a
 done
-crate=$(basename "$PWD")
+crate=${pkg#steery-driver-}
+[[ -n "$crate" ]] || crate=$(basename "$PWD")
 out_dir="${CARGO_TARGET_DIR:-target}/$target/$profile"
 mkdir -p "$out_dir"
 case "$crate" in
@@ -96,6 +100,9 @@ EOF
 import os, sys
 with open(os.environ["TEST_LOG"], "a") as f:
     f.write("sign " + " ".join(sys.argv[1:]) + "\n")
+if os.environ.get("SIGN_FAIL") == "1":
+    sys.stderr.write("release-sign.py: this Mac has no release key\n")
+    sys.exit(1)
 EOF
 
   # Stub gh: records release create and succeeds.
@@ -283,4 +290,38 @@ assert_contains "$err7" "release.sh: rustup is missing" "case7 prints clear miss
 assert_not_contains "$log7" "--action build" "case7 stops before recording build"
 assert_not_contains "$log7" "cargo " "case7 stops before building"
 
-echo "PASS: all 7 release.sh end-to-end scenarios passed"
+# 8. Shallow clone: refuses --publish before signing preflight, recording build, or compiling.
+case8="$tmp/case8"
+setup_fixture "$case8"
+git -C "$case8/work" commit --quiet --allow-empty -m "second"
+git -C "$case8/work" push --quiet origin HEAD:main
+git clone --quiet --depth=1 -b main "file://$case8/origin.git" "$case8/shallow"
+set +e
+err8=$(PATH="$case8/bin:$PATH" STEERY="$case8/bin/steery" STEERY_RELEASE_SIGN="$case8/bin/release-sign.py" TEST_LOG="$case8/log" \
+  /bin/bash "$case8/shallow/release.sh" v3.98.29 --publish 2>&1)
+code8=$?
+set -e
+log8=$(cat "$case8/log" 2>/dev/null || true)
+[[ $code8 -ne 0 ]] || { echo "FAIL (case8): expected non-zero exit on shallow clone, got 0" >&2; exit 1; }
+assert_contains "$err8" "shallow clone" "case8 prints shallow-clone refusal"
+assert_not_contains "$log8" "sign sign-release" "case8 stops before signing preflight"
+assert_not_contains "$log8" "--action build" "case8 stops before recording build"
+assert_not_contains "$log8" "cargo " "case8 stops before building"
+
+# 9. Signing-key preflight failure: exits 1 before recording build or compiling.
+case9="$tmp/case9"
+setup_fixture "$case9"
+set +e
+err9=$(PATH="$case9/bin:$PATH" STEERY="$case9/bin/steery" STEERY_RELEASE_SIGN="$case9/bin/release-sign.py" TEST_LOG="$case9/log" \
+  SIGN_FAIL=1 \
+  /bin/bash "$case9/work/release.sh" v3.98.29 --publish 2>&1)
+code9=$?
+set -e
+log9=$(cat "$case9/log" 2>/dev/null || true)
+[[ $code9 -ne 0 ]] || { echo "FAIL (case9): expected non-zero exit when signing preflight fails, got 0" >&2; exit 1; }
+assert_contains "$err9" "no release key" "case9 prints signer preflight error"
+assert_contains "$log9" "sign sign-release" "case9 invokes signing preflight"
+assert_not_contains "$log9" "--action build" "case9 stops before recording build"
+assert_not_contains "$log9" "cargo " "case9 stops before building"
+
+echo "PASS: all 9 release.sh end-to-end scenarios passed"

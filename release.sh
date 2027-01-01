@@ -131,14 +131,43 @@ uuid7() {
 }
 step=building
 publish_target_root=""
+seq=""
+preflight_sign() {
+  local preflight_dir rc=0
+  preflight_dir=$(mktemp -d "${TMPDIR:-/tmp}/steery-release-sign-preflight.XXXXXX")
+  python3 -c '
+import json, sys
+with open(sys.argv[3], "w", encoding="utf-8") as fh:
+    json.dump({
+        "release": sys.argv[1],
+        "programs": [{
+            "id": "preflight",
+            "kind": sys.argv[2],
+            "files": {"aarch64-apple-darwin": {"archive": "preflight.tar.gz", "sha256": "0" * 64}},
+        }],
+    }, fh)
+' "$tag" driver "$preflight_dir/preflight.json"
+  python3 "$signer" sign-release --kind programs --channel https://github.com/steery-dev/drivers \
+    --manifest "$preflight_dir/preflight.json" --commit "$commit" --seq "$seq" \
+    --out "$preflight_dir/preflight.sig" >/dev/null || rc=$?
+  rm -rf "$preflight_dir"
+  return "$rc"
+}
 if [[ $publish -eq 1 ]]; then
   [[ $pack -eq 1 ]] || { echo "release.sh: --publish needs the pack step" >&2; exit 2; }
   [[ -z $(git status --porcelain) ]] || { echo "release.sh: working tree is dirty; commit or stash changes before --publish" >&2; exit 1; }
+  if [[ $(git rev-parse --is-shallow-repository) == true ]]; then
+    echo "release.sh: cannot --publish from a shallow clone (git rev-list --count would collapse --seq); run git fetch --unshallow first" >&2
+    exit 1
+  fi
   # Releases run side by side: tag the commit this build came from, never the default
   # branch's tip, which another release may have moved.
   commit=$(git rev-parse HEAD)
   git fetch --quiet origin
   git merge-base --is-ancestor "$commit" origin/main || { echo "release.sh: $commit is not an ancestor of origin/main; merge it first" >&2; exit 1; }
+  seq=$(git rev-list --count "$commit")
+  # Verify the release key, authority chain, and signer command before recording build or compiling.
+  preflight_sign
   publish_target_root=$(mktemp -d "${TMPDIR:-/tmp}/steery-drivers-release.XXXXXX")
   build_recorded=0
   published=0
@@ -174,8 +203,9 @@ else
   fi
 fi
 
-# Each crate and the executables it builds.
+# Each workspace crate and the executables it builds.
 crates=(pi-family:steery-driver-omp,steery-driver-pi claude-code:steery-driver-claude-code codex:steery-driver-codex acp-family:steery-driver-gemini,steery-driver-antigravity canvas:steery-driver-canvas)
+workspace_target=${CARGO_TARGET_DIR:-"$cache_root"}
 
 rm -rf dist
 for zig_target in "${targets[@]}"; do
@@ -188,11 +218,10 @@ for zig_target in "${targets[@]}"; do
   for entry in "${crates[@]}"; do
     crate=${entry%%:*}
     step="building $crate for $target"
-    crate_target=${CARGO_TARGET_DIR:-"$cache_root/$crate"}
-    (cd "$crate" && CARGO_TARGET_DIR="$crate_target" "${build[@]}" --profile "$profile" --locked --target "$zig_target")
+    CARGO_TARGET_DIR="$workspace_target" "${build[@]}" --profile "$profile" --locked --target "$zig_target" -p "steery-driver-$crate"
     IFS=, read -ra bins <<<"${entry#*:}"
     for bin in "${bins[@]}"; do
-      cp "$crate_target/$target/$profile/$bin" "dist/$target/"
+      cp "$workspace_target/$target/$profile/$bin" "dist/$target/"
     done
   done
 done
@@ -213,7 +242,7 @@ minimum=()
 step=signing
 # The signature is a file beside the manifest, which the release uploads with it.
 python3 "$signer" sign-release --kind programs --channel https://github.com/steery-dev/drivers \
-  --manifest dist/release/steery-programs.json --commit "$commit" --seq "$(git rev-list --count "$commit")"
+  --manifest dist/release/steery-programs.json --commit "$commit" --seq "$seq"
 step="publishing on GitHub"
 # Pass --generate-notes and disable prompts so TTY runs never block waiting for title or notes input.
 GH_PROMPT_DISABLED=1 gh release create "$tag" --title "$tag" --target "$commit" --generate-notes dist/release/* </dev/null
