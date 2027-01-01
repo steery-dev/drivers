@@ -391,8 +391,19 @@ pub async fn point(server: &mut AppServer, thread: &str) -> Result<Option<Point>
         .await
         .map_err(|error| {
             // Only a rejection of this exact thread before delivery permits replacement.
-            if let Failed::Rpc { code: Some(-32600), message, .. } = &error
-                && message.strip_prefix("invalid paginated history lineage for ") == Some(thread)
+            if let Failed::Rpc {
+                code: Some(-32600),
+                message,
+                ..
+            } = &error
+                && message
+                    .strip_prefix("invalid paginated history lineage for ")
+                    .is_some_and(|rest| {
+                        rest == thread
+                            || rest
+                                .strip_prefix(thread)
+                                .is_some_and(|tail| tail.starts_with(": "))
+                    })
             {
                 return Error::refused(Word::Gone, error.to_string());
             }
@@ -811,21 +822,42 @@ for line in sys.stdin:
             server.close().await;
             assert_eq!(found.map_err(|_| ()), expected, "{pages}");
         }
-        let error = json!({"error": {
-            "code": -32600, "message": "invalid paginated history lineage for thread"
-        }});
-        let binary = app_server(&dir, &error);
-        let mut server = reader(&binary, &dir).await.unwrap();
-        assert!(matches!(
-            point(&mut server, "thread").await,
-            Err(Error::Refused(outcome)) if outcome.word == Word::Gone
-        ));
-        assert!(!matches!(
-            point(&mut server, "other").await,
-            Err(Error::Refused(outcome)) if outcome.word == Word::Gone
-        ));
-        assert!(carrying(&mut server, "thread", boundary.as_ref(), "steery-delivery:d1").await.is_err());
-        server.close().await;
+        for message in [
+            "invalid paginated history lineage for thread",
+            "invalid paginated history lineage for thread: paginated rollout path does not have a canonical rollout filename",
+        ] {
+            let error = json!({"error": {"code": -32600, "message": message}});
+            let binary = app_server(&dir, &error);
+            let mut server = reader(&binary, &dir).await.unwrap();
+            assert!(
+                matches!(
+                    point(&mut server, "thread").await,
+                    Err(Error::Refused(outcome)) if outcome.word == Word::Gone
+                ),
+                "{message}"
+            );
+            assert!(
+                !matches!(
+                    point(&mut server, "other").await,
+                    Err(Error::Refused(outcome)) if outcome.word == Word::Gone
+                ),
+                "{message}"
+            );
+            assert!(
+                !matches!(
+                    point(&mut server, "threa").await,
+                    Err(Error::Refused(outcome)) if outcome.word == Word::Gone
+                ),
+                "{message}"
+            );
+            assert!(
+                carrying(&mut server, "thread", boundary.as_ref(), "steery-delivery:d1")
+                    .await
+                    .is_err(),
+                "{message}"
+            );
+            server.close().await;
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
