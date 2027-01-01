@@ -86,7 +86,7 @@ pub(crate) fn recover_selection(
         return (model, thinking);
     };
     let store = crate::transcripts::Store::new(root.to_path_buf());
-    let Ok(transcript) = store.transcript_for_receipt(source_id) else {
+    let Ok(transcript) = store.transcript(source_id) else {
         return (model, thinking);
     };
     let now = store.now(&transcript);

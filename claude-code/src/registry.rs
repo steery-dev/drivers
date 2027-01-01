@@ -63,6 +63,73 @@ pub fn dir(root: &Path) -> PathBuf {
     root.join("sessions")
 }
 
+/// Where Steery records its own kept-door session ids: `<root>/sessions/steery/`.
+///
+/// Stored without a `.json` extension inside `sessions/` so it lives alongside Claude Code's
+/// session state (and inherits workspace-state symlinks and `session_state_globs`) while
+/// remaining invisible to Claude Code's `<pid>.json` registry readers and [`strict`].
+pub fn steery_dir(root: &Path) -> PathBuf {
+    dir(root).join("steery")
+}
+
+/// Whether `id` is safe as a single filename component in [`steery_dir`].
+fn valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && !id.contains(['/', '\\', '\0'])
+        && !id.chars().any(char::is_control)
+}
+
+/// Durably record `session_id` as a Steery-started session under `<root>/sessions/steery/<id>`.
+/// Uses an owner-only `0700` directory and atomic `0600` marker file so concurrent launches
+/// never race or corrupt shared state.
+pub fn register_steery_session(root: &Path, session_id: &str) -> Result<(), String> {
+    if !valid_session_id(session_id) {
+        return Err(format!("invalid Claude Code session id {session_id:?}"));
+    }
+    let dir = steery_dir(root);
+    steery_driver_common::fs::create_dir_0700(&dir)
+        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let marker = dir.join(session_id);
+    if marker.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+        return Ok(());
+    }
+    steery_driver_common::fs::write_bytes_0600(&marker, b"")
+        .map_err(|e| format!("cannot register Steery session {}: {e}", marker.display()))
+}
+
+/// Every Steery-started session id recorded under `<root>/sessions/steery/`, ignoring
+/// symlinks and non-regular files.
+pub fn steery_sessions(root: &Path) -> std::io::Result<HashSet<String>> {
+    let dir = steery_dir(root);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(e) => return Err(e),
+    };
+    let mut ids = HashSet::new();
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_file())
+            && let Some(id) = entry.file_name().to_str()
+            && valid_session_id(id)
+        {
+            ids.insert(id.to_owned());
+        }
+    }
+    Ok(ids)
+}
+
+/// Direct O(1) check for whether `session_id` has a regular marker file under
+/// `<root>/sessions/steery/<session_id>`.
+pub fn is_steery_session(root: &Path, session_id: &str) -> bool {
+    valid_session_id(session_id)
+        && steery_dir(root)
+            .join(session_id)
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_file())
+}
+
 /// Every entry the registry at `dir` holds that reads as one.
 fn entries(dir: &Path) -> impl Iterator<Item = Registered> {
     std::fs::read_dir(dir)
@@ -418,5 +485,61 @@ pub(crate) mod tests {
         };
         assert_eq!(Job::of(&job.token().unwrap()), Some(job));
         assert_eq!(Job::of(r#"{"thread":"x"}"#), None);
+    }
+
+    #[test]
+    fn steery_session_registration_is_durable_private_and_invisible_to_strict_registry() {
+        let root = Scratch::new("steery-owned");
+        let id = "01a2ce8b-e842-7bf1-a6b0-6cc127d73ad4";
+        assert!(!is_steery_session(root.path(), id));
+        assert!(steery_sessions(root.path()).unwrap().is_empty());
+
+        register_steery_session(root.path(), id).unwrap();
+        // Idempotent second call succeeds without error.
+        register_steery_session(root.path(), id).unwrap();
+        assert!(is_steery_session(root.path(), id));
+        assert!(steery_sessions(root.path()).unwrap().contains(id));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir_mode = std::fs::metadata(steery_dir(root.path()))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            let file_mode = std::fs::metadata(steery_dir(root.path()).join(id))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600);
+        }
+
+        // Strict registry and living readers must ignore `<root>/sessions/steery/`.
+        let wanted = HashSet::from([id.to_owned()]);
+        assert!(
+            strict(&dir(root.path()), &wanted, |_| Ok(true), |_| Some(7))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Path-traversal and invalid session ids are rejected fail-closed.
+        for bad in ["", ".", "..", "../escape", "a/b", "bad\nid"] {
+            assert!(register_steery_session(root.path(), bad).is_err(), "{bad:?}");
+            assert!(!is_steery_session(root.path(), bad), "{bad:?}");
+        }
+
+        // Symlinks placed inside `sessions/steery/` are ignored.
+        #[cfg(unix)]
+        {
+            let target = root.path().join("outside");
+            std::fs::write(&target, b"").unwrap();
+            let linked_id = "01a2ce8b-0000-7000-8000-000000000000";
+            std::os::unix::fs::symlink(&target, steery_dir(root.path()).join(linked_id)).unwrap();
+            assert!(!is_steery_session(root.path(), linked_id));
+            assert!(!steery_sessions(root.path()).unwrap().contains(linked_id));
+        }
     }
 }

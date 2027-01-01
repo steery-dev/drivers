@@ -1318,6 +1318,13 @@ fn result_error(frame: &Value) -> Option<String> {
 }
 
 pub async fn keep(turn: Turn) -> Result<(), String> {
+    let active_root = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|home| steery_driver_common::claude::root(&home).ok());
+    keep_in(turn, active_root).await
+}
+
+async fn keep_in(turn: Turn, active_root: Option<PathBuf>) -> Result<(), String> {
     let url = turn.door.clone().unwrap_or_default();
     let cwd =
         std::env::current_dir().map_err(|e| format!("cannot read where the turn runs: {e}"))?;
@@ -1352,9 +1359,11 @@ pub async fn keep(turn: Turn) -> Result<(), String> {
         Act::Fork => source_id.as_deref(),
         _ => None,
     };
-    let active_root = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .and_then(|home| steery_driver_common::claude::root(&home).ok());
+    if turn.act == Act::Continue
+        && let Some(root) = active_root.as_deref()
+    {
+        crate::registry::register_steery_session(root, &session_id)?;
+    }
     let (model, thinking) = crate::turn::recover_selection(
         turn.act,
         source_for_recovery,
@@ -1364,6 +1373,7 @@ pub async fn keep(turn: Turn) -> Result<(), String> {
     );
     if let Some(root) = active_root.as_deref() {
         crate::drive::validate_model(root, model.as_deref())?;
+        crate::registry::register_steery_session(root, &session_id)?;
     }
     let steery_config = turn.steery_config.clone();
     let spec = ChildSpec {
@@ -1662,7 +1672,7 @@ done
             steery_config: None,
             folder: None,
         };
-        let _ = keep(turn).await;
+        let _ = keep_in(turn, Some(dir.path().join(".claude"))).await;
         server.await.unwrap();
 
         let calls = std::fs::read_to_string(&log).unwrap();
@@ -1804,7 +1814,7 @@ done
             steery_config: None,
             folder: Some(dir.path().to_path_buf()),
         };
-        let _ = keep(turn).await;
+        let _ = keep_in(turn, Some(dir.path().join(".claude"))).await;
         server.await.unwrap();
     }
 
@@ -1965,7 +1975,7 @@ for raw in sys.stdin:
             steery_config: None,
             folder: Some(dir.path().to_path_buf()),
         };
-        let _ = keep(turn).await;
+        let _ = keep_in(turn, Some(dir.path().join(".claude"))).await;
         server.await.unwrap();
 
         let spawns = std::fs::read_to_string(&log).unwrap();
@@ -2145,7 +2155,7 @@ for raw in sys.stdin:
             steery_config: None,
             folder: Some(dir.path().to_path_buf()),
         };
-        let _ = keep(turn).await;
+        let _ = keep_in(turn, Some(dir.path().join(".claude"))).await;
         server.await.unwrap();
     }
 
@@ -2202,8 +2212,10 @@ for raw in sys.stdin:
         assert_eq!(model.as_deref(), Some("claude-opus-5-5"));
         assert_eq!(thinking.as_deref(), Some("max"));
 
-        // Non-marker sdk-cli transcript is recovered via transcript_for_receipt, and
-        // efforts(m) filters out levels unsupported by the model (xhigh on 4.6).
+        // Registered Steery sdk-cli transcripts (with no steery-delivery: marker) are
+        // recovered through the single authoritative Store::transcript ownership rule, and
+        // efforts(m) filters out levels unsupported by the model (xhigh on 4.6). Unregistered
+        // sdk-cli transcripts remain excluded.
         let sdk_sid = "01a2a827-0e2d-73d3-93d2-0482826ef20c";
         std::fs::write(
             proj.join(format!("{sdk_sid}.jsonl")),
@@ -2215,12 +2227,19 @@ for raw in sys.stdin:
             ),
         )
         .unwrap();
+        assert_eq!(
+            crate::turn::recover_selection(Act::Continue, Some(sdk_sid), None, None, Some(&root)),
+            (None, None),
+            "unregistered sdk-cli transcript must not be recovered"
+        );
+        crate::registry::register_steery_session(&root, sdk_sid).unwrap();
         let (model, thinking) =
             crate::turn::recover_selection(Act::Continue, Some(sdk_sid), None, None, Some(&root));
         assert_eq!(model.as_deref(), Some("claude-opus-4-6"));
         assert_eq!(thinking, None, "xhigh is unsupported on claude-opus-4-6");
 
         let sdk_sid2 = "01a2a827-0e2d-73d3-93d2-0482826ef20d";
+        crate::registry::register_steery_session(&root, sdk_sid2).unwrap();
         std::fs::write(
             proj.join(format!("{sdk_sid2}.jsonl")),
             concat!(
@@ -2391,7 +2410,7 @@ done
             steery_config: None,
             folder: Some(dir.path().to_path_buf()),
         };
-        let _ = keep(turn).await;
+        let _ = keep_in(turn, Some(dir.path().join(".claude"))).await;
         server.await.unwrap();
     }
 
@@ -2508,7 +2527,7 @@ done
             steery_config: None,
             folder: Some(dir.path().to_path_buf()),
         };
-        let _ = keep(turn).await;
+        let _ = keep_in(turn, Some(dir.path().join(".claude"))).await;
         server.await.unwrap();
     }
 
@@ -2694,7 +2713,7 @@ done
             steery_config: None,
             folder: Some(dir.path().to_path_buf()),
         };
-        let _ = keep(turn).await;
+        let _ = keep_in(turn, Some(dir.path().join(".claude"))).await;
         server.await.unwrap();
     }
 
@@ -2828,5 +2847,120 @@ done
             assert!(!raw_argv.contains(forbidden), "argv leaked {forbidden}");
             assert!(!raw_env.contains(forbidden), "child env leaked {forbidden}");
         }
+    }
+
+    /// `door::keep` durably registers its `session_id` under `<root>/sessions/steery/<id>`
+    /// before spawning `ClaudeChild`, so an `sdk-cli` transcript without any `steery-delivery:`
+    /// marker is immediately owned and visible across `list`, `locate`, `transcript`,
+    /// `receipt/mark`, and `recover_selection`.
+    #[tokio::test]
+    async fn kept_door_registers_steery_ownership_before_delivery_marker() {
+        let dir = crate::registry::tests::Scratch::new("door-registers-ownership");
+        let root = dir.path().join(".claude");
+        std::fs::create_dir_all(root.join("projects/-tmp-work")).unwrap();
+        let binary = dir.path().join("claude");
+        crate::tests::stand_in(&binary, "#!/bin/sh\nwhile IFS= read -r _; do :; done\n");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://{addr}/door");
+        let root_for_server = root.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let first = match ws.next().await.unwrap().unwrap() {
+                Message::Text(text) => text,
+                other => panic!("expected Hello text frame, got {other:?}"),
+            };
+            let PluginFrame::Hello {
+                session_id: session,
+                ..
+            } = serde_json::from_str::<PluginFrame>(first.as_str()).unwrap()
+            else {
+                panic!("expected Hello frame");
+            };
+            assert!(
+                crate::registry::is_steery_session(&root_for_server, &session),
+                "door::keep must register session before Hello/turn"
+            );
+            let welcome = RuntimeFrame::Welcome {
+                door: door::DOOR,
+                entries: None,
+                live: true,
+                program_status: false,
+                dialog: false,
+                call_details: true,
+            };
+            ws.send(Message::text(serde_json::to_string(&welcome).unwrap()))
+                .await
+                .unwrap();
+            let close = CloseFrame {
+                code: CloseCode::from(4410),
+                reason: "done".into(),
+            };
+            let _ = ws.send(Message::Close(Some(close))).await;
+            session
+        });
+
+        let turn = Turn {
+            binary,
+            act: Act::New,
+            id: None,
+            worktree: false,
+            model: None,
+            thinking: None,
+            reads: Vec::new(),
+            bare: Some("bare".into()),
+            bare_file: None,
+            bare_tools: BareTools::None,
+            door: Some(url),
+            steery_config: None,
+            folder: Some(dir.path().to_path_buf()),
+        };
+        let _ = keep_in(turn, Some(root.clone())).await;
+        let session = server.await.unwrap();
+
+        let transcript = root.join(format!("projects/-tmp-work/{session}.jsonl"));
+        std::fs::write(
+            &transcript,
+            concat!(
+                r#"{"type":"user","uuid":"u1","entrypoint":"sdk-cli","cwd":"/tmp/work","timestamp":"2026-12-24T14:05:16.000Z","message":{"role":"user","content":"Hello with no delivery tag"}}"#,
+                "\n",
+                r#"{"type":"assistant","uuid":"a1","entrypoint":"sdk-cli","cwd":"/tmp/work","timestamp":"2026-12-24T14:05:18.000Z","message":{"id":"m1","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"ok"}]},"effort":"max"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let store = crate::transcripts::Store::new(root.clone());
+        let listed = store.list(steery_sdk::wire::harness::List {
+            seen_since: None,
+            transcripts: Vec::new(),
+            after: None,
+        });
+        assert!(listed.excluded.is_empty());
+        assert_eq!(listed.sessions.len(), 1);
+        assert_eq!(listed.sessions[0].external_id, session);
+        assert_eq!(store.session(&session).unwrap().external_id, session);
+        assert_eq!(store.transcript(&session).unwrap(), transcript);
+        assert!(
+            crate::drive::mark(
+                &root,
+                &store,
+                steery_sdk::wire::harness::ReceiptMark {
+                    external_id: session.clone(),
+                },
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            crate::turn::recover_selection(
+                Act::Continue,
+                Some(&session),
+                None,
+                None,
+                Some(&root),
+            ),
+            (Some("claude-opus-5-5".into()), Some("max".into()))
+        );
     }
 }

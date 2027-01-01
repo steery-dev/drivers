@@ -3228,4 +3228,150 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    /// Bare `omp` `Continue` and `Fork` turns on a workspace transcript route through
+    /// `LAUNCH_MODE` with `--session-rel` and `--session-file` so `prepare_launch` rewrites
+    /// `--resume` / `--fork` to the exact overlay transcript (or canonical fallback) just like
+    /// normal `omp` turns.
+    #[cfg(unix)]
+    #[test]
+    fn bare_omp_continue_and_fork_emit_session_rel_and_resolve_overlay() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _held = crate::setup::tests::ENVIRONMENT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let saved_path = std::env::var_os("PATH");
+
+        let base = std::env::temp_dir().join(format!(
+            "steery-bare-omp-session-rel-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let bin_dir = base.join("bin");
+        let home = base.join("home");
+        let config = base.join("config");
+        let host_omp = home.join(".omp/agent");
+        let turn_dir = base.join("turn");
+        let cwd = base.join("work");
+        let ws_sessions = config.join(
+            "session-state/00000000-0000-4000-8000-000000000001/.omp/agent/sessions/--tmp-work--",
+        );
+        let overlay = base.join("bundle-omp");
+        for dir in [&bin_dir, &host_omp, &turn_dir, &cwd, &ws_sessions, &overlay] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let fake_omp = bin_dir.join("omp");
+        std::fs::write(&fake_omp, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_omp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ext = config.join("extension/omp-pkg/index.ts");
+        std::fs::create_dir_all(ext.parent().unwrap()).unwrap();
+        std::fs::write(&ext, "export default () => {};").unwrap();
+        let ws_file = ws_sessions.join("2026-12-27T10-00-00-000Z_s1.jsonl");
+        std::fs::write(
+            &ws_file,
+            format!(
+                r#"{{"type":"session","version":3,"id":"s1","cwd":{:?},"timestamp":"2026-12-27T10:00:00Z"}}"#,
+                cwd.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let expected_rel = "--tmp-work--/2026-12-27T10-00-00-000Z_s1.jsonl";
+        let overlay_file = overlay.join("sessions").join(expected_rel);
+        std::fs::create_dir_all(overlay_file.parent().unwrap()).unwrap();
+        std::fs::write(&overlay_file, "{}\n").unwrap();
+
+        let prefixed_path = match &saved_path {
+            Some(existing) if !existing.is_empty() => {
+                let mut joined = bin_dir.as_os_str().to_os_string();
+                joined.push(":");
+                joined.push(existing);
+                joined
+            }
+            _ => bin_dir.as_os_str().to_os_string(),
+        };
+        unsafe {
+            std::env::set_var("PATH", &prefixed_path);
+        }
+
+        let store = Store::new(Harness::Omp, &home, host_omp, None).with_workspaces(&config);
+        let catalog = Catalog::default();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            for (act, flag) in [(Act::Continue, "--resume"), (Act::Fork, "--fork")] {
+                let plan = start(
+                    &home,
+                    &config,
+                    &store,
+                    &catalog,
+                    Start {
+                        act,
+                        external_id: Some("s1".into()),
+                        cwd: cwd.clone(),
+                        folder: turn_dir.clone(),
+                        worktree: false,
+                        model: None,
+                        thinking: None,
+                        reads: Vec::new(),
+                        bare: Some(steery_sdk::wire::harness::Bare {
+                            system: "bare system".into(),
+                            tools: BareTools::None,
+                        }),
+                        session_key: None,
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(plan.argv[1], LAUNCH_MODE);
+                let mut spec = LaunchSpec::default();
+                let mut args = plan.argv[2..].iter().cloned();
+                let mut command = Vec::new();
+                while let Some(arg) = args.next() {
+                    match arg.as_str() {
+                        "--turn-dir" => spec.turn_dir = Some(PathBuf::from(args.next().unwrap())),
+                        "--session-rel" => spec.session_rel = Some(args.next().unwrap()),
+                        "--session-file" => {
+                            spec.session_file = Some(PathBuf::from(args.next().unwrap()))
+                        }
+                        "--" => {
+                            command.extend(args);
+                            break;
+                        }
+                        other => panic!("unexpected bare launch flag {other}"),
+                    }
+                }
+                assert_eq!(spec.session_rel.as_deref(), Some(expected_rel));
+                assert_eq!(
+                    spec.session_file.as_deref().and_then(|p| p.canonicalize().ok()),
+                    ws_file.canonicalize().ok()
+                );
+                let binary = PathBuf::from(command.remove(0));
+                let mut rest = command;
+                prepare_launch(
+                    Harness::Omp,
+                    &binary,
+                    &spec,
+                    Some(&overlay),
+                    Some(&home),
+                    None,
+                    &mut rest,
+                )
+                .await
+                .unwrap();
+                let pos = rest.iter().position(|a| a == flag).unwrap();
+                assert_eq!(rest[pos + 1], overlay_file.to_str().unwrap());
+            }
+        });
+
+        unsafe {
+            match saved_path {
+                Some(p) => std::env::set_var("PATH", p),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

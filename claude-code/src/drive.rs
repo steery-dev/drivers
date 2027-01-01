@@ -479,14 +479,14 @@ fn said_turn(
 }
 
 pub fn mark(root: &Path, store: &Store, mark: ReceiptMark) -> Result<Marked, Error> {
-    let path = store.transcript_for_receipt(&mark.external_id)?;
+    let path = store.transcript(&mark.external_id)?;
     let owner = registry::job(&registry::dir(root), &mark.external_id).and_then(|job| job.token());
     receipt::mark_file(path, owner)
 }
 
 pub fn find(store: &Store, find: ReceiptFind) -> Result<Receipt, Error> {
     receipt::find_file(
-        &store.transcript_for_receipt(&find.external_id)?,
+        &store.transcript(&find.external_id)?,
         &find,
         input_carries,
     )
@@ -1083,7 +1083,7 @@ pub fn terminal(home: &Path, store: &Store, terminal: Terminal) -> Result<Termin
     }
     let session = store.session(id)?;
     let filed = session.transcripts.first().ok_or_else(unknown)?;
-    let root = config_root(filed).ok_or_else(unknown)?;
+    let root = crate::transcripts::config_root(filed).ok_or_else(unknown)?;
     if !terminal.cwd.is_absolute() {
         return Err(Error::invalid("the folder is not an absolute path"));
     }
@@ -1144,13 +1144,6 @@ pub fn terminal(home: &Path, store: &Store, terminal: Terminal) -> Result<Termin
         app: session.app.then(|| app_url(id)),
         line,
     })
-}
-
-/// The configuration root a transcript is filed under: `<root>/projects/<folder>/<id>.jsonl`.
-fn config_root(transcript: &Path) -> Option<&Path> {
-    let projects = transcript.parent()?.parent()?;
-    (projects.file_name()? == "projects").then_some(())?;
-    projects.parent()
 }
 
 /// Whether an id is a UUID as Claude Code names its conversations.
@@ -1243,6 +1236,7 @@ pub fn reader(reader: Reader) -> Result<ReaderPlan, Error> {
 mod tests {
     use super::*;
     use crate::registry::Live;
+    use crate::transcripts::config_root;
     use serde_json::json;
 
     /// The process Claude Code's registry names in a conversation holds it, through the

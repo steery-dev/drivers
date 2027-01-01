@@ -71,6 +71,7 @@ pub struct Store {
     /// folder.
     filing: Mutex<BTreeMap<String, Vec<PathBuf>>>,
     heads: Mutex<HashMap<PathBuf, Kept<Head>>>,
+    owned: Mutex<HashMap<PathBuf, Kept<HashSet<String>>>>,
     agents: Mutex<HashMap<PathBuf, Kept<Agent>>>,
     /// The work each transcript's calls left running, for the reads that follow.
     starts: Mutex<HashMap<PathBuf, Starts>>,
@@ -128,6 +129,7 @@ impl Store {
             listings: Mutex::new(HashMap::new()),
             filing: Mutex::new(BTreeMap::new()),
             heads: Mutex::new(HashMap::new()),
+            owned: Mutex::new(HashMap::new()),
             agents: Mutex::new(HashMap::new()),
             starts: Mutex::new(HashMap::new()),
             origins: Mutex::new(HashMap::new()),
@@ -177,7 +179,7 @@ impl Store {
         for (id, files) in filed.by_id {
             let mut read = Vec::new();
             for file in files {
-                match self.facts(&file) {
+                match self.facts(&id, &file) {
                     Some(facts) => read.push((file, facts)),
                     None => complete = false,
                 }
@@ -200,6 +202,14 @@ impl Store {
         lock(&self.heads).retain(|file, _| walked.contains(file));
         let listed: HashSet<&PathBuf> = filed.listed.iter().collect();
         lock(&self.listings).retain(|folder, _| listed.contains(folder));
+        let owned_dirs: HashSet<PathBuf> = filed
+            .listed
+            .iter()
+            .filter(|path| path.file_name().is_some_and(|name| name == "projects"))
+            .filter_map(|projects| projects.parent())
+            .map(crate::registry::steery_dir)
+            .collect();
+        lock(&self.owned).retain(|dir, _| owned_dirs.contains(dir));
         lock(&self.agents).retain(|file, _| regular(file));
         lock(&self.starts).retain(|file, _| regular(file));
         lock(&self.origins).retain(|file, _| walked.contains(file));
@@ -230,23 +240,6 @@ impl Store {
     /// The transcript conversation `id` is.
     pub fn transcript(&self, id: &str) -> Result<PathBuf, Error> {
         self.find(id).map(|(file, _)| file)
-    }
-
-    /// The transcript for `receipt/mark` or `receipt/find`: prefers the conversation a
-    /// person or Steery is in, and falls back to a single `sdk-cli` transcript under `id`
-    /// when a kept door session has not yet written a delivery marker.
-    pub fn transcript_for_receipt(&self, id: &str) -> Result<PathBuf, Error> {
-        let filed = lock(&self.filing)
-            .get(id)
-            .filter(|files| files.iter().all(|file| regular(file)))
-            .cloned();
-        let files =
-            filed.unwrap_or_else(|| self.filed(Some(id)).by_id.remove(id).unwrap_or_default());
-        match self.person(id, files.clone()) {
-            Ok((file, _)) => Ok(file),
-            Err(_) if files.len() == 1 => Ok(files.into_iter().next().unwrap()),
-            Err(err) => Err(err),
-        }
     }
 
     /// `sessions/read`: the events of a conversation, or of one of its sub-agents. The
@@ -358,7 +351,7 @@ impl Store {
         }
         let mut people: Vec<(PathBuf, Facts)> = files
             .into_iter()
-            .filter_map(|file| self.facts(&file).map(|facts| (file, facts)))
+            .filter_map(|file| self.facts(id, &file).map(|facts| (file, facts)))
             .filter(|(_, facts)| !facts.headless)
             .collect();
         match people.len() {
@@ -403,7 +396,7 @@ impl Store {
             let [file] = files.as_slice() else {
                 continue;
             };
-            if let Some(facts) = self.facts(file)
+            if let Some(facts) = self.facts(id, file)
                 && !facts.headless
                 && let Some(first) = facts.head.first_uuid
             {
@@ -522,9 +515,49 @@ impl Store {
         })
     }
 
+    /// Whether `id` was durably registered as a Steery-started session under the
+    /// configuration root holding `file` (`<root>/sessions/steery/<id>`). Directory listings
+    /// are cached by [`Stamp`], with an O(1) marker fallback within 2 s of directory mtime
+    /// so same-tick spawns are visible immediately even on coarse-mtime filesystems.
+    fn is_steery_owned(&self, id: &str, file: &Path) -> bool {
+        let root = config_root(file).unwrap_or(&self.root);
+        let dir = crate::registry::steery_dir(root);
+        let Some(stamp) = Stamp::at(&dir) else {
+            lock(&self.owned).remove(&dir);
+            return false;
+        };
+        let mut owned = lock(&self.owned);
+        let cached = match owned.get(&dir) {
+            Some(kept) if kept.stamp == stamp => kept.value.contains(id),
+            _ => {
+                let Ok(ids) = crate::registry::steery_sessions(root) else {
+                    return crate::registry::is_steery_session(root, id);
+                };
+                let hit = ids.contains(id);
+                owned.insert(dir.clone(), Kept { stamp, value: ids });
+                hit
+            }
+        };
+        if cached {
+            return true;
+        }
+        if stamp
+            .modified()
+            .elapsed()
+            .is_ok_and(|age| age < std::time::Duration::from_secs(2))
+            && crate::registry::is_steery_session(root, id)
+        {
+            if let Some(kept) = owned.get_mut(&dir) {
+                kept.value.insert(id.to_owned());
+            }
+            return true;
+        }
+        false
+    }
+
     /// What `file` says of its conversation, its head read on from where it was last read
     /// while the file only grew.
-    fn facts(&self, file: &Path) -> Option<Facts> {
+    fn facts(&self, id: &str, file: &Path) -> Option<Facts> {
         let mut open = File::open(file).ok()?;
         let meta = open.metadata().ok()?;
         let stamp = Stamp::of(&meta)?;
@@ -539,13 +572,16 @@ impl Store {
             head.read(&mut open, stamp.length()).ok()?;
             head.headless = headless(&mut open, stamp.length(), &head).ok()?;
         }
+        let raw_headless = head.headless;
+        let head_clone = head.clone();
+        heads.insert(file.to_owned(), Kept { stamp, value: head });
+        drop(heads);
         let facts = Facts {
-            headless: head.headless,
-            head: head.clone(),
+            headless: raw_headless && !self.is_steery_owned(id, file),
+            head: head_clone,
             updated_at,
             stamp,
         };
-        heads.insert(file.to_owned(), Kept { stamp, value: head });
         Some(facts)
     }
 
@@ -741,6 +777,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The configuration root a transcript is filed under: `<root>/projects/<folder>/<id>.jsonl`.
+pub(crate) fn config_root(transcript: &Path) -> Option<&Path> {
+    let projects = transcript.parent()?.parent()?;
+    (projects.file_name()? == "projects").then_some(())?;
+    projects.parent()
+}
+
 /// Whether `path` is a regular file, not a link to one.
 fn regular(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
@@ -810,10 +853,6 @@ struct Head {
     /// The conversation that wrote its first record, where an opening record says another
     /// than itself did (`session_id` beside its own `sessionId`): what a fork copied keeps.
     copied_from: Option<String>,
-    /// Whether Steery delivered words (`steery-delivery:`) into this conversation: a kept
-    /// door launches Claude Code with `-p --input-format stream-json`, which writes
-    /// `entrypoint: sdk-cli` even though a Steery user owns the conversation.
-    steery: bool,
     headless: bool,
 }
 
@@ -848,13 +887,7 @@ impl Head {
             }
             let opening = self.records <= OPENING;
             if !opening && self.cwd.is_some() && self.asked.is_some() {
-                let may_deliver = !self.steery
-                    && std::str::from_utf8(&line)
-                        .ok()
-                        .is_some_and(|s| s.contains(DELIVERED));
-                if !may_deliver {
-                    continue;
-                }
+                continue;
             }
             let Ok(record) = serde_json::from_slice::<Value>(&line) else {
                 continue;
@@ -884,16 +917,11 @@ impl Head {
                     .filter(|cwd| cwd.starts_with('/') && !cwd.chars().any(char::is_control))
                     .map(PathBuf::from);
             }
-            if (self.asked.is_none() || !self.steery)
+            if self.asked.is_none()
                 && record.get("isSidechain").and_then(Value::as_bool) != Some(true)
                 && let Some(said) = events::instruction(&record)
             {
-                if said.contains(DELIVERED) {
-                    self.steery = true;
-                }
-                if self.asked.is_none() {
-                    self.asked = asked(&said);
-                }
+                self.asked = asked(&said);
             }
         }
     }
@@ -910,9 +938,6 @@ impl Head {
 /// transcript that names none is a person's: hiding their conversation is the worse
 /// mistake.
 fn headless(open: &mut File, length: u64, head: &Head) -> std::io::Result<bool> {
-    if head.steery {
-        return Ok(false);
-    }
     let start = first_whole(open, length.saturating_sub(ENTRYPOINT_TAIL), length)?;
     open.seek(SeekFrom::Start(start))?;
     let mut reader = BufReader::new((&*open).take(length - start));
@@ -923,13 +948,10 @@ fn headless(open: &mut File, length: u64, head: &Head) -> std::io::Result<bool> 
             Line::Partial => break,
             Line::Long => {}
             Line::Whole => {
-                if let Ok(record) = serde_json::from_slice::<Value>(&line) {
-                    if events::instruction(&record).is_some_and(|said| said.contains(DELIVERED)) {
-                        return Ok(false);
-                    }
-                    if let Some(entrypoint) = text(&record, "entrypoint") {
-                        newest = Some(entrypoint.to_owned());
-                    }
+                if let Ok(record) = serde_json::from_slice::<Value>(&line)
+                    && let Some(entrypoint) = text(&record, "entrypoint")
+                {
+                    newest = Some(entrypoint.to_owned());
                 }
             }
         }
@@ -1499,7 +1521,7 @@ mod tests {
         write(&file, &[headless.clone(), headless.clone()]);
         let store = Store::new(root.clone());
         assert!(
-            store.facts(&file).unwrap().headless,
+            store.facts(id, &file).unwrap().headless,
             "a run a program started"
         );
         let mut later = vec![headless.clone(), headless];
@@ -1507,7 +1529,7 @@ mod tests {
         later.extend([carried, filler]);
         write(&file, &later);
         assert!(
-            !store.facts(&file).unwrap().headless,
+            !store.facts(id, &file).unwrap().headless,
             "carried on by a session that says cli"
         );
         assert_eq!(store.session(id).unwrap().external_id, id);
@@ -1515,18 +1537,25 @@ mod tests {
     }
 
     /// A kept Claude Code door runs `claude -p --input-format stream-json`, which writes
-    /// `entrypoint: sdk-cli` into every record. A conversation carrying Steery's delivery
-    /// marker (`steery-delivery:`) is owned by Steery (not an unrelated headless run), so
-    /// `sessions/list`, `sessions/locate`, `sessions/read`, and `receipt/mark` all find it.
-    /// A single `sdk-cli` transcript without a marker stays excluded from `sessions/list`
-    /// while `transcript_for_receipt` still resolves it for `receipt/mark` / `receipt/find`.
+    /// `entrypoint: sdk-cli` into every record. Durable registration under
+    /// `<root>/sessions/steery/<id>` is the single authoritative ownership rule for
+    /// `sessions/list`, `sessions/locate`, `sessions/read`, `transcript`, and `receipt/*`,
+    /// regardless of whether the transcript carries a `steery-delivery:` marker, exceeds
+    /// `HEAD_RECORD` (64 KiB), or has > `ENTRYPOINT_TAIL` of trailing records. Unregistered
+    /// `sdk-cli` transcripts stay excluded everywhere (even if their text mentions
+    /// `steery-delivery:`).
     #[test]
-    fn a_steery_started_sdk_cli_session_is_not_headless() {
+    fn a_registered_steery_sdk_cli_session_is_not_headless() {
         let root = scratch();
         let steery_id = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
         let steery_file = root.join(format!("projects/-private-tmp/{steery_id}.jsonl"));
-        let bare_id = "ffffffff-ffff-4fff-8fff-ffffffffffff";
-        let bare_file = root.join(format!("projects/-private-tmp/{bare_id}.jsonl"));
+        let oversized_id = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+        let oversized_file = root.join(format!("projects/-private-tmp/{oversized_id}.jsonl"));
+        let foreign_id = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+        let foreign_file = root.join(format!("projects/-private-tmp/{foreign_id}.jsonl"));
+
+        // Registered Steery kept-door session with NO steery-delivery: marker.
+        crate::registry::register_steery_session(&root, steery_id).unwrap();
         write(
             &steery_file,
             &[json!({
@@ -1534,108 +1563,109 @@ mod tests {
                 "uuid": "u1",
                 "entrypoint": "sdk-cli",
                 "cwd": "/private/tmp",
-                "message": {
-                    "role": "user",
-                    "content": "Fix the bug\n\nDelivery reference: steery-delivery:landing.abc"
-                }
+                "message": {"role": "user", "content": "Hello without delivery marker"}
             })],
         );
+
+        // Registered Steery session whose prompt exceeds HEAD_RECORD (64 KiB) and has
+        // > ENTRYPOINT_TAIL (256 KiB) of trailing sdk-cli output.
+        crate::registry::register_steery_session(&root, oversized_id).unwrap();
+        let big_prompt = "p".repeat(HEAD_RECORD + 1024);
+        let mut oversized_records = vec![json!({
+            "type": "user",
+            "uuid": "u-big",
+            "entrypoint": "sdk-cli",
+            "cwd": "/private/tmp",
+            "message": {"role": "user", "content": big_prompt}
+        })];
+        let filler = "x".repeat(4096);
+        for i in 0..80 {
+            oversized_records.push(json!({
+                "type": "assistant",
+                "uuid": format!("a-{i}"),
+                "entrypoint": "sdk-cli",
+                "cwd": "/private/tmp",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": filler}]}
+            }));
+        }
+        write(&oversized_file, &oversized_records);
+
+        // Unregistered external sdk-cli run stays excluded even if text mentions steery-delivery:.
         write(
-            &bare_file,
+            &foreign_file,
             &[json!({
                 "type": "user",
                 "uuid": "u2",
                 "entrypoint": "sdk-cli",
                 "cwd": "/private/tmp",
-                "message": {"role": "user", "content": "Unrelated headless run"}
+                "message": {
+                    "role": "user",
+                    "content": "Unrelated run quoting steery-delivery:landing.fake"
+                }
             })],
         );
+
         let store = Store::new(root.clone());
-        let listed = listed(&store);
-        assert_eq!(listed.sessions.len(), 1);
-        assert_eq!(listed.sessions[0].external_id, steery_id);
-        assert_eq!(listed.excluded, [bare_id]);
+        let listed_now = listed(&store);
+        let mut listed_ids: Vec<&str> = listed_now
+            .sessions
+            .iter()
+            .map(|s| s.external_id.as_str())
+            .collect();
+        listed_ids.sort();
+        assert_eq!(listed_ids, [oversized_id, steery_id]);
+        assert_eq!(listed_now.excluded, [foreign_id]);
         assert_eq!(store.session(steery_id).unwrap().external_id, steery_id);
         assert_eq!(store.transcript(steery_id).unwrap(), steery_file);
-        assert_eq!(store.transcript_for_receipt(steery_id).unwrap(), steery_file);
-        // Non-Steery sdk-cli remains excluded from session(), yet receipt lookup still
-        // resolves a single transcript when Steery explicitly targets that id.
-        assert_eq!(refused(store.session(bare_id).unwrap_err()), Word::Gone);
-        assert_eq!(store.transcript_for_receipt(bare_id).unwrap(), bare_file);
+        assert_eq!(store.session(oversized_id).unwrap().external_id, oversized_id);
+        assert_eq!(store.transcript(oversized_id).unwrap(), oversized_file);
+        assert_eq!(refused(store.session(foreign_id).unwrap_err()), Word::Gone);
+        assert_eq!(
+            refused(store.transcript(foreign_id).unwrap_err()),
+            Word::Gone
+        );
+
+        // Registering an already-cached sdk-cli session flips it to owned immediately
+        // without needing the transcript file itself to change.
+        crate::registry::register_steery_session(&root, foreign_id).unwrap();
+        assert_eq!(store.transcript(foreign_id).unwrap(), foreign_file);
+        assert_eq!(store.session(foreign_id).unwrap().external_id, foreign_id);
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// A compacted or forked Steery `sdk-cli` transcript can have > `OPENING` preamble records
-    /// and a first `user` record without `steery-delivery:` (setting `asked` first), followed
-    /// later by a `steery-delivery:` user turn and > `ENTRYPOINT_TAIL` of assistant/tool output.
-    /// `Head::read` must still detect `steery-delivery:` so `sessions/locate` and `fork` find it.
+    /// Workspace-state Claude sessions (`<config>/session-state/<ws>/.claude/`) resolve
+    /// Steery ownership from their own workspace root's `sessions/steery/` directory.
     #[test]
-    fn a_compacted_steery_sdk_cli_session_past_tail_is_not_headless() {
+    fn workspace_state_steery_sdk_cli_session_uses_workspace_ownership_dir() {
         let root = scratch();
-        let id = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
-        let file = root.join(format!("projects/-private-tmp/{id}.jsonl"));
-        let mut records: Vec<Value> = Vec::new();
-        // 18 opening records (> OPENING = 16) with cwd + entrypoint = sdk-cli.
-        records.push(json!({"type": "mode", "mode": "normal", "sessionId": id}));
-        records.push(json!({
-            "type": "system",
-            "entrypoint": "sdk-cli",
-            "cwd": "/private/tmp",
-            "isSidechain": false,
-            "uuid": "sys-1"
-        }));
-        for i in 0..16 {
-            records.push(json!({
-                "type": "attachment",
+        let host_root = root.join("host-claude");
+        let config = root.join("steery-config");
+        let ws_root = config.join("session-state/00000000-0000-4000-8000-000000000001/.claude");
+        let id = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+        let file = ws_root.join(format!("projects/-private-tmp/{id}.jsonl"));
+        write(
+            &file,
+            &[json!({
+                "type": "user",
+                "uuid": "u1",
                 "entrypoint": "sdk-cli",
                 "cwd": "/private/tmp",
-                "isSidechain": false,
-                "uuid": format!("att-{i}")
-            }));
-        }
-        // Record 19: first user record has no steery-delivery: (sets `asked` while `steery` is false).
-        records.push(json!({
-            "type": "user",
-            "uuid": "u1",
-            "entrypoint": "sdk-cli",
-            "cwd": "/private/tmp",
-            "isSidechain": false,
-            "message": {"role": "user", "content": "Compaction summary without delivery tag"}
-        }));
-        // Record 20: real Steery user turn with steery-delivery:.
-        records.push(json!({
-            "type": "user",
-            "uuid": "u2",
-            "entrypoint": "sdk-cli",
-            "cwd": "/private/tmp",
-            "isSidechain": false,
-            "message": {
-                "role": "user",
-                "content": "Continue the branch\n\nDelivery reference: steery-delivery:landing.xyz"
-            }
-        }));
-        // > ENTRYPOINT_TAIL (256 KiB) of trailing sdk-cli assistant output so the delivery record
-        // falls outside the tail scan.
-        let filler = "x".repeat(4096);
-        for i in 0..80 {
-            records.push(json!({
-                "type": "assistant",
-                "uuid": format!("a-{i}"),
-                "entrypoint": "sdk-cli",
-                "cwd": "/private/tmp",
-                "isSidechain": false,
-                "message": {"role": "assistant", "content": [{"type": "text", "text": filler}]}
-            }));
-        }
-        write(&file, &records);
+                "message": {"role": "user", "content": "Workspace kept door turn"}
+            })],
+        );
+        let store = Store::new(host_root).with_workspaces(&config);
+        assert_eq!(listed(&store).excluded, [id]);
+        assert_eq!(refused(store.transcript(id).unwrap_err()), Word::Gone);
 
-        let store = Store::new(root.clone());
-        let listed = listed(&store);
-        assert_eq!(listed.sessions.len(), 1);
-        assert_eq!(listed.sessions[0].external_id, id);
-        assert!(listed.excluded.is_empty());
-        assert_eq!(store.session(id).unwrap().external_id, id);
-        assert_eq!(store.transcript(id).unwrap(), file);
+        crate::registry::register_steery_session(&ws_root, id).unwrap();
+        let after = listed(&store);
+        assert!(after.excluded.is_empty());
+        assert_eq!(after.sessions.len(), 1);
+        assert_eq!(after.sessions[0].external_id, id);
+        assert_eq!(
+            store.transcript(id).unwrap().canonicalize().unwrap(),
+            file.canonicalize().unwrap()
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

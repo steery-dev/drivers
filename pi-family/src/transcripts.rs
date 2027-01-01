@@ -64,6 +64,7 @@ pub struct Store {
     jobs: events::Conversations,
     listings: Listings,
     sessions: Sessions,
+    duplicates: Duplicates,
 }
 
 /// Every transcript filed as a conversation, by the id it is filed under.
@@ -108,6 +109,7 @@ impl Store {
             jobs: events::Conversations::default(),
             listings: Listings::default(),
             sessions: Sessions::default(),
+            duplicates: Duplicates::default(),
         }
     }
 
@@ -131,22 +133,29 @@ impl Store {
         let filed = self.filed(&mut stats);
         let mut complete = filed.complete;
         let mut sessions = Vec::new();
-        let resolved: BTreeMap<&str, Option<&PathBuf>> = filed
+        let resolved: BTreeMap<&str, Option<PathBuf>> = filed
             .by_id
             .iter()
-            .map(|(id, files)| (id.as_str(), resolve_one(self.harness, files)))
+            .map(|(id, files)| {
+                (
+                    id.as_str(),
+                    self.duplicates
+                        .resolve(self.harness, id, files, &mut stats),
+                )
+            })
             .collect();
+        self.duplicates.keep_only(&filed.by_id);
         // A read that said nothing is answered again only while its conversation still
         // resolves to the same single transcript it was read from.
         self.quiet.keep(|id, _, at| {
             resolved
                 .get(id)
-                .and_then(|file| *file)
+                .and_then(|file| file.as_ref())
                 .is_some_and(|file| at.len() == 1 && &at[0] == file)
         });
         for id in filed.by_id.keys() {
             // Unresolved duplicate transcripts name one id ambiguously: neither is read.
-            let Some(file) = resolved.get(id.as_str()).and_then(|file| *file) else {
+            let Some(file) = resolved.get(id.as_str()).and_then(|file| file.as_deref()) else {
                 complete = false;
                 continue;
             };
@@ -377,12 +386,17 @@ impl Store {
         match files.len() {
             0 => Err(Error::refused(steery_sdk::refusal::Word::Gone, format!("{} has no conversation {id} here", self.harness.id()))),
             1 => Ok(files.remove(0)),
-            _ => resolve_duplicate(self.harness, &files).cloned().ok_or_else(|| {
-                steery_driver_common::outcome::unclassified(format!(
-                    "more than one {} transcript has the id {id}",
-                    self.harness.id()
-                ))
-            }),
+            _ => {
+                let mut stats = StatCache::default();
+                self.duplicates
+                    .resolve(self.harness, id, &files, &mut stats)
+                    .ok_or_else(|| {
+                        steery_driver_common::outcome::unclassified(format!(
+                            "more than one {} transcript has the id {id}",
+                            self.harness.id()
+                        ))
+                    })
+            }
         }
     }
 
@@ -548,16 +562,14 @@ impl Store {
         since: Option<u64>,
         stats: &mut StatCache,
     ) -> Option<Session> {
-        let meta = std::fs::metadata(file).ok()?;
+        let file_mark = stats.mark(file)?;
         let updated_at =
-            millis_of(meta.modified().ok()?).filter(|at| since.is_none_or(|since| *at >= since))?;
-        let file_mark = Mark::of(&meta);
-        stats.remember(file, file_mark);
-        if let Some(session) = self.sessions.again(file, file_mark, stats) {
+            millis_of(file_mark.changed).filter(|at| since.is_none_or(|since| *at >= since))?;
+        if let Some(session) = self.sessions.again(file, Some(file_mark), stats) {
             return Some(session);
         }
-        let mut read = file_mark.map(|mark| Marks {
-            present: vec![(file.to_owned(), mark)],
+        let mut read = Some(Marks {
+            present: vec![(file.to_owned(), file_mark)],
             absent: Vec::new(),
         });
         let head = head(file);
@@ -1476,7 +1488,14 @@ fn still(stamp: Stamp) -> bool {
         .is_ok_and(|still| still >= events::SETTLE)
 }
 
+#[cfg(test)]
+thread_local! {
+    static RECORD_IDS_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn record_ids(file: &Path) -> Option<HashSet<String>> {
+    #[cfg(test)]
+    RECORD_IDS_SCANS.with(|count| count.set(count.get() + 1));
     let bytes = steery_driver_common::confine::read_regular_bytes(file, None).ok()?;
     Some(
         bytes
@@ -1487,66 +1506,107 @@ fn record_ids(file: &Path) -> Option<HashSet<String>> {
     )
 }
 
-/// Of transcripts filed under one id, the unique file that holds every record of each other
-/// file and strictly more records than each other file. omp writes a whole transcript again
-/// when a file it holds open is renamed away, so the rewrite holds every record of the
-/// renamed copy and more. None when no file strictly holds all others.
-fn fullest(files: &[PathBuf]) -> Option<&PathBuf> {
-    let sets: Vec<HashSet<String>> = files.iter().map(|f| record_ids(f)).collect::<Option<_>>()?;
-    let at = (0..sets.len()).find(|&i| {
-        sets.iter()
-            .enumerate()
-            .all(|(j, other)| i == j || (other.is_subset(&sets[i]) && other.len() < sets[i].len()))
-    })?;
-    Some(&files[at])
+/// Cached duplicate-transcript resolution by conversation id, keyed by the sorted
+/// `(path, Mark)` stamps of the candidate files so repeated `sessions/list` witness polls
+/// and `find` lookups never re-read or re-parse unchanged split transcripts.
+#[derive(Default)]
+struct Duplicates {
+    kept: Mutex<HashMap<String, (Vec<(PathBuf, Mark)>, Option<PathBuf>)>>,
 }
 
-fn resolve_one(harness: Harness, files: &[PathBuf]) -> Option<&PathBuf> {
-    match files {
-        [] => None,
-        [file] => Some(file),
-        _ => resolve_duplicate(harness, files),
+impl Duplicates {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (Vec<(PathBuf, Mark)>, Option<PathBuf>)>> {
+        self.kept.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn resolve(
+        &self,
+        harness: Harness,
+        id: &str,
+        files: &[PathBuf],
+        stats: &mut StatCache,
+    ) -> Option<PathBuf> {
+        match files {
+            [] => return None,
+            [file] => return Some(file.clone()),
+            _ => {}
+        }
+        let mut stamps: Vec<(PathBuf, Mark)> = files
+            .iter()
+            .map(|file| stats.mark(file).map(|mark| (file.clone(), mark)))
+            .collect::<Option<_>>()?;
+        stamps.sort_by(|(left, _), (right, _)| left.cmp(right));
+        if let Some((kept_stamps, winner)) = self.lock().get(id)
+            && *kept_stamps == stamps
+        {
+            return winner.clone();
+        }
+        let winner = resolve_duplicate(harness, &stamps);
+        self.lock().insert(id.to_owned(), (stamps, winner.clone()));
+        winner
+    }
+
+    fn keep_only(&self, by_id: &BTreeMap<String, Vec<PathBuf>>) {
+        self.lock()
+            .retain(|id, _| by_id.get(id).is_some_and(|files| files.len() > 1));
     }
 }
 
-/// Resolve duplicate transcripts filed under one conversation id.
+/// Of transcripts filed under one id, the index of the unique file that holds every record
+/// of each other file and strictly more records than each other file. omp writes a whole
+/// transcript again when a file it holds open is renamed away, so the rewrite holds every
+/// record of the renamed copy and more. None when no file strictly holds all others.
+fn fullest_index(sets: &[HashSet<String>]) -> Option<usize> {
+    (0..sets.len()).find(|&i| {
+        sets.iter()
+            .enumerate()
+            .all(|(j, other)| i == j || (other.is_subset(&sets[i]) && other.len() < sets[i].len()))
+    })
+}
+
+#[cfg(test)]
+fn fullest(files: &[PathBuf]) -> Option<&PathBuf> {
+    let sets: Vec<HashSet<String>> = files.iter().map(|f| record_ids(f)).collect::<Option<_>>()?;
+    Some(&files[fullest_index(&sets)?])
+}
+
+/// Resolve duplicate transcripts filed under one conversation id in a single `record_ids`
+/// pass, reusing `Mark` metadata from `StatCache`.
 ///
-/// 1. If one file strictly contains every record id of every other file (`fullest`), choose it.
+/// 1. If one file strictly contains every record id of every other file (`fullest_index`),
+///    choose it.
 /// 2. For `omp`, if every file sits under two cwd-folder encodings of the same `cwd` inside the
 ///    same `sessions/` root and shares the same `session` header (`cwd` and `created_at`), they
 ///    are provably split copies of one conversation (e.g. `-Projects` vs `--Users-aram-Projects--`).
 ///    Even if the stale copy picked up a stray record or diverged on compaction, choose the copy
 ///    with the most records (tie-broken by byte size, modified time, projected `--...--` folder,
 ///    and path).
-fn resolve_duplicate(harness: Harness, files: &[PathBuf]) -> Option<&PathBuf> {
-    if let Some(winner) = fullest(files) {
-        return Some(winner);
+fn resolve_duplicate(harness: Harness, stamps: &[(PathBuf, Mark)]) -> Option<PathBuf> {
+    let sets: Vec<HashSet<String>> = stamps
+        .iter()
+        .map(|(file, _)| record_ids(file))
+        .collect::<Option<_>>()?;
+    if let Some(at) = fullest_index(&sets) {
+        return Some(stamps[at].0.clone());
     }
-    if harness != Harness::Omp || !is_omp_cwd_alias_split(files) {
+    if harness != Harness::Omp || !is_omp_cwd_alias_split(stamps) {
         return None;
     }
-    let sets: Vec<HashSet<String>> = files.iter().map(|f| record_ids(f)).collect::<Option<_>>()?;
-    files
+    stamps
         .iter()
         .enumerate()
-        .max_by(|(i, left), (j, right)| {
-            let left_meta = std::fs::metadata(left).ok();
-            let right_meta = std::fs::metadata(right).ok();
-            let left_len = left_meta.as_ref().map_or(0, std::fs::Metadata::len);
-            let right_len = right_meta.as_ref().map_or(0, std::fs::Metadata::len);
-            let left_mtime = left_meta.and_then(|m| m.modified().ok());
-            let right_mtime = right_meta.and_then(|m| m.modified().ok());
+        .max_by(|(i, (left, left_mark)), (j, (right, right_mark))| {
             let left_abs = is_legacy_abs_folder(left);
             let right_abs = is_legacy_abs_folder(right);
             sets[*i]
                 .len()
                 .cmp(&sets[*j].len())
-                .then_with(|| left_len.cmp(&right_len))
-                .then_with(|| left_mtime.cmp(&right_mtime))
+                .then_with(|| left_mark.len.cmp(&right_mark.len))
+                .then_with(|| left_mark.changed.cmp(&right_mark.changed))
                 .then_with(|| left_abs.cmp(&right_abs))
                 .then_with(|| left.cmp(right))
         })
-        .map(|(_, file)| file)
+        .map(|(_, (file, _))| file.clone())
 }
 
 fn is_legacy_abs_folder(file: &Path) -> bool {
@@ -1581,13 +1641,13 @@ fn is_omp_cwd_folder_alias(folder: &str, cwd: &Path) -> bool {
 
 /// Whether `files` are split copies of one `omp` conversation across cwd-folder encodings
 /// (such as `-Projects` and `--Users-aram-Projects--`) inside the same `sessions/` root.
-fn is_omp_cwd_alias_split(files: &[PathBuf]) -> bool {
-    if files.len() < 2 {
+fn is_omp_cwd_alias_split(stamps: &[(PathBuf, Mark)]) -> bool {
+    if stamps.len() < 2 {
         return false;
     }
     let mut sessions_root: Option<PathBuf> = None;
     let mut origin: Option<(PathBuf, u64)> = None;
-    for file in files {
+    for (file, _) in stamps {
         let Some(folder) = file.parent() else {
             return false;
         };
@@ -1713,6 +1773,93 @@ pub(crate) mod tests {
         assert!(!list2.complete);
         assert_eq!(ids(&list2), ["s1"]);
         assert!(omp.find("s2").is_err());
+    }
+
+    /// Duplicate-transcript resolution runs one `record_ids` pass per file on a diverged
+    /// omp cwd-alias split (never two passes), caches the verdict by `(path, Mark)` stamps
+    /// across repeated `list()` and `find()` calls, invalidates immediately when a file
+    /// grows, and prunes entries once only one transcript remains.
+    #[test]
+    fn duplicate_resolution_caches_by_stamp_and_scans_once() {
+        let home = Home::new("dup-cache");
+        let sessions =
+            "session-state/00000000-0000-4000-8000-000000000001/.omp/agent/sessions";
+        let header = r#"{"type":"session","version":3,"id":"s1","cwd":"/Users/aram/Projects","timestamp":"2026-12-24T14:00:00Z"}"#;
+        let stale = home.write(
+            &format!("{sessions}/-Projects/2026-12-24T14-00-00-000Z_s1.jsonl"),
+            &[
+                header.to_owned(),
+                r#"{"type":"model_change","id":"stale-only","parentId":null,"timestamp":"2026-12-24T14:14:00Z"}"#.to_owned(),
+                r#"{"type":"message","id":"m1","parentId":"stale-only","timestamp":"2026-12-24T14:14:01Z","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}"#.to_owned(),
+            ],
+        );
+        let active = home.write(
+            &format!("{sessions}/--Users-aram-Projects--/2026-12-24T14-00-00-000Z_s1.jsonl"),
+            &[
+                header.to_owned(),
+                r#"{"type":"message","id":"m1","parentId":null,"timestamp":"2026-12-24T14:14:01Z","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}"#.to_owned(),
+                r#"{"type":"message","id":"m2","parentId":"m1","timestamp":"2026-12-24T17:03:00Z","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}"#.to_owned(),
+                r#"{"type":"message","id":"m3","parentId":"m2","timestamp":"2026-12-24T17:03:05Z","message":{"role":"user","content":[{"type":"text","text":"next"}]}}"#.to_owned(),
+            ],
+        );
+        let omp = home.store(Harness::Omp, None).with_workspaces(&home.0);
+
+        // First list() resolves diverged alias split with ONE record_ids scan per file (2, not 4).
+        RECORD_IDS_SCANS.with(|c| c.set(0));
+        let first = listed(&omp, &[]);
+        assert_eq!(RECORD_IDS_SCANS.with(|c| c.get()), 2);
+        assert_eq!(
+            first.sessions[0].transcripts[0].canonicalize().unwrap(),
+            active.canonicalize().unwrap()
+        );
+
+        // Subsequent list() and find() with unchanged stamps hit the cache with zero scans.
+        RECORD_IDS_SCANS.with(|c| c.set(0));
+        let second = listed(&omp, &[]);
+        assert_eq!(
+            second.sessions[0].transcripts[0].canonicalize().unwrap(),
+            active.canonicalize().unwrap()
+        );
+        assert_eq!(
+            omp.find("s1").unwrap().canonicalize().unwrap(),
+            active.canonicalize().unwrap()
+        );
+        assert_eq!(
+            RECORD_IDS_SCANS.with(|c| c.get()),
+            0,
+            "unchanged split transcripts must hit Duplicates cache"
+        );
+
+        // Appending more records to `stale` invalidates the stamp and flips the winner in 1 pass.
+        home.append(
+            &stale,
+            &[
+                r#"{"type":"message","id":"m4","parentId":"m1","timestamp":"2026-12-24T17:04:00Z","message":{"role":"user","content":[{"type":"text","text":"more 1"}]}}"#,
+                r#"{"type":"message","id":"m5","parentId":"m4","timestamp":"2026-12-24T17:04:05Z","message":{"role":"user","content":[{"type":"text","text":"more 2"}]}}"#,
+                r#"{"type":"message","id":"m6","parentId":"m5","timestamp":"2026-12-24T17:04:10Z","message":{"role":"user","content":[{"type":"text","text":"more 3"}]}}"#,
+            ],
+        );
+        RECORD_IDS_SCANS.with(|c| c.set(0));
+        let third = listed(&omp, &[]);
+        assert_eq!(RECORD_IDS_SCANS.with(|c| c.get()), 2);
+        assert_eq!(
+            third.sessions[0].transcripts[0].canonicalize().unwrap(),
+            stale.canonicalize().unwrap()
+        );
+
+        // Removing the duplicate file prunes the cached entry on the next list().
+        std::fs::remove_file(&active).unwrap();
+        RECORD_IDS_SCANS.with(|c| c.set(0));
+        let fourth = listed(&omp, &[]);
+        assert_eq!(RECORD_IDS_SCANS.with(|c| c.get()), 0);
+        assert_eq!(
+            fourth.sessions[0].transcripts[0].canonicalize().unwrap(),
+            stale.canonicalize().unwrap()
+        );
+        assert!(
+            omp.duplicates.lock().is_empty(),
+            "single-file conversation must be pruned from Duplicates cache"
+        );
     }
     use steery_sdk::wire::harness::{Event, Voice};
 
