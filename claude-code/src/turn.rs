@@ -546,6 +546,152 @@ pub(crate) fn prepare_isolated_claude_config_dir(
     Ok(iso)
 }
 
+/// Resolve `HOME` and the active Claude Code root fail-closed so no managed launch can
+/// silently skip isolation when `HOME` is unset or `CLAUDE_CONFIG_DIR` is invalid.
+pub(crate) fn claude_home_and_root() -> Result<(PathBuf, PathBuf), String> {
+    claude_home_and_root_with(std::env::var_os("HOME"), |home| {
+        steery_driver_common::claude::root(home)
+    })
+}
+
+pub(crate) fn claude_home_and_root_with(
+    home: Option<std::ffi::OsString>,
+    resolve_root: impl FnOnce(&Path) -> Result<PathBuf, String>,
+) -> Result<(PathBuf, PathBuf), String> {
+    let home = home
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| "HOME is not set".to_owned())?;
+    let root = resolve_root(&home)?;
+    Ok((home, root))
+}
+
+/// Target directory for a per-turn projected `HOME` without `~/.agents`: `<folder>/home`
+/// when a turn folder is given, or a private per-process temp directory otherwise.
+fn isolated_home_target(folder: Option<&Path>) -> PathBuf {
+    match folder {
+        Some(dir) => dir.join("home"),
+        None => {
+            static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::env::temp_dir().join(format!(
+                "steery-claude-home-{}-{seq}",
+                std::process::id()
+            ))
+        }
+    }
+}
+
+/// Which bare-engine isolation posture [`apply_claude_isolation`] configures on a child
+/// Claude Code command.
+pub(crate) enum IsolationMode {
+    /// Normal Steery-managed turn: isolated `CLAUDE_CONFIG_DIR`, projected `HOME`,
+    /// Steery MCP config, `SKILL.md` prompt block, hooks, and `0600` `--settings` file.
+    Standard,
+    /// Bare turn with shell tools (`BareTools::Shell`): isolated `CLAUDE_CONFIG_DIR`,
+    /// projected `HOME`, hooks, and `0600` `--settings` file, with empty MCP config.
+    BareShell { add_bare_flags: bool },
+    /// Tool-less bare turn (`BareTools::None`): zero setting sources, zero MCPs, zero tools,
+    /// `BARE_ENV`, and `HOME` projected without `.agents`.
+    ToollessBare,
+}
+
+/// Parameters for [`apply_claude_isolation`], shared by both `--bg` turns (`turn.rs`) and
+/// kept stream-json doors (`door.rs`).
+pub(crate) struct ClaudeIsolation<'a> {
+    pub home: &'a Path,
+    pub root: &'a Path,
+    pub folder: Option<&'a Path>,
+    pub steery_config: Option<&'a Path>,
+    pub session_id: Option<&'a str>,
+    pub heard: Option<&'a Heard>,
+    pub keyed: bool,
+    pub mode: IsolationMode,
+}
+
+/// Configure fail-closed bare-engine isolation on a Claude Code child `command`:
+/// strips `STEERY_*` from child process env, projects `HOME` without `.agents` (including
+/// on `ToollessBare`), and for non-toolless launches creates the isolated `CLAUDE_CONFIG_DIR`,
+/// wires `--mcp-config`, `SKILL.md`, hooks, and the `0600` `--settings` file.
+pub(crate) fn apply_claude_isolation(
+    command: &mut steery_sdk::start::Command,
+    spec: &ClaudeIsolation<'_>,
+) -> Result<(), String> {
+    let steery_env = allowed_steery_env();
+    strip_steery_env(command);
+    let home_target = isolated_home_target(spec.folder);
+    if matches!(spec.mode, IsolationMode::ToollessBare) {
+        for (key, value) in BARE_ENV {
+            command.env(key, value);
+        }
+        if let Some(projected_home) =
+            steery_driver_common::isolation::project_home_without_agents(spec.home, &home_target)?
+        {
+            command.env("HOME", projected_home);
+        }
+        command.args([
+            "--setting-sources",
+            "",
+            "--strict-mcp-config",
+            "--mcp-config",
+            r#"{"mcpServers":{}}"#,
+            "--disable-slash-commands",
+            "--tools",
+            "",
+        ]);
+        return Ok(());
+    }
+
+    let iso_config_dir = prepare_isolated_claude_config_dir(spec.home, spec.root, spec.folder)?;
+    if std::env::var_os("CLAUDE_SECURESTORAGE_CONFIG_DIR").is_none_or(|value| value.is_empty())
+        && let Some(orig_dir) =
+            std::env::var_os("CLAUDE_CONFIG_DIR").filter(|value| !value.is_empty())
+    {
+        command.env("CLAUDE_SECURESTORAGE_CONFIG_DIR", orig_dir);
+    }
+    command.env("CLAUDE_CONFIG_DIR", &iso_config_dir);
+    if let Some(projected_home) =
+        steery_driver_common::isolation::project_home_without_agents(spec.home, &home_target)?
+    {
+        command.env("HOME", projected_home);
+    }
+    let isolated = spec.steery_config.map(crate::setup::launch_dir);
+    let steery_hooks = isolated.as_deref().and_then(load_steery_hooks);
+    match spec.mode {
+        IsolationMode::Standard => {
+            let iso_env = std::env::var_os(steery_driver_common::mcp::ISOLATED_MCP_CONFIG_ENV)
+                .map(PathBuf::from);
+            let mcp_arg = isolated_mcp_config(
+                &iso_config_dir,
+                isolated.as_deref(),
+                iso_env.as_deref(),
+                spec.session_id,
+            )?;
+            command.args(["--mcp-config".to_owned(), mcp_arg]);
+            if let Some(dir) = isolated.as_deref() {
+                let skill = dir.join("SKILL.md");
+                if let Ok(raw) = std::fs::read_to_string(&skill)
+                    && let Some(block) = skill_block(&raw)
+                {
+                    command.args(["--append-system-prompt".to_owned(), block]);
+                }
+            }
+        }
+        IsolationMode::BareShell { add_bare_flags } => {
+            if add_bare_flags {
+                command.args(["--tools", "Bash", "--mcp-config", r#"{"mcpServers":{}}"#]);
+            }
+        }
+        IsolationMode::ToollessBare => unreachable!(),
+    }
+    let mut env = steery_env;
+    env.extend(BARE_ENV.map(|(k, v)| (k.to_owned(), Value::from(v))));
+    let settings_json = settings(spec.heard, steery_hooks.as_ref(), Some(&env), spec.keyed)?;
+    let settings_path = write_settings_file(&iso_config_dir, &settings_json)?;
+    command.args(["--settings".to_owned(), settings_path]);
+    Ok(())
+}
+
 /// The turn mode: run the turn its arguments say, the words on standard input. Exits 0
 /// once the turn settled, 1 with Claude Code's words on standard error where it did not.
 /// A runtime stops a turn by signalling its process group, so a SIGTERM, a SIGINT or a
@@ -566,8 +712,7 @@ pub fn run(args: impl Iterator<Item = String>) -> std::process::ExitCode {
         }
         let words = std::io::read_to_string(std::io::stdin())
             .map_err(|e| format!("cannot read the words: {e}"))?;
-        let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
-        let root = steery_driver_common::claude::root(Path::new(&home))?;
+        let (home, root) = claude_home_and_root()?;
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -581,7 +726,7 @@ pub fn run(args: impl Iterator<Item = String>) -> std::process::ExitCode {
                 let mut out = std::io::stdout();
                 let job = std::cell::OnceCell::new();
                 let signalled = tokio::select! {
-                    followed = follow(&turn, Path::new(&home), &root, &words, &job, &mut out) => {
+                    followed = follow(&turn, &home, &root, &words, &job, &mut out) => {
                         return followed;
                     }
                     _ = term.recv() => "SIGTERM",
@@ -692,10 +837,8 @@ async fn follow(
     // The settings' `env` outranks the supervisor's (2.1.317). A session Claude Code keeps
     // a background job for is given nothing ([`Kept`]): it goes on with the settings its
     // own launch gave it, which Claude Code gives it again whenever it wakes it.
-    let mut env = allowed_steery_env();
     let mut command = steery_sdk::start::Command::new(&turn.binary);
     strip_steery_env(&mut command);
-    env.extend(BARE_ENV.map(|(name, value)| (name.to_owned(), Value::from(value))));
     command.stdin(steery_sdk::start::Stdio::null());
     command.args(turn.launching(kept.is_some())?);
     // The key is read through the helper where `ANTHROPIC_API_KEY` is set and one of these
@@ -715,51 +858,25 @@ async fn follow(
     };
     let keyed = through_helper(key, gateway, marker, signed);
     if kept.is_none() {
-        let iso_config_dir =
-            prepare_isolated_claude_config_dir(home, root, turn.folder.as_deref())?;
-        if std::env::var_os("CLAUDE_SECURESTORAGE_CONFIG_DIR")
-            .is_none_or(|value| value.is_empty())
-            && let Some(orig_dir) =
-                std::env::var_os("CLAUDE_CONFIG_DIR").filter(|value| !value.is_empty())
-        {
-            command.env("CLAUDE_SECURESTORAGE_CONFIG_DIR", orig_dir);
-        }
-        command.env("CLAUDE_CONFIG_DIR", &iso_config_dir);
-        if let Some(projected_home) =
-            steery_driver_common::isolation::project_home_without_agents(
+        let mode = match turn.bare.is_some() {
+            false => IsolationMode::Standard,
+            true => IsolationMode::BareShell {
+                add_bare_flags: false,
+            },
+        };
+        apply_claude_isolation(
+            &mut command,
+            &ClaudeIsolation {
                 home,
-                &iso_config_dir.parent().unwrap_or(&iso_config_dir).join("home"),
-            )?
-        {
-            command.env("HOME", projected_home);
-        }
-        let isolated = turn
-            .steery_config
-            .as_deref()
-            .map(crate::setup::launch_dir);
-        let steery_hooks = isolated.as_deref().and_then(load_steery_hooks);
-        if turn.bare.is_none() {
-            let iso_env = std::env::var_os(steery_driver_common::mcp::ISOLATED_MCP_CONFIG_ENV)
-                .map(PathBuf::from);
-            let mcp_arg = isolated_mcp_config(
-                &iso_config_dir,
-                isolated.as_deref(),
-                iso_env.as_deref(),
-                goes_on,
-            )?;
-            command.args(["--mcp-config".to_owned(), mcp_arg]);
-            if let Some(dir) = isolated.as_deref() {
-                let skill = dir.join("SKILL.md");
-                if let Ok(raw) = std::fs::read_to_string(&skill)
-                    && let Some(block) = skill_block(&raw)
-                {
-                    command.args(["--append-system-prompt".to_owned(), block]);
-                }
-            }
-        }
-        let settings_json = settings(heard.as_ref(), steery_hooks.as_ref(), Some(&env), keyed)?;
-        let settings_path = write_settings_file(&iso_config_dir, &settings_json)?;
-        command.args(["--settings".to_owned(), settings_path]);
+                root,
+                folder: turn.folder.as_deref(),
+                steery_config: turn.steery_config.as_deref(),
+                session_id: goes_on,
+                heard: heard.as_ref(),
+                keyed,
+                mode,
+            },
+        )?;
     }
     let launch = command
         .arg("--")

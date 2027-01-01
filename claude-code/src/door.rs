@@ -32,7 +32,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-use crate::turn::{BARE_ENV, BYPASS_FLAG, Turn, efforts};
+use crate::turn::{BYPASS_FLAG, ClaudeIsolation, EFFORT, IsolationMode, Turn, efforts};
 
 const INTERRUPT_WITHIN: Duration = Duration::from_millis(1500);
 const STDERR_KEPT: usize = 20;
@@ -99,13 +99,13 @@ impl ChildSpec {
 
 impl ClaudeChild {
     fn spawn(spec: &ChildSpec) -> Result<Self, String> {
-        let root = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .and_then(|home| steery_driver_common::claude::root(&home).ok());
-        let begun = spec.begun(root.as_deref());
+        let (home, root) = crate::turn::claude_home_and_root()?;
+        Self::spawn_in(spec, &home, &root)
+    }
+
+    fn spawn_in(spec: &ChildSpec, home: &Path, root: &Path) -> Result<Self, String> {
+        let begun = spec.begun(Some(root));
         let mut command = Command::new(&spec.binary);
-        let steery_env = crate::turn::allowed_steery_env();
-        crate::turn::strip_steery_env(&mut command);
         for (name, _) in std::env::vars_os() {
             if let Some(name) = name.to_str()
                 && (matches!(name, "OMPCODE" | "CLAUDECODE") || name.starts_with("PI_"))
@@ -123,20 +123,8 @@ impl ClaudeChild {
             "--include-partial-messages",
         ]);
         let toolless_bare = spec.is_bare && spec.bare_tools == BareTools::None;
-        if toolless_bare {
-            for (key, value) in BARE_ENV {
-                command.env(key, value);
-            }
-            command.args([
-                "--setting-sources",
-                "",
-                "--strict-mcp-config",
-                "--mcp-config",
-                r#"{"mcpServers":{}}"#,
-                "--disable-slash-commands",
-                "--tools",
-                "",
-            ]);
+        let mode = if toolless_bare {
+            IsolationMode::ToollessBare
         } else {
             command.args([
                 BYPASS_FLAG,
@@ -149,76 +137,27 @@ impl ClaudeChild {
             if spec.worktree && spec.act != Act::Continue && !begun {
                 command.arg("-w");
             }
-            if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
-                && let Ok(root) = steery_driver_common::claude::root(&home)
-            {
-                let iso_config_dir = crate::turn::prepare_isolated_claude_config_dir(
-                    &home,
-                    &root,
-                    spec.folder.as_deref(),
-                )?;
-                if std::env::var_os("CLAUDE_SECURESTORAGE_CONFIG_DIR")
-                    .is_none_or(|value| value.is_empty())
-                    && let Some(orig_dir) =
-                        std::env::var_os("CLAUDE_CONFIG_DIR").filter(|value| !value.is_empty())
-                {
-                    command.env("CLAUDE_SECURESTORAGE_CONFIG_DIR", orig_dir);
+            if spec.is_bare {
+                IsolationMode::BareShell {
+                    add_bare_flags: true,
                 }
-                command.env("CLAUDE_CONFIG_DIR", &iso_config_dir);
-                if let Some(projected_home) =
-                    steery_driver_common::isolation::project_home_without_agents(
-                        &home,
-                        &iso_config_dir
-                            .parent()
-                            .unwrap_or(&iso_config_dir)
-                            .join("home"),
-                    )?
-                {
-                    command.env("HOME", projected_home);
-                }
-                let isolated = spec
-                    .steery_config
-                    .as_deref()
-                    .map(crate::setup::launch_dir);
-                let steery_hooks = isolated
-                    .as_deref()
-                    .and_then(crate::turn::load_steery_hooks);
-                if spec.is_bare {
-                    command.args(["--tools", "Bash", "--mcp-config", r#"{"mcpServers":{}}"#]);
-                } else {
-                    let iso_env = std::env::var_os(
-                        steery_driver_common::mcp::ISOLATED_MCP_CONFIG_ENV,
-                    )
-                    .map(PathBuf::from);
-                    let mcp_arg = crate::turn::isolated_mcp_config(
-                        &iso_config_dir,
-                        isolated.as_deref(),
-                        iso_env.as_deref(),
-                        Some(&spec.session_id),
-                    )?;
-                    command.args(["--mcp-config".to_owned(), mcp_arg]);
-                    if let Some(dir) = isolated.as_deref() {
-                        let skill = dir.join("SKILL.md");
-                        if let Ok(raw) = std::fs::read_to_string(&skill)
-                            && let Some(block) = crate::turn::skill_block(&raw)
-                        {
-                            command.args(["--append-system-prompt".to_owned(), block]);
-                        }
-                    }
-                }
-                let mut env = steery_env;
-                env.extend(BARE_ENV.map(|(k, v)| (k.to_owned(), Value::from(v))));
-                let settings_json = crate::turn::settings(
-                    None,
-                    steery_hooks.as_ref(),
-                    Some(&env),
-                    spec.keyed,
-                )?;
-                let settings_path =
-                    crate::turn::write_settings_file(&iso_config_dir, &settings_json)?;
-                command.args(["--settings".to_owned(), settings_path]);
+            } else {
+                IsolationMode::Standard
             }
-        }
+        };
+        crate::turn::apply_claude_isolation(
+            &mut command,
+            &ClaudeIsolation {
+                home,
+                root,
+                folder: spec.folder.as_deref(),
+                steery_config: spec.steery_config.as_deref(),
+                session_id: Some(&spec.session_id),
+                heard: None,
+                keyed: spec.keyed,
+                mode,
+            },
+        )?;
         command.args(spec.conversation(begun));
         if let Some(system) = spec.system.as_deref().filter(|s| !s.is_empty()) {
             command.args(["--system-prompt", system]);
@@ -370,6 +309,7 @@ struct ActiveTurn {
 
 struct Copy {
     spec: ChildSpec,
+    active_root: PathBuf,
     child: Option<ClaudeChild>,
     child_dirty: bool,
     turn_seq: u64,
@@ -382,6 +322,7 @@ struct Copy {
 impl Copy {
     fn new(
         spec: ChildSpec,
+        active_root: PathBuf,
         child: Option<ClaudeChild>,
         began: u64,
         live_welcomed: Arc<AtomicBool>,
@@ -390,6 +331,7 @@ impl Copy {
     ) -> Self {
         Self {
             spec,
+            active_root,
             child,
             child_dirty: false,
             turn_seq: 0,
@@ -624,6 +566,21 @@ impl Copy {
             self.confirm_starting();
         }
         match frame_type {
+            Some("system") if frame.get("subtype").and_then(Value::as_str) == Some("init") => {
+                if let Some(cwd) = frame
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    let path = PathBuf::from(cwd);
+                    if path.is_dir() {
+                        if self.spec.worktree && path != self.spec.cwd {
+                            self.spec.worktree = false;
+                        }
+                        self.spec.cwd = path;
+                    }
+                }
+            }
             Some("system") if frame.get("subtype").and_then(Value::as_str) == Some("api_retry") => {
                 if let Some(turn) = self.turn.as_mut() {
                     let attempt = frame
@@ -1171,14 +1128,39 @@ impl Copy {
                 model, thinking, ..
             } => {
                 if let Some(picked) = model.as_deref()
-                    && let Some(root) = std::env::var_os("HOME")
-                        .map(PathBuf::from)
-                        .and_then(|home| steery_driver_common::claude::root(&home).ok())
-                    && let Err(why) = crate::drive::validate_model(&root, Some(picked))
+                    && let Err(why) = crate::drive::validate_model(&self.active_root, Some(picked))
                 {
                     self.door.reply(&id, Err((refusal::MODEL_MISSING, why)));
                     return Ok(());
                 }
+                let effective_model = model.as_deref().or(self.spec.model.as_deref());
+                if let Some(level) = thinking.as_deref() {
+                    if !EFFORT.contains(&level) {
+                        self.door.reply(
+                            &id,
+                            Err((
+                                refusal::SELECTION_UNSUPPORTED,
+                                format!("Claude Code does not take the effort {level}"),
+                            )),
+                        );
+                        return Ok(());
+                    }
+                    if let Some(m) = effective_model
+                        && !efforts(m).contains(&level)
+                    {
+                        self.door.reply(
+                            &id,
+                            Err((
+                                refusal::SELECTION_UNSUPPORTED,
+                                format!("{m} does not take the effort {level}"),
+                            )),
+                        );
+                        return Ok(());
+                    }
+                }
+                let prev_model = self.spec.model.clone();
+                let prev_thinking = self.spec.thinking.clone();
+                let prev_dirty = self.child_dirty;
                 let same_model = match (model.as_deref(), self.spec.model.as_deref()) {
                     (None, _) => true,
                     (Some(picked), Some(prev)) => {
@@ -1213,6 +1195,10 @@ impl Copy {
                 if changed {
                     if self.turn.is_none() {
                         if let Err(why) = self.respawn_child().await {
+                            self.spec.model = prev_model;
+                            self.spec.thinking = prev_thinking;
+                            self.child_dirty = prev_dirty;
+                            self.publish();
                             self.door.reply(&id, Err((refusal::START_FAILED, why)));
                             return Ok(());
                         }
@@ -1318,13 +1304,11 @@ fn result_error(frame: &Value) -> Option<String> {
 }
 
 pub async fn keep(turn: Turn) -> Result<(), String> {
-    let active_root = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .and_then(|home| steery_driver_common::claude::root(&home).ok());
+    let (_home, active_root) = crate::turn::claude_home_and_root()?;
     keep_in(turn, active_root).await
 }
 
-async fn keep_in(turn: Turn, active_root: Option<PathBuf>) -> Result<(), String> {
+async fn keep_in(turn: Turn, active_root: PathBuf) -> Result<(), String> {
     let url = turn.door.clone().unwrap_or_default();
     let cwd =
         std::env::current_dir().map_err(|e| format!("cannot read where the turn runs: {e}"))?;
@@ -1359,22 +1343,18 @@ async fn keep_in(turn: Turn, active_root: Option<PathBuf>) -> Result<(), String>
         Act::Fork => source_id.as_deref(),
         _ => None,
     };
-    if turn.act == Act::Continue
-        && let Some(root) = active_root.as_deref()
-    {
-        crate::registry::register_steery_session(root, &session_id)?;
+    if turn.act == Act::Continue {
+        crate::registry::register_steery_session(&active_root, &session_id)?;
     }
     let (model, thinking) = crate::turn::recover_selection(
         turn.act,
         source_for_recovery,
         turn.model,
         turn.thinking,
-        active_root.as_deref(),
+        Some(&active_root),
     );
-    if let Some(root) = active_root.as_deref() {
-        crate::drive::validate_model(root, model.as_deref())?;
-        crate::registry::register_steery_session(root, &session_id)?;
-    }
+    crate::drive::validate_model(&active_root, model.as_deref())?;
+    crate::registry::register_steery_session(&active_root, &session_id)?;
     let steery_config = turn.steery_config.clone();
     let spec = ChildSpec {
         binary: turn.binary,
@@ -1403,6 +1383,7 @@ async fn keep_in(turn: Turn, active_root: Option<PathBuf>) -> Result<(), String>
     let live_welcomed = Arc::new(AtomicBool::new(false));
     let mut copy = Copy::new(
         spec,
+        active_root,
         Some(child),
         began,
         Arc::clone(&live_welcomed),
@@ -1672,7 +1653,7 @@ done
             steery_config: None,
             folder: None,
         };
-        let _ = keep_in(turn, Some(dir.path().join(".claude"))).await;
+        let _ = keep_in(turn, dir.path().join(".claude")).await;
         server.await.unwrap();
 
         let calls = std::fs::read_to_string(&log).unwrap();
@@ -1814,7 +1795,7 @@ done
             steery_config: None,
             folder: Some(dir.path().to_path_buf()),
         };
-        let _ = keep_in(turn, Some(dir.path().join(".claude"))).await;
+        let _ = keep_in(turn, dir.path().join(".claude")).await;
         server.await.unwrap();
     }
 
@@ -1975,7 +1956,7 @@ for raw in sys.stdin:
             steery_config: None,
             folder: Some(dir.path().to_path_buf()),
         };
-        let _ = keep_in(turn, Some(dir.path().join(".claude"))).await;
+        let _ = keep_in(turn, dir.path().join(".claude")).await;
         server.await.unwrap();
 
         let spawns = std::fs::read_to_string(&log).unwrap();
@@ -2155,7 +2136,7 @@ for raw in sys.stdin:
             steery_config: None,
             folder: Some(dir.path().to_path_buf()),
         };
-        let _ = keep_in(turn, Some(dir.path().join(".claude"))).await;
+        let _ = keep_in(turn, dir.path().join(".claude")).await;
         server.await.unwrap();
     }
 
@@ -2410,7 +2391,7 @@ done
             steery_config: None,
             folder: Some(dir.path().to_path_buf()),
         };
-        let _ = keep_in(turn, Some(dir.path().join(".claude"))).await;
+        let _ = keep_in(turn, dir.path().join(".claude")).await;
         server.await.unwrap();
     }
 
@@ -2527,7 +2508,7 @@ done
             steery_config: None,
             folder: Some(dir.path().to_path_buf()),
         };
-        let _ = keep_in(turn, Some(dir.path().join(".claude"))).await;
+        let _ = keep_in(turn, dir.path().join(".claude")).await;
         server.await.unwrap();
     }
 
@@ -2713,7 +2694,7 @@ done
             steery_config: None,
             folder: Some(dir.path().to_path_buf()),
         };
-        let _ = keep_in(turn, Some(dir.path().join(".claude"))).await;
+        let _ = keep_in(turn, dir.path().join(".claude")).await;
         server.await.unwrap();
     }
 
@@ -2917,7 +2898,7 @@ done
             steery_config: None,
             folder: Some(dir.path().to_path_buf()),
         };
-        let _ = keep_in(turn, Some(root.clone())).await;
+        let _ = keep_in(turn, root.clone()).await;
         let session = server.await.unwrap();
 
         let transcript = root.join(format!("projects/-tmp-work/{session}.jsonl"));
@@ -2962,5 +2943,430 @@ done
             ),
             (Some("claude-opus-5-5".into()), Some("max".into()))
         );
+    }
+
+    #[test]
+    fn claude_isolation_fails_closed_when_home_or_root_fails() {
+        assert!(
+            crate::turn::claude_home_and_root_with(None, |_| Ok(PathBuf::from("/unused"))).is_err(),
+            "missing HOME must fail closed"
+        );
+        assert!(
+            crate::turn::claude_home_and_root_with(
+                Some(std::ffi::OsString::from("")),
+                |_| Ok(PathBuf::from("/unused")),
+            )
+            .is_err(),
+            "empty HOME must fail closed"
+        );
+        let err = crate::turn::claude_home_and_root_with(
+            Some(std::ffi::OsString::from("/tmp/fake-home")),
+            |_| Err("relative/claude must be an absolute path".into()),
+        )
+        .unwrap_err();
+        assert!(err.contains("absolute path"), "unexpected error: {err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn door_toolless_bare_projects_home_without_agents() {
+        let dir = crate::registry::tests::Scratch::new("door-toolless-home");
+        let fake_home = dir.path().join("real-home");
+        std::fs::create_dir_all(fake_home.join(".agents/skills")).unwrap();
+        std::fs::create_dir_all(fake_home.join(".claude")).unwrap();
+        std::fs::write(fake_home.join(".agents/skills/ambient.md"), "leak").unwrap();
+        let turn_folder = dir.path().join("turn");
+        std::fs::create_dir_all(&turn_folder).unwrap();
+
+        let binary = dir.path().join("claude");
+        let home_file = dir.path().join("child-home.txt");
+        crate::tests::stand_in(
+            &binary,
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"$HOME\" > '{}'\nwhile IFS= read -r _; do :; done\n",
+                home_file.display()
+            ),
+        );
+
+        let spec = ChildSpec {
+            binary,
+            cwd: dir.path().to_path_buf(),
+            reads: Vec::new(),
+            system: Some("bare".into()),
+            is_bare: true,
+            bare_tools: BareTools::None,
+            worktree: false,
+            steery_config: None,
+            folder: Some(turn_folder.clone()),
+            keyed: false,
+            act: Act::New,
+            source_id: None,
+            session_id: "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e".into(),
+            has_transcript: false,
+            model: Some("haiku".into()),
+            thinking: None,
+        };
+        let child = ClaudeChild::spawn_in(&spec, &fake_home, &fake_home.join(".claude"))
+            .expect("toolless_bare child spawns");
+        for _ in 0..50 {
+            if home_file.is_file() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        child.kill().await;
+
+        let child_home = PathBuf::from(std::fs::read_to_string(&home_file).unwrap());
+        assert_eq!(child_home, turn_folder.join("home"));
+        assert!(
+            child_home.join(".agents").symlink_metadata().is_err(),
+            "toolless_bare projected HOME must exclude .agents"
+        );
+        assert!(
+            child_home.join(".claude").symlink_metadata().is_ok(),
+            "toolless_bare projected HOME must preserve .claude"
+        );
+    }
+
+    #[tokio::test]
+    async fn door_worktree_captures_system_init_cwd_for_respawn() {
+        let dir = crate::registry::tests::Scratch::new("door-worktree-cwd");
+        let worktree_dir = dir.path().join("created-worktree");
+        std::fs::create_dir_all(&worktree_dir).unwrap();
+        let binary = dir.path().join("claude");
+        let spawn_log = dir.path().join("spawns.log");
+        crate::tests::stand_in(
+            &binary,
+            &format!(
+                r#"#!/bin/sh
+printf '%s|%s\n' "$(pwd)" "$*" >> '{log}'
+while IFS= read -r line; do
+  printf '%s\n' '{{"type":"system","subtype":"init","cwd":"{wt}"}}'
+  printf '%s\n' '{{"type":"result","is_error":false,"subtype":"success"}}'
+done
+"#,
+                log = spawn_log.display(),
+                wt = worktree_dir.display(),
+            ),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://{addr}/door");
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+            let welcome = RuntimeFrame::Welcome {
+                door: door::DOOR,
+                entries: None,
+                live: true,
+                program_status: false,
+                dialog: false,
+                call_details: true,
+            };
+            ws.send(Message::text(serde_json::to_string(&welcome).unwrap()))
+                .await
+                .unwrap();
+
+            ws.send(Message::text(
+                serde_json::to_string(&RuntimeFrame::Ask(Ask::Say {
+                    id: "s1".into(),
+                    words: "hello worktree".into(),
+                    mode: DoorSayMode::Queue,
+                    idle: false,
+                    throw: None,
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                if let PluginFrame::State { state } = serde_json::from_str(&text).unwrap()
+                    && !state.settled.is_empty()
+                {
+                    break;
+                }
+            }
+
+            // Trigger respawn via Ask::Pick and verify the respawned process runs in worktree_dir.
+            ws.send(Message::text(
+                serde_json::to_string(&RuntimeFrame::Ask(Ask::Pick {
+                    id: "p1".into(),
+                    model: Some("claude-sonnet-4-6".into()),
+                    thinking: Some("high".into()),
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                if let PluginFrame::Answer { id, ok, .. } = serde_json::from_str(&text).unwrap()
+                    && id == "p1"
+                {
+                    assert!(ok.is_some());
+                    break;
+                }
+            }
+
+            // Run a second turn on the respawned child so it is guaranteed to execute and log its cwd.
+            ws.send(Message::text(
+                serde_json::to_string(&RuntimeFrame::Ask(Ask::Say {
+                    id: "s2".into(),
+                    words: "second turn in worktree".into(),
+                    mode: DoorSayMode::Queue,
+                    idle: false,
+                    throw: None,
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                if let PluginFrame::State { state } = serde_json::from_str(&text).unwrap()
+                    && state.settled.len() >= 2
+                {
+                    break;
+                }
+            }
+
+            let close = CloseFrame {
+                code: CloseCode::from(4410),
+                reason: "done".into(),
+            };
+            let _ = ws.send(Message::Close(Some(close))).await;
+        });
+
+        let turn = Turn {
+            binary,
+            act: Act::New,
+            id: None,
+            worktree: true,
+            model: Some("claude-opus-4-6".into()),
+            thinking: None,
+            reads: Vec::new(),
+            bare: None,
+            bare_file: None,
+            bare_tools: BareTools::Shell,
+            door: Some(url),
+            steery_config: None,
+            folder: Some(dir.path().to_path_buf()),
+        };
+        let _ = keep_in(turn, dir.path().join(".claude")).await;
+        server.await.unwrap();
+
+        let lines: Vec<String> = std::fs::read_to_string(&spawn_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines.len(), 2, "expected initial spawn + respawn: {lines:?}");
+        assert!(
+            lines[0].contains(" -w "),
+            "initial worktree spawn must pass -w: {}",
+            lines[0]
+        );
+        let (respawn_cwd, respawn_args) = lines[1].split_once('|').unwrap();
+        assert_eq!(
+            Path::new(respawn_cwd).canonicalize().unwrap(),
+            worktree_dir.canonicalize().unwrap(),
+            "respawn must run inside system/init worktree cwd"
+        );
+        assert!(
+            !respawn_args.contains(" -w "),
+            "respawn inside worktree must not pass -w again: {respawn_args}"
+        );
+        assert!(
+            respawn_args.contains("--resume"),
+            "respawn must resume the conversation: {respawn_args}"
+        );
+    }
+
+    #[tokio::test]
+    async fn door_pick_validates_thinking_and_model_and_rolls_back_on_respawn_error() {
+        let dir = crate::registry::tests::Scratch::new("door-pick-validate");
+        let root = dir.path().join(".claude");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("settings.json"),
+            r#"{"availableModels":["claude-opus-4-6","claude-sonnet-4-6","claude-haiku-4-5-20251001"]}"#,
+        )
+        .unwrap();
+        let binary = dir.path().join("claude");
+        let binary_for_server = binary.clone();
+        crate::tests::stand_in(&binary, "#!/bin/sh\nwhile IFS= read -r _; do :; done\n");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://{addr}/door");
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+            let welcome = RuntimeFrame::Welcome {
+                door: door::DOOR,
+                entries: None,
+                live: true,
+                program_status: false,
+                dialog: false,
+                call_details: true,
+            };
+            ws.send(Message::text(serde_json::to_string(&welcome).unwrap()))
+                .await
+                .unwrap();
+
+            // 1. Disallowed model rejected with MODEL_MISSING.
+            ws.send(Message::text(
+                serde_json::to_string(&RuntimeFrame::Ask(Ask::Pick {
+                    id: "p-bad-model".into(),
+                    model: Some("claude-nonexistent".into()),
+                    thinking: None,
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                if let PluginFrame::Answer { id, refused, .. } =
+                    serde_json::from_str(&text).unwrap()
+                    && id == "p-bad-model"
+                {
+                    assert_eq!(refused.as_deref(), Some(refusal::MODEL_MISSING));
+                    break;
+                }
+            }
+
+            // 2. Unknown thinking level rejected with SELECTION_UNSUPPORTED.
+            ws.send(Message::text(
+                serde_json::to_string(&RuntimeFrame::Ask(Ask::Pick {
+                    id: "p-bad-effort".into(),
+                    model: None,
+                    thinking: Some("turbo".into()),
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                if let PluginFrame::Answer { id, refused, .. } =
+                    serde_json::from_str(&text).unwrap()
+                    && id == "p-bad-effort"
+                {
+                    assert_eq!(refused.as_deref(), Some(refusal::SELECTION_UNSUPPORTED));
+                    break;
+                }
+            }
+
+            // 3. Effort unsupported by target model (`xhigh` on 4-6, `high` on haiku-4-5) rejected.
+            ws.send(Message::text(
+                serde_json::to_string(&RuntimeFrame::Ask(Ask::Pick {
+                    id: "p-unsupported-46".into(),
+                    model: None,
+                    thinking: Some("xhigh".into()),
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                if let PluginFrame::Answer { id, refused, .. } =
+                    serde_json::from_str(&text).unwrap()
+                    && id == "p-unsupported-46"
+                {
+                    assert_eq!(refused.as_deref(), Some(refusal::SELECTION_UNSUPPORTED));
+                    break;
+                }
+            }
+
+            ws.send(Message::text(
+                serde_json::to_string(&RuntimeFrame::Ask(Ask::Pick {
+                    id: "p-unsupported-haiku".into(),
+                    model: Some("claude-haiku-4-5-20251001".into()),
+                    thinking: Some("high".into()),
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                if let PluginFrame::Answer { id, refused, .. } =
+                    serde_json::from_str(&text).unwrap()
+                    && id == "p-unsupported-haiku"
+                {
+                    assert_eq!(refused.as_deref(), Some(refusal::SELECTION_UNSUPPORTED));
+                    break;
+                }
+            }
+
+            // 4. Respawn failure rolls back spec.model and spec.thinking to prior values.
+            std::fs::remove_file(&binary_for_server).unwrap();
+            ws.send(Message::text(
+                serde_json::to_string(&RuntimeFrame::Ask(Ask::Pick {
+                    id: "p-respawn-fail".into(),
+                    model: Some("claude-sonnet-4-6".into()),
+                    thinking: Some("low".into()),
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                if let PluginFrame::Answer { id, refused, .. } =
+                    serde_json::from_str(&text).unwrap()
+                    && id == "p-respawn-fail"
+                {
+                    assert_eq!(refused.as_deref(), Some(refusal::START_FAILED));
+                    break;
+                }
+            }
+
+            // Query current selection via no-op Pick and verify rollback preserved original values.
+            ws.send(Message::text(
+                serde_json::to_string(&RuntimeFrame::Ask(Ask::Pick {
+                    id: "p-check".into(),
+                    model: None,
+                    thinking: None,
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                if let PluginFrame::Answer { id, ok, .. } = serde_json::from_str(&text).unwrap()
+                    && id == "p-check"
+                {
+                    let ok = ok.unwrap();
+                    assert_eq!(ok["model"], "claude-opus-4-6");
+                    assert_eq!(ok["thinking"], "high");
+                    break;
+                }
+            }
+
+            let close = CloseFrame {
+                code: CloseCode::from(4410),
+                reason: "done".into(),
+            };
+            let _ = ws.send(Message::Close(Some(close))).await;
+        });
+
+        let turn = Turn {
+            binary,
+            act: Act::New,
+            id: None,
+            worktree: false,
+            model: Some("claude-opus-4-6".into()),
+            thinking: Some("high".into()),
+            reads: Vec::new(),
+            bare: None,
+            bare_file: None,
+            bare_tools: BareTools::Shell,
+            door: Some(url),
+            steery_config: None,
+            folder: Some(dir.path().to_path_buf()),
+        };
+        let _ = keep_in(turn, root).await;
+        server.await.unwrap();
     }
 }

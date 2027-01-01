@@ -502,6 +502,29 @@ impl Copy {
             Ask::Pick {
                 model, thinking, ..
             } => {
+                if model.is_some() || thinking.is_some() {
+                    let listed = match crate::drive::list_within(server, CALL_WITHIN).await {
+                        Ok(listed) => listed,
+                        Err(why) => {
+                            self.door.reply(&id, Err((refusal::START_FAILED, why)));
+                            return Ok(());
+                        }
+                    };
+                    let effective_model = model
+                        .as_deref()
+                        .or(self.model.as_deref())
+                        .or_else(|| listed.first().map(|m| m.model.as_str()))
+                        .unwrap_or_default();
+                    if let Err((word, why)) = crate::drive::offered_selection(
+                        &listed,
+                        model.as_deref(),
+                        thinking.as_deref(),
+                        effective_model,
+                    ) {
+                        self.door.reply(&id, Err((word, why)));
+                        return Ok(());
+                    }
+                }
                 let same = crate::turn::same_model(model.as_deref(), self.model.as_deref());
                 if let Some(m) = model {
                     self.model = Some(m);
@@ -892,6 +915,11 @@ for line in sys.stdin:
         send({{"id": mid, "result": {{"userAgent": "fake-codex"}}}})
     elif method == "config/read":
         send({{"id": mid, "result": {{"config": {{"features": {{"shell_tool": True, "unified_exec": True}}}}}}}})
+    elif method == "model/list":
+        send({{"id": mid, "result": {{"data": [
+            {{"model": "gpt-5.4", "isDefault": True, "supportedReasoningEfforts": [{{"reasoningEffort": "low"}}, {{"reasoningEffort": "medium"}}, {{"reasoningEffort": "high"}}, {{"reasoningEffort": "xhigh"}}]}},
+            {{"model": "gpt-5.4-mini", "supportedReasoningEfforts": [{{"reasoningEffort": "low"}}, {{"reasoningEffort": "medium"}}, {{"reasoningEffort": "high"}}]}}
+        ]}}}})
     elif method == "thread/start":
         with open(thread_log, "w") as f:
             json.dump(params, f)
@@ -1075,6 +1103,11 @@ for raw in sys.stdin:
     method = msg.get("method")
     if method == "initialize":
         send({"id": mid, "result": {"userAgent": "codex-fake/1.0"}})
+    elif method == "model/list":
+        send({"id": mid, "result": {"data": [
+            {"model": "gpt-5.4", "isDefault": True, "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "medium"}, {"reasoningEffort": "high"}, {"reasoningEffort": "xhigh"}]},
+            {"model": "gpt-5.4-mini", "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "medium"}, {"reasoningEffort": "high"}]}
+        ]}})
     elif method == "thread/start":
         send({"id": mid, "result": {"thread": {"id": "thr-code-1"}}})
     elif method == "turn/start":
@@ -1427,6 +1460,11 @@ for raw in sys.stdin:
     method = msg.get("method")
     if method == "initialize":
         send({"id": mid, "result": {"userAgent": "codex-fake/1.0"}})
+    elif method == "model/list":
+        send({"id": mid, "result": {"data": [
+            {"model": "gpt-5.4", "isDefault": True, "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "medium"}, {"reasoningEffort": "high"}, {"reasoningEffort": "xhigh"}]},
+            {"model": "gpt-5.4-mini", "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "medium"}, {"reasoningEffort": "high"}]}
+        ]}})
     elif method == "thread/start":
         send({"id": mid, "result": {"thread": {"id": "thr-rsn-1"}}})
     elif method == "turn/start":
@@ -1564,6 +1602,11 @@ for raw in sys.stdin:
     method = msg.get("method")
     if method == "initialize":
         send({"id": mid, "result": {"userAgent": "codex-fake/1.0"}})
+    elif method == "model/list":
+        send({"id": mid, "result": {"data": [
+            {"model": "gpt-5.4", "isDefault": True, "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "medium"}, {"reasoningEffort": "high"}, {"reasoningEffort": "xhigh"}]},
+            {"model": "gpt-5.4-mini", "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "medium"}, {"reasoningEffort": "high"}]}
+        ]}})
     elif method == "thread/start":
         send({"id": mid, "result": {"thread": {"id": "thr-parity-1"}, "model": "gpt-5.4", "reasoningEffort": "xhigh"}})
     elif method == "turn/start":
@@ -1631,7 +1674,47 @@ for raw in sys.stdin:
                 }
             }
 
-            // 2. Ask::Pick sets thinking, then model switch clears stale thinking.
+            // 2. Ask::Pick rejects unlisted models and unsupported efforts without mutating state.
+            ws.send(Message::text(
+                serde_json::to_string(&RuntimeFrame::Ask(Ask::Pick {
+                    id: "p-bad-model".into(),
+                    model: Some("gpt-does-not-exist".into()),
+                    thinking: None,
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                if let PluginFrame::Answer { id, refused, .. } =
+                    serde_json::from_str(&text).unwrap()
+                    && id == "p-bad-model"
+                {
+                    assert_eq!(refused.as_deref(), Some(refusal::MODEL_MISSING));
+                    break;
+                }
+            }
+            ws.send(Message::text(
+                serde_json::to_string(&RuntimeFrame::Ask(Ask::Pick {
+                    id: "p-bad-effort".into(),
+                    model: None,
+                    thinking: Some("xhigh".into()),
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                if let PluginFrame::Answer { id, refused, .. } =
+                    serde_json::from_str(&text).unwrap()
+                    && id == "p-bad-effort"
+                {
+                    assert_eq!(refused.as_deref(), Some(refusal::SELECTION_UNSUPPORTED));
+                    break;
+                }
+            }
+
+            // 3. Ask::Pick sets thinking, then model switch clears stale thinking.
             ws.send(Message::text(
                 serde_json::to_string(&RuntimeFrame::Ask(Ask::Pick {
                     id: "p-set".into(),
@@ -1812,6 +1895,11 @@ for raw in sys.stdin:
     method = msg.get("method")
     if method == "initialize":
         send({"id": mid, "result": {"userAgent": "codex-fake/1.0"}})
+    elif method == "model/list":
+        send({"id": mid, "result": {"data": [
+            {"model": "gpt-5.4", "isDefault": True, "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "medium"}, {"reasoningEffort": "high"}, {"reasoningEffort": "xhigh"}]},
+            {"model": "gpt-5.4-mini", "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "medium"}, {"reasoningEffort": "high"}]}
+        ]}})
     elif method == "thread/start":
         send({"id": mid, "result": {"thread": {"id": "thr-int-1"}}})
     elif method == "turn/start":

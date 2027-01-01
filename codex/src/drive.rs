@@ -1207,15 +1207,31 @@ async fn login(codex: &Path, root: &Path) -> Option<Login> {
 }
 
 /// Every model an app server lists, page by page, the default first.
-async fn list(server: &mut AppServer) -> Result<Vec<Model>, String> {
+pub(crate) async fn list(server: &mut AppServer) -> Result<Vec<Model>, String> {
+    list_inner(server, None).await
+}
+
+/// Every model an app server lists, bounded per RPC page by `within`, the default first.
+pub(crate) async fn list_within(
+    server: &mut AppServer,
+    within: std::time::Duration,
+) -> Result<Vec<Model>, String> {
+    list_inner(server, Some(within)).await
+}
+
+async fn list_inner(
+    server: &mut AppServer,
+    within: Option<std::time::Duration>,
+) -> Result<Vec<Model>, String> {
     let mut models = Vec::new();
     let mut cursors = std::collections::HashSet::new();
     let mut params = json!({});
     loop {
-        let page = server
-            .call("model/list", params)
-            .await
-            .map_err(|e| e.to_string())?;
+        let page = match within {
+            Some(limit) => server.call_within("model/list", params, limit).await,
+            None => server.call("model/list", params).await,
+        }
+        .map_err(|e| e.to_string())?;
         let (listed, next) = page_of(&page)?;
         models.extend(listed);
         let Some(cursor) = next else { break };
@@ -1228,21 +1244,62 @@ async fn list(server: &mut AppServer) -> Result<Vec<Model>, String> {
     Ok(models.into_iter().map(|(_, model)| model).collect())
 }
 
+/// Validate a picked model and reasoning effort against Codex's `model/list`, returning the
+/// canonical refusal word and plain reason on rejection.
+pub(crate) fn offered_selection(
+    listed: &[Model],
+    picked_model: Option<&str>,
+    picked_thinking: Option<&str>,
+    effective_model: &str,
+) -> Result<(), (&'static str, String)> {
+    if let Some(m) = picked_model
+        && m.trim().is_empty()
+    {
+        return Err((
+            steery_sdk::refusal::MODEL_MISSING,
+            format!("Codex does not list {m} here"),
+        ));
+    }
+    let offer = listed.iter().find(|offer| offer.model == effective_model);
+    if picked_model.is_some() && offer.is_none() {
+        return Err((
+            steery_sdk::refusal::MODEL_MISSING,
+            format!("Codex does not list {effective_model} here"),
+        ));
+    }
+    if let Some(thinking) = picked_thinking {
+        if thinking.trim().is_empty() {
+            return Err((
+                steery_sdk::refusal::SELECTION_UNSUPPORTED,
+                format!("{effective_model} does not take the effort {thinking}"),
+            ));
+        }
+        if let Some(offer) = offer
+            && !offer.thinking.is_empty()
+            && !offer.thinking.iter().any(|level| level == thinking)
+        {
+            return Err((
+                steery_sdk::refusal::SELECTION_UNSUPPORTED,
+                format!("{effective_model} does not take the effort {thinking}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Whether Codex's list offers `pick`: its model, where it names one, listed, and its
 /// effort among the efforts of `model` (the model the pick's turn runs on), where that
 /// model lists any.
 fn offered(listed: &[Model], pick: &Pick, model: &str) -> Result<(), Error> {
-    let offer = listed.iter().find(|offer| offer.model == model);
-    if pick.model.is_some() && offer.is_none() {
-        return Err(Error::refused(steery_sdk::refusal::Word::ModelMissing, format!("Codex does not list {model} here")));
-    }
-    if let (Some(thinking), Some(offer)) = (&pick.thinking, offer)
-        && !offer.thinking.is_empty()
-        && !offer.thinking.contains(thinking)
-    {
-        return Err(Error::refused(steery_sdk::refusal::Word::SelectionUnsupported, format!("{model} does not take the effort {thinking}")));
-    }
-    Ok(())
+    offered_selection(listed, pick.model.as_deref(), pick.thinking.as_deref(), model).map_err(
+        |(word, why)| {
+            let refusal = match word {
+                steery_sdk::refusal::MODEL_MISSING => steery_sdk::refusal::Word::ModelMissing,
+                _ => steery_sdk::refusal::Word::SelectionUnsupported,
+            };
+            Error::refused(refusal, why)
+        },
+    )
 }
 
 /// A `model/list` page: the models it shows, whether each is the default, and its next
