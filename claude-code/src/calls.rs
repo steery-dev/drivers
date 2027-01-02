@@ -25,6 +25,7 @@ pub fn call(id: &str, tool: &str, input: Value) -> Call {
         .and_then(|rest| rest.strip_prefix("__"))
         .and_then(|name| shared::steery_tool(STEERY, name));
     let asks = asks(tool, &input);
+    let edited_paths = shared::edited_paths(group, &input);
     Call {
         id: id.to_owned(),
         tool: tool.to_owned(),
@@ -35,6 +36,7 @@ pub fn call(id: &str, tool: &str, input: Value) -> Call {
         asks,
         parent: None,
         response: None,
+        edited_paths,
     }
 }
 
@@ -199,5 +201,14 @@ mod tests {
             Some(Asks::Plan(String::new()))
         );
         assert_eq!(call("t4", "Bash", json!({"command": "ls"})).asks, None);
+        assert_eq!(
+            call("t5", "Edit", json!({"file_path": "/repo/src/a.rs"})).edited_paths,
+            vec!["/repo/src/a.rs"]
+        );
+        assert_eq!(
+            call("t6", "NotebookEdit", json!({"notebook_path": "/repo/nb.ipynb"})).edited_paths,
+            vec!["/repo/nb.ipynb"]
+        );
+        assert!(call("t7", "Read", json!({"file_path": "/repo/src/a.rs"})).edited_paths.is_empty());
     }
 }

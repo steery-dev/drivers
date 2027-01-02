@@ -831,6 +831,7 @@ pub(super) fn call(id: &str, name: &str, input: Value) -> Call {
         }
         None => (name.to_owned(), group(name), None, None),
     };
+    let edited_paths = shared::edited_paths(group, &input);
     Call {
         id: id.to_owned(),
         tool,
@@ -841,6 +842,7 @@ pub(super) fn call(id: &str, name: &str, input: Value) -> Call {
         asks: None,
         parent: None,
         response: None,
+        edited_paths,
     }
 }
 
@@ -979,3 +981,36 @@ fn compact_object_fields(value: &Value, limit: usize) -> Value {
 
 /// Milliseconds since 1970 of a file's last change.
 pub use steery_driver_common::time::file_modified_ms as changed;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn antigravity_edit_calls_populate_edited_paths_even_after_cursor_truncation() {
+        let mut write = call(
+            "c1",
+            "write_to_file",
+            json!({"TargetFile": "/repo/src/app.rs", "CodeContent": "x".repeat(4096)}),
+        );
+        assert_eq!(write.group, Group::FilesEdit);
+        assert_eq!(write.edited_paths, vec!["/repo/src/app.rs"]);
+
+        let replace = call(
+            "c2",
+            "replace_file_content",
+            json!({"AbsolutePath": "/repo/src/other.rs"}),
+        );
+        assert_eq!(replace.edited_paths, vec!["/repo/src/other.rs"]);
+
+        let edit = call("c3", "edit_file", json!({"Path": "relative/file.rs"}));
+        assert_eq!(edit.edited_paths, vec!["relative/file.rs"]);
+
+        let read = call("c4", "view_file", json!({"AbsolutePath": "/repo/src/app.rs"}));
+        assert!(read.edited_paths.is_empty());
+
+        bound_cursor_calls(std::slice::from_mut(&mut write));
+        assert_eq!(write.edited_paths, vec!["/repo/src/app.rs"]);
+    }
+}

@@ -775,6 +775,7 @@ pub(super) fn call(id: &str, name: &str, input: Value, server: Option<&str>) -> 
         }
         None => (name.to_owned(), group(name), None, None),
     };
+    let edited_paths = shared::edited_paths(group, &input);
     Call {
         id: id.to_owned(),
         tool,
@@ -785,6 +786,7 @@ pub(super) fn call(id: &str, name: &str, input: Value, server: Option<&str>) -> 
         asks: None,
         parent: None,
         response: None,
+        edited_paths,
     }
 }
 
@@ -820,3 +822,24 @@ pub use steery_driver_common::time::millis;
 
 /// Milliseconds since 1970 of a file's last change.
 pub use steery_driver_common::time::modified_ms as changed;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn gemini_edit_calls_populate_edited_paths() {
+        let edit = call(
+            "g1",
+            "write_file",
+            json!({"file_path": "src/gemini.rs"}),
+            None,
+        );
+        assert_eq!(edit.group, Group::FilesEdit);
+        assert_eq!(edit.edited_paths, vec!["src/gemini.rs"]);
+
+        let read = call("g2", "read_file", json!({"file_path": "src/gemini.rs"}), None);
+        assert!(read.edited_paths.is_empty());
+    }
+}

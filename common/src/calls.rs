@@ -245,6 +245,150 @@ pub fn original_server<'a>(tool: &'a str, from: usize, server: &'a str) -> &'a s
         .unwrap_or(server)
 }
 
+/// Argument keys that hold an edited file path (matched ASCII case- and separator-insensitively).
+const EDIT_PATH_KEYS: [&str; 5] = [
+    "file_path",
+    "notebook_path",
+    "target_file",
+    "absolute_path",
+    "path",
+];
+
+/// Container array keys whose object items carry per-file edited paths (such as Codex
+/// `fileChange.changes` or multi-file edit calls).
+const EDIT_ARRAY_KEYS: [&str; 3] = ["changes", "files", "edits"];
+
+/// Whether `key` matches canonical `target` ignoring ASCII case, `_`, and `-`.
+fn key_matches(key: &str, target: &str) -> bool {
+    let mut k = key.bytes().filter(|b| !matches!(b, b'_' | b'-'));
+    let mut t = target.bytes().filter(|b| !matches!(b, b'_' | b'-'));
+    loop {
+        match (k.next(), t.next()) {
+            (Some(a), Some(b)) if a.eq_ignore_ascii_case(&b) => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// Normalize one raw path candidate and push it into `out` without duplicates.
+fn push_edited_path(out: &mut Vec<String>, raw: &str) {
+    let cleaned = raw
+        .trim()
+        .trim_matches(['\'', '"'])
+        .trim_end_matches([';', ')'])
+        .trim();
+    if cleaned.is_empty()
+        || cleaned.contains('\n')
+        || cleaned.contains('\r')
+        || cleaned.starts_with("xd://")
+    {
+        return;
+    }
+    if !out.iter().any(|existing| existing == cleaned) {
+        out.push(cleaned.to_owned());
+    }
+}
+
+/// Extract edited file paths named inside patch or edit text:
+/// - `[<path>#<tag>]` header lines
+/// - unified/Codex `apply_patch` headers (`*** Update File:`, `*** Add File:`,
+///   `*** Delete File:`, `*** Move to:`).
+fn extract_patch_paths(text: &str, out: &mut Vec<String>) {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(header) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+            && let Some((path, tag)) = header.split_once('#')
+            && !path.is_empty()
+            && !tag.is_empty()
+        {
+            push_edited_path(out, path);
+            continue;
+        }
+        for prefix in [
+            "*** Update File:",
+            "*** Add File:",
+            "*** Delete File:",
+            "*** Move to:",
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                push_edited_path(out, rest);
+                break;
+            }
+        }
+    }
+}
+
+/// Recursively scan all string leaves in `value` for patch-header edited paths.
+fn scan_patch_strings(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(text) => extract_patch_paths(text, out),
+        Value::Array(items) => {
+            for item in items {
+                scan_patch_strings(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values() {
+                scan_patch_strings(val, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extract normalized file paths edited by a `Group::FilesEdit` tool call across all harnesses:
+/// - JSON object keys (`file_path`, `notebook_path`, `TargetFile`, `AbsolutePath`, `Path`, `path`),
+/// - structured per-file edit arrays (`changes`, `files`, `edits`),
+/// - raw or nested patch strings (`apply_patch` `*** Update/Add/Delete File:` / `*** Move to:`,
+///   and `[<path>#<tag>]` headers).
+///
+/// Returns an empty vector for non-`FilesEdit` calls.
+pub fn edited_paths(group: Group, input: &Value) -> Vec<String> {
+    if group != Group::FilesEdit {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    match input {
+        Value::Object(map) => {
+            for target in EDIT_PATH_KEYS {
+                for (key, value) in map {
+                    if key_matches(key, target)
+                        && let Some(path) = value.as_str()
+                    {
+                        push_edited_path(&mut out, path);
+                    }
+                }
+            }
+            for array_key in EDIT_ARRAY_KEYS {
+                for (key, value) in map {
+                    if key_matches(key, array_key)
+                        && let Some(items) = value.as_array()
+                    {
+                        for item in items {
+                            if let Some(obj) = item.as_object() {
+                                for target in EDIT_PATH_KEYS {
+                                    for (k, v) in obj {
+                                        if key_matches(k, target)
+                                            && let Some(path) = v.as_str()
+                                        {
+                                            push_edited_path(&mut out, path);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            scan_patch_strings(input, &mut out);
+        }
+        Value::String(text) => extract_patch_paths(text, &mut out),
+        _ => {}
+    }
+    out
+}
+
 /// Parse one structured question object from Claude Code (`AskUserQuestion`), Codex
 /// (`request_user_input`), or pi-family (`ask`) inputs.
 ///
@@ -450,5 +594,42 @@ mod tests {
         assert_eq!(pi.options[0].label, "Yes");
 
         assert!(question(&json!({"question": "  "}), true, true).is_none());
+    }
+
+    #[test]
+    fn edited_paths_extracts_across_all_harness_shapes() {
+        assert!(edited_paths(Group::FilesRead, &json!({"file_path": "/a.rs"})).is_empty());
+        assert_eq!(
+            edited_paths(Group::FilesEdit, &json!({"file_path": "/repo/src/lib.rs"})),
+            vec!["/repo/src/lib.rs"]
+        );
+        assert_eq!(
+            edited_paths(
+                Group::FilesEdit,
+                &json!({"TargetFile": "/repo/a.rs", "AbsolutePath": "/repo/a.rs"})
+            ),
+            vec!["/repo/a.rs"]
+        );
+        assert_eq!(
+            edited_paths(Group::FilesEdit, &json!({"Path": "src/relative.rs"})),
+            vec!["src/relative.rs"]
+        );
+        assert_eq!(
+            edited_paths(
+                Group::FilesEdit,
+                &json!(
+                    "*** Begin Patch\n*** Update File: src/a.rs\n*** Move to: src/b.rs\n*** Add File: src/c.rs\n*** Delete File: src/old.rs\n*** End Patch"
+                )
+            ),
+            vec!["src/a.rs", "src/b.rs", "src/c.rs", "src/old.rs"]
+        );
+        assert_eq!(
+            edited_paths(
+                Group::FilesEdit,
+                &json!({"changes": [{"path": "crates/a.rs"}, {"path": "crates/b.rs"}]})
+            ),
+            vec!["crates/a.rs", "crates/b.rs"]
+        );
+        assert!(edited_paths(Group::FilesEdit, &json!({"path": "xd://steery_cards_put"})).is_empty());
     }
 }

@@ -235,6 +235,7 @@ mod tests {
             asks: None,
             parent: parent.map(str::to_owned),
             response: None,
+            edited_paths: Vec::new(),
         }
     }
 

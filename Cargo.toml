@@ -15,7 +15,7 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
-steery-sdk = { git = "https://github.com/steery-dev/sdk", tag = "v28.4.1" }
+steery-sdk = { git = "https://github.com/steery-dev/sdk", rev = "5798378eb7bb1d58f0dc63424006d1605e04fe2c" }
 steery-driver-common = { path = "common" }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std"] }

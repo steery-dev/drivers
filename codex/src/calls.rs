@@ -56,6 +56,7 @@ pub fn call(id: &str, tool: &str, input: Value) -> Call {
         .strip_prefix("mcp__steery__")
         .and_then(|name| shared::steery_tool("steery", name));
     let asks = asks(&tool, &input);
+    let edited_paths = shared::edited_paths(group, &input);
     Call {
         id: id.to_owned(),
         tool,
@@ -66,6 +67,7 @@ pub fn call(id: &str, tool: &str, input: Value) -> Call {
         asks,
         parent: None,
         response: None,
+        edited_paths,
     }
 }
 
@@ -159,10 +161,13 @@ mod tests {
             call("c6", "mcp__codex_apps__github_fetch", Value::Null).group,
             Group::Mcp
         );
-        assert_eq!(
-            call("c7", "apply_patch", json!("*** Begin Patch")).input,
-            json!("*** Begin Patch")
+        let patch = call(
+            "c7",
+            "apply_patch",
+            json!("*** Begin Patch\n*** Update File: src/main.rs\n*** Add File: src/new.rs\n*** End Patch"),
         );
+        assert_eq!(patch.group, Group::FilesEdit);
+        assert_eq!(patch.edited_paths, vec!["src/main.rs", "src/new.rs"]);
         for (tool, expected_server) in [
             ("mcp__evil-steery__exec", "evil-steery"),
             ("mcp__my_steery__exec", "my_steery"),

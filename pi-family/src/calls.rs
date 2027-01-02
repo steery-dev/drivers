@@ -121,6 +121,7 @@ pub fn call(
     let asks = (group == Group::Ask && base(&tool.to_lowercase()) == "ask")
         .then(|| asks(&input))
         .flatten();
+    let edited_paths = shared::edited_paths(group, &input);
     Call {
         id: id.to_owned(),
         tool,
@@ -131,6 +132,7 @@ pub fn call(
         asks,
         parent: None,
         response: response.map(str::to_owned),
+        edited_paths,
     }
 }
 
@@ -381,5 +383,28 @@ mod tests {
         assert_eq!(real_pi.steery.as_deref(), Some("cards_put"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pi_family_edit_calls_populate_edited_paths_and_skip_xd_devices() {
+        let edit = call(
+            "p1",
+            "edit",
+            json!({"path": "src/lib.rs", "edits": []}),
+            None,
+            &[],
+        );
+        assert_eq!(edit.group, Group::FilesEdit);
+        assert_eq!(edit.edited_paths, vec!["src/lib.rs"]);
+
+        let xd = call(
+            "p2",
+            "write",
+            json!({"path": "xd://steery_cards_put", "content": "{}"}),
+            None,
+            &["steery".to_owned()],
+        );
+        assert_eq!(xd.group, Group::Steery);
+        assert!(xd.edited_paths.is_empty());
     }
 }
