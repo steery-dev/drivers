@@ -29,7 +29,7 @@ pub fn list(harness: Harness, root: &Path, config: &Path, asked: McpList) -> Mcp
     let cwd = asked.cwd.as_deref();
     let (files, overrides) = match harness {
         Harness::Omp => (
-            omp(root, cwd),
+            omp_files(root, cwd),
             vec![root.join("mcp.json"), root.join(".mcp.json")],
         ),
         Harness::Pi => (pi(root, cwd), Vec::new()),
@@ -78,7 +78,7 @@ pub fn list(harness: Harness, root: &Path, config: &Path, asked: McpList) -> Mcp
 }
 
 /// omp's files, the one it ranks highest first.
-fn omp(root: &Path, cwd: Option<&Path>) -> Vec<PathBuf> {
+pub(crate) fn omp_files(root: &Path, cwd: Option<&Path>) -> Vec<PathBuf> {
     let projects = omp_setting(root, "mcp", "enableProjectConfig").as_deref() != Some("false");
     let cwd = cwd.filter(|_| projects);
     let mut files = Vec::new();

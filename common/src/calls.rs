@@ -198,23 +198,27 @@ pub fn served(
 }
 
 /// Split the suffix after `mcp_` or `mcp__` when a harness joins `<server>` and `<tool>`
-/// with a single `_`. Preserves `<name>_<8+ hex id>_<tool>` connector prefixes before
-/// matching known server names from `KINDS` or `harness_servers`, then falls back to the
-/// first `_`.
+/// with a single `_`. Preserves `<name>_<8+ hex id>_<tool>` connector prefixes and
+/// ambiguous `steery_<segment>_<tool>` names before matching known server names from
+/// `KINDS` or `harness_servers`, then falls back to the first `_`.
 pub fn split_single_underscore_mcp<'a>(
     rest: &'a str,
     harness_servers: &[&str],
 ) -> (&'a str, &'a str) {
     // Preserve `<connector>_<opaque_hex_id>` server names before `<tool>` (e.g.
     // `notes_e03a32f3eb8c_find` -> `("notes_e03a32f3eb8c", "find")` and
-    // `steery_deadbeef_exec` -> `("steery_deadbeef", "exec")`, never splitting `steery`
-    // off an opaque-suffixed third-party connector).
+    // `steery_deadbeef_exec` -> `("steery_deadbeef", "exec")`), and never split an
+    // ambiguous `steery_<segment>_<tool>` prefix (e.g. `steery_evil_exec`,
+    // `steery_cards_put`) onto server `"steery"` without unambiguous server attribution.
     let mut parts = rest.match_indices('_');
     if let Some((first_sep, _)) = parts.next()
         && let Some((second_sep, _)) = parts.next()
     {
+        let first = &rest[..first_sep];
         let maybe_id = &rest[first_sep + 1..second_sep];
-        if opaque(maybe_id) && second_sep + 1 < rest.len() {
+        if second_sep + 1 < rest.len()
+            && (opaque(maybe_id) || (first == "steery" && !maybe_id.is_empty()))
+        {
             return (&rest[..second_sep], &rest[second_sep + 1..]);
         }
     }
@@ -329,8 +333,20 @@ mod tests {
             ("notes_e03a32f3eb8c", "find")
         );
         assert_eq!(
+            split_single_underscore_mcp("steery_search", &[]),
+            ("steery", "search")
+        );
+        assert_eq!(
             split_single_underscore_mcp("steery_cards_put", &[]),
-            ("steery", "cards_put")
+            ("steery_cards", "put")
+        );
+        assert_eq!(
+            split_single_underscore_mcp("steery_evil_exec", &[]),
+            ("steery_evil", "exec")
+        );
+        assert_eq!(
+            split_single_underscore_mcp("steery_prod_run_cmd", &[]),
+            ("steery_prod", "run_cmd")
         );
         assert_eq!(
             split_single_underscore_mcp("steery_deadbeef_exec", &[]),

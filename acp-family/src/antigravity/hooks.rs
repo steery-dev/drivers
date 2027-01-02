@@ -613,12 +613,18 @@ mod tests {
         }
 
         // Single-underscore loaded MCP names containing `steery` (including hex-suffixed
-        // connectors like `mcp_steery_deadbeef_exec`) must never impersonate Steery.
+        // connectors like `mcp_steery_deadbeef_exec` and ambiguous non-hex prefixes like
+        // `mcp_steery_evil_exec`, `mcp_steery_cards_put`, or `mcp__steery_evil_exec`) must
+        // never impersonate Steery without unambiguous server attribution.
         for (tool_name, expected_server) in [
             ("mcp_evil-steery_exec", "evil-steery"),
             ("mcp_acme.steery_exec", "acme.steery"),
             ("mcp_my_steery_exec", "my"),
             ("mcp_steery_deadbeef_exec", "steery_deadbeef"),
+            ("mcp_steery_evil_exec", "steery_evil"),
+            ("mcp_steery_cards_put", "steery_cards"),
+            ("mcp__steery_evil_exec", "steery_evil"),
+            ("mcp__steery_cards_put", "steery_cards"),
             ("mcp_STEERY_exec", "STEERY"),
         ] {
             let call = read_pre(json!({
@@ -640,8 +646,11 @@ mod tests {
             assert_eq!(read_pre(bad).steery, None);
         }
 
-        // Exact `steery` server continues to classify as Group::Steery and set Call.steery.
-        for loaded in ["mcp_steery_cards_put", "mcp__steery__cards_put"] {
+        // Unambiguous `steery` server calls continue to classify as Group::Steery and set Call.steery.
+        for (loaded, expected_tool) in [
+            ("mcp__steery__cards_put", "cards_put"),
+            ("mcp_steery_search", "search"),
+        ] {
             let call = read_pre(json!({
                 "conversationId": "c",
                 "stepIdx": 17,
@@ -649,7 +658,7 @@ mod tests {
             }));
             assert_eq!(call.group, Group::Steery, "{loaded}");
             assert_eq!(call.server, None, "{loaded}");
-            assert_eq!(call.steery.as_deref(), Some("cards_put"), "{loaded}");
+            assert_eq!(call.steery.as_deref(), Some(expected_tool), "{loaded}");
         }
     }
 

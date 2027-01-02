@@ -368,11 +368,12 @@ impl Store {
             None => parent(id, &head).zip(head.created_at),
             Some(_) => None,
         };
+        let servers = crate::calls::servers(self.harness, &self.root, head.cwd.as_deref());
         let reading = Reading {
             harness: self.harness,
             blobs: events::blobs(&file, &self.root),
             cwd: head.cwd,
-            servers: crate::calls::servers(&self.root),
+            servers,
             fork,
             jobs: self.jobs.jobs(&file),
             file,

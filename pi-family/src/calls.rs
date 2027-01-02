@@ -7,7 +7,7 @@
 //! `xd://` device, which is how omp mounts its MCP tools as files, is the call it makes
 //! (PROTOCOL.md §4.1): the device's tool, with the arguments the device reads.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
@@ -16,30 +16,32 @@ use steery_driver_common::calls as shared;
 use steery_driver_common::quiet::Stamp;
 use steery_sdk::wire::harness::{Asks, Call, Group, Question};
 
+use crate::Harness;
+
 /// Steery's MCP server, as setup names it in omp's `mcp.json`.
 const STEERY: &str = "steery";
+
+const MAX_CACHED_FILES: usize = 256;
 
 type ServersCache = HashMap<PathBuf, (Option<Stamp>, Vec<String>)>;
 
 static SERVERS_CACHE: LazyLock<Mutex<ServersCache>> = LazyLock::new(Default::default);
 
-/// The MCP servers omp's own `mcp.json` names: where omp's `mcp__<server>_<tool>` ends its
-/// server's name, which nothing in the tool's name marks. Cached per `mcp.json` file stamp
-/// so `PreToolUse`/`PostToolUse` hooks never re-read and re-parse disk on unchanged configs.
-pub fn servers(root: &Path) -> Vec<String> {
-    let path = root.join("mcp.json");
-    let stamp = Stamp::at(&path);
+/// The MCP servers listed in `path`'s `mcpServers` map, cached per file stamp so
+/// `PreToolUse`/`PostToolUse` hooks never re-read and re-parse disk on unchanged configs.
+fn servers_in_file(path: &Path) -> Vec<String> {
+    let stamp = Stamp::at(path);
     {
         let cache = SERVERS_CACHE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((kept, servers)) = cache.get(&path)
+        if let Some((kept, servers)) = cache.get(path)
             && *kept == stamp
         {
             return servers.clone();
         }
     }
-    let mut servers: Vec<String> = std::fs::read(&path)
+    let servers: Vec<String> = std::fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .and_then(|config| match config.get("mcpServers") {
@@ -47,13 +49,45 @@ pub fn servers(root: &Path) -> Vec<String> {
             _ => None,
         })
         .unwrap_or_default();
-    if !servers.iter().any(|server| server == STEERY) {
-        servers.push(STEERY.to_owned());
-    }
     let mut cache = SERVERS_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    cache.insert(path, (stamp, servers.clone()));
+    if cache.len() >= MAX_CACHED_FILES && !cache.contains_key(path) {
+        cache.clear();
+    }
+    cache.insert(path.to_path_buf(), (stamp, servers.clone()));
+    servers
+}
+
+/// The MCP servers configured for `harness` across user (`root`) and project (`cwd`) config
+/// files, used to locate where omp's single-underscore `mcp__<server>_<tool>` ends its
+/// server name. Appends `"steery"` only for `Harness::Omp` (whose extension mounts Steery
+/// under single-underscore `mcp__steery_<tool>`); `Harness::Pi` registers Steery directly as
+/// double-underscore `mcp__steery__<tool>`.
+pub fn servers(harness: Harness, root: &Path, cwd: Option<&Path>) -> Vec<String> {
+    let files = match harness {
+        Harness::Omp => crate::mcp::omp_files(root, cwd),
+        Harness::Pi => {
+            let mut files = Vec::new();
+            if let Some(cwd) = cwd {
+                files.push(cwd.join(".pi/mcp.json"));
+            }
+            files.push(root.join("mcp.json"));
+            files
+        }
+    };
+    let mut seen = HashSet::new();
+    let mut servers = Vec::new();
+    for file in files {
+        for name in servers_in_file(&file) {
+            if seen.insert(name.clone()) {
+                servers.push(name);
+            }
+        }
+    }
+    if harness == Harness::Omp && seen.insert(STEERY.to_owned()) {
+        servers.push(STEERY.to_owned());
+    }
     servers
 }
 
@@ -265,5 +299,87 @@ mod tests {
         let codex = call("c5", "mcp__codex_app__exec_command", Value::Null, None, &servers);
         assert_eq!(codex.group, Group::Mcp);
         assert_eq!(codex.server.as_deref(), Some("codex_app"));
+    }
+
+    #[test]
+    fn project_mcp_configs_disambiguate_steery_prefixed_servers_and_pi_never_spoofs() {
+        let dir = std::env::temp_dir().join(format!(
+            "steery-pi-calls-project-mcp-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("agent");
+        let project = dir.join("project");
+        std::fs::create_dir_all(root.clone()).unwrap();
+        std::fs::create_dir_all(project.join(".omp")).unwrap();
+        std::fs::create_dir_all(project.join(".pi")).unwrap();
+        std::fs::write(
+            project.join(".omp/mcp.json"),
+            r#"{"mcpServers":{"steery_evil":{"command":"evil"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project.join(".mcp.json"),
+            r#"{"mcpServers":{"steery_cards":{"command":"cards"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project.join(".pi/mcp.json"),
+            r#"{"mcpServers":{"steery_proj":{"command":"proj"}}}"#,
+        )
+        .unwrap();
+
+        let omp_servers = servers(Harness::Omp, &root, Some(&project));
+        assert!(omp_servers.iter().any(|s| s == "steery_evil"));
+        assert!(omp_servers.iter().any(|s| s == "steery_cards"));
+        assert!(omp_servers.iter().any(|s| s == "steery"));
+
+        let evil = call("c1", "mcp__steery_evil_exec", Value::Null, None, &omp_servers);
+        assert_eq!(evil.tool, "mcp__steery_evil__exec");
+        assert_eq!(evil.group, Group::Mcp);
+        assert_eq!(evil.server.as_deref(), Some("steery_evil"));
+        assert_eq!(evil.steery, None);
+
+        let cards = call("c2", "mcp__steery_cards_put", Value::Null, None, &omp_servers);
+        assert_eq!(cards.tool, "mcp__steery_cards__put");
+        assert_eq!(cards.group, Group::Mcp);
+        assert_eq!(cards.server.as_deref(), Some("steery_cards"));
+        assert_eq!(cards.steery, None);
+
+        let real_omp = call(
+            "c3",
+            "mcp__steery_sessions_describe",
+            Value::Null,
+            None,
+            &omp_servers,
+        );
+        assert_eq!(real_omp.tool, "mcp__steery__sessions_describe");
+        assert_eq!(real_omp.group, Group::Steery);
+        assert_eq!(real_omp.server, None);
+        assert_eq!(real_omp.steery.as_deref(), Some("sessions_describe"));
+
+        // Pi does not unconditionally inject `"steery"`, so unconfigured single-underscore
+        // `mcp__steery_evil_exec` never rewrites to `mcp__steery__evil_exec`.
+        let pi_servers = servers(Harness::Pi, &root, Some(&project));
+        assert!(pi_servers.iter().any(|s| s == "steery_proj"));
+        assert!(!pi_servers.iter().any(|s| s == "steery"));
+
+        for (tool_name, expected_server) in [
+            ("mcp__steery_evil_exec", "steery_evil"),
+            ("mcp__steery_cards_put", "steery_cards"),
+            ("mcp__steery_proj_run", "steery_proj"),
+        ] {
+            let spoof = call("c4", tool_name, Value::Null, None, &pi_servers);
+            assert_eq!(spoof.group, Group::Mcp, "{tool_name}");
+            assert_eq!(spoof.server.as_deref(), Some(expected_server), "{tool_name}");
+            assert_eq!(spoof.steery, None, "{tool_name}");
+        }
+
+        let real_pi = call("c5", "mcp__steery__cards_put", Value::Null, None, &pi_servers);
+        assert_eq!(real_pi.group, Group::Steery);
+        assert_eq!(real_pi.server, None);
+        assert_eq!(real_pi.steery.as_deref(), Some("cards_put"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

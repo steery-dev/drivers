@@ -338,7 +338,7 @@ mod tests {
             (Some(Group::Steery), None)
         );
         assert_eq!(
-            classify_tool("mcp__steery_cards_put"),
+            classify_tool("mcp__steery_search"),
             (Some(Group::Steery), None)
         );
         for (tool, expected_server) in [
@@ -347,6 +347,8 @@ mod tests {
             ("mcp__acme.steery__exec", "acme.steery"),
             ("mcp__steery_deadbeef__exec", "steery_deadbeef"),
             ("mcp__steery_deadbeef_exec", "steery_deadbeef"),
+            ("mcp__steery_evil_exec", "steery_evil"),
+            ("mcp__steery_cards_put", "steery_cards"),
             ("mcp__STEERY__exec", "STEERY"),
         ] {
             assert_eq!(

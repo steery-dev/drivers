@@ -433,6 +433,8 @@ mod tests {
             ("mcp_acme.steery_exec", "acme.steery"),
             ("mcp_my_steery_exec", "my"),
             ("mcp_steery_deadbeef_exec", "steery_deadbeef"),
+            ("mcp_steery_evil_exec", "steery_evil"),
+            ("mcp_steery_cards_put", "steery_cards"),
             ("mcp_STEERY_exec", "STEERY"),
         ] {
             let call = read_before(json!({
